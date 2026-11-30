@@ -1,3 +1,136 @@
+# VibeSuperTonic v0.3.0
+
+*Most of a 103-item code review, fixed in one release: fewer silences, more keys, and
+a Windows engine that does what SAPI asks.*
+
+```
+VibeSuperTonic-0.3.0-linux-x64.tar.gz
+VibeSuperTonic-0.3.0-amd64.snap           (built by CI)
+VibeSuperTonic-0.3.0-x86_64.flatpak       (built by CI)
+VibeSuperTonic-0.3.0-x86_64.AppImage
+VibeSuperTonic-0.3.0-win.zip              (built by CI)
+```
+
+## Short sentences keep their first and last words
+
+- **The Supertonic voices are no longer asked to speak faster than 1.05×**;
+  a faster rate is made up by time-stretching afterwards. Above about 1.1 the
+  model dropped or garbled the edge words of one- to three-word sentences, on
+  all ten voices. Before, the limit was 1.3. Linux and Windows. A "Rate clamp
+  ceiling" you set yourself is kept, except that on Windows a value of exactly
+  1.3, the old default, becomes 1.05, because Windows saved the default as if
+  it had been chosen. The setting can now go as low as 1.05.
+
+## Fewer pauses while reading (Linux)
+
+- **A long second sentence no longer leaves a wait after the first.** When a
+  passage opened with a short sentence, the next one could take longer to
+  prepare than the first took to say, and you heard up to 3 seconds of
+  silence. A long second sentence is now split after a comma, semicolon, colon
+  or dash. Measured on 40 paragraphs: 2 to 5 such waits before, 1 after (a
+  sentence with no comma to split at).
+- **The pause between sentences is the voice's own.** The voice adds about half a
+  second of silence before and after each piece it reads, so the joins between
+  pieces were 1 to 1.5 seconds against about 0.4 inside a piece. They are now
+  trimmed to 0.5 seconds, and 0.3 at a comma split. "Silence between chunks"
+  on the Tune tab now defaults to 0 and is added on top when set.
+- This applies to reading aloud through the background service (the read
+  key and the window). Screen readers, export and Windows are unchanged.
+
+## Screen readers (Speech Dispatcher, Linux)
+
+- **Text in a language with no installed voice is read in the default voice.**
+  Before, it was silent.
+- **Reading single characters speaks punctuation, spaces and capitals**, and
+  key names are said in the voice's language.
+- **Stopping speech no longer stops the background service**, and one bad
+  request no longer takes the module down for every request after it.
+- **Hebrew and Arabic now have their pronunciation data in the package.**
+
+## The background service
+
+- It answers the hotkeys before it has loaded a voice, starts with the voice
+  you chose rather than the first one, and keeps running through errors that
+  used to end it, including an X server that dies while it reads a selection.
+- On Wayland, memory no longer grows with every press.
+- A selection program that never answers costs 2 seconds, not 4.
+- Starting a Piper voice is about 100 ms faster on the CPU. The price is
+  disk: each Piper voice now takes about twice its size, for the cached
+  optimised copy.
+
+## New keys
+
+Five new hotkeys, all on Ctrl+Alt, beside the read and stop keys:
+
+| Key | What it does |
+| --- | --- |
+| Ctrl+Alt+` (Ctrl+Alt+; under a Hebrew layout) | Pause or resume |
+| Ctrl+Alt+= and Ctrl+Alt+- | Faster and slower |
+| Ctrl+Alt+PgDn and Ctrl+Alt+PgUp | Next and previous sentence |
+| Ctrl+Alt+~ | Read the clipboard |
+
+They are set up when the hotkeys are bound, so an existing install gets them by
+binding again. The tray has a "Pause or resume reading" row, and keeps showing a
+notice or an error after the reading ends. `vst-ctl` gained the same commands:
+`pausetoggle`, `rate +1`, `rate -1`, `rate reset`, `seek --sentence +1` and
+`read --clipboard`.
+
+- **Pressing the read key to stop a reading no longer presses Ctrl+C** when
+  AutoCopy is on.
+
+## Reading text
+
+- Sentences in Chinese, Japanese, and other scripts with their own full stop
+  are split where they end. Emoji no longer count as Chinese.
+- Curly apostrophes inside words (don’t) are handled like straight ones,
+  including in pronunciation rules.
+- Text with nothing to say gives a notice instead of a silent start.
+- SSML that begins with an XML declaration is read.
+
+## The window
+
+- **The Reader tab:** drop a `.txt` file on it to read it; Enter seeks to the
+  sentence or reads a "Recently read" row; notices and errors are shown.
+- **The Export tab:** a Read button; a bitrate choice for MP3 and AAC; an
+  ffmpeg that fails says why. `.aac` files are real AAC, not MP4 under the wrong
+  name.
+- **Pronunciation rules** can be exported to a file and imported again.
+- Edits on the Tune tab survive a refresh, and a failed request to the daemon
+  no longer closes the window. Screen readers can name the controls.
+- Voice downloads resume where they stopped.
+
+## Installing (tarball)
+
+- `install.sh --autostart` starts VibeSuperTonic at login with the voice
+  already loaded, and `uninstall.sh` removes that again. It is off unless you
+  ask for it.
+
+## Windows
+
+- **Speed and volume set by the SAPI program apply as it changes them**, and
+  so do volume, pitch and emphasis inside the text.
+- **Reading punctuation aloud and spelling words out work.** Spelling out no
+  longer applies the pronunciation rules first.
+- **One word no longer ends in over a second of silence**: the pause after it
+  is now 0.4 s, and adjustable.
+- **Installing asks whether the voices are for you or for every user** of the
+  computer. The default is you, and on a standard account the voices now land
+  in your own account, not the administrator's who approved the prompt.
+- **A damaged `settings.json` is kept**, never replaced with defaults, and
+  `--set` refuses to change it.
+- `--repair` checks everything again before reporting, so a fresh install's
+  first repair now succeeds, and a missing 32-bit engine is reported instead
+  of passing as "not shipped".
+- Starting a voice is about 1 second faster after the first time.
+
+## Licences
+
+Unchanged from 0.2.11: the source is MIT, and each package as a whole is
+GPL-3.0-or-later because it includes espeak-ng. The snap and the Flatpak also
+include an LGPL ffmpeg for export.
+
+---
+
 # VibeSuperTonic v0.2.19
 
 *The read key no longer repeats stale text, and it can stop what it is reading.*
