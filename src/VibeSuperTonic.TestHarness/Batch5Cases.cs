@@ -75,6 +75,7 @@ internal static partial class Program
             fail += B5Case("item 33  SynthesisSilenceSec reaches the model", () => B5_SynthesisSilence(ctx));
             fail += B5Case("item 32  Tier B is global unless a voice sets it", () => B5_TierBPerVoice(ctx));
             fail += B5Case("item 32  migration drops Tier B copied into per-voice entries", () => B5_TierBMigration(ctx));
+            fail += B5Case("0.3.0    migration lowers a stored 1.3 ceiling, keeps a chosen one", () => B5_CeilingMigration(ctx));
         }
         finally
         {
@@ -848,6 +849,37 @@ internal static partial class Program
         return (m1 is not null && left.Length == 0 && items >= 4,
             $"schema {schema}; M1 entry {(m1 is null ? "gone" : "kept")}, Tier B left in it: " +
             $"{(left.Length == 0 ? "none" : string.Join(", ", left))}; {items} chunks (want ≥ 4)");
+    }
+
+    /// <summary>
+    /// The launcher has always saved the global RateClampCeiling, so every file
+    /// from before 0.3.0 holds the old default 1.3. Schema 8 must turn exactly
+    /// that into 1.05 and leave any other value, which somebody chose, alone.
+    /// </summary>
+    private static (bool, string) B5_CeilingMigration(B5 c)
+    {
+        float After(double stored)
+        {
+            c.Settings(s => { s["SchemaVersion"] = 7; s["RateClampCeiling"] = stored; });
+            string launcher = Path.Combine(GetBaseDirFromRegistry(), "VibeSuperTonic.exe");
+            var psi = new ProcessStartInfo(launcher, "--config")
+            {
+                UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true,
+            };
+            using (var p = Process.Start(psi)!)
+            {
+                p.StandardOutput.ReadToEnd();
+                p.WaitForExit(60_000);
+            }
+            Thread.Sleep(200);
+            var after = JsonNode.Parse(File.ReadAllText(c.SettingsPath))!.AsObject();
+            return after["RateClampCeiling"]?.GetValue<float>() ?? -1f;
+        }
+
+        float old = After(1.3), chosen = After(1.2);
+        c.Restore();
+        bool ok = Math.Abs(old - 1.05f) < 0.001f && Math.Abs(chosen - 1.2f) < 0.001f;
+        return (ok, $"stored 1.3 -> {old:0.###} (want 1.05); stored 1.2 -> {chosen:0.###} (want 1.2)");
     }
 
     /// <summary>How many chunks the engine planned for <see cref="Passage"/>.</summary>

@@ -185,7 +185,7 @@ internal static class EngineSettingsRegistry
     private const string LegacyRegRoot = @"SOFTWARE\VibeSuperTonic\Settings";
     private const string LegacyDefaultSub = "Default";
     private const string LegacyPerVoiceSub = "PerVoice";
-    private const int CurrentSchemaVersion = 7;
+    private const int CurrentSchemaVersion = 8;
     private static readonly object _writeGate = new();
 
     public static EngineSettings Load()
@@ -426,6 +426,13 @@ internal static class EngineSettingsRegistry
     ///            put them in — so they are dropped, and the Advanced tab's
     ///            values reach every voice again (review item 32). So are the
     ///            per-voice DirectML keys, which the engine never read per voice.
+    ///   v7 → v8: the default RateClampCeiling fell from 1.3 to 1.05 in 0.3.0
+    ///            (above about 1.1 the model loses the edge words of short
+    ///            sentences; spike/short-sentence-edges). Save() has always
+    ///            written the global, so every existing file holds 1.3 whether
+    ///            or not anyone chose it, and the new default would reach no
+    ///            existing install. A stored 1.3 becomes 1.05; any other value
+    ///            was a choice and is kept, and so are per-voice values.
     /// Idempotent — re-running is a no-op once SchemaVersion == CurrentSchemaVersion.
     /// </summary>
     public static void EnsureMigrated()
@@ -481,6 +488,10 @@ internal static class EngineSettingsRegistry
                     if (pv.Extra.Count == 0) pv.Extra = null;
                 }
             }
+        }
+        if (schema < 8 && Math.Abs(s.RateClampCeiling - 1.3f) < 0.001f)
+        {
+            s.RateClampCeiling = 1.05f;
         }
         // schema < 4: just persist to disk so we own the data.
         // schema < 5: the VocoderMode field is gone — the Save() below drops it
