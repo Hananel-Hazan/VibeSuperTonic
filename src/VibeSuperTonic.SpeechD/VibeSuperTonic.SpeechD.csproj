@@ -33,7 +33,6 @@
     <RuntimeIdentifiers>linux-x64</RuntimeIdentifiers>
     <InvariantGlobalization>true</InvariantGlobalization>
     <PublishAot>true</PublishAot>
-    <Version>$(VstVersion)</Version>
   </PropertyGroup>
 
   <ItemGroup>

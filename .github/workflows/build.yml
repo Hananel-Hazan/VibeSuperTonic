@@ -30,6 +30,10 @@ on:
         options: [devel, stable]
         default: devel
 
+# Nothing here writes to the repository; a job that needs more asks for it.
+permissions:
+  contents: read
+
 jobs:
   # ---------------------------------------------------------------- Windows
   # Produces the shippable ZIP. Also the only job that can catch a regression in
@@ -38,13 +42,12 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
 
       - name: Setup .NET 10 SDK
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9  # v4.3.1
         with:
           dotnet-version: '10.0.x'
-          dotnet-quality: 'preview'
 
       # Core is platform-neutral, but "runs on Linux" is not evidence that it
       # runs on Windows — line endings, path separators, string comparison and
@@ -91,7 +94,7 @@ jobs:
         shell: pwsh
 
       - name: Upload ZIP artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: VibeSuperTonic-ci-${{ github.sha }}
           path: dist/*.zip
@@ -107,13 +110,12 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
 
       - name: Setup .NET 10 SDK
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9  # v4.3.1
         with:
           dotnet-version: '10.0.x'
-          dotnet-quality: 'preview'
 
       - name: Build Linux solution
         run: dotnet build VibeSuperTonic.linux.slnx -c Release --nologo
@@ -242,13 +244,12 @@ jobs:
   pack:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
 
       - name: Setup .NET 10 SDK
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9  # v4.3.1
         with:
           dotnet-version: '10.0.x'
-          dotnet-quality: 'preview'
 
       # The pin is a fixed commit, so the key is exact: the payload rebuilds only
       # when the pin moves. piper-voices.json and P1's corpus are in the key too
@@ -258,7 +259,7 @@ jobs:
       # learn it.
       - name: Cache the espeak-ng payload
         id: espeak-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
         with:
           path: |
             build/espeak-out/espeak
@@ -280,7 +281,7 @@ jobs:
       # git, and actions/checkout without git falls back to a REST download —
       # one more thing to fail for a reason unrelated to the archive.
       - name: Upload the tarball and its smoke test
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: linux-tarball
           path: |
@@ -310,17 +311,16 @@ jobs:
   parity:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
 
       - name: Setup .NET 10 SDK
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9  # v4.3.1
         with:
           dotnet-version: '10.0.x'
-          dotnet-quality: 'preview'
 
       - name: Cache the espeak-ng payload
         id: espeak-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
         with:
           path: |
             build/espeak-out/espeak
@@ -380,13 +380,12 @@ jobs:
   speechd:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
 
       - name: Setup .NET 10 SDK
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9  # v4.3.1
         with:
           dotnet-version: '10.0.x'
-          dotnet-quality: 'preview'
 
       # THE SUBJECT OF THE TEST, not a build dependency: speech-dispatcher is
       # what the installer has to leave working, and espeak-ng is the module it
@@ -402,7 +401,7 @@ jobs:
       # scenario D.
       - name: Cache the espeak-ng payload
         id: espeak-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
         with:
           path: |
             build/espeak-out/espeak
@@ -451,7 +450,7 @@ jobs:
     container: ubuntu:22.04
     steps:
       - name: Download the tarball and its smoke test
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
           name: linux-tarball
 
@@ -513,12 +512,12 @@ jobs:
     # sandbox-setup.sh (checked in linux) and speechd-install.sh (restore-
     # tested in speechd), and a snap whose installer failed its restore test
     # must not reach the store. Both run beside pack, so this costs no time.
-    needs: [pack, linux, speechd]
+    needs: [pack, linux, speechd, smoke]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
 
       - name: Download the tarball
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
           name: linux-tarball
 
@@ -548,11 +547,14 @@ jobs:
       # other check runs the snap's files outside confinement, which is how
       # revision 1 reached the store with a daemon seccomp killed on every press.
       - name: Pack the snap, with its assertions, and test it under snapd
-        # inputs.snap_grade is empty on a push, hence the default.
-        run: sudo bash build/pack-snap.sh --destructive-mode --test-install --grade "${{ inputs.snap_grade || 'devel' }}"
+        # inputs.snap_grade is empty on a push, hence the default. It goes
+        # through env, never into the script text.
+        env:
+          SNAP_GRADE: ${{ inputs.snap_grade || 'devel' }}
+        run: sudo bash build/pack-snap.sh --destructive-mode --test-install --grade "$SNAP_GRADE"
 
       - name: Upload the snap
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: linux-snap
           path: dist/*.snap
@@ -602,15 +604,15 @@ jobs:
   # Flathub's servers use. --privileged because bubblewrap needs namespaces.
   flatpak:
     runs-on: ubuntu-latest
-    needs: pack
+    needs: [pack, linux, speechd, smoke]
     container:
       image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08
       options: --privileged
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
 
       - name: Download the tarball
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
           name: linux-tarball
 
@@ -621,7 +623,7 @@ jobs:
           bash build/pack-flatpak.sh --test-install
 
       - name: Upload the bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: linux-flatpak
           path: dist/*.flatpak

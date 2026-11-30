@@ -644,7 +644,7 @@ Exec=$(_vst_kb_command "$dir" "${VST_KB_VERBS[$i]}")
 }
 
 _vst_kde_bind() {   # <install-dir>
-    local dir="$1" rc backup i accel conflicts bound=0 unassigned=0
+    local dir="$1" rc backup i accel alt written conflicts bound=0 unassigned=0
     rc="$(_vst_kde_rc)"
 
     # Back up before touching it. Clobbering somebody's whole shortcut config is
