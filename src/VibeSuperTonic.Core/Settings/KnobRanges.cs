@@ -15,13 +15,18 @@ namespace VibeSuperTonic.Core.Settings;
 /// </summary>
 public static class KnobRanges
 {
-    public const double RateClampMin = 1.10, RateClampMax = 1.50;
+    public const double RateClampMin = 1.05, RateClampMax = 1.50;
     public const double SilenceMin = 0.0, SilenceMax = 1.0;
 
     /// <summary>Why <paramref name="value"/> is not acceptable for <paramref name="key"/>, or null when it is (or the key has no range).</summary>
     public static string? Check(string key, double value)
     {
         if (double.IsNaN(value) || double.IsInfinity(value)) return "that is not a number";
+
+        // Settings are floats. 1.05f widened to double is 1.0499999523, which a
+        // bound of 1.05 refuses, so the default ceiling failed its own range.
+        // Six places is finer than any knob here and coarser than float noise.
+        value = Math.Round(value, 6);
 
         switch (key)
         {

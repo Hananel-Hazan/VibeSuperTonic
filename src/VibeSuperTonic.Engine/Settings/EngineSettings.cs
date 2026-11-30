@@ -37,7 +37,7 @@ internal sealed class EngineSettings
     public int    MinChunkChars       { get; set; } = 100;
     public int    InterChunkSilenceMs { get; set; } = 200;
     public float  SynthesisSilenceSec { get; set; } = 0.3f;
-    public float  RateClampCeiling    { get; set; } = 1.3f;
+    public float  RateClampCeiling    { get; set; } = 1.05f;
     public int    OnnxThreads         { get; set; } = 0;
     public int    OnnxInterOpThreads  { get; set; } = 1;
     public bool   UseDirectML         { get; set; } = true;

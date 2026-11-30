@@ -70,7 +70,14 @@ instead of 1.077x. The user is listening over the following days.
 (`SpeechRate.DefaultCeiling`, and `SapiEngine.ComputeSpeed` on Windows) is still
 1.3, so every other user with `EngineSpeed` above 1.1 has the same problem.
 
-## Open decision
+## Decision (2026-11-30)
+
+Option 1. The user read at a ceiling of 1.05 from 2026-11-18 to 2026-11-30 and
+long passages were fine, so 0.3.0 ships 1.05 as the default on both platforms
+(`SpeechRate.DefaultCeiling`, `SapiEngine.ComputeSpeed`, the three settings
+classes) and the allowed range starts at 1.05 instead of 1.10. A settings file
+that sets the ceiling keeps its value. The options as they were weighed:
+
 
 1. If long reading sounds fine at 1.05, lower the shipped default ceiling. This
    touches `SpeechRate` and `SapiEngine.ComputeSpeed` together, because the two

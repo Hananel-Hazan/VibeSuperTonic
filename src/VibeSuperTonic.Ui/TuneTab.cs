@@ -144,9 +144,9 @@ public sealed class TuneTab : UserControl
         ("EngineSpeed", "Engine speed", "1.05 by default. The model's own rate."),
         ("DspRate", "Playback rate", "1.0 by default. Time-stretch after synthesis, up to 2.0."),
         ("RateClampCeiling", "Rate clamp ceiling",
-            "1.3 by default, 1.10 to 1.50. The fastest the Supertonic model itself is asked to speak; "
-            + "the rest of a fast rate is done by time-stretch instead. Above about 1.34 the model starts "
-            + "dropping syllables. Piper voices do not use it."),
+            "1.05 by default, 1.05 to 1.50. The fastest the Supertonic model itself is asked to speak; "
+            + "the rest of a fast rate is done by time-stretch instead. Above about 1.1 the model loses the "
+            + "first and last words of very short sentences. Piper voices do not use it."),
         ("VolumeTrimDb", "Volume trim (dB)", "0 by default."),
         ("MaxChunkChars", "Chunk maximum (characters)", "200 by default."),
         ("MinChunkChars", "Chunk minimum (characters)", "100 by default."),
@@ -454,7 +454,7 @@ public sealed class TuneTab : UserControl
 
         // Not in `config`, so these show the built-in defaults — the same ones
         // LinuxSettings holds. Blank still means "not set in the file".
-        _fields["RateClampCeiling"].Watermark = "1.3";
+        _fields["RateClampCeiling"].Watermark = "1.05";
         _fields["SynthesisSilenceSec"].Watermark = "0.3";
         _fields["OnnxInterOpThreads"].Watermark = "1";
 

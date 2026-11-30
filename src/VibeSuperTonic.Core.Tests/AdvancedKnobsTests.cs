@@ -20,11 +20,18 @@ public sealed class AdvancedKnobsTests
 
     // ---------------------------------------------------------------- ranges
 
+    // The default must be a value the Tune tab accepts: 0.3.0 lowered it to 1.05
+    // while the range still began at 1.10, so the tab would have refused the
+    // number it shows as its own default.
+    [Fact]
+    public void The_default_ceiling_is_inside_the_range() =>
+        Assert.Null(KnobRanges.Check("RateClampCeiling", VibeSuperTonic.Core.Audio.SpeechRate.DefaultCeiling));
+
     [Theory]
-    [InlineData("RateClampCeiling", 1.10, true)]
+    [InlineData("RateClampCeiling", 1.05, true)]
     [InlineData("RateClampCeiling", 1.3, true)]
     [InlineData("RateClampCeiling", 1.50, true)]
-    [InlineData("RateClampCeiling", 1.09, false)]
+    [InlineData("RateClampCeiling", 1.04, false)]
     [InlineData("RateClampCeiling", 1.51, false)]
     [InlineData("RateClampCeiling", 13, false)]       // the 1.3 typo that garbles every utterance
     [InlineData("SynthesisSilenceSec", 0, true)]
@@ -44,7 +51,7 @@ public sealed class AdvancedKnobsTests
     public void Not_a_number_is_refused_with_a_sentence()
     {
         Assert.NotNull(KnobRanges.Check("RateClampCeiling", double.NaN));
-        Assert.Contains("between 1.1 and 1.5", KnobRanges.Check("RateClampCeiling", 9)!);
+        Assert.Contains("between 1.05 and 1.5", KnobRanges.Check("RateClampCeiling", 9)!);
     }
 
     // ------------------------------------------------------------- inter-op

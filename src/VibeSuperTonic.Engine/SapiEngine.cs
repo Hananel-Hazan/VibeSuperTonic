@@ -814,7 +814,7 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
     /// The model is driven in its empirically-safe range [0.9, ceiling]. DSP
     /// time-stretch (pitch-preserving, currently <see cref="Sonic"/>) takes
     /// whatever extra speed the user asked for that the model couldn't supply —
-    /// that's how the DSP knob extends past the model's 1.3× ceiling.
+    /// that's how the DSP knob extends past the model's ceiling (1.05× by default).
     /// <c>stretchFactor &gt; 1</c> = play faster; <c>&lt; 1</c> = play slower.
     /// </para>
     /// <para>
@@ -828,7 +828,7 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
         int rateAdjust = Math.Clamp(siteRate + fragRate, -10, 10);
         float baseEngine = s.EngineSpeed > 0 ? s.EngineSpeed : SupertonicAdapter.DefaultSpeed;
         float ratePower = (float)Math.Pow(1.5, rateAdjust / 10.0);
-        float ceiling = s.RateClampCeiling > 1.0f ? s.RateClampCeiling : 1.3f;
+        float ceiling = s.RateClampCeiling > 1.0f ? s.RateClampCeiling : 1.05f;
 
         // What the user asked for (engineSpeed × dspRate × sapiRate)
         float dsp = s.DspRate > 0 ? s.DspRate : 1.0f;

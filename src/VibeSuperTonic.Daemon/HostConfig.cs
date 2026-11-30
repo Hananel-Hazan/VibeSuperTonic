@@ -80,7 +80,7 @@ public sealed class LinuxSettings
     public float EngineSpeed { get; set; } = 1.05f;
     public float DspRate { get; set; } = 1.0f;
     public float VolumeTrimDb { get; set; } = 0f;
-    public float RateClampCeiling { get; set; } = 1.3f;
+    public float RateClampCeiling { get; set; } = SpeechRate.DefaultCeiling;
     public float SynthesisSilenceSec { get; set; } = 0.3f;
     public int MaxChunkChars { get; set; } = 200;
     public int MinChunkChars { get; set; } = 100;

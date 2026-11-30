@@ -23,7 +23,7 @@ public class SpeechRateTests
         int rateAdjust = Math.Clamp(siteRate + fragRate, -10, 10);
         float baseEngine = engineSpeed > 0 ? engineSpeed : 1.05f;
         float ratePower = (float)Math.Pow(1.5, rateAdjust / 10.0);
-        float ceiling = rateClampCeiling > 1.0f ? rateClampCeiling : 1.3f;
+        float ceiling = rateClampCeiling > 1.0f ? rateClampCeiling : 1.05f;
 
         float dsp = dspRate > 0 ? dspRate : 1.0f;
         float requestedTotal = baseEngine * dsp * ratePower;

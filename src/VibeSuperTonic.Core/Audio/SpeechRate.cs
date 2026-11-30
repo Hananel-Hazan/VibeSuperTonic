@@ -31,7 +31,11 @@ public static class SpeechRate
 
     /// <summary>The model's safe floor, and the default ceiling if none is configured.</summary>
     public const float MinSynthSpeed = 0.9f;
-    public const float DefaultCeiling = 1.3f;
+    // 1.05 since 0.3.0 (was 1.3): above about 1.1 the model loses the first and
+    // last words of one- to three-word sentences, on all ten voices, and the
+    // time-stretch at the same total pace does not (spike/short-sentence-edges).
+    // SapiEngine.ComputeSpeed carries the same number.
+    public const float DefaultCeiling = 1.05f;
 
     /// <summary>
     /// Extreme stretch sounds bad regardless of how it was asked for, so the DSP

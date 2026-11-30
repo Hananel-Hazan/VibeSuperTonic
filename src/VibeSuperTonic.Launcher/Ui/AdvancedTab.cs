@@ -39,8 +39,9 @@ internal sealed class AdvancedTab : UserControl
             "than 300 characters, so this is heard only with Max chunk chars above 300.");
         _synthSilence.DecimalPlaces = 1; _synthSilence.Increment = 0.1m; _synthSilence.Maximum = 1.0m; _synthSilence.Minimum = 0;
         _rateClamp         = AddNumeric(grid, row++, "Rate clamp ceiling",        11, 15, 1,
-            "Hard upper limit on the speed sent to the model. Above ~1.34× the model starts dropping syllables.");
-        _rateClamp.DecimalPlaces = 2; _rateClamp.Increment = 0.05m; _rateClamp.Minimum = 1.10m; _rateClamp.Maximum = 1.50m;
+            "Hard upper limit on the speed sent to the model; time-stretch does the rest of a fast rate. 1.05 by default: " +
+            "above about 1.1 the model loses the first and last words of very short sentences, and above ~1.34× it drops syllables.");
+        _rateClamp.DecimalPlaces = 2; _rateClamp.Increment = 0.05m; _rateClamp.Minimum = 1.05m; _rateClamp.Maximum = 1.50m;
         _onnxThreads       = AddNumeric(grid, row++, "ONNX intra-op threads (0 = measured)",   0,  64, 1,
             "Threads ORT uses inside a single op (e.g. inside one matmul).\n\n" +
             "0 means \"use what this machine measured about itself\" — Benchmark → This machine — " +
@@ -361,7 +362,7 @@ internal sealed class AdvancedTab : UserControl
         _minChunk.Value          = Clamp(s.MinChunkChars, _minChunk);
         _interChunkSilence.Value = Clamp(s.InterChunkSilenceMs, _interChunkSilence);
         _synthSilence.Value      = (decimal)Math.Clamp(s.SynthesisSilenceSec, 0f, 1f);
-        _rateClamp.Value         = (decimal)Math.Clamp(s.RateClampCeiling, 1.10f, 1.50f);
+        _rateClamp.Value         = (decimal)Math.Clamp(s.RateClampCeiling, 1.05f, 1.50f);
         _onnxThreads.Value       = Clamp(s.OnnxThreads, _onnxThreads);
         _onnxInterOpThreads.Value = Clamp(s.OnnxInterOpThreads, _onnxInterOpThreads);
         _tailSilence.Value       = Clamp(s.TailSilenceMs < 0 ? -1 : s.TailSilenceMs, _tailSilence);
