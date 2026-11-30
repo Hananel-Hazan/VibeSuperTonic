@@ -85,9 +85,22 @@ if (Test-Path -LiteralPath $launcher) {
     $psi.RedirectStandardError = $true
     $psi.CreateNoWindow = $true
     $proc = [System.Diagnostics.Process]::Start($psi)
-    $asked = $proc.StandardOutput.ReadToEnd().Trim()
-    if (-not $proc.WaitForExit(30000)) { $proc.Kill(); $asked = "DID NOT EXIT" }
-    elseif (-not $asked) { $asked = "NO OUTPUT (exit $($proc.ExitCode))" }
+    # Both streams read asynchronously, then a bounded wait. ReadToEnd() first
+    # waited for the process to exit, so the timeout could never fire and a
+    # launcher that hung hung the pack; and stderr, redirected and never read,
+    # could fill its pipe and block the child. Measured 2026-11-20 with a
+    # stand-in that never exits: still running after 90 s before this change.
+    $stdout = $proc.StandardOutput.ReadToEndAsync()
+    $stderr = $proc.StandardError.ReadToEndAsync()
+    if (-not $proc.WaitForExit(30000)) {
+        try { $proc.Kill() } catch { }
+        $asked = "DID NOT EXIT"
+    } else {
+        $proc.WaitForExit()     # lets the redirected streams finish
+        $asked = $stdout.Result.Trim()
+        if (-not $asked) { $asked = "NO OUTPUT (exit $($proc.ExitCode))" }
+    }
+    $null = $stderr
     $proc.Dispose()
 }
 $versions = [ordered]@{
