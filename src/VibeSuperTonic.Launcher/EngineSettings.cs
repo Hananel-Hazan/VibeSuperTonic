@@ -511,6 +511,17 @@ internal static class EngineSettingsRegistry
     public static bool TrySetSingle(string key, string value, out string? error)
     {
         error = null;
+        // Refuse rather than save. Load() answers defaults for a file that does
+        // not parse, so saving here would write defaults plus this one key and
+        // leave every other value the user had only in a .broken-* copy, with
+        // exit 0. Measured on Windows 2026-11-20 (round 5c, item 66 step 5).
+        string path = DataPaths.SettingsFilePath;
+        if (FileExistsButBroken(path))
+        {
+            error = $"settings.json does not parse, so nothing was changed: {path}. "
+                  + "Fix the file by hand, or delete it to start from the defaults, then run --set again.";
+            return false;
+        }
         var s = Load();
         try
         {

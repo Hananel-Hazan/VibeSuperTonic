@@ -334,8 +334,22 @@ internal static class Program
             try { if (!await c.Repair(progress, CancellationToken.None)) unfixed++; }
             catch (Exception ex) { Console.Error.WriteLine($"  exception: {ex.Message}"); unfixed++; }
         }
+
+        // Judge by a fresh check, not by the list taken before any repair ran.
+        // One repair can fix another row: the model download brings the voice
+        // style files, but "Voice style files" has no repair of its own, so on a
+        // fresh install the old count reported it unfixed and exited 1 with all
+        // 16 files on disk; a second run exited 0. The Status tab already
+        // re-checks after "Repair all"; this is the same rule. Measured on
+        // Windows 2026-11-20 (batch 5 and round 5c).
+        if (unfixed > 0)
+        {
+            var remaining = Checks.RunAll().Where(c => !c.Ok).ToList();
+            foreach (var c in remaining) Console.WriteLine($"    still failing: {c.Title}: {c.Detail}");
+            unfixed = remaining.Count;
+        }
         Console.WriteLine(unfixed == 0 ? "All checks passed." : $"{unfixed} unfixable issue(s).");
-        return unfixed;
+        return unfixed == 0 ? 0 : 1;
     }
 
     private static async Task<int> RunBenchAsync(string[] args)
