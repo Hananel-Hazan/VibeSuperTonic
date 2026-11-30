@@ -216,7 +216,7 @@ internal static class Checks
     {
         if (!s.X86ComHostExists)
             return new($".NET {DotNetRuntime.RequiredMajor} Runtime (x86)", CheckSeverity.Info, true,
-                "not required (no x86 engine shipped)", null, null);
+                "not checked: the x86 engine is missing (see x86 engine COM host)", null, null);
 
         bool ok = s.X86RuntimeInstalled;
         return new(
@@ -253,7 +253,7 @@ internal static class Checks
         string title = $"Visual C++ runtime ({(x86 ? "x86" : "x64")})";
 
         if (x86 && !s.X86ComHostExists)
-            return new(title, CheckSeverity.Info, true, "not required (no x86 engine shipped)", null, null);
+            return new(title, CheckSeverity.Info, true, "not checked: the x86 engine is missing (see x86 engine COM host)", null, null);
 
         bool ok = VcRuntime.IsInstalled(arch);
         return new(
@@ -282,7 +282,7 @@ internal static class Checks
     {
         if (!s.X86ComHostExists)
             return new("32-bit SAPI clients", CheckSeverity.Info, true,
-                "not supported by this build (no x86 engine shipped)", null, null);
+                "not checked: the x86 engine is missing (see x86 engine COM host)", null, null);
 
         // Listed and usable are different claims. Registration can be perfect
         // while the engine still cannot synthesise a sample, which is exactly what
@@ -333,12 +333,20 @@ internal static class Checks
         "Reinstall: re-extract the ZIP over this folder.",
         Repair: null);
 
+    // Required, like the x64 one. pack-zip.ps1 always ships engine\x86, because
+    // most SAPI clients (Balabolka, NVDA's SAPI 5 driver, Lingoes) are 32-bit, so
+    // a missing x86 COM host is a damaged install, not a build without x86. It
+    // used to read "(not shipped)" and pass, through `!exists || exists` (the
+    // flag is File.Exists of the same path), and every other x86 row skips when
+    // it is missing: nothing on the Status tab could notice. Found on the
+    // Windows VM, round 5d, 2026-11-20.
     private static CheckResult X86ComHostFileCheck(Registration.State s) => new(
         "x86 engine COM host",
-        s.X86ComHostExists ? CheckSeverity.Warning : CheckSeverity.Info,
-        Ok: !s.X86ComHostExists || File.Exists(s.X86ComHostPath),
-        Detail: s.X86ComHostExists ? s.X86ComHostPath : "(not shipped)",
-        FixHint: null,
+        CheckSeverity.Error,
+        s.X86ComHostExists,
+        s.X86ComHostExists ? s.X86ComHostPath
+            : $"missing: {s.X86ComHostPath} (32-bit SAPI clients cannot use the voices)",
+        "Reinstall: re-extract the ZIP over this folder.",
         Repair: null);
 
     private static CheckResult HklmTokensCheck(Registration.State s) => new(
@@ -381,7 +389,7 @@ internal static class Checks
         Detail: !s.X86Available
             ? (s.X86ComHostExists
                 ? "not registered — 32-bit runtime missing (see below)"
-                : "(skipped — no x86 engine shipped)")
+                : "(skipped — the x86 engine is missing, see x86 engine COM host)")
             : s.ClsidX86Correct ? s.X86ComHostPath : "missing or pointing to wrong path",
         FixHint: "Repair will rewrite from BaseDir.",
         Repair: async (log, ct) => await Task.Run(() =>
