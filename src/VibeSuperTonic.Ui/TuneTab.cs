@@ -150,7 +150,7 @@ public sealed class TuneTab : UserControl
         ("VolumeTrimDb", "Volume trim (dB)", "0 by default."),
         ("MaxChunkChars", "Chunk maximum (characters)", "200 by default."),
         ("MinChunkChars", "Chunk minimum (characters)", "100 by default."),
-        ("InterChunkSilenceMs", "Silence between chunks (ms)", "200 by default. Moves sentence boundary timing."),
+        ("InterChunkSilenceMs", "Silence between chunks (ms)", "0 by default: the voice's own pause is kept at each sentence end. Anything here is added to it."),
         ("SynthesisSilenceSec", "Silence inside a chunk (s)",
             "0.3 by default, 0 to 1. Silence the engine puts between the pieces it splits one chunk into "
             + "(for Piper, between sentences) — not the gap between chunks, which is the setting above."),

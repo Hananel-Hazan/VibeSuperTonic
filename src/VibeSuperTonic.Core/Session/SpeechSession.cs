@@ -48,6 +48,17 @@ namespace VibeSuperTonic.Core.Session;
 /// every boundary after it. See <see cref="SpeechSession.Run"/> for why it is
 /// counted into the stream position before the next chunk is planned.</para>
 /// </param>
+/// <param name="CutSecondAtClause">
+/// Cut a long second chunk after a comma, semicolon, colon or dash, so it
+/// renders inside the lead's playback (item 84). See
+/// <see cref="SentenceChunker.Chunk"/>. Off here, on in the product.
+/// </param>
+/// <param name="TrimChunkEdges">
+/// Cut each chunk's edge silence to <see cref="EdgeSilence.SentenceKeepMs"/> a
+/// side at a sentence end and <see cref="EdgeSilence.ClauseKeepMs"/> at a cut,
+/// and write no <c>InterChunkSilenceMs</c> at a cut. The first chunk's start and
+/// the last chunk's end are kept. Off here, on in the product.
+/// </param>
 public sealed record SpeechSessionOptions(
     PronunciationsConfig? Pronunciations = null,
     IReadOnlyList<Regex?>? CompiledPronunciations = null,
@@ -58,7 +69,9 @@ public sealed record SpeechSessionOptions(
     double StretchFactor = 1.0,
     float VolumeScale = 1.0f,
     int LeadChunkChars = 64,
-    int InterChunkSilenceMs = 0);
+    int InterChunkSilenceMs = 0,
+    bool CutSecondAtClause = false,
+    bool TrimChunkEdges = false);
 
 /// <summary>
 /// One utterance at a time, from text to speakers, with a running answer to
@@ -523,7 +536,7 @@ public sealed class SpeechSession : IDisposable
             // chunker can also emit one mid-text from a run of separators.
             var chunks = SentenceChunker
                 .ChunkWithOffsets(spoken, options.MaxChunkChars, options.MinChunkChars,
-                    options.LeadChunkChars)
+                    options.LeadChunkChars, options.CutSecondAtClause)
                 .Where(c => !string.IsNullOrWhiteSpace(c.Text))
                 .ToList();
 
@@ -579,6 +592,17 @@ public sealed class SpeechSession : IDisposable
                         // separately owned: the sink re-tunes to follow the
                         // engine between utterances, and reading it here would
                         // make the DSP depend on that having already happened.
+                        if (options.TrimChunkEdges)
+                        {
+                            // Before the stretch and before the queue, for the
+                            // stretch's reason below: boundaries are planned from
+                            // pcm.Length, so the audio planned is the audio heard.
+                            bool midBefore = i > 0 && !SentenceChunker.EndsSentence(chunks[i - 1].Text);
+                            bool midAfter = i + 1 < chunks.Count && !SentenceChunker.EndsSentence(chunks[i].Text);
+                            pcm = EdgeSilence.Trim(pcm, _synth.SampleRate,
+                                i == 0 ? -1 : midBefore ? EdgeSilence.ClauseKeepMs : EdgeSilence.SentenceKeepMs,
+                                i + 1 == chunks.Count ? -1 : midAfter ? EdgeSilence.ClauseKeepMs : EdgeSilence.SentenceKeepMs);
+                        }
                         pcm = TimeStretch.Stretch(pcm, options.StretchFactor, _synth.SampleRate);
                         SpeechRate.ApplyGain(pcm, options.VolumeScale);
 
@@ -704,7 +728,10 @@ public sealed class SpeechSession : IDisposable
                 // Not after the last chunk: that is trailing silence before the
                 // drain, which delays Finished to no end. Windows guards the same
                 // way — it writes the gap only when another chunk follows.
-                if (gapFrames > 0 && index + 1 < chunks.Count)
+                // Nor at a cut made mid-sentence when edges are trimmed: that
+                // boundary is a comma, and the trimmed edges already are its pause.
+                if (gapFrames > 0 && index + 1 < chunks.Count
+                    && !(options.TrimChunkEdges && !SentenceChunker.EndsSentence(chunks[index].Text)))
                 {
                     streamFrame += gapFrames;
                     WriteSilence(gapFrames);

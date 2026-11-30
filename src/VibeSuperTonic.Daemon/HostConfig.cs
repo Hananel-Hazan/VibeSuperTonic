@@ -94,7 +94,10 @@ public sealed class LinuxSettings
     /// stream position before planning the next chunk. Zero removes the gap
     /// entirely and runs sentences together.</para>
     /// </summary>
-    public int InterChunkSilenceMs { get; set; } = 200;
+    // 0 since 0.3.0 (was 200): chunk edges are now trimmed to the voice's own
+    // pause (EdgeSilence), and 200 on top of that was a wait the user heard as
+    // one. Still added at a sentence end when set; never at a mid-sentence cut.
+    public int InterChunkSilenceMs { get; set; } = 0;
 
     /// <summary>
     /// Read CLIPBOARD when the selection is provably stale. Off by default.
@@ -394,7 +397,9 @@ public sealed class HostConfig
                 MinChunkChars: Settings.MinChunkChars,
                 StretchFactor: stretch,
                 VolumeScale: SpeechRate.VolumeScale(Settings.VolumeTrimDb),
-                InterChunkSilenceMs: ClampSilence(Settings.InterChunkSilenceMs));
+                InterChunkSilenceMs: ClampSilence(Settings.InterChunkSilenceMs),
+                CutSecondAtClause: true,
+                TrimChunkEdges: true);
 
             Notes = notes;
             _settingsMtime = s;

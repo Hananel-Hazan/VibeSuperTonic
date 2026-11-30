@@ -141,8 +141,13 @@ public static class SentenceChunker
     /// the Windows engine hands SAPI a whole stream and has no press to answer.
     /// </para>
     /// </param>
+    /// <param name="cutSecondAtClause">
+    /// With a lead, also cut a long <em>second</em> chunk after a comma,
+    /// semicolon, colon or dash (see <see cref="CutSecondAtClause"/>). Off by
+    /// default; the hotkey session turns it on.
+    /// </param>
     public static List<string> Chunk(string text, int maxChars = MaxChunkChars,
-        int minChars = MinChunkChars, int leadChars = 0)
+        int minChars = MinChunkChars, int leadChars = 0, bool cutSecondAtClause = false)
     {
         maxChars = Math.Clamp(maxChars, MinAllowedMaxChars, MaxAllowedMaxChars);
         minChars = Math.Clamp(minChars, MinAllowedMinChars, MaxAllowedMinChars);
@@ -189,7 +194,70 @@ public static class SentenceChunker
             }
         }
 
+        if (cutSecondAtClause && leadChars > 0)
+            CutSecondAtClause(merged, minChars, mergeCeiling);
+
         return merged;
+    }
+
+    /// <summary>The second chunk may be at most this many times the lead's length (and never under <see cref="MinAllowedMaxChars"/>).</summary>
+    public const int SecondChunkLeadMultiple = 3;
+
+    /// <summary>
+    /// The second chunk renders while the lead plays, and a short lead before a
+    /// long sentence leaves a silence: measured 2026-11-30 (item 84) on 40
+    /// paragraphs, 2 to 5 gaps in 79 transitions per run, up to 2.9 s, every one
+    /// between the lead and the second chunk. Splitting the second chunk at a
+    /// sentence boundary does not help (those chunks are one long sentence), and
+    /// cutting at any space sounds wrong, so this cuts only after a comma,
+    /// semicolon, colon or dash, at the last one that leaves a first piece
+    /// between the lead's length and the limit. No such mark: left whole, and
+    /// the wait stays. What follows the cut is merged into the next chunk under
+    /// the usual rule. The session trims the edge silence at the cut so it
+    /// sounds like the comma it is (see <see cref="EndsSentence"/>).
+    /// </summary>
+    private static void CutSecondAtClause(List<string> merged, int minChars, int mergeCeiling)
+    {
+        if (merged.Count < 2) return;
+        int limit = Math.Max(SecondChunkLeadMultiple * merged[0].Length, MinAllowedMaxChars);
+        string second = merged[1];
+        if (second.Length <= limit) return;
+
+        int lo = Math.Max(merged[0].Length, 20), cutAt = -1;
+        for (int i = Math.Min(limit, second.Length - 2); i >= lo && cutAt < 0; i--)
+        {
+            char c = second[i];
+            bool next = char.IsWhiteSpace(second[i + 1]);
+            if (next && (c is ',' or ';' or ':' or '\u2014' or '\u2013' || (c == '"' && second[i - 1] == ',')))
+                cutAt = i + 1;
+            else if ((c is '\u2014' or '\u2013') && char.IsWhiteSpace(second[i - 1]))
+                cutAt = i + 1;
+        }
+        if (cutAt < 0) return;
+
+        string first = second[..cutAt].Trim(), rest = second[cutAt..].Trim();
+        merged[1] = first;
+        if (rest.Length == 0) return;
+        if (merged.Count > 2 && (rest.Length < minChars || merged[2].Length < minChars)
+            && rest.Length + 1 + merged[2].Length <= mergeCeiling)
+            merged[2] = rest + Joiner(rest) + merged[2];
+        else
+            merged.Insert(2, rest);
+    }
+
+    /// <summary>
+    /// Whether a chunk ends where its sentence does: its last character, past
+    /// closing quotes and brackets, is a sentence terminator. False for a chunk
+    /// cut mid-sentence, by <see cref="CutSecondAtClause"/> or by the
+    /// long-sentence splitter.
+    /// </summary>
+    public static bool EndsSentence(string chunk)
+    {
+        int i = chunk.Length - 1;
+        while (i >= 0 && (char.IsWhiteSpace(chunk[i]) || chunk[i] is '"' or '\'' or ')' or ']' or '\u201D' or '\u2019'
+                          || CjkClosers.Contains(chunk[i])))
+            i--;
+        return i >= 0 && (chunk[i] is '.' or '!' or '?' or '\u2026' or '\u0964' or '\u061F' || FullwidthTerminators.Contains(chunk[i]));
     }
 
     /// <summary>
@@ -207,9 +275,10 @@ public static class SentenceChunker
     /// </summary>
     /// <param name="leadChars">See <see cref="Chunk"/>. 0 leaves the first chunk alone.</param>
     public static List<TextChunk> ChunkWithOffsets(
-        string text, int maxChars = MaxChunkChars, int minChars = MinChunkChars, int leadChars = 0)
+        string text, int maxChars = MaxChunkChars, int minChars = MinChunkChars, int leadChars = 0,
+        bool cutSecondAtClause = false)
     {
-        var chunks = Chunk(text, maxChars, minChars, leadChars);
+        var chunks = Chunk(text, maxChars, minChars, leadChars, cutSecondAtClause);
         var result = new List<TextChunk>(chunks.Count);
         if (string.IsNullOrEmpty(text))
         {
