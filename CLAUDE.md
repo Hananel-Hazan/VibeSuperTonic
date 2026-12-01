@@ -455,7 +455,7 @@ has not shipped this round of changes before, the last `dist/` filename is the
 correct baseline; if they have, infer from the most recent ZIP.
 
 **The three-release sequence settled on 2026-08-24 is spent.** `<VstVersion>` is
-`0.3.0`, **packed and tagged 2026-11-30** (work began 2026-11-09), chosen by the user as one release
+`0.3.0`, **shipped 2026-11-30** (work began 2026-11-09); the next version is a decision to ask about, chosen by the user as one release
 covering the six batches of [docs/FIX-PLAN-2026-11-09.md](docs/FIX-PLAN-2026-11-09.md).
 The 0.2.12 to 0.2.16 artifacts were deleted from `dist/` on 2026-11-09. (This paragraph
 has gone stale before; the table below does not list every version.) `0.2.11` shipped on
@@ -475,7 +475,7 @@ rule below working rather than a coincidence.
 | `0.2.18` | The fixes the first desktop test of the store packages found: the snap's tray-window export, the Flatpak's window on Wayland and its tray icon. Chosen by the user as a patch release | **shipped 2026-10-16**, tagged `v0.2.18` (`1e85f40`), on GitHub Releases; snap revision 18 (stable grade) on `edge` |
 | `0.2.19` | The read key stops a reading of the same selection; for programs that publish no highlight, the clipboard switch's Wayland ordering and opt-in AutoCopy (Ctrl+C through the RemoteDesktop portal); the AppImage binding fix. Chosen by the user as a patch release | **shipped 2026-11-08**, tagged `v0.2.19` (`d4e090b`), on GitHub Releases with the Windows ZIP, snap and Flatpak; snap revision 21 (stable grade) on `stable` |
 | `0.3` | ~~Piper as a second engine~~ — P0–P5 **shipped inside 0.2.11**, so this number is now free for whatever the next feature release turns out to be | superseded: `0.3.0` below is the next release, chosen 2026-11-09 |
-| `0.3.0` | One release covering the six batches of [docs/FIX-PLAN-2026-11-09.md](docs/FIX-PLAN-2026-11-09.md) (the code review's 103 items), item 84's second-chunk cut and edge trimming, and a 1.05 default speed ceiling. Chosen by the user | **packed and tagged 2026-11-30**, `v0.3.0` (`3ce1201`), tag not yet pushed; snap, Flatpak and Windows ZIP from CI |
+| `0.3.0` | One release covering the six batches of [docs/FIX-PLAN-2026-11-09.md](docs/FIX-PLAN-2026-11-09.md) (the code review's 103 items), item 84's second-chunk cut and edge trimming, and a 1.05 default speed ceiling. Chosen by the user | **shipped 2026-11-30**, tagged `v0.3.0` (`3ce1201`), on GitHub Releases with the tarball, AppImage, Flatpak, Windows ZIP and snap; snap revision 23 (stable grade) on `edge`, not yet promoted |
 
 **A first `0.2.11` was packed and then withdrawn the same day**, and the
 reasoning on both sides is worth keeping. (The number was later reclaimed by the
