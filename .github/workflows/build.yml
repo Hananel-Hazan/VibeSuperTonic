@@ -132,7 +132,7 @@ jobs:
       - name: Test platform-neutral code
         run: >
           dotnet test VibeSuperTonic.linux.slnx -c Release --nologo
-          --logger "trx;LogFileName=results.trx" --results-directory TestResults
+          --logger "trx" --results-directory TestResults
 
       # WHY THIS EXISTS. A failing test step reports "Process completed with exit
       # code 1" and nothing else to anyone without admin rights on the repository

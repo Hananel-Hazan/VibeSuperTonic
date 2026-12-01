@@ -904,7 +904,7 @@ public sealed class TuneTab : UserControl
         catch (Exception ex) { _status.Text = $"could not write {_settingsPath}: {ex.Message}"; return; }
 
         _state.Discard();
-        _togglesTouched = false;
+        if (kind == SettingsScopeKind.All) _togglesTouched = false;
         _pendingForceSeq = seq;
         try
         {

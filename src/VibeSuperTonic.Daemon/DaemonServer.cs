@@ -1729,7 +1729,7 @@ public sealed partial class DaemonServer : IDisposable
                 return Response.Fail($"offset {offset} is past the end of {text.Length} characters");
 
             var effective = request;
-            if (!idle && NonBlank(request.Voice) is null)
+            if (!idle && (request.Sentences is not null || request.Text is null) && NonBlank(request.Voice) is null)
             {
                 if (activeVoice is not null || (NonBlank(request.Language) is null && activeLanguage is not null))
                 {

@@ -341,13 +341,15 @@ public sealed class PronunciationsTab : UserControl
             FileTypeChoices = [JsonType],
         });
         if (file is null) return;
+        await ExportWithOpenWriteAsync(() => file.OpenWriteAsync(), file.TryGetLocalPath() ?? file.Name);
+    }
 
-        string display = file.TryGetLocalPath() ?? file.Name;
+    internal async Task ExportWithOpenWriteAsync(Func<Task<Stream>> openWrite, string display)
+    {
         int statusSeq = ++_statusSeq;
         try
         {
-            await using var stream = await file.OpenWriteAsync();
-            if (statusSeq != _statusSeq) return;
+            await using var stream = await openWrite();
             await ExportToStreamCoreAsync(stream, display, statusSeq);
         }
         catch (Exception ex)

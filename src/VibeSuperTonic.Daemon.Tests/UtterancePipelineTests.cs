@@ -1362,4 +1362,108 @@ public sealed class UtterancePipelineTests : IDisposable
         Assert.True(failures.Count == 0, string.Join(" | ", failures));
         Assert.True(errors.IsEmpty, string.Join(" | ", errors));
     }
+
+    [Fact]
+    public async Task Seek_with_new_text_does_not_inherit_interrupted_voice_or_language()
+    {
+        // #154: Seek with explicit Text starts a brand-new utterance (used by UI
+        // Read/History/Drop/Save&Test after #120) and must use the configured default
+        // voice/language rather than inheriting the interrupted utterance's overrides.
+        WriteSettings("""{ "DefaultVoice": "M1", "Language": "en" }""");
+        var config = LoadedConfig();
+
+        var enteredFirst = new ManualResetEventSlim();
+        var recorded = new ConcurrentQueue<(string Text, string Voice, string Lang)>();
+        int callIndex = 0;
+
+        var synth = new DelegateSynth((text, opts, ct) =>
+        {
+            var st = Assert.IsType<SupertonicOptions>(opts);
+            recorded.Enqueue((text, st.VoiceId, st.Language));
+            if (Interlocked.Increment(ref callIndex) == 1)
+            {
+                enteredFirst.Set();
+                ct.WaitHandle.WaitOne(TimeSpan.FromSeconds(5));
+                ct.ThrowIfCancellationRequested();
+            }
+            return new short[2400];
+        });
+
+        using var lazy = new LazyAudioSink(24000, _ => new NoDevice());
+        using var session = new SpeechSession(synth, lazy);
+        using var server = new DaemonServer(
+            new DaemonOptions(Version: "test"), config, synth, session, sink: lazy);
+
+        // Start a sampled utterance with explicit non-default voice + language.
+        var sample = server.Invoke(new Request
+        {
+            Verb = RequestVerb.Seek,
+            Offset = 0,
+            Text = "First German sample.",
+            Voice = "F2",
+            Language = "de",
+        });
+        Assert.True(sample.Ok, sample.Error);
+        Assert.True(enteredFirst.Wait(TimeSpan.FromSeconds(5)));
+
+        // Interrupt it with a brand-new document (no Voice/Language specified).
+        var readNew = server.Invoke(new Request
+        {
+            Verb = RequestVerb.Seek,
+            Offset = 0,
+            Text = "Brand new English document.",
+        });
+        Assert.True(readNew.Ok, readNew.Error);
+        await session.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var second = Assert.Single(recorded, c => c.Text.Contains("Brand new English"));
+        Assert.Equal("M1", second.Voice);
+        Assert.Equal("en", second.Lang);
+
+        // Contrast: in-place Seek (Text == null) while F2/de is active MUST keep F2/de.
+        var enteredSecond = new ManualResetEventSlim();
+        callIndex = 0;
+        var synth2 = new DelegateSynth((text, opts, ct) =>
+        {
+            var st = Assert.IsType<SupertonicOptions>(opts);
+            recorded.Enqueue((text, st.VoiceId, st.Language));
+            if (Interlocked.Increment(ref callIndex) == 1)
+            {
+                enteredSecond.Set();
+                ct.WaitHandle.WaitOne(TimeSpan.FromSeconds(5));
+                ct.ThrowIfCancellationRequested();
+            }
+            return new short[2400];
+        });
+        recorded.Clear();
+        using var lazy2 = new LazyAudioSink(24000, _ => new NoDevice());
+        using var session2 = new SpeechSession(synth2, lazy2);
+        using var server2 = new DaemonServer(
+            new DaemonOptions(Version: "test"), config, synth2, session2, sink: lazy2);
+
+        Assert.True(server2.Invoke(new Request
+        {
+            Verb = RequestVerb.Speak,
+            Text = "Erster Satz. Zweiter Satz.",
+            Voice = "F2",
+            Language = "de",
+        }).Ok);
+        Assert.True(enteredSecond.Wait(TimeSpan.FromSeconds(5)));
+
+        var inPlace = server2.Invoke(new Request { Verb = RequestVerb.Seek, Offset = 13 });
+        Assert.True(inPlace.Ok, inPlace.Error);
+        await session2.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var resumed = Assert.Single(recorded, c => c.Text == "Zweiter Satz.");
+        Assert.Equal("F2", resumed.Voice);
+        Assert.Equal("de", resumed.Lang);
+    }
+
+    private sealed class DelegateSynth(Func<string, SynthesisOptions, CancellationToken, short[]> fn) : ISynthesizer
+    {
+        public int SampleRate => 24000;
+        public short[] Synthesize(string text, SynthesisOptions options, CancellationToken ct = default) => fn(text, options, ct);
+        public Task PreloadAsync(CancellationToken ct = default) => Task.CompletedTask;
+        public void Dispose() { }
+    }
 }

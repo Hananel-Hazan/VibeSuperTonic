@@ -355,10 +355,10 @@ public sealed class VoicesTab : UserControl
             Text = v.LicenceClass == "nc" ? "NON-COMMERCIAL use only" : v.Licence ?? "",
             VerticalAlignment = VerticalAlignment.Center,
             Opacity = 0.7,
-            // The one licence fact that constrains what the USER may do rather
-            // than what we may do, so it is the one that gets a colour.
-            Foreground = v.LicenceClass == "nc" ? Brushes.OrangeRed : null,
         };
+        // Only assign Foreground for non-commercial warnings; setting null in Avalonia 11
+        // sets a LocalValue(null) that overrides theme inheritance and renders blank text.
+        if (v.LicenceClass == "nc") licence.Foreground = Brushes.OrangeRed;
         if (!string.IsNullOrEmpty(v.Licence)) ToolTip.SetTip(licence, v.Licence);
 
         var progress = new ProgressBar { Width = 160, Minimum = 0, Maximum = 1, IsVisible = false };
@@ -582,6 +582,16 @@ public sealed class VoicesTab : UserControl
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
         };
 
+        var licenceNote = new TextBlock
+        {
+            Text = v.LicenceClass == "nc"
+                ? "This voice is licensed for NON-COMMERCIAL use only. That is a term on "
+                  + "what you may do with the audio it produces, not on this program."
+                : "The voice's terms are its own, and separate from this program's licence.",
+            TextWrapping = TextWrapping.Wrap,
+        };
+        if (v.LicenceClass == "nc") licenceNote.Foreground = Brushes.OrangeRed;
+
         var body = new StackPanel
         {
             Margin = new Thickness(16),
@@ -606,15 +616,7 @@ public sealed class VoicesTab : UserControl
                     TextWrapping = TextWrapping.Wrap,
                     Opacity = 0.7,
                 },
-                new TextBlock
-                {
-                    Text = v.LicenceClass == "nc"
-                        ? "This voice is licensed for NON-COMMERCIAL use only. That is a term on "
-                          + "what you may do with the audio it produces, not on this program."
-                        : "The voice's terms are its own, and separate from this program's licence.",
-                    TextWrapping = TextWrapping.Wrap,
-                    Foreground = v.LicenceClass == "nc" ? Brushes.OrangeRed : null,
-                },
+                licenceNote,
                 agree,
                 new StackPanel
                 {

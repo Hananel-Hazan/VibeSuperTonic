@@ -13,7 +13,7 @@ defended very well, one is defended by accident, and two are not defended at all
 
 | Layer | What it is | What it catches |
 | --- | --- | --- |
-| **Unit tests** | 2,472 Linux tests (`Core.Tests` 1,890, `Daemon.Tests` 308, `SpeechD.Tests` 143, `Ui.Tests` 131), no network, no models, no native libraries | Logic. The bulk of the product's behaviour |
+| **Unit tests** | 2,476 Linux tests (`Core.Tests` 1,890, `Daemon.Tests` 309, `SpeechD.Tests` 143, `Ui.Tests` 134), no network, no models, no native libraries | Logic. The bulk of the product's behaviour |
 | **Packer assertions** | 12 in [pack-tar.sh](../build/pack-tar.sh), run against the *composed tree* — and two of them are scripts of their own, [check-speechd-payload.sh](../build/check-speechd-payload.sh) and [check-budgets.sh](../build/check-budgets.sh) | Silent packaging defects — a stale binary, a managed apphost, 330 MB of CUDA, a missing dictionary, an archive that doubled, a vst-ctl that got slow |
 | **The parity spike** | [spike/piper-phonemes](../spike/piper-phonemes) — 327 sentences against piper's own output, with five deliberate sabotages that must all be caught | Phoneme divergence, which is wrong audio rather than a failure |
 | **CI** | [build.yml](../.github/workflows/build.yml): eight jobs — `build` (Windows), `linux`, `pack` and `smoke` since 2026-08-27, `speechd` and `parity` since 2026-08-30, plus `snap` and `flatpak` | Compile breaks, `Core.Tests` on both platforms, an AOT publish that silently went managed — **every packer assertion, "does the archive run on Ubuntu 22.04", "does espeak-ng still answer after we install", "do our phonemes still equal piper's", and store package install checks** |
@@ -333,7 +333,7 @@ The artifact-level checks only ever run on the machine that packs. Concretely:
 
 | If it… | Put it in | Because |
 | --- | --- | --- |
-| is about logic, and needs no model, network or device | `Core.Tests` / `Daemon.Tests` / `SpeechD.Tests` / `Ui.Tests` | 2,472 of them run fast in-process; that is the budget being protected |
+| is about logic, and needs no model, network or device | `Core.Tests` / `Daemon.Tests` / `SpeechD.Tests` / `Ui.Tests` | 2,476 of them run fast in-process; that is the budget being protected |
 | is about what is **in the box** | a packer assertion | The composed tree is the thing that ships, and it differs from the build output |
 | is about **generated data** | a checker script the packer calls | [check-piper-catalog.py](../build/check-piper-catalog.py) is the pattern: runnable by hand at the moment of regeneration |
 | is about **agreeing with an external implementation** | a spike with a committed corpus | The parity spike needs neither Python nor network, which is what makes it re-checkable |
@@ -399,7 +399,7 @@ fresh install.
 | Introduced by | `3d5e8ff`, P3, *"A Piper voice speaks through the product"* |
 
 **Why nothing caught it for two phases**: every machine that has ever run this
-product has models on it. The unit tests (1,159 at the time; 2,472 now), the packer assertions (count in CLAUDE.md) and a CI job
+product has models on it. The unit tests (1,159 at the time; 2,476 now), the packer assertions (count in CLAUDE.md) and a CI job
 all pass against a tree that cannot start. It took an empty directory on a
 machine that had never seen the product.
 

@@ -2148,4 +2148,45 @@ public sealed class PronunciationsTabTests
         Assert.StartsWith("saved.", status.Text);
         Assert.Contains("Rule 1 regex warning", status.Text);
     }
+
+    [AvaloniaFact]
+    public async Task PronunciationsTab_ExportToFile_writes_JSON_even_if_statusSeq_advances_during_OpenWriteAsync()
+    {
+        // #158: OpenWriteAsync opens an existing file with FileMode.Create (truncating it
+        // to 0 bytes). Returning early when _statusSeq advances leaves the file empty.
+        var client = TestHelpers.CreateFakeClient(_ => new Response { Ok = true });
+        var tab = new PronunciationsTab(client);
+        TestHelpers.GetPrivateField<List<JsonObject>>(tab, "_rules").Add(new JsonObject
+        {
+            ["Match"] = "Tcl",
+            ["Replace"] = "tickle",
+            ["Enabled"] = true,
+            ["WholeWord"] = true,
+            ["CaseSensitive"] = true,
+            ["Notes"] = "",
+        });
+
+        using var ms = new NonClosingMemoryStream();
+        await tab.ExportWithOpenWriteAsync(async () =>
+        {
+            await Task.Yield();
+            ms.SetLength(0);
+            // Simulate a concurrent Refresh/status update advancing _statusSeq while OpenWriteAsync awaits.
+            var field = typeof(PronunciationsTab).GetField("_statusSeq",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            field.SetValue(tab, (int)field.GetValue(tab)! + 1);
+            return ms;
+        }, "pronunciations.json");
+
+        Assert.True(ms.Length > 0, "ExportWithOpenWriteAsync must not leave an opened/truncated file at 0 bytes.");
+        string json = System.Text.Encoding.UTF8.GetString(ms.ToArray());
+        Assert.Contains("\"Tcl\"", json);
+        Assert.Contains("\"tickle\"", json);
+    }
+
+    private sealed class NonClosingMemoryStream : MemoryStream
+    {
+        protected override void Dispose(bool disposing) { }
+        public override ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
 }

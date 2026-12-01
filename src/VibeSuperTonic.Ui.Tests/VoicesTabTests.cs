@@ -689,4 +689,46 @@ public sealed class VoicesTabTests
         var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
         Assert.Contains("cannot remove the default voice.", status.Text);
     }
+
+    [AvaloniaFact]
+    public async Task VoicesTab_non_NC_licence_text_leaves_Foreground_unset_and_NC_uses_OrangeRed()
+    {
+        // #155: explicit Foreground = null sets LocalValue(null) in Avalonia 11,
+        // hiding licence text on all 55 non-NC voices instead of inheriting theme foreground.
+        using var tmp = new TempDirectory();
+        var payload = new VoicesPayload(
+            [TestHelpers.MakeVoice("supertonic:M1", "supertonic", "M1", isDefault: true, language: "en", sampleRate: 44100)],
+            [
+                TestHelpers.MakeVoice("piper:en_US-lessac-medium", "piper", "lessac-medium",
+                    installed: false, languageCode: "en_US", language: "en_US", quality: "medium",
+                    bytes: 10_000_000, licence: "MIT", licenceClass: "permissive", licenceUrl: "https://example.org/mit"),
+                TestHelpers.MakeVoice("piper:en_US-nc-medium", "piper", "nc-medium",
+                    installed: false, languageCode: "en_US", language: "en_US", quality: "medium",
+                    bytes: 10_000_000, licence: "CC-BY-NC-4.0", licenceClass: "nc", licenceUrl: "https://example.org/nc"),
+            ],
+            "/tmp/store",
+            "rev-1",
+            null);
+
+        var client = TestHelpers.CreateFakeClient(req => req.Verb switch
+        {
+            RequestVerb.Voices => new Response { Ok = true, Voices = payload },
+            RequestVerb.Config => new Response { Ok = true, Config = TestHelpers.MakeConfig(tmp.Path) },
+            _ => new Response { Ok = true },
+        });
+
+        var tab = new VoicesTab(client);
+        using var window = TestHelpers.HostInWindow(tab);
+        await TestHelpers.FlushAsync();
+
+        var available = TestHelpers.GetPrivateField<StackPanel>(tab, "_available");
+        var blocks = TestHelpers.Descendants<TextBlock>(available).ToList();
+
+        var mitBlock = Assert.Single(blocks, b => b.Text == "MIT");
+        Assert.False(mitBlock.IsSet(TextBlock.ForegroundProperty),
+            "Non-NC licence TextBlock must leave Foreground unset so it inherits the theme brush.");
+
+        var ncBlock = Assert.Single(blocks, b => b.Text == "NON-COMMERCIAL use only");
+        Assert.Equal(Brushes.OrangeRed, ncBlock.Foreground);
+    }
 }

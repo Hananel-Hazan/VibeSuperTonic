@@ -971,4 +971,50 @@ public sealed class TuneTabAndSettingsFileTests
         Assert.Equal("no daemon is running.", status.Text);
         Assert.Equal(16, SettingsFile.Read(path)["PerEngine"]!["supertonic"]!["TotalStep"]!.GetValue<int>());
     }
+
+    [AvaloniaFact]
+    public async Task TuneTab_ResetAsync_non_Global_scope_preserves_unsaved_togglesTouched()
+    {
+        // #158: SettingsReset.Apply only resets MachineKeys when scope is All, so
+        // resetting an Engine or Voice scope must not wipe unsaved global toggle edits.
+        using var tmp = new TempDirectory();
+        string path = tmp.File("settings.json");
+        SettingsFile.Write(path, new JsonObject
+        {
+            ["TotalStep"] = 8,
+            ["ClipboardFallback"] = false,
+            ["PerEngine"] = new JsonObject
+            {
+                ["supertonic"] = new JsonObject { ["TotalStep"] = 11 },
+            },
+        });
+
+        var client = TestHelpers.CreateFakeClient(req => req.Verb switch
+        {
+            RequestVerb.Config => new Response { Ok = true, Config = Config(tmp.Path) },
+            RequestVerb.Voices => new Response { Ok = true, Voices = Voices() },
+            _ => new Response { Ok = true },
+        });
+
+        var tab = new TuneTab(client);
+        using var window = TestHelpers.HostInWindow(tab);
+        await TestHelpers.FlushAsync();
+
+        var clipboardFallback = TestHelpers.GetPrivateField<CheckBox>(tab, "_clipboardFallback");
+        clipboardFallback.IsChecked = true;
+        TestHelpers.FlushUi();
+        Assert.True(TestHelpers.GetPrivateField<bool>(tab, "_togglesTouched"));
+
+        var scope = TestHelpers.GetPrivateField<ComboBox>(tab, "_scope");
+        scope.SelectedIndex = 1; // Engine scope
+        await TestHelpers.FlushAsync();
+
+        TestHelpers.Click(TestHelpers.FindButton(tab, "Reset to defaults…"));
+        TestHelpers.Click(TestHelpers.FindButton(tab, "Yes, reset"));
+        await TestHelpers.FlushAsync();
+
+        Assert.True(TestHelpers.GetPrivateField<bool>(tab, "_togglesTouched"),
+            "Resetting a non-All scope must keep _togglesTouched true so unsaved global toggles survive refresh.");
+        Assert.True(clipboardFallback.IsChecked);
+    }
 }
