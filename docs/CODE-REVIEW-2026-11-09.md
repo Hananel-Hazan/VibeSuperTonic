@@ -1,5 +1,7 @@
 # Code review, 2026-11-09: bugs, gaps and improvements
 
+> **Re-audited on 2026-11-30 after v0.3.0 shipped.** See [CODE-REVIEW-2026-11-30.md](CODE-REVIEW-2026-11-30.md) for the verified status of all 111 items below (76 fixed, 20 partially fixed, 10 still open, 5 closed/decision), reconsiderations, and new findings (items 112–153). Item numbers here are preserved untouched for [FIX-PLAN-2026-11-09.md](FIX-PLAN-2026-11-09.md) and commit/code references.
+
 Tree reviewed: branch `Dev` at `7bfb0f1`, clean. Build of the Linux solution: 0 errors.
 Tests: Core 1691, Daemon 220, SpeechD 116, all passing. The Windows projects were read, not
 built (no Windows machine here).
