@@ -1,0 +1,6 @@
+ 13:41:58 up  3:12,  1 user,  load average: 2.07, 1.72, 1.76
+%CPU COMMAND
+ 100 conda
+52.6 zoom
+18.3 code
+ 13:58:51 up  3:29,  1 user,  load average: 5.23, 4.99, 4.01

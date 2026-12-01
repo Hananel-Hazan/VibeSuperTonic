@@ -1,0 +1,7 @@
+ 13:59:11 up  3:29,  1 user,  load average: 3.90, 4.70, 3.94
+    PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+   4096 hananel   20   0 1226.0g 355008 133436 S  22.9   0.5  13:32.43 Logseq-+
+  19414 hananel   20   0 1448.6g 432784 188676 S  21.6   0.7   7:00.10 signal-+
+  21641 hananel   20   0 4777140 711768 304732 S  16.6   1.1   6:00.88 firefox+
+   2251 hananel   -2   0 2997204 530620 274460 S  14.0   0.8  20:18.94 kwin_wa+
+ 14:15:56 up  3:46,  1 user,  load average: 4.98, 5.49, 5.03

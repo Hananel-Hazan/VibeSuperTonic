@@ -4,7 +4,7 @@
 #
 #     bash build/pack-tar.sh [-v X.Y.Z]
 #
-# Publishes all three binaries, composes the portable layout, and archives it to
+# Publishes all four binaries, composes the portable layout, and archives it to
 # dist/VibeSuperTonic-<version>-linux-x64.tar.gz.
 #
 # This is the canonical Linux packer and the counterpart to build/pack-zip.ps1.
@@ -14,7 +14,7 @@
 # archive that is quietly wrong.
 #
 # ---------------------------------------------------------------------------
-# The six assertions, and why each exists. Every one of them exists because the
+# The assertions (CLAUDE.md states how many), and why each exists. Every one of them exists because the
 # failure it catches is SILENT — a green build, a plausible archive, and a defect
 # that surfaces on someone else's machine.
 #
@@ -305,7 +305,7 @@ info "vibesupertonic-ui $v_ui"
 info "vst-ctl           $v_ctl"
 info "vst-speechd       $v_speechd"
 if [[ "$v_daemon" != "$v_ui" || "$v_daemon" != "$v_ctl" || "$v_daemon" != "$v_speechd" ]]; then
-    die "the three binaries do not agree on a version — a stale one survived a publish"
+    die "the four binaries do not agree on a version — a stale one survived a publish"
 fi
 # And they must agree with the archive's NAME, or the tarball lies about itself.
 if [[ "$v_daemon" != "$version" ]]; then
@@ -330,8 +330,9 @@ fi
 # could be large.
 _assert_native() {
     local exe="$1" name; name="$(basename "$exe")"
-    file "$exe" | grep -q 'ELF 64-bit' \
-        || die "$name is not an ELF binary: $(file -b "$exe")"
+    local ftype; ftype="$(file -b "$exe")"
+    [[ "$ftype" == *'ELF 64-bit'* ]] \
+        || die "$name is not an ELF binary: $ftype"
     [[ -e "$exe.dll" ]] \
         && die "$name.dll is present beside $name — that is a MANAGED apphost.
        PublishAot did not take effect. The binary works perfectly, so nothing
@@ -348,14 +349,17 @@ _assert_native "$staging/vst-ctl"
 _assert_native "$staging/vst-speechd"
 
 # --- 3. no models in the archive ---------------------------------------------
-if find "$staging/models" -type f -print -quit | grep -q .; then
+# Captured, not piped to `grep -q .`: an early-exiting consumer is the SIGPIPE shape.
+found_models="$(find "$staging/models" -type f)"
+if [[ -n "$found_models" ]]; then
     die "models/ is not empty. The archive must ship NO models — they download on
        first run behind the OpenRAIL-M acceptance, and shipping them makes that
        screen a lie."
 fi
 # A belt-and-braces sweep: an .onnx anywhere in the tree means something copied
 # a model in by a route models/ does not cover.
-if find "$staging" -name '*.onnx' -print -quit | grep -q .; then
+found_onnx="$(find "$staging" -name '*.onnx')"
+if [[ -n "$found_onnx" ]]; then
     die "an .onnx file is in the staging tree; the archive must ship no models"
 fi
 info "models/ is empty, as it must be"
@@ -376,7 +380,7 @@ _assert_catalog() {
     local bytes
     bytes=$(stat -c%s "$file")
 
-    # 43 voices of metadata is ~40 KB. A megabyte means something other than
+    # A catalog of 60-odd voices is metadata of a few dozen KB. A megabyte means something other than
     # metadata got in.
     (( bytes < 1048576 )) || die "piper-voices.json is $(numfmt --to=iec "$bytes").
        A catalog is metadata; this is large enough to be carrying voice data."
@@ -599,10 +603,14 @@ print("\n".join(v))
        this check is not an option: it is the only thing that proves the shipped
        dictionaries match the voices the catalog offers."
 
-    local v out err errfile="$staging/.espeak-probe.err"
+    local v out err rc errfile="$staging/.espeak-probe.err"
     for v in "${voices[@]}"; do
-        if ! out="$("$bin" --path="$dir" -v "$v" -q --ipa -- "$probe" 2>"$errfile")"; then
-            echo "       $v: espeak-ng exited $?" >&2; bad=1; continue
+        # rc captured on the same line: `$?` inside the `then` of `if !` is the
+        # status of the negation (always 0), which made this message say "exited 0".
+        rc=0
+        out="$("$bin" --path="$dir" -v "$v" -q --ipa -- "$probe" 2>"$errfile")" || rc=$?
+        if (( rc != 0 )); then
+            echo "       $v: espeak-ng exited $rc" >&2; bad=1; continue
         fi
         err="$(cat "$errfile")"
         if [[ -n "$err" ]]; then
@@ -674,8 +682,11 @@ _assert_speechd
 # quietly under an SDK bump. The archive doubling in size is not something the
 # publish step will complain about.
 for unwanted in libonnxruntime_providers_cuda.so libonnxruntime_providers_tensorrt.so; do
-    if [[ -e "$staging/$unwanted" ]]; then
-        die "$unwanted is in the archive ($(numfmt --to=iec "$(stat -c%s "$staging/$unwanted")")).
+    # The whole tree, as the other packers do: a provider that landed in a
+    # subdirectory (runtimes/linux-x64/native/) was invisible to a root-only test.
+    unwanted_found="$(find "$staging" -name "$unwanted")"
+    if [[ -n "$unwanted_found" ]]; then
+        die "$unwanted is in the archive: ${unwanted_found//$'\n'/, }.
        RemoveOptionalGpuProviders in VibeSuperTonic.Onnx.Ort.csproj is not taking
        effect. The pack is fetched by install-gpu.sh; it must not ship."
     fi
@@ -780,6 +791,12 @@ while IFS= read -r elf; do
     fi
 done < <(find "$staging" -type f)
 
+# No measurement is not a pass: with objdump returning nothing for every ELF the
+# comparison below sorts an empty string under the floor and says "fine".
+[[ -n "$glibc_max" ]] || die "no glibc symbol version was measured in any ELF in the tree.
+       objdump -T returned nothing for every file, so the floor is unknown, not
+       unchanged. vst-ctl alone should report GLIBC_2.34."
+
 if [[ "$(printf '%s\n%s\n' "$glibc_floor" "$glibc_max" | sort -V | tail -1)" != "$glibc_floor" ]]; then
     die "the glibc floor has risen to $glibc_max, needed by ${glibc_worst#$staging/}.
        It was $glibc_floor, which is Ubuntu 22.04+ / Debian 12+ / RHEL 9+. Something
@@ -839,7 +856,7 @@ MIT licensed and is unchanged by this — MIT is GPL-compatible, and every sourc
 file keeps its own licence and header. See LICENSE.txt.
 
 Earlier releases — up to and including 0.2.10 — contain no espeak-ng and are
-not affected. These terms apply from 0.2.13 onward, the first release to
+not affected. These terms apply from 0.2.11 onward, the first release to
 include it.
 
 THE SOURCE, which is the obligation this file discharges. The library here was
@@ -867,11 +884,12 @@ cat > "$staging/INSTALL.txt" <<'EOF'
 VibeSuperTonic for Linux — Setup
 ================================
 
-No runtime to install. All three binaries carry what they need.
+No runtime to install. All four binaries carry what they need.
 
   vibesupertonicd     the daemon: holds the warm model, owns the audio device
                       and the tray icon. Long-lived, started on the first
-                      hotkey press. Nothing autostarts it.
+                      hotkey press. Nothing autostarts it
+                      unless you ask: ./install.sh --autostart.
   vibesupertonic-ui   the window: Reader, Voices, Tune, Pronunciations, Status.
                       It is where a voice is CHOSEN and where settings are
                       written — one writer, so two places cannot disagree about
@@ -975,8 +993,8 @@ If a hotkey does nothing, the daemon's log is the place to look:
 
 Other voices, other languages
 -----------------------------
-The ten Supertonic voices are English. For anything else there are 43 Piper
-voices across 35 languages, 60 to 115 MB each, downloaded on request.
+The ten Supertonic voices are English. For anything else there are @PIPER_VOICES@ Piper
+voices across @PIPER_LANGS@ languages, 60 to 115 MB each, downloaded on request.
 
     ./vst-ctl voices                what is installed, and what is offered
     ./vst-ctl voice install <id>    download one and calibrate it
@@ -1119,14 +1137,45 @@ Known limits
   shortcut fires under one. That is a property of the display server.
 
 
+Start the daemon at login (optional)
+------------------------------------
+By default nothing starts the daemon until your first hotkey press, and that
+first press waits while the model loads. To have it loaded at every login:
+
+    ./install.sh --autostart
+
+This writes ONE file, ~/.config/autostart/vibesupertonic-daemon.desktop (an XDG
+autostart entry, which Plasma, GNOME, Cinnamon and most other desktops run at
+login with your session's display and tray). It runs vibesupertonicd --preload.
+The cost is the loaded model's memory for the whole session. Plain ./install.sh
+never creates it, and re-running plain ./install.sh does not remove it. To stop:
+./uninstall.sh, or delete that file. Moving this folder breaks the entry;
+run ./install.sh --autostart again from the new place.
+
 Uninstall
 ---------
-    ./uninstall.sh          removes the shortcuts and the launcher entry
+    ./uninstall.sh          removes the shortcuts, the launcher entry and the
+                            autostart entry
     rm -rf <this folder>    removes everything else, including the models
 
-Nothing is written outside this folder except the desktop shortcut entries,
-which uninstall.sh removes.
+Nothing is written outside this folder except the desktop shortcut entries and,
+only if you asked for it, the autostart entry, which uninstall.sh removes.
 EOF
+
+# The voice and language counts come from the catalog that ships, so INSTALL.txt
+# cannot go stale when the catalog grows (it said 43 while the catalog had 65).
+# python3 is already required by assertion 3b above.
+piper_counts="$(python3 -c '
+import json, sys
+v = json.load(open(sys.argv[1]))["voices"]
+print(len(v), len({e["language"]["code"].split("_")[0] for e in v}))
+' "$staging/piper-voices.json")"
+read -r piper_n piper_langs <<<"$piper_counts"
+[[ "$piper_n" =~ ^[0-9]+$ && "$piper_langs" =~ ^[0-9]+$ ]] \
+    || die "could not count the catalog's voices for INSTALL.txt (got: $piper_counts)"
+sed -i -e "s/@PIPER_VOICES@/$piper_n/" -e "s/@PIPER_LANGS@/$piper_langs/" "$staging/INSTALL.txt"
+[[ "$(grep -c '@PIPER_' "$staging/INSTALL.txt" || true)" == 0 ]] \
+    || die "INSTALL.txt still has an unreplaced @PIPER_ placeholder"
 
 # ------------------------------------------------------------------ install.sh
 #
@@ -1137,7 +1186,7 @@ cat > "$staging/install.sh" <<'INSTALLER'
 #
 # VibeSuperTonic — install into this folder and bind the global shortcuts.
 #
-#     ./install.sh [--no-bind]
+#     ./install.sh [--no-bind] [--autostart]
 #
 # The product is portable: this folder IS the installation. Nothing is copied
 # anywhere. What this script does is stop a daemon that may still be running from
@@ -1146,7 +1195,23 @@ cat > "$staging/install.sh" <<'INSTALLER'
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 bind=1
-[[ "${1:-}" == "--no-bind" ]] && bind=0
+
+# One argument of a desktop entry's Exec=, quoted the way the spec reads it: the
+# value is unescaped as a string first (\\ to \), then split with shell-like
+# quoting, inside which \ " ` $ need a backslash; % is a field code, so %%. A
+# folder whose name holds any of them would otherwise give an entry that runs
+# nothing, with no message anywhere. check-autostart.sh drives an ugly path.
+exec_arg() {
+    printf '"%s"' "$(printf '%s' "$1" | sed -e 's/\\/\\\\\\\\/g' -e 's/["`$]/\\\\&/g' -e 's/%/%%/g')"
+}
+autostart=0
+for arg in "$@"; do
+    case "$arg" in
+        --no-bind) bind=0 ;;
+        --autostart) autostart=1 ;;
+        *) echo "unknown option: $arg" >&2; echo "usage: ./install.sh [--no-bind] [--autostart]" >&2; exit 2 ;;
+    esac
+done
 
 echo "VibeSuperTonic — installing in $here"
 
@@ -1246,12 +1311,35 @@ else
 Type=Application
 Name=VibeSuperTonic
 Comment=Read selected text aloud
-Exec="$here/vibesupertonic-ui"
+Exec=$(exec_arg "$here/vibesupertonic-ui")
 Icon=audio-speakers
 Terminal=false
 Categories=Utility;Accessibility;
 EOF
     echo "  added VibeSuperTonic to the application menu"
+fi
+
+# --- opt-in: start the daemon (with the model loaded) at every login ---------
+#
+# XDG autostart, not a systemd user unit: it needs no systemd, runs inside the
+# graphical session (the daemon owns the tray icon and needs DISPLAY or
+# WAYLAND_DISPLAY and the session bus, which a user unit does not get on every
+# desktop), and it is one file. ONLY with --autostart; a plain install never
+# writes it, and uninstall.sh removes it.
+autostart_file="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/vibesupertonic-daemon.desktop"
+if (( autostart )); then
+    mkdir -p "$(dirname "$autostart_file")"
+    cat > "$autostart_file" <<EOF
+[Desktop Entry]
+Type=Application
+Name=VibeSuperTonic daemon
+Comment=Keeps the voice model loaded so the first hotkey press is instant
+Exec=$(exec_arg "$here/vibesupertonicd") --preload
+Icon=audio-speakers
+Terminal=false
+X-GNOME-Autostart-enabled=true
+EOF
+    echo "  daemon will start at login (--preload): $autostart_file"
 fi
 
 cat <<EOF
@@ -1272,8 +1360,8 @@ cat > "$staging/uninstall.sh" <<'UNINSTALLER'
 #
 # VibeSuperTonic — remove the desktop integration.
 #
-# Deletes ONLY what install.sh created outside this folder: the global shortcuts
-# and the application-menu entry. Your models, settings and logs live in this
+# Deletes ONLY what install.sh created outside this folder: the global shortcuts,
+# the application-menu entry and the autostart entry. Your models, settings and logs live in this
 # folder and are removed by deleting it.
 
 set -euo pipefail
@@ -1287,6 +1375,8 @@ vst_unbind || true
 
 rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/applications/vibesupertonic-ui.desktop"
 echo "removed the application-menu entry"
+rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/vibesupertonic-daemon.desktop"
+echo "removed the autostart entry, if there was one"
 
 cat <<EOF
 
@@ -1304,7 +1394,7 @@ chmod 755 "$staging/uninstall.sh"
 step "Creating $tarball…"
 mkdir -p "$root/dist"
 rm -f "$tarball"
-tar -czf "$tarball" -C "$root/dist/release-linux" VibeSuperTonic
+tar --owner=0 --group=0 --numeric-owner -czf "$tarball" -C "$root/dist/release-linux" VibeSuperTonic
 
 # --- 6. THE BUDGETS: how big the archive is, and how fast vst-ctl starts ------
 #

@@ -174,8 +174,11 @@ public sealed class FakeSynthesizer : ISynthesizer
             cancellationToken.ThrowIfCancellationRequested();
         }
 
-        return new short[FramesPerChunk];
+        return Produce is { } produce ? produce(text) : new short[FramesPerChunk];
     }
+
+    /// <summary>The audio for a chunk, if set; otherwise <see cref="FramesPerChunk"/> of silence.</summary>
+    public Func<string, short[]>? Produce { get; set; }
 
     public Task PreloadAsync(CancellationToken cancellationToken = default)
     {

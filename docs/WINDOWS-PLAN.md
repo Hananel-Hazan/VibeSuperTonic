@@ -715,6 +715,63 @@ backend project is explicitly **not** part of this.
 
 ---
 
+<a name="open-batch5"></a>
+
+## Open after batch 5 of the 2026-11-09 fix plan
+
+Moved here on 2026-11-21 from the batch 5 rounds of
+[FIX-PLAN-2026-11-09.md](FIX-PLAN-2026-11-09.md) (the run on 2026-11-20 and rounds 5b to
+5e, all on one Windows 10 VM). This list is now the one place these items live. Items those rounds
+closed are not repeated: spell-out before the pronunciation rules, item 67's and item 34's
+cases, item 66 and item 11 on Windows, `check-zip-tree.ps1`'s timeout, the first `--repair`
+exiting 1 on a fresh install, and the x86 COM host row that could not fail.
+
+**Registration and the launcher**
+
+- **`--register` with the x86 engine missing** exits 0, prints only `HKCU CLSID x86 :
+  (skipped)`, and leaves the HKCU 32-bit class and the 32-bit voice tokens pointing at the
+  missing DLL. A 32-bit client then lists all 10 voices and fails with
+  `REGDB_E_CLASSNOTREG`. A warning line like the one for a missing x86 runtime
+  (`Registration.cs:233`) would say why. The Status tab's "x86 engine COM host" row is now
+  the only place that does. (5e)
+- **`--repair` prints no fix hint for a row it cannot repair**; only `NeedsConsent` rows
+  print `FixHint` (`Program.cs:330`). A missing x86 COM host shows `missing: …` without
+  "Reinstall: re-extract the ZIP over this folder." (5e)
+- **The elevated child of a standard-account install leaves an engine class in the
+  approving administrator's HKCU.** Harmless; worth a line in `INSTALL.txt`. (5c)
+- **A launcher started with no arguments opens the Control Panel**, so a "Repair all" can
+  be answered in a window the user did not open. By design; a question, not a defect. (5c)
+- **Voice M1 is listed twice under .NET 10 `System.Speech`.** (batch 5 run)
+- **The benchmark date is the UTC date**: a sweep at 16:14 Pacific on 2026-11-20 reads
+  "measured 2026-11-21" on the Status tab and in `--config`. Cosmetic. (5e)
+- [Finding 6](#findings) **seen in practice**: a SAPI process that finds a broken
+  `settings.json` speaks at the engine's `TotalStep` 8, not the launcher's 6. (5c)
+
+**Packing**
+
+- **`DirectML.Debug.dll` ships in `engine\`.** (batch 5 run)
+
+**Speech**
+
+- **The one-word tail is 150 + 250 ms**, which Bluetooth may clip; `TailSilenceMs`
+  overrides it. (Fable review of 5A)
+- **A double hang is silent for up to 85 s.** (Fable review of 5A)
+
+**The graph cache** (batch 4's, measured on Windows in 5b)
+
+- It **deletes a graph that fails to open for any reason**, access errors included.
+- A **read-only install re-optimises on every start** and logs nothing.
+- **ORT's serialization warning reaches a console host's stderr** on every miss.
+- **DirectML failing with no profile leaves the CPU fallback uncached**, about 0.5 s per
+  start.
+- **A cache write killed midway** was never tested.
+
+**Measured limits, not defects** (batch 5 run): SAPI lists no voice token from HKCU, so a
+this-user install still needs UAC for the HKLM tokens; SAPI's own SSML parser drops
+`<emphasis>`.
+
+---
+
 ## Features worth having
 
 Separate from convergence: things neither platform has, ranked by what they buy

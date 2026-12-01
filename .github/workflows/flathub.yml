@@ -40,6 +40,10 @@ on:
       - '.github/workflows/flathub.yml'
   workflow_dispatch:
 
+# Nothing here writes to the repository; a job that needs more asks for it.
+permissions:
+  contents: read
+
 jobs:
   flathub:
     runs-on: ubuntu-latest
@@ -47,7 +51,7 @@ jobs:
       image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08
       options: --privileged
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
 
       - name: Install the SDK and its .NET extension
         run: |
