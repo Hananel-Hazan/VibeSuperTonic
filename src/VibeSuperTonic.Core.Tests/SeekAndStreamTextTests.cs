@@ -64,8 +64,8 @@ public class SeekAndStreamTextTests
         session.Speak(Text, Voice);
         await session.Completion;
 
-        var preparing = Assert.Single(log.Events.Where(e =>
-            e.Kind == SessionEventKind.StateChanged && e.State == SpeechState.Preparing));
+        var preparing = Assert.Single(log.Events, e =>
+            e.Kind == SessionEventKind.StateChanged && e.State == SpeechState.Preparing);
 
         Assert.Equal(Text, preparing.Text);
         Assert.Equal(0, preparing.SourceOffset);
@@ -207,8 +207,8 @@ public class SeekAndStreamTextTests
         session.Speak(Text, Voice, startOffset: from);
         await session.Completion;
 
-        var preparing = Assert.Single(log.Events.Where(e =>
-            e.Kind == SessionEventKind.StateChanged && e.State == SpeechState.Preparing));
+        var preparing = Assert.Single(log.Events, e =>
+            e.Kind == SessionEventKind.StateChanged && e.State == SpeechState.Preparing);
 
         Assert.Equal(Text, preparing.Text);
         Assert.Equal(from, preparing.SourceOffset);
@@ -311,8 +311,8 @@ public class SeekAndStreamTextTests
         session.Speak("The sea is everything.", Voice, notice: Notice);
         await session.Completion;
 
-        var preparing = Assert.Single(log.Events.Where(e =>
-            e.Kind == SessionEventKind.StateChanged && e.State == SpeechState.Preparing));
+        var preparing = Assert.Single(log.Events, e =>
+            e.Kind == SessionEventKind.StateChanged && e.State == SpeechState.Preparing);
         Assert.Equal(Notice, preparing.Notice);
     }
 
@@ -360,8 +360,8 @@ public class SeekAndStreamTextTests
         Assert.True(session.Restart("The sea is everything.", Voice, notice: "captured stale"));
         await session.Completion;
 
-        var preparing = Assert.Single(log.Events.Where(e =>
-            e.Kind == SessionEventKind.StateChanged && e.State == SpeechState.Preparing));
+        var preparing = Assert.Single(log.Events, e =>
+            e.Kind == SessionEventKind.StateChanged && e.State == SpeechState.Preparing);
         Assert.Equal("captured stale", preparing.Notice);
     }
 }

@@ -510,7 +510,7 @@ if (( test_install )); then
         xvfb_pid=$!
         for _ in $(seq 50); do [[ -e "/tmp/.X11-unix/X${display#:}" ]] && break; sleep 0.1; done
         window_cmd="$("${as_user[@]}" timeout 30 snap run --shell vibesupertonic.ctl -c '"$SNAP/vibesupertonicd" --window-command' 2>&1)" \
-            || { kill "$xvfb_pid" 2>/dev/null; die "vibesupertonicd --window-command failed inside the snap: $window_cmd"; }
+            || { kill "$xvfb_pid" 2>/dev/null || true; die "vibesupertonicd --window-command failed inside the snap: $window_cmd"; }
         mapfile -t window_argv <<<"$window_cmd"
         in_ctl() { "${as_user[@]}" DISPLAY="$display" timeout 10 snap run --shell vibesupertonic.ctl -c 'exec "$@"' vst "$@" 2>&1; }
         chained_rc=0; chained_out="$(in_ctl "${window_argv[@]}")" || chained_rc=$?

@@ -52,6 +52,16 @@ public class ChunkEdgeTests
         Assert.Same(tight, EdgeSilence.Trim(tight, Rate, 250, 250));
     }
 
+    [Fact]
+    public void EdgeSilence_large_keep_ms_does_not_overflow()
+    {
+        var pcm44 = Shaped(500, 400, 700);
+        Assert.Same(pcm44, EdgeSilence.Trim(pcm44, Rate, 50_000_000, 50_000_000));
+
+        var pcm48 = Shaped(500, 400, 700);
+        Assert.Same(pcm48, EdgeSilence.Trim(pcm48, 48000, int.MaxValue, int.MaxValue));
+    }
+
     // ------------------------------------------------------------ the cut
 
     private const string ShortThenLong =
@@ -132,5 +142,58 @@ public class ChunkEdgeTests
             + ms(250) + ms(400) + ms(150)        // second: after a sentence end, cut at the comma
             + ms(150) + ms(400) + ms(700);       // third: after the cut, last chunk keeps its end
         Assert.Equal(expected, frames);
+    }
+
+    // --------------------------------------------------- #123 multi-sentence & CJK
+
+    [Fact]
+    public void CutSecondAtClause_prefers_sentence_boundary_when_second_chunk_has_multiple_sentences()
+    {
+        const string s1 = "Opening sentence is twenty8.";
+        const string s2 = "Second sentence is forty characters now.";
+        const string s3 = "Third has a comma right here, and continues on for plenty more characters to exceed eighty-four total.";
+        string text = $"{s1} {s2} {s3}";
+
+        var chunks = SentenceChunker.Chunk(text, 200, 100, 64, cutSecondAtClause: true);
+
+        Assert.Equal(s1, chunks[0]);
+        Assert.Equal(s2, chunks[1]);
+        Assert.True(SentenceChunker.EndsSentence(chunks[1]));
+    }
+
+    [Theory]
+    [InlineData('\u3001')]
+    [InlineData('\uFF0C')]
+    [InlineData('\uFF1B')]
+    [InlineData('\uFF1A')]
+    public void CutSecondAtClause_supports_CJK_soft_clause_marks(char mark)
+    {
+        const string s1 = "最初の短い文です。";
+        string s2 = new string('あ', 45) + mark + new string('い', 65) + "。";
+        string text = s1 + s2;
+
+        var chunks = SentenceChunker.Chunk(text, 200, 100, 64, cutSecondAtClause: true);
+
+        Assert.True(chunks.Count >= 3, $"expected >= 3 chunks, got {chunks.Count}");
+        Assert.True(chunks[1].Length <= 80, $"second chunk length {chunks[1].Length} > 80");
+        Assert.Equal(mark, chunks[1][^1]);
+        Assert.Equal(text, string.Concat(chunks));
+    }
+
+    [Fact]
+    public void CutSecondAtClause_supports_curly_quote_comma_and_EndsSentence_guillemets()
+    {
+        const string text =
+            "She nodded once. " +
+            "He answered slowly, \u201Cthis is the exact moment,\u201D before walking right out of the quiet room without looking back again.";
+
+        var chunks = SentenceChunker.Chunk(text, 200, 100, 64, cutSecondAtClause: true);
+
+        Assert.True(chunks.Count >= 3);
+        Assert.EndsWith(",\u201D", chunks[1]);
+        Assert.True(chunks[1].Length <= 80);
+
+        Assert.True(SentenceChunker.EndsSentence("Il dit \u00ABOui.\u00BB"));
+        Assert.True(SentenceChunker.EndsSentence("Er sagt \u203AJa.\u203A"));
     }
 }

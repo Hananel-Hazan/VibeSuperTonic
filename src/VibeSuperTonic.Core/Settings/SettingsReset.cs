@@ -77,7 +77,7 @@ public static class SettingsReset
             + "voices again? Overrides on a single voice are not touched.",
         _ =>
             "Put every value in All voices back to its default, including the CPU share, inter-op "
-            + "threads, provider and the two checkboxes? Your voice choice is kept, and so are the "
+            + "threads, provider and the three checkboxes? Your voice choice is kept, and so are the "
             + "overrides on an engine or a single voice — use \"Clear these overrides\" on those.",
     };
 }

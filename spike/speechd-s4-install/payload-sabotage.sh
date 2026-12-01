@@ -106,6 +106,12 @@ run_case "the module no longer falls back for a language the payload lacks" \
     'mv espeak/espeak-ng espeak/espeak-ng.real && printf "%s\n" "#!/bin/sh" "d=\$(dirname \"\$0\")" "case \" \$* \" in *\" --stdout \"*) exec \"\$d/espeak-ng.real\" \"\$@\" 2>/dev/null ;; esac" "exec \"\$d/espeak-ng.real\" \"\$@\"" > espeak/espeak-ng && chmod 755 espeak/espeak-ng' \
     "did not fall back"
 
+# Hebrew and Arabic espeak dictionaries (CODE-REVIEW item 91 / #153).
+run_case "the payload lost its Hebrew dictionary (he_dict)" \
+    'rm -f espeak/espeak-ng-data/he_dict' "lost its he dictionary"
+run_case "the payload lost its Arabic dictionary (ar_dict)" \
+    'rm -f espeak/espeak-ng-data/ar_dict' "lost its ar dictionary"
+
 rm -rf "$work"
 printf '\n%s caught, %s not\n' "$pass" "$fail"
 exit $(( fail > 0 ))

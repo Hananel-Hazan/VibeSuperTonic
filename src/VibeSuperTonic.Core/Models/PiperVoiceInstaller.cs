@@ -289,8 +289,19 @@ public sealed class PiperVoiceInstaller
 
             if (IsInstalled(voice.Id)) return;
 
+            // Remove remaining non-.part artifacts (e.g., a valid .onnx.json when .onnx failed)
+            // while preserving *.part files so the next install can resume.
+            foreach (var entry in manifest.Files)
+            {
+                if (StorePath.Under(_modelsRoot, entry.Path) is not { } full) continue;
+                if (File.Exists(full)) try { File.Delete(full); } catch { }
+            }
+
             string dir = DirectoryFor(voice.Id);
-            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+            string cal = Path.Combine(dir, CalibrationFileName);
+            if (File.Exists(cal)) try { File.Delete(cal); } catch { }
+            if (Directory.Exists(dir) && !Directory.EnumerateFileSystemEntries(dir).Any())
+                Directory.Delete(dir);
         }
         catch { /* a store being written by something else; the store's rule still holds */ }
     }

@@ -69,9 +69,15 @@ if [[ -n "$vst_portable_home" ]]; then
 fi
 
 bindir="$home/.local/bin"
-mkdir -p "$bindir"
-ln -sfn "$APPIMAGE" "$bindir/vst-speechd"
-info "$bindir/vst-speechd -> $APPIMAGE"
+installing=1
+for arg in "$@"; do
+    [[ "$arg" == --remove || "$arg" == --check || "$arg" == -h || "$arg" == --help ]] && installing=0
+done
+if (( installing )); then
+    mkdir -p "$bindir"
+    ln -sfn "$APPIMAGE" "$bindir/vst-speechd"
+    info "$bindir/vst-speechd -> $APPIMAGE"
+fi
 
 # Rebound to the real home, and only when there is a portable one to escape:
 # a user who set XDG_CONFIG_HOME themselves meant it.

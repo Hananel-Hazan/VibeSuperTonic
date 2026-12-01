@@ -439,7 +439,7 @@ public class ProtocolTests
     {
         var replies = Run("SOMETHING_NEW", "QUIT");
 
-        Assert.Single(replies.Where(r => r.StartsWith("300", StringComparison.Ordinal)));
+        Assert.Single(replies, r => r.StartsWith("300", StringComparison.Ordinal));
         Assert.Equal("210 OK QUIT", replies[^1]);
     }
 

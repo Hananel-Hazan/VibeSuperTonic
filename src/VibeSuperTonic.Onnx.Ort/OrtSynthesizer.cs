@@ -38,6 +38,7 @@ public sealed class OrtSynthesizer : ISynthesizer
     private readonly object _gate = new();
     private readonly Dictionary<string, Style> _styles = new(StringComparer.OrdinalIgnoreCase);
     private TextToSpeech? _tts;
+    private int? _sampleRate;
     private bool _disposed;
 
     // Renders currently inside TextToSpeech.Call, and an event that is set while
@@ -116,7 +117,24 @@ public sealed class OrtSynthesizer : ISynthesizer
     /// </summary>
     public static string? ProbeGpu(string provider) => OrtProviders.Probe(provider);
 
-    public int SampleRate => EnsureLoaded().SampleRate;
+    public int SampleRate
+    {
+        get
+        {
+            lock (_gate)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                if (_tts is not null) return _tts.SampleRate;
+                if (_sampleRate is int cached) return cached;
+                if (!Directory.Exists(_onnxDir))
+                    throw new DirectoryNotFoundException(
+                        $"ONNX model directory not found: {_onnxDir}. Models download on first run.");
+                int rate = Helper.LoadCfgs(_onnxDir).AE.SampleRate;
+                _sampleRate = rate;
+                return rate;
+            }
+        }
+    }
 
     public short[] Synthesize(string text, SynthesisOptions options, CancellationToken cancellationToken = default)
     {

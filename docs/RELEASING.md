@@ -66,8 +66,8 @@ vibesupertonic.ctl stop
 | `reader.png` | Reader | the Verne text with a word highlighted (the default screenshot) |
 | `voices.png` | Voices | the catalog, with a licence visible |
 | `tune.png` | Tune | the speed and quality controls |
-| `status.png` | Status | a healthy install (green rows) |
-| `pronunciations.png` | Pronunciations | one or two example rules, e.g. `Tcl` → `tickle` |
+| `status.png` | Status | *(optional, not yet captured in `docs/screenshots/`)* a healthy install (green rows) |
+| `pronunciations.png` | Pronunciations | *(optional, not yet captured in `docs/screenshots/`)* one or two example rules, e.g. `Tcl` → `tickle` |
 
 The URLs in the metainfo name the tag, so they start working when the tag is
 pushed and never move afterwards, which is what Flathub asks for.
@@ -86,11 +86,13 @@ Each packer runs its own assertions and stops before writing an artifact that
 fails one. The snap is built by CI only (see step 5). The Windows ZIP is built
 by CI's `build` job, from `build/pack-zip.ps1`.
 
-`pack-tar.sh` empties `dist/build-linux/`, which is where `pack-appimage.sh`
-keeps the AppImage runtime it checks against a SHA-256 pin. If that pin cannot
-be fetched or no longer matches because upstream rebuilt the runtime, the pinned
-bytes are the first 944,632 bytes of any earlier AppImage (SHA-256 starting
-`156f4bdb`). Putting them back is safe; changing the pin is the maintainer's
+`pack-appimage.sh` keeps the AppImage runtime outside `dist/build-linux/` (in
+`dist/runtime-cache/runtime-x86_64-20251108`, checked against SHA-256
+`2fca8b44...` / `2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d`)
+so `pack-tar.sh` emptying `dist/build-linux/` never wipes it. If that pin
+cannot be fetched or no longer matches because upstream rebuilt the runtime, the
+pinned bytes are the first 944,632 bytes of any AppImage built with runtime
+`20251108`. Putting them back is safe; changing the pin is the maintainer's
 decision.
 
 `--test-install` on the Flatpak packer installs the bundle on the machine it
@@ -111,7 +113,7 @@ and open the AppImage once.
 ## 3. Tag
 
 ```bash
-git tag -a vX.Y.Z -m "$(sed -n '/^# VibeSuperTonic vX.Y.Z$/,/^---$/p' RELEASE_NOTES.md)"
+git tag -a --cleanup=verbatim vX.Y.Z -m "$(sed -n '/^# VibeSuperTonic vX.Y.Z$/,/^---$/p' RELEASE_NOTES.md)"
 ```
 
 Check that the tag points at the commit the artifacts were packed from. If any
@@ -148,14 +150,14 @@ gh run watch                       # the snap job's log names the new revision
 
 Pushing the tag starts the `release` workflow
 ([release.yml](../.github/workflows/release.yml)), which builds the Windows ZIP
-and creates the release with that one asset and generated notes. Finish it by
-hand: replace the notes with the entry from `RELEASE_NOTES.md`, and add the
-tarball and the AppImage from step 2 and, from the tag's CI run
-(`gh run download <run-id>`), the Flatpak (`linux-flatpak`) and the stable-grade
-snap (`linux-snap`, from the manual run in step 5).
+and creates the release with that one asset and the body extracted from
+`RELEASE_NOTES.md` (`body_path: release-body.md`, with the heading and trailing
+`---` stripped). Finish it by hand by uploading the tarball and the AppImage
+from step 2 and, from the tag's CI run (`gh run download <run-id>`), the Flatpak
+(`linux-flatpak`) and the stable-grade snap (`linux-snap`, from the manual run
+in step 5):
 
 ```bash
-gh release edit vX.Y.Z --notes "$(sed -n '/^# VibeSuperTonic vX.Y.Z$/,/^---$/p' RELEASE_NOTES.md | sed '1d;$d')"
 gh release upload vX.Y.Z \
   dist/VibeSuperTonic-X.Y.Z-linux-x64.tar.gz \
   dist/VibeSuperTonic-X.Y.Z-x86_64.AppImage \
@@ -180,7 +182,7 @@ snapcraft release vibesupertonic <revision> stable
 
 ### The store listing in the snapcraft.io dashboard
 
-The title, summary, description, icon, licence (`MIT AND GPL-3.0-or-later`),
+The title, summary, description, icon, licence (`MIT AND GPL-3.0-or-later AND LGPL-2.1-or-later AND LGPL-2.0-or-later`),
 website, source and issue links come from the snap. The dashboard needs by hand:
 
 - **Categories.** There is no Accessibility category on the Snap Store; see

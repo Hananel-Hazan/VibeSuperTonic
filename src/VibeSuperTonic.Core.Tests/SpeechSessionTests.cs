@@ -693,4 +693,111 @@ public class SpeechSessionTests
         Assert.True(sink.WriteCount > 0, "the utterance after the stop produced no audio");
         Assert.Contains(log.OfKind(SessionEventKind.WordBoundary), _ => true);
     }
+
+    [Fact]
+    public void Resume_after_dispose_does_not_throw()
+    {
+        var (session, synth, sink, _) = Build();
+        synth.FramesPerChunk = 44100 * 2;
+        sink.WriteDelayMs = 2;
+
+        Assert.True(session.Speak("One two three four five six seven eight.", Voice));
+        Assert.True(SpinUntil(() => session.State == SpeechState.Speaking));
+        session.Pause();
+        Thread.Sleep(50);
+
+        session.Dispose();
+
+        var ex = Record.Exception(() => session.Resume());
+        Assert.Null(ex);
+    }
+
+    [Fact]
+    public async Task Speak_snapshots_explicit_session_options()
+    {
+        var (session, synth, sink, _) = Build();
+        using var _s = session;
+        synth.FramesPerChunk = 44100;
+
+        var explicitOpts = new SpeechSessionOptions(PrimeMs: 10, StretchFactor: 2.0);
+        session.Options = new SpeechSessionOptions(PrimeMs: 10, StretchFactor: 1.0);
+
+        Assert.True(session.Speak("One two three four.", Voice, sessionOptions: explicitOpts));
+        await session.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // 2.0x stretch halves 44100 frames to ~22050 frames.
+        Assert.InRange(sink.WrittenFrames, 18000, 25000);
+    }
+
+    [Fact]
+    public async Task Speak_and_Restart_with_startPaused_hold_first_write()
+    {
+        var (session, synth, sink, log) = Build();
+        using var _s = session;
+        synth.FramesPerChunk = 44100;
+
+        const string text = "First sentence. Second sentence.";
+        int offset = text.IndexOf("Second", StringComparison.Ordinal);
+
+        Assert.True(session.Speak(text, Voice, startOffset: offset, startPaused: true));
+        Assert.Equal(offset, session.CurrentStartOffset);
+        Assert.True(session.IsPaused);
+
+        await Task.Delay(200);
+        Assert.Equal(0, sink.WriteCount);
+
+        session.Resume();
+        await session.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(0, session.CurrentStartOffset);
+        Assert.True(sink.WriteCount > 0);
+        Assert.Single(log.OfKind(SessionEventKind.Finished));
+
+        sink.WriteCount = 0;
+        Assert.True(session.Restart(text, Voice, startOffset: offset, startPaused: true));
+        Assert.Equal(offset, session.CurrentStartOffset);
+        Assert.True(session.IsPaused);
+
+        await Task.Delay(200);
+        Assert.Equal(0, sink.WriteCount);
+
+        session.Resume();
+        await session.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(0, session.CurrentStartOffset);
+        Assert.True(sink.WriteCount > 0);
+    }
+
+    [Fact]
+    public async Task Dispose_timeout_while_Stop_is_in_flight_does_not_dispose_unpaused_under_WriteFrames()
+    {
+        var synth = new GatedSynth { IgnoreCancellation = true };
+        var sink = new FakeSink();
+        var session = new SpeechSession(synth, sink, Options());
+        session.RendererStopTimeout = TimeSpan.FromSeconds(30);
+        session.DisposeTimeout = TimeSpan.FromMilliseconds(50);
+        var log = new Recorder();
+        session.Emitted += log.Add;
+
+        Assert.True(session.Speak("One two three.", Voice, startPaused: true));
+        Assert.True(synth.Entered.Wait(TimeSpan.FromSeconds(5)));
+
+        // Dispose will time out waiting for _worker because synth ignores cancellation.
+        session.Dispose();
+
+        // While _worker is still running, _unpaused must NOT have been disposed.
+        var unpaused = (ManualResetEventSlim)typeof(SpeechSession)
+            .GetField("_unpaused", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .GetValue(session)!;
+        var ex = Record.Exception(() => unpaused.Wait(0));
+        try
+        {
+            Assert.Null(ex);
+        }
+        finally
+        {
+            synth.Release.Set();
+            await session.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        Assert.Equal(SpeechState.Idle, session.State);
+    }
 }

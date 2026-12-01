@@ -189,6 +189,7 @@ internal sealed class PortalCopyKey : ICopyKey
                 if (ex is not null) answer.TrySetException(ex);
                 else answer.TrySetResult(e);
             },
+            flags: ObserverFlags.None,
             emitOnCapturedContext: false);
 
         await connection.CallMethodAsync(build(token));

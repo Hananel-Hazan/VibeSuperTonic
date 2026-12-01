@@ -1,4 +1,6 @@
+using System.Text;
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Platform.Storage;
@@ -60,6 +62,9 @@ public sealed class ExportTab : UserControl
     private readonly Button _cancel = new() { Content = "Cancel", IsEnabled = false };
     private readonly Button _preview = new() { Content = "Preview" };
     private readonly Button _stopPreview = new() { Content = "Stop preview" };
+    private readonly Button _load = new() { Content = "Load text file…" };
+    private readonly Button _useReader = new() { Content = "Use the last text read" };
+    private readonly Button _read = new() { Content = "Read" };
 
     private const string DefaultVoiceLabel = "Default voice (from Tune)";
     private List<VoiceEntry> _voices = [];
@@ -73,13 +78,23 @@ public sealed class ExportTab : UserControl
     /// <summary>Refuses export while reading aloud, and keeps saying so until the reading ends.</summary>
     private readonly ExportBusyGate _busy = new();
 
+    private bool _exporting;
+    private int _loadSeq;
+    private int _refreshSeq;
+    private int _statusSeq;
+    internal Func<ExportFormat, Task<string?>>? PickExportPathAsync { get; set; }
+
     public ExportTab(DaemonClient client, ReaderTab reader)
     {
         _client = client;
         _reader = reader;
         _reader.StateChanged += state =>
         {
-            if (_busy.OnState(state) is { } ready) _status.Text = ready;
+            if (_busy.OnState(state) is { } ready && !_exporting)
+            {
+                _statusSeq++;
+                _status.Text = ready;
+            }
         };
 
         _format.ItemsSource = Enum.GetValues<ExportFormat>().ToList();
@@ -89,21 +104,41 @@ public sealed class ExportTab : UserControl
         _format.SelectionChanged += (_, _) => UpdateFormatNote();
         _bitrate.ItemsSource = ExportFormats.Bitrates.Select(b => $"{b} kbit/s").ToList();
         _bitrate.SelectedIndex = ExportFormats.Bitrates.ToList().IndexOf(ExportFormats.DefaultBitrateKbps);
+        UpdateFormatNote();
 
-        var load = new Button { Content = "Load text file…" };
-        load.Click += async (_, _) => await LoadFileAsync();
+        AutomationProperties.SetName(_text, "Text to export");
+        AutomationProperties.SetName(_voice, "Voice");
+        AutomationProperties.SetName(_format, "Output format");
+        AutomationProperties.SetName(_bitrate, "Bitrate");
+        AutomationProperties.SetName(_status, "Export status");
+        AutomationProperties.SetName(_export, "Export audio");
+        AutomationProperties.SetName(_cancel, "Cancel export");
+        AutomationProperties.SetName(_preview, "Preview audio");
+        AutomationProperties.SetName(_stopPreview, "Stop preview");
+        AutomationProperties.SetName(_load, "Load text file");
+        AutomationProperties.SetName(_useReader, "Use the last text read");
+        AutomationProperties.SetName(_read, "Read text aloud");
 
-        var useReader = new Button { Content = "Use the last text read" };
-        useReader.Click += (_, _) =>
+        _load.Click += async (_, _) => await LoadFileAsync();
+
+        _useReader.Click += (_, _) =>
         {
+            if (_exporting) return;
             if (_reader.Document.Length > 0) _text.Text = _reader.Document;
-            else _status.Text = "Nothing has been read in this window yet.";
+            else
+            {
+                _statusSeq++;
+                _status.Text = "Nothing has been read in this window yet.";
+            }
         };
 
-        var read = new Button { Content = "Read" };
-        read.Click += async (_, _) =>
+        _read.Click += async (_, _) =>
         {
-            string? err = await _reader.SpeakTextAsync(_text.Text ?? "");
+            if (_exporting) return;
+            int statusSeq = ++_statusSeq;
+            string? err = await _reader.SpeakTextAsync(_text.Text ?? "", ChosenVoice);
+            if (statusSeq != _statusSeq || _exporting) return;
+            _statusSeq++;
             _status.Text = err ?? "Reading the text aloud…";
         };
 
@@ -115,7 +150,7 @@ public sealed class ExportTab : UserControl
         Content = new ScrollViewer
         {
             Content = Ui.Page(
-                new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { load, useReader, read } },
+                new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { _load, _useReader, _read } },
                 _text,
                 new StackPanel
                 {
@@ -146,8 +181,13 @@ public sealed class ExportTab : UserControl
     /// <summary>Re-ask what this machine can do. On every show, so installing ffmpeg needs no restart.</summary>
     private async Task RefreshAsync()
     {
-        _bundled = FfmpegDetector.BundledPath();
-        _ffmpeg = await Task.Run(FfmpegDetector.Detect);
+        int seq = ++_refreshSeq;
+        string? bundled = FfmpegDetector.BundledPath();
+        var ffmpeg = await Task.Run(FfmpegDetector.Detect);
+        if (seq != _refreshSeq || _exporting) return;
+
+        _bundled = bundled;
+        _ffmpeg = ffmpeg;
 
         // Rebuild the items so the "unavailable" suffixes re-render.
         int keep = Math.Max(0, _format.SelectedIndex);
@@ -157,6 +197,8 @@ public sealed class ExportTab : UserControl
         UpdateFormatNote();
 
         var reply = await _client.SendAsync(new Request { Verb = RequestVerb.Voices });
+        if (seq != _refreshSeq || _exporting) return;
+
         _voices = reply?.Voices?.Installed.ToList() ?? [];
         string? chosen = _voice.SelectedItem as string;
         _voice.ItemsSource = new[] { DefaultVoiceLabel }.Concat(_voices.Select(v => v.Id)).ToList();
@@ -203,46 +245,155 @@ public sealed class ExportTab : UserControl
         });
         if (files.Count == 0) return;
 
+        await LoadFromFileAsync(files[0]);
+    }
+
+    internal async Task LoadFromFileAsync(IStorageFile file)
+    {
+        if (_exporting) return;
+        int seq = ++_loadSeq;
+        int statusSeq = ++_statusSeq;
         try
         {
-            await using var stream = await files[0].OpenReadAsync();
+            await using var stream = await file.OpenReadAsync();
+            if (seq != _loadSeq || _exporting) return;
             if (stream.CanSeek && stream.Length > MaxTextFileBytes)
             {
-                _status.Text = $"{files[0].Name} is larger than {MaxTextFileBytes / (1024 * 1024)} MB; split it first.";
+                if (statusSeq == _statusSeq)
+                {
+                    _statusSeq++;
+                    _status.Text = $"{file.Name} is larger than {MaxTextFileBytes / (1024 * 1024)} MB; split it first.";
+                }
                 return;
             }
-            using var reader = new StreamReader(stream, System.Text.Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
-            var buffer = new char[(int)MaxTextFileBytes + 1];
-            int read = await reader.ReadBlockAsync(buffer, 0, buffer.Length);
-            if (read > MaxTextFileBytes)
+            using var bounded = new BoundedReadStream(stream, MaxTextFileBytes);
+            using var reader = new StreamReader(bounded, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true);
+            var chunk = new char[65536];
+            var sb = new StringBuilder();
+            while (true)
             {
-                _status.Text = $"{files[0].Name} is larger than {MaxTextFileBytes / (1024 * 1024)} MB; split it first.";
-                return;
+                int n = await reader.ReadAsync(chunk, 0, chunk.Length);
+                if (seq != _loadSeq || _exporting) return;
+                if (bounded.Exceeded)
+                {
+                    if (statusSeq == _statusSeq)
+                    {
+                        _statusSeq++;
+                        _status.Text = $"{file.Name} is larger than {MaxTextFileBytes / (1024 * 1024)} MB; split it first.";
+                    }
+                    return;
+                }
+                if (n == 0) break;
+                sb.Append(chunk, 0, n);
             }
-            _text.Text = new string(buffer, 0, read);
-            _status.Text = $"Loaded {files[0].Name} ({read:N0} characters).";
+            _text.Text = sb.ToString();
+            _statusSeq++;
+            _status.Text = $"Loaded {file.Name} ({sb.Length:N0} characters).";
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex)
         {
-            _status.Text = $"Could not read {files[0].Name}: {ex.Message}";
+            if (seq == _loadSeq && statusSeq == _statusSeq && !_exporting)
+            {
+                _statusSeq++;
+                _status.Text = $"Could not read {file.Name}: {ex.Message}";
+            }
         }
+    }
+
+    private sealed class BoundedReadStream(Stream inner, long maxBytes) : Stream
+    {
+        public long BytesRead { get; private set; }
+        public bool Exceeded { get; private set; }
+
+        public override bool CanRead => inner.CanRead;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) =>
+            Read(buffer.AsSpan(offset, count));
+
+        public override int Read(Span<byte> buffer)
+        {
+            if (Exceeded || buffer.IsEmpty) return 0;
+            int toRead = (int)Math.Min(buffer.Length, maxBytes - BytesRead + 1);
+            int n = inner.Read(buffer[..toRead]);
+            return Track(n);
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (Exceeded || buffer.IsEmpty) return 0;
+            int toRead = (int)Math.Min(buffer.Length, maxBytes - BytesRead + 1);
+            int n = await inner.ReadAsync(buffer[..toRead], cancellationToken);
+            return Track(n);
+        }
+
+        public override int ReadByte()
+        {
+            if (Exceeded) return -1;
+            int b = inner.ReadByte();
+            if (b < 0) return -1;
+            BytesRead++;
+            if (BytesRead > maxBytes)
+            {
+                Exceeded = true;
+                return -1;
+            }
+            return b;
+        }
+
+        private int Track(int n)
+        {
+            if (n <= 0) return n;
+            BytesRead += n;
+            if (BytesRead > maxBytes)
+            {
+                Exceeded = true;
+                return 0;
+            }
+            return n;
+        }
+
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     // ---------------------------------------------------------------- preview
 
     private async Task PreviewAsync()
     {
+        if (_exporting) return;
         string text = (_text.Text ?? "").Trim();
-        if (text.Length == 0) { _status.Text = "Nothing to preview — the text is empty."; return; }
+        if (text.Length == 0)
+        {
+            _statusSeq++;
+            _status.Text = "Nothing to preview — the text is empty.";
+            return;
+        }
         if (text.Length > PreviewChars) text = text[..PreviewChars];
 
+        int statusSeq = ++_statusSeq;
         var reply = await _client.SendAsync(new Request
         {
-            Verb = RequestVerb.Speak,
+            Verb = RequestVerb.Seek,
+            Offset = 0,
             Voice = ChosenVoice,
             Text = text,
         });
+        if (statusSeq != _statusSeq || _exporting) return;
 
+        _statusSeq++;
         _status.Text = reply is null ? "No daemon is running."
             : reply.Ok ? "Previewing the first part of the text…"
             : reply.Error ?? "The daemon refused to speak.";
@@ -250,22 +401,10 @@ public sealed class ExportTab : UserControl
 
     // ----------------------------------------------------------------- export
 
-    private async Task ExportAsync()
+    private async Task<string?> PickExportPathFromDialogAsync(ExportFormat format)
     {
-        string text = _text.Text ?? "";
-        if (string.IsNullOrWhiteSpace(text)) { _status.Text = "Nothing to export — the text is empty."; return; }
-
-        ExportFormat format = ChosenFormat;
-        if (FfmpegTools.Unavailable(format, _ffmpeg, _bundled) is { } why) { _status.Text = why; return; }
-
-        // Before the save dialog, so nobody picks a file name for an export
-        // that is then refused. Asked of the daemon, not of the Reader's last
-        // event, which a dropped stream could leave stale.
-        var status = await _client.SendAsync(new Request { Verb = RequestVerb.Status });
-        if (status?.Status is { } s && _busy.Check(s.State) is { } busy) { _status.Text = busy; return; }
-
         var top = TopLevel.GetTopLevel(this);
-        if (top is null) return;
+        if (top is null) return null;
 
         string ext = ExportFormats.Extension(format);
         var target = await top.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
@@ -276,71 +415,138 @@ public sealed class ExportTab : UserControl
             ShowOverwritePrompt = true,
             FileTypeChoices = [new FilePickerFileType(ExportFormats.ShortName(format)) { Patterns = ["*" + ext] }],
         });
-        if (target?.TryGetLocalPath() is not { } path) return;
+        return target?.TryGetLocalPath();
+    }
 
-        // The extension decides what the player sees; keep it honest if the user
-        // typed a different one. Not in a Flatpak's document portal, which grants
-        // exactly the name chosen: a renamed target there is not writable at all.
-        if (!string.Equals(Path.GetExtension(path), ext, StringComparison.OrdinalIgnoreCase)
-            && !ExportRunner.InDocumentPortal(path))
-            path += ext;
-
-        // The snap's tray-opened window gets a grant the snap cannot see.
-        if (await SnapDocumentGrant.EnsureWritableAsync(path) is { } unusable)
+    internal async Task ExportAsync()
+    {
+        if (_exporting) return;
+        _exporting = true;
+        _loadSeq++;
+        _export.IsEnabled = false;
+        bool busySet = false;
+        try
         {
-            _status.Text = $"Export failed: {unusable}";
-            return;
+            string text = _text.Text ?? "";
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                _statusSeq++;
+                _status.Text = "Nothing to export — the text is empty.";
+                return;
+            }
+
+            ExportFormat format = ChosenFormat;
+            if (FfmpegTools.Unavailable(format, _ffmpeg, _bundled) is { } why)
+            {
+                _statusSeq++;
+                _status.Text = why;
+                return;
+            }
+
+            // Before the save dialog, so nobody picks a file name for an export
+            // that is then refused. Asked of the daemon, not of the Reader's last
+            // event, which a dropped stream could leave stale.
+            var status = await _client.SendAsync(new Request { Verb = RequestVerb.Status });
+            if (status?.Status is { } s && _busy.Check(s.State) is { } busy)
+            {
+                _statusSeq++;
+                _status.Text = busy;
+                return;
+            }
+
+            string? path = PickExportPathAsync is not null
+                ? await PickExportPathAsync(format)
+                : await PickExportPathFromDialogAsync(format);
+            if (path is null) return;
+
+            // The extension decides what the player sees; keep it honest if the user
+            // typed a different one. Not in a Flatpak's document portal, which grants
+            // exactly the name chosen: a renamed target there is not writable at all.
+            string ext = ExportFormats.Extension(format);
+            if (!string.Equals(Path.GetExtension(path), ext, StringComparison.OrdinalIgnoreCase)
+                && !ExportRunner.InDocumentPortal(path))
+                path += ext;
+
+            // The snap's tray-opened window gets a grant the snap cannot see.
+            if (await SnapDocumentGrant.EnsureWritableAsync(path) is { } unusable)
+            {
+                _statusSeq++;
+                _status.Text = $"Export failed: {unusable}";
+                return;
+            }
+
+            var session = _client.OpenRender(new Request
+            {
+                Verb = RequestVerb.Render,
+                Voice = ChosenVoice,
+                Text = text,
+            });
+            if (session is null)
+            {
+                _statusSeq++;
+                _status.Text = "No daemon is running. Press the hotkey once, or start it from the banner.";
+                return;
+            }
+
+            _session = session;
+            _cancelRequested = false;
+            SetBusy(true);
+            busySet = true;
+            int renderStatusSeq = ++_statusSeq;
+            _status.Text = "Rendering…";
+
+            var ffmpeg = _ffmpeg;
+            int bitrate = ChosenBitrate;
+            int rate = (_voices.FirstOrDefault(v => v.Id == ChosenVoice) ?? _voices.FirstOrDefault(v => v.IsDefault))
+                ?.SampleRate ?? 22050;
+            ExportOutcome outcome = await Task.Run(() =>
+            {
+                try
+                {
+                    return ExportRunner.Run(
+                        session.ReadLine, format, path, ffmpeg,
+                        () => _cancelRequested,
+                        samples => Dispatcher.UIThread.Post(() =>
+                        {
+                            if (_session == session && !_cancelRequested && _statusSeq == renderStatusSeq)
+                                _status.Text = $"Rendering… {samples / (double)rate:F0} s of audio so far";
+                        }),
+                        bitrateKbps: bitrate);
+                }
+                finally
+                {
+                    session.Dispose();
+                }
+            });
+
+            _statusSeq++;
+            _status.Text = outcome.Status switch
+            {
+                ExportStatus.Done => $"Saved {path}",
+                ExportStatus.Cancelled => "Cancelled. No file was written.",
+                // A reading that started after the check: same message, same wait.
+                _ => _busy.FromRefusal(outcome.Message) ?? $"Export failed: {outcome.Message}",
+            };
         }
-
-        var session = _client.OpenRender(new Request
+        finally
         {
-            Verb = RequestVerb.Render,
-            Voice = ChosenVoice,
-            Text = text,
-        });
-        if (session is null) { _status.Text = "No daemon is running. Press the hotkey once, or start it from the banner."; return; }
-
-        _session = session;
-        _cancelRequested = false;
-        SetBusy(true);
-        _status.Text = "Rendering…";
-
-        var ffmpeg = _ffmpeg;
-        int bitrate = ChosenBitrate;
-        int rate = (_voices.FirstOrDefault(v => v.Id == ChosenVoice) ?? _voices.FirstOrDefault(v => v.IsDefault))
-            ?.SampleRate ?? 22050;
-        ExportOutcome outcome = await Task.Run(() =>
-        {
-            try
+            if (busySet)
             {
-                return ExportRunner.Run(
-                    session.ReadLine, format, path, ffmpeg,
-                    () => _cancelRequested,
-                    samples => Dispatcher.UIThread.Post(() =>
-                        _status.Text = $"Rendering… {samples / (double)rate:F0} s of audio so far"),
-                    bitrateKbps: bitrate);
+                _session = null;
+                SetBusy(false);
             }
-            finally
+            else
             {
-                session.Dispose();
+                _export.IsEnabled = true;
             }
-        });
-
-        _session = null;
-        SetBusy(false);
-
-        _status.Text = outcome.Status switch
-        {
-            ExportStatus.Done => $"Saved {path}",
-            ExportStatus.Cancelled => "Cancelled. No file was written.",
-            // A reading that started after the check: same message, same wait.
-            _ => _busy.FromRefusal(outcome.Message) ?? $"Export failed: {outcome.Message}",
-        };
+            _exporting = false;
+        }
     }
 
     private void Cancel()
     {
         _cancelRequested = true;
+        _statusSeq++;
         _status.Text = "Cancelling…";
         _session?.Abort();
     }
@@ -351,6 +557,12 @@ public sealed class ExportTab : UserControl
         _cancel.IsEnabled = busy;
         _preview.IsEnabled = !busy;
         _text.IsEnabled = !busy;
+        _load.IsEnabled = !busy;
+        _useReader.IsEnabled = !busy;
+        _read.IsEnabled = !busy;
+        _voice.IsEnabled = !busy;
+        _format.IsEnabled = !busy;
+        _bitrate.IsEnabled = !busy;
         _progress.IsVisible = busy;
     }
 }

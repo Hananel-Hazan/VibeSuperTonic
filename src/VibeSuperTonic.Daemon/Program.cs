@@ -426,14 +426,17 @@ bool useWayland = forced switch
 ICopyKey? copyKey = useWayland && config.Settings.AutoCopy
     ? new PortalCopyKey(config.DataDir, DaemonLog.Write)
     : null;
+DaemonServer? serverRef = null;
 ISelectionSource selectionSource = useWayland
     ? new WaylandSelectionSource(config.Settings.ClipboardFallback, copyKey)
-    : new X11SelectionSource(config.Settings.ClipboardFallback);
+    : new X11SelectionSource(
+        config.Settings.ClipboardFallback,
+        pid => serverRef?.IsOwnUiPid(pid) ?? false);
 DaemonLog.Write($"selection source: {(useWayland ? "wayland (ext-data-control-v1)" : "x11 (PRIMARY)")}"
     + (copyKey is null ? "" : ", AutoCopy on")
     + (forced is null ? "" : $", forced by VST_SELECTION={forced}"));
 
-using var server = new DaemonServer(
+using var server = serverRef = new DaemonServer(
     options, config, engines, session,
     selectionSource, sink,
     synthesizerFor, switcher, engines, installCheck, diagnostics);
@@ -472,18 +475,7 @@ catch (UnauthorizedAccessException ex)
 // for this, so it preloads the engine that was selected.
 // Caught here: the --preload await below would otherwise rethrow a failure of
 // the store scan (an unreadable models folder) and end the daemon at startup.
-var startupSelection = Task.Run(() =>
-{
-    try
-    {
-        if (engines.SelectAtStartup(EngineRoutingSynthesizer.StartupVoice(voice, config)) is { Error: { } engineError })
-            DaemonLog.Write($"engine: {engineError}");
-    }
-    catch (Exception ex)
-    {
-        DaemonLog.Write($"engine: startup selection failed, the first press selects instead: {ex.GetType().Name}: {ex.Message}");
-    }
-});
+var startupSelection = Task.Run(() => server.RunStartupSelection());
 
 using var lifetime = new CancellationTokenSource();
 

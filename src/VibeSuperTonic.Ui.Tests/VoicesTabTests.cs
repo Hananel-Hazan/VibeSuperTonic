@@ -1,0 +1,692 @@
+using Avalonia.Controls;
+using Avalonia.Headless.XUnit;
+using Avalonia.Media;
+using VibeSuperTonic.Core.Ipc;
+
+namespace VibeSuperTonic.Ui.Tests;
+
+public sealed class VoicesTabTests
+{
+    private static VoicesPayload TwoVoicesPayload() => new(
+        [
+            TestHelpers.MakeVoice("supertonic:M1", "supertonic", "M1", isDefault: true, language: "en", sampleRate: 44100),
+            TestHelpers.MakeVoice("piper:en_GB-cori-high", "piper", "cori-high", languageCode: "en_GB", language: "en_GB", quality: "high", speakers: 2, speakerNames: ["Alice", "Bob"]),
+        ],
+        [
+            TestHelpers.MakeVoice("piper:en_US-ljspeech-high", "piper", "ljspeech-high", installed: false, languageCode: "en_US", language: "en_US", quality: "high", bytes: 20_000_000, licenceUrl: "https://example.org"),
+        ],
+        "/tmp/store",
+        "rev-1",
+        null);
+
+    private static DaemonClient CreateVoicesClient(
+        string dataDir,
+        IList<Request> sent,
+        Func<Request, Response?>? overrideHandler = null)
+    {
+        return TestHelpers.CreateFakeClient(req =>
+        {
+            if (overrideHandler?.Invoke(req) is { } r) return r;
+            return req.Verb switch
+            {
+                RequestVerb.Voices => new Response { Ok = true, Voices = TwoVoicesPayload() },
+                RequestVerb.Config => new Response { Ok = true, Config = TestHelpers.MakeConfig(dataDir) },
+                _ => new Response { Ok = true },
+            };
+        }, sent);
+    }
+
+    [AvaloniaFact]
+    public async Task VoicesTab_Remove_preserves_refusal_status_after_Refresh()
+    {
+        using var tmp = new TempDirectory();
+        var sent = new List<Request>();
+        var client = CreateVoicesClient(tmp.Path, sent, req =>
+            req.Verb == RequestVerb.VoiceRemove
+                ? new Response { Ok = false, Error = "cannot remove the default voice." }
+                : null);
+
+        var tab = new VoicesTab(client);
+        using var window = TestHelpers.HostInWindow(tab);
+        await TestHelpers.FlushAsync();
+
+        var removeBtn = TestHelpers.FindButton(tab, "Remove");
+        TestHelpers.Click(removeBtn);
+        await TestHelpers.FlushAsync();
+
+        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        Assert.Contains("cannot remove the default voice.", status.Text);
+    }
+
+    [AvaloniaFact]
+    public async Task VoicesTab_Use_preserves_status_after_Refresh()
+    {
+        using var tmp = new TempDirectory();
+        var sent = new List<Request>();
+        var client = CreateVoicesClient(tmp.Path, sent);
+
+        var tab = new VoicesTab(client);
+        using var window = TestHelpers.HostInWindow(tab);
+        await TestHelpers.FlushAsync();
+
+        var useBtn = TestHelpers.FindButton(tab, "Use");
+        TestHelpers.Click(useBtn);
+        await TestHelpers.FlushAsync();
+
+        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        Assert.Contains("will be used from the next utterance.", status.Text);
+    }
+
+    [AvaloniaFact]
+    public async Task VoicesTab_Sample_sends_interrupting_Seek_at_offset_0_and_surfaces_error()
+    {
+        using var tmp = new TempDirectory();
+        var sent = new List<Request>();
+        var client = CreateVoicesClient(tmp.Path, sent, req =>
+            req.Verb is RequestVerb.Seek or RequestVerb.Speak
+                ? new Response { Ok = false, Error = "voice busy right now" }
+                : null);
+
+        var tab = new VoicesTab(client);
+        using var window = TestHelpers.HostInWindow(tab);
+        await TestHelpers.FlushAsync();
+
+        var sampleBtn = TestHelpers.FindButton(tab, "Sample");
+        TestHelpers.Click(sampleBtn);
+        await TestHelpers.FlushAsync();
+
+        var req = Assert.Single(sent, r => r.Verb is RequestVerb.Seek or RequestVerb.Speak);
+        Assert.Equal(RequestVerb.Seek, req.Verb);
+        Assert.Equal(0, req.Offset);
+
+        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        Assert.Contains("voice busy right now", status.Text);
+    }
+
+    [AvaloniaFact]
+    public void VoicesTab_status_wraps_inside_non_horizontal_StackPanel()
+    {
+        var client = TestHelpers.CreateFakeClient(_ => new Response { Ok = true });
+        var tab = new VoicesTab(client);
+        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+
+        Assert.Equal(TextWrapping.Wrap, status.TextWrapping);
+        Assert.False(status.Parent is StackPanel sp && sp.Orientation == Avalonia.Layout.Orientation.Horizontal);
+    }
+
+    [AvaloniaFact]
+    public async Task VoicesTab_InstallAsync_progress_survives_Render_and_preserves_calibration_notice()
+    {
+        using var tmp = new TempDirectory();
+        var streamGate = new TaskCompletionSource<Response?>();
+        Action<Response>? emitProgress = null;
+
+        var client = TestHelpers.CreateAsyncFakeClient(
+            (req, _) => Task.FromResult<Response?>(req.Verb switch
+            {
+                RequestVerb.Voices => new Response { Ok = true, Voices = TwoVoicesPayload() },
+                RequestVerb.Config => new Response { Ok = true, Config = TestHelpers.MakeConfig(tmp.Path) },
+                _ => new Response { Ok = true },
+            }),
+            (_, onReply, _) =>
+            {
+                emitProgress = onReply;
+                return streamGate.Task;
+            });
+
+        var tab = new VoicesTab(client)
+        {
+            ConfirmLicenceForTest = _ => Task.FromResult(true),
+        };
+        using var window = TestHelpers.HostInWindow(tab);
+        await TestHelpers.FlushAsync();
+
+        var downloadBtn = TestHelpers.FindButton(tab, "Download");
+        TestHelpers.Click(downloadBtn);
+        await TestHelpers.FlushAsync();
+
+        Assert.NotNull(emitProgress);
+        emitProgress(new Response
+        {
+            Ok = true,
+            VoiceProgress = new VoiceProgress("en_US-ljspeech-high", "model.onnx", 2 * 1024 * 1024, 10 * 1024 * 1024),
+        });
+        await TestHelpers.FlushAsync();
+
+        // Filter search triggers Render(), rebuilding AvailableRow controls while download is active
+        var search = TestHelpers.GetPrivateField<TextBox>(tab, "_search");
+        search.Text = "ljspeech";
+        await TestHelpers.FlushAsync();
+
+        var rebuiltButton = TestHelpers.FindButton(tab, "Downloading…");
+        Assert.False(rebuiltButton.IsEnabled);
+        var available = TestHelpers.GetPrivateField<StackPanel>(tab, "_available");
+        var rebuiltBar = TestHelpers.Descendants<ProgressBar>(available).Single();
+        Assert.True(rebuiltBar.IsVisible);
+        Assert.Equal(0.2, rebuiltBar.Value, precision: 3);
+
+        // Next progress update must target the newly rebound row, not the detached old controls
+        emitProgress(new Response
+        {
+            Ok = true,
+            VoiceProgress = new VoiceProgress("en_US-ljspeech-high", "model.onnx", 5 * 1024 * 1024, 10 * 1024 * 1024),
+        });
+        await TestHelpers.FlushAsync();
+        Assert.Equal(0.5, rebuiltBar.Value, precision: 3);
+
+        streamGate.SetResult(new Response
+        {
+            Ok = true,
+            Voice = new VoiceActionPayload("piper:en_US-ljspeech-high", true, "/tmp/store/voice", "installed."),
+            Notice = "measuring this voice's rate curve...",
+        });
+        await TestHelpers.FlushAsync();
+
+        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        Assert.Contains("installed.", status.Text);
+        Assert.Contains("measuring this voice's rate curve...", status.Text);
+    }
+
+    [AvaloniaFact]
+    public async Task VoicesTab_StaleRefresh_after_Remove_does_not_clobber_refusal_status_or_list()
+    {
+        using var tmp = new TempDirectory();
+        var staleVoicesGate = new TaskCompletionSource<Response?>();
+        bool gateNextVoices = false;
+
+        var client = TestHelpers.CreateAsyncFakeClient((req, _) =>
+        {
+            if (req.Verb == RequestVerb.Voices)
+            {
+                if (gateNextVoices)
+                {
+                    gateNextVoices = false;
+                    return staleVoicesGate.Task;
+                }
+                return Task.FromResult<Response?>(new Response { Ok = true, Voices = TwoVoicesPayload() });
+            }
+            if (req.Verb == RequestVerb.Config)
+                return Task.FromResult<Response?>(new Response { Ok = true, Config = TestHelpers.MakeConfig(tmp.Path) });
+            if (req.Verb == RequestVerb.VoiceRemove)
+                return Task.FromResult<Response?>(new Response { Ok = false, Error = "cannot remove the default voice." });
+            return Task.FromResult<Response?>(new Response { Ok = true });
+        });
+
+        var tab = new VoicesTab(client);
+        var tabs = new TabControl
+        {
+            Items =
+            {
+                new TabItem { Header = "Other", Content = new TextBlock { Text = "Other" } },
+                new TabItem { Header = "Voices", Content = tab },
+            },
+            SelectedIndex = 1,
+        };
+        using var window = TestHelpers.HostInWindow(tabs);
+        await TestHelpers.FlushAsync();
+
+        tabs.SelectedIndex = 0;
+        await TestHelpers.FlushAsync();
+        gateNextVoices = true;
+        tabs.SelectedIndex = 1;
+        await TestHelpers.FlushAsync();
+
+        TestHelpers.Click(TestHelpers.FindButton(tab, "Remove"));
+        await TestHelpers.FlushAsync();
+
+        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        Assert.Contains("cannot remove the default voice.", status.Text);
+
+        staleVoicesGate.SetResult(new Response { Ok = true, Voices = TwoVoicesPayload() });
+        await TestHelpers.FlushAsync();
+
+        Assert.Contains("cannot remove the default voice.", status.Text);
+    }
+
+    [AvaloniaFact]
+    public async Task VoicesTab_TabControl_switch_stale_RefreshAsync_after_Use_does_not_revert_default_dot_or_status()
+    {
+        using var tmp = new TempDirectory();
+        var staleVoicesGate = new TaskCompletionSource<Response?>();
+        bool gateNextVoices = false;
+        bool coriIsDefault = false;
+
+        VoicesPayload CurrentVoices() => new(
+            [
+                TestHelpers.MakeVoice("supertonic:M1", "supertonic", "M1", isDefault: !coriIsDefault, language: "en", sampleRate: 44100),
+                TestHelpers.MakeVoice("piper:en_GB-cori-high", "piper", "cori-high", isDefault: coriIsDefault, languageCode: "en_GB", language: "en_GB", quality: "high", speakers: 2, speakerNames: ["Alice", "Bob"]),
+            ],
+            [],
+            "/tmp/store",
+            "rev-1",
+            null);
+
+        var client = TestHelpers.CreateAsyncFakeClient((req, _) =>
+        {
+            if (req.Verb == RequestVerb.Voices)
+            {
+                if (gateNextVoices)
+                {
+                    gateNextVoices = false;
+                    return staleVoicesGate.Task;
+                }
+                return Task.FromResult<Response?>(new Response { Ok = true, Voices = CurrentVoices() });
+            }
+            if (req.Verb == RequestVerb.Config)
+                return Task.FromResult<Response?>(new Response { Ok = true, Config = TestHelpers.MakeConfig(tmp.Path) });
+            return Task.FromResult<Response?>(new Response { Ok = true });
+        });
+
+        var tab = new VoicesTab(client);
+        var tabs = new TabControl
+        {
+            Items =
+            {
+                new TabItem { Header = "Other", Content = new TextBlock { Text = "Other" } },
+                new TabItem { Header = "Voices", Content = tab },
+            },
+            SelectedIndex = 1,
+        };
+        using var window = TestHelpers.HostInWindow(tabs);
+        await TestHelpers.FlushAsync();
+
+        tabs.SelectedIndex = 0;
+        await TestHelpers.FlushAsync();
+        gateNextVoices = true;
+        tabs.SelectedIndex = 1;
+        await TestHelpers.FlushAsync();
+
+        coriIsDefault = true;
+        TestHelpers.Click(TestHelpers.FindButton(tab, "Use"));
+        await TestHelpers.FlushAsync();
+
+        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        Assert.Contains("will be used from the next utterance.", status.Text);
+
+        staleVoicesGate.SetResult(new Response
+        {
+            Ok = true,
+            Voices = new VoicesPayload(
+                [
+                    TestHelpers.MakeVoice("supertonic:M1", "supertonic", "M1", isDefault: true, language: "en", sampleRate: 44100),
+                    TestHelpers.MakeVoice("piper:en_GB-cori-high", "piper", "cori-high", isDefault: false, languageCode: "en_GB", language: "en_GB", quality: "high", speakers: 2, speakerNames: ["Alice", "Bob"]),
+                ],
+                [],
+                "/tmp/store",
+                "rev-1",
+                null),
+        });
+        await TestHelpers.FlushAsync();
+
+        Assert.Contains("will be used from the next utterance.", status.Text);
+        var installed = TestHelpers.GetPrivateField<StackPanel>(tab, "_installed");
+        var coriRow = installed.Children.OfType<StackPanel>().First(r =>
+            r.Children.OfType<TextBlock>().Any(t => t.Text == "piper:en_GB-cori-high"));
+        Assert.Equal("●", coriRow.Children.OfType<TextBlock>().First().Text);
+    }
+
+    [AvaloniaFact]
+    public async Task VoicesTab_Sample_and_Use_status_isolation_against_overlapping_RefreshAsync()
+    {
+        using var tmp = new TempDirectory();
+        var configGate = new TaskCompletionSource<Response?>();
+        var seekGate = new TaskCompletionSource<Response?>();
+        bool gateNextConfig = false;
+        bool gateNextSeek = false;
+
+        var client = TestHelpers.CreateAsyncFakeClient((req, _) =>
+        {
+            if (req.Verb == RequestVerb.Voices)
+                return Task.FromResult<Response?>(new Response { Ok = true, Voices = TwoVoicesPayload() });
+            if (req.Verb == RequestVerb.Config)
+            {
+                if (gateNextConfig)
+                {
+                    gateNextConfig = false;
+                    return configGate.Task;
+                }
+                return Task.FromResult<Response?>(new Response { Ok = true, Config = TestHelpers.MakeConfig(tmp.Path) });
+            }
+            if (req.Verb == RequestVerb.Seek)
+            {
+                if (gateNextSeek)
+                {
+                    gateNextSeek = false;
+                    return seekGate.Task;
+                }
+                return Task.FromResult<Response?>(new Response { Ok = false, Error = "voice busy right now" });
+            }
+            return Task.FromResult<Response?>(new Response { Ok = true });
+        });
+
+        var tab = new VoicesTab(client);
+        var tabs = new TabControl
+        {
+            Items =
+            {
+                new TabItem { Header = "Other", Content = new TextBlock { Text = "Other" } },
+                new TabItem { Header = "Voices", Content = tab },
+            },
+            SelectedIndex = 1,
+        };
+        using var window = TestHelpers.HostInWindow(tabs);
+        await TestHelpers.FlushAsync();
+
+        // (a) Slow RefreshAsync (Config gated) overlapped by Sample returning error
+        tabs.SelectedIndex = 0;
+        await TestHelpers.FlushAsync();
+        gateNextConfig = true;
+        tabs.SelectedIndex = 1;
+        await TestHelpers.FlushAsync();
+
+        TestHelpers.Click(TestHelpers.FindButton(tab, "Sample"));
+        await TestHelpers.FlushAsync();
+
+        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        Assert.Contains("voice busy right now", status.Text);
+
+        configGate.SetResult(new Response { Ok = true, Config = TestHelpers.MakeConfig(tmp.Path) });
+        await TestHelpers.FlushAsync();
+        Assert.Contains("voice busy right now", status.Text);
+
+        // (b) Slow Sample (Seek gated) overlapped by Use
+        gateNextSeek = true;
+        TestHelpers.Click(TestHelpers.FindButton(tab, "Sample"));
+        await TestHelpers.FlushAsync();
+
+        TestHelpers.Click(TestHelpers.FindButton(tab, "Use"));
+        await TestHelpers.FlushAsync();
+        Assert.Contains("will be used from the next utterance.", status.Text);
+
+        seekGate.SetResult(new Response { Ok = false, Error = "stale sample error" });
+        await TestHelpers.FlushAsync();
+        Assert.Contains("will be used from the next utterance.", status.Text);
+    }
+
+    [AvaloniaFact]
+    public async Task VoicesTab_InstallAsync_late_progress_post_after_completion_does_not_overwrite_tracker()
+    {
+        using var tmp = new TempDirectory();
+        Action<Response>? emitProgress = null;
+
+        var client = TestHelpers.CreateAsyncFakeClient(
+            (req, _) => Task.FromResult<Response?>(req.Verb switch
+            {
+                RequestVerb.Voices => new Response { Ok = true, Voices = TwoVoicesPayload() },
+                RequestVerb.Config => new Response { Ok = true, Config = TestHelpers.MakeConfig(tmp.Path) },
+                _ => new Response { Ok = true },
+            }),
+            (_, onReply, _) =>
+            {
+                emitProgress = onReply;
+                // Queue a progress update right before returning the completed task synchronously
+                onReply(new Response
+                {
+                    Ok = true,
+                    VoiceProgress = new VoiceProgress("en_US-ljspeech-high", "model.onnx", 5 * 1024 * 1024, 10 * 1024 * 1024),
+                });
+                return Task.FromResult<Response?>(new Response
+                {
+                    Ok = true,
+                    Voice = new VoiceActionPayload("piper:en_US-ljspeech-high", true, "/tmp/store/voice", "installed."),
+                });
+            });
+
+        var tab = new VoicesTab(client)
+        {
+            ConfirmLicenceForTest = _ => Task.FromResult(true),
+        };
+        using var window = TestHelpers.HostInWindow(tab);
+        await TestHelpers.FlushAsync();
+
+        TestHelpers.Click(TestHelpers.FindButton(tab, "Download"));
+        await TestHelpers.FlushAsync();
+
+        // Also invoke captured callback after completion
+        emitProgress?.Invoke(new Response
+        {
+            Ok = true,
+            VoiceProgress = new VoiceProgress("en_US-ljspeech-high", "model.onnx", 9 * 1024 * 1024, 10 * 1024 * 1024),
+        });
+        await TestHelpers.FlushAsync();
+
+        var tracker = TestHelpers.GetPrivateField<VoiceDownloadTracker>(tab, "_tracker");
+        Assert.False(tracker.IsActive);
+        Assert.Equal("", tracker.StatusText);
+        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        Assert.Contains("installed.", status.Text);
+    }
+
+    [AvaloniaFact]
+    public async Task VoicesTab_UseAsync_concurrent_TabControl_switch_during_Refresh_preserves_Use_status()
+    {
+        using var tmp = new TempDirectory();
+        var voicesGate = new TaskCompletionSource<Response?>();
+        bool gateNextVoices = false;
+
+        var client = TestHelpers.CreateAsyncFakeClient((req, _) =>
+        {
+            if (req.Verb == RequestVerb.Voices)
+            {
+                if (gateNextVoices)
+                {
+                    gateNextVoices = false;
+                    return voicesGate.Task;
+                }
+                return Task.FromResult<Response?>(new Response { Ok = true, Voices = TwoVoicesPayload() });
+            }
+            if (req.Verb == RequestVerb.Config)
+                return Task.FromResult<Response?>(new Response { Ok = true, Config = TestHelpers.MakeConfig(tmp.Path) });
+            return Task.FromResult<Response?>(new Response { Ok = true });
+        });
+
+        var tab = new VoicesTab(client);
+        var tabs = new TabControl
+        {
+            Items =
+            {
+                new TabItem { Header = "Other", Content = new TextBlock { Text = "Other" } },
+                new TabItem { Header = "Voices", Content = tab },
+            },
+            SelectedIndex = 1,
+        };
+        using var window = TestHelpers.HostInWindow(tabs);
+        await TestHelpers.FlushAsync();
+
+        gateNextVoices = true;
+        TestHelpers.Click(TestHelpers.FindButton(tab, "Use"));
+        await TestHelpers.FlushAsync();
+
+        // Concurrent TabControl switch triggers AttachedToVisualTree -> RefreshAsync(null)
+        tabs.SelectedIndex = 0;
+        await TestHelpers.FlushAsync();
+        tabs.SelectedIndex = 1;
+        await TestHelpers.FlushAsync();
+
+        voicesGate.SetResult(new Response { Ok = true, Voices = TwoVoicesPayload() });
+        await TestHelpers.FlushAsync();
+
+        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        Assert.Contains("will be used from the next utterance.", status.Text);
+    }
+
+    [AvaloniaFact]
+    public async Task VoicesTab_RemoveAsync_concurrent_TabControl_switch_during_Refresh_preserves_refusal()
+    {
+        using var tmp = new TempDirectory();
+        var voicesGate = new TaskCompletionSource<Response?>();
+        bool gateNextVoices = false;
+
+        var client = TestHelpers.CreateAsyncFakeClient((req, _) =>
+        {
+            if (req.Verb == RequestVerb.Voices)
+            {
+                if (gateNextVoices)
+                {
+                    gateNextVoices = false;
+                    return voicesGate.Task;
+                }
+                return Task.FromResult<Response?>(new Response { Ok = true, Voices = TwoVoicesPayload() });
+            }
+            if (req.Verb == RequestVerb.Config)
+                return Task.FromResult<Response?>(new Response { Ok = true, Config = TestHelpers.MakeConfig(tmp.Path) });
+            if (req.Verb == RequestVerb.VoiceRemove)
+                return Task.FromResult<Response?>(new Response { Ok = false, Error = "cannot remove the default voice." });
+            return Task.FromResult<Response?>(new Response { Ok = true });
+        });
+
+        var tab = new VoicesTab(client);
+        var tabs = new TabControl
+        {
+            Items =
+            {
+                new TabItem { Header = "Other", Content = new TextBlock { Text = "Other" } },
+                new TabItem { Header = "Voices", Content = tab },
+            },
+            SelectedIndex = 1,
+        };
+        using var window = TestHelpers.HostInWindow(tabs);
+        await TestHelpers.FlushAsync();
+
+        gateNextVoices = true;
+        TestHelpers.Click(TestHelpers.FindButton(tab, "Remove"));
+        await TestHelpers.FlushAsync();
+
+        tabs.SelectedIndex = 0;
+        await TestHelpers.FlushAsync();
+        tabs.SelectedIndex = 1;
+        await TestHelpers.FlushAsync();
+
+        voicesGate.SetResult(new Response { Ok = true, Voices = TwoVoicesPayload() });
+        await TestHelpers.FlushAsync();
+
+        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        Assert.Contains("cannot remove the default voice.", status.Text);
+    }
+
+    [AvaloniaFact]
+    public async Task VoicesTab_InstallAsync_concurrent_TabControl_switch_during_Refresh_preserves_calibration_notice()
+    {
+        using var tmp = new TempDirectory();
+        var voicesGate = new TaskCompletionSource<Response?>();
+        bool gateNextVoices = false;
+
+        var client = TestHelpers.CreateAsyncFakeClient(
+            (req, _) =>
+            {
+                if (req.Verb == RequestVerb.Voices)
+                {
+                    if (gateNextVoices)
+                    {
+                        gateNextVoices = false;
+                        return voicesGate.Task;
+                    }
+                    return Task.FromResult<Response?>(new Response { Ok = true, Voices = TwoVoicesPayload() });
+                }
+                if (req.Verb == RequestVerb.Config)
+                    return Task.FromResult<Response?>(new Response { Ok = true, Config = TestHelpers.MakeConfig(tmp.Path) });
+                return Task.FromResult<Response?>(new Response { Ok = true });
+            },
+            (_, _, _) =>
+            {
+                gateNextVoices = true;
+                return Task.FromResult<Response?>(new Response
+                {
+                    Ok = true,
+                    Voice = new VoiceActionPayload("piper:en_US-ljspeech-high", true, "/tmp/store/voice", "installed."),
+                    Notice = "measuring this voice's rate curve...",
+                });
+            });
+
+        var tab = new VoicesTab(client)
+        {
+            ConfirmLicenceForTest = _ => Task.FromResult(true),
+        };
+        var tabs = new TabControl
+        {
+            Items =
+            {
+                new TabItem { Header = "Other", Content = new TextBlock { Text = "Other" } },
+                new TabItem { Header = "Voices", Content = tab },
+            },
+            SelectedIndex = 1,
+        };
+        using var window = TestHelpers.HostInWindow(tabs);
+        await TestHelpers.FlushAsync();
+
+        TestHelpers.Click(TestHelpers.FindButton(tab, "Download"));
+        await TestHelpers.FlushAsync();
+
+        tabs.SelectedIndex = 0;
+        await TestHelpers.FlushAsync();
+        tabs.SelectedIndex = 1;
+        await TestHelpers.FlushAsync();
+
+        voicesGate.SetResult(new Response { Ok = true, Voices = TwoVoicesPayload() });
+        await TestHelpers.FlushAsync();
+
+        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        Assert.Contains("installed.", status.Text);
+        Assert.Contains("measuring this voice's rate curve...", status.Text);
+    }
+
+    [AvaloniaFact]
+    public async Task VoicesTab_doubleClick_Use_and_Remove_with_concurrent_TabControl_switch_preserves_final_status()
+    {
+        using var tmp = new TempDirectory();
+        var useGate = new TaskCompletionSource<Response?>();
+        var removeGate = new TaskCompletionSource<Response?>();
+        int gateMode = 0;
+
+        var client = TestHelpers.CreateAsyncFakeClient((req, _) =>
+        {
+            if (req.Verb == RequestVerb.Voices)
+            {
+                if (gateMode == 1) { gateMode = 0; return useGate.Task; }
+                if (gateMode == 2) { gateMode = 0; return removeGate.Task; }
+                return Task.FromResult<Response?>(new Response { Ok = true, Voices = TwoVoicesPayload() });
+            }
+            if (req.Verb == RequestVerb.Config)
+                return Task.FromResult<Response?>(new Response { Ok = true, Config = TestHelpers.MakeConfig(tmp.Path) });
+            if (req.Verb == RequestVerb.VoiceRemove)
+                return Task.FromResult<Response?>(new Response { Ok = false, Error = "cannot remove the default voice." });
+            return Task.FromResult<Response?>(new Response { Ok = true });
+        });
+
+        var tab = new VoicesTab(client);
+        var tabs = new TabControl
+        {
+            Items =
+            {
+                new TabItem { Header = "Other", Content = new TextBlock { Text = "Other" } },
+                new TabItem { Header = "Voices", Content = tab },
+            },
+            SelectedIndex = 1,
+        };
+        using var window = TestHelpers.HostInWindow(tabs);
+        await TestHelpers.FlushAsync();
+
+        gateMode = 1;
+        TestHelpers.Click(TestHelpers.FindButton(tab, "Use"));
+        await TestHelpers.FlushAsync();
+
+        gateMode = 2;
+        TestHelpers.Click(TestHelpers.FindButton(tab, "Remove"));
+        await TestHelpers.FlushAsync();
+
+        // Concurrent TabControl switch while both force refreshes are active
+        tabs.SelectedIndex = 0;
+        await TestHelpers.FlushAsync();
+        tabs.SelectedIndex = 1;
+        await TestHelpers.FlushAsync();
+
+        // Resolve first Use gate, then Remove gate
+        useGate.SetResult(new Response { Ok = true, Voices = TwoVoicesPayload() });
+        await TestHelpers.FlushAsync();
+        removeGate.SetResult(new Response { Ok = true, Voices = TwoVoicesPayload() });
+        await TestHelpers.FlushAsync();
+
+        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        Assert.Contains("cannot remove the default voice.", status.Text);
+    }
+}

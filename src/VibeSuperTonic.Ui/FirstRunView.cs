@@ -75,19 +75,26 @@ public sealed class FirstRunView : UserControl
                     TextWrapping = TextWrapping.Wrap,
                 },
 
-                Section("The two keys", """
-                    Ctrl + `          read what is selected now, interrupting anything playing
-                    Ctrl + Shift + `  stop
+                Section("The hotkeys", """
+                    Ctrl + `            read what is selected now, interrupting anything playing
+                    Ctrl + Shift + `    stop (Ctrl + ~ on KDE)
+                    Ctrl + Alt + `      pause or resume
+                    Ctrl + Alt + =      faster (+10%)
+                    Ctrl + Alt + -      slower (-10%)
+                    Ctrl + Alt + PgDn   next sentence
+                    Ctrl + Alt + PgUp   previous sentence
+                    Ctrl + Alt + ~      read the clipboard
 
                     The reading key never means stop. Pressing it while something is being read
                     starts the new selection, which is the obvious thing and saves a press; that
                     is only safe because stop has a key of its own.
                     """),
 
-                Section("Nothing starts at login", """
+                Section("Nothing starts at login by default", """
                     The engine loads itself on the first press and stays resident afterwards, so
                     the first press of a session waits a moment for the model and the rest do not.
-                    There is no autostart entry and no tray icon until then.
+                    By default there is no autostart entry and no tray icon until then (pass
+                    --autostart to install.sh to start the engine at login).
 
                     Everything this window does, `vst-ctl` also does — and the tray menu's last
                     item releases the engine's memory without disabling anything: the next press

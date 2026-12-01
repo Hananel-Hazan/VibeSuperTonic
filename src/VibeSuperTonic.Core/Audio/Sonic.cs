@@ -43,6 +43,7 @@ public sealed class Sonic
     // period detection wanders into harmonic multiples.
     private const int MinPitchHz = 65;
     private const int MaxPitchHz = 400;
+    internal const int MinSampleRate = MinPitchHz;
 
     private readonly int _minPeriod;
     private readonly int _maxPeriod;
@@ -57,8 +58,12 @@ public sealed class Sonic
 
     public Sonic(int sampleRate, float speed)
     {
+        ArgumentOutOfRangeException.ThrowIfLessThan(sampleRate, MinSampleRate);
+        if (!float.IsFinite(speed) || speed <= 0)
+            throw new ArgumentOutOfRangeException(nameof(speed), speed, "speed must be finite and positive");
+
         _maxPeriod = sampleRate / MinPitchHz;
-        _minPeriod = sampleRate / MaxPitchHz;
+        _minPeriod = Math.Max(1, sampleRate / MaxPitchHz);
         _maxRequired = _maxPeriod * 2;
         _speed = speed;
         _inputBuffer  = new short[_maxRequired * 2];
@@ -69,7 +74,7 @@ public sealed class Sonic
 
     public void WriteSamples(short[] samples, int offset, int count)
     {
-        EnsureCapacity(ref _inputBuffer, _numInputSamples + count);
+        EnsureCapacity(ref _inputBuffer, (long)_numInputSamples + count);
         Array.Copy(samples, offset, _inputBuffer, _numInputSamples, count);
         _numInputSamples += count;
         ProcessStreamInput();
@@ -84,7 +89,7 @@ public sealed class Sonic
     {
         if (_numInputSamples == 0) return;
         int pad = _maxRequired;
-        EnsureCapacity(ref _inputBuffer, _numInputSamples + pad);
+        EnsureCapacity(ref _inputBuffer, (long)_numInputSamples + pad);
         Array.Clear(_inputBuffer, _numInputSamples, pad);
         _numInputSamples += pad;
         ProcessStreamInput();
@@ -101,10 +106,12 @@ public sealed class Sonic
         return n;
     }
 
-    private static void EnsureCapacity(ref short[] buf, int needed)
+    private static void EnsureCapacity(ref short[] buf, long needed)
     {
         if (needed <= buf.Length) return;
-        int newSize = Math.Max(buf.Length * 2, needed);
+        if (needed > Array.MaxLength)
+            throw new ArgumentOutOfRangeException(nameof(needed), needed, "Sonic buffer exceeded Array.MaxLength");
+        int newSize = (int)Math.Min(Array.MaxLength, Math.Max((long)buf.Length * 2, needed));
         Array.Resize(ref buf, newSize);
     }
 
@@ -121,7 +128,7 @@ public sealed class Sonic
         // short-circuits earlier but defend in depth.
         if (Math.Abs(_speed - 1.0f) < 0.0001f)
         {
-            EnsureCapacity(ref _outputBuffer, _numOutputSamples + _numInputSamples);
+            EnsureCapacity(ref _outputBuffer, (long)_numOutputSamples + _numInputSamples);
             Array.Copy(_inputBuffer, 0, _outputBuffer, _numOutputSamples, _numInputSamples);
             _numOutputSamples += _numInputSamples;
             _numInputSamples = 0;
@@ -133,7 +140,7 @@ public sealed class Sonic
             if (_remainingInputToCopy > 0)
             {
                 int copy = Math.Min(_remainingInputToCopy, _numInputSamples);
-                EnsureCapacity(ref _outputBuffer, _numOutputSamples + copy);
+                EnsureCapacity(ref _outputBuffer, (long)_numOutputSamples + copy);
                 Array.Copy(_inputBuffer, 0, _outputBuffer, _numOutputSamples, copy);
                 _numOutputSamples += copy;
                 _remainingInputToCopy -= copy;
@@ -224,7 +231,7 @@ public sealed class Sonic
             newSamples = period;
             _remainingInputToCopy = (int)(period * (2.0f - _speed) / (_speed - 1.0f));
         }
-        EnsureCapacity(ref _outputBuffer, _numOutputSamples + newSamples);
+        EnsureCapacity(ref _outputBuffer, (long)_numOutputSamples + newSamples);
         OverlapAdd(newSamples,
                    _outputBuffer, _numOutputSamples,
                    _inputBuffer, 0,        // ramp-down: first period of input
@@ -245,7 +252,8 @@ public sealed class Sonic
             newSamples = period;
             _remainingInputToCopy = (int)(period * (2.0f * _speed - 1.0f) / (1.0f - _speed));
         }
-        EnsureCapacity(ref _outputBuffer, _numOutputSamples + period + newSamples);
+        newSamples = Math.Max(1, newSamples);
+        EnsureCapacity(ref _outputBuffer, (long)_numOutputSamples + period + newSamples);
         // First emit one full period verbatim
         Array.Copy(_inputBuffer, 0, _outputBuffer, _numOutputSamples, period);
         _numOutputSamples += period;

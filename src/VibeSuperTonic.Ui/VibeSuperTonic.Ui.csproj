@@ -69,4 +69,8 @@
     <ProjectReference Include="..\VibeSuperTonic.Core\VibeSuperTonic.Core.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="VibeSuperTonic.Ui.Tests" />
+  </ItemGroup>
+
 </Project>

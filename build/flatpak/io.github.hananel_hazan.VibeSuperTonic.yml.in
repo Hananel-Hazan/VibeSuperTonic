@@ -3,7 +3,7 @@
 # build or by release URL for Flathub, always with its SHA-256.
 #
 # It builds nothing of ours from source. It installs the tree pack-tar.sh
-# composed and asserted, as the AppImage and the snap do, so the eleven
+# composed and asserted, as the AppImage and the snap do, so the twelve
 # assertions apply to this package too. The one thing it compiles is the export
 # ffmpeg (the first module), which the tarball deliberately does not carry.
 #

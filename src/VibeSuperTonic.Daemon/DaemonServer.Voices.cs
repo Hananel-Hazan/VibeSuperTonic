@@ -43,6 +43,12 @@ public sealed partial class DaemonServer
         return _catalog;
     }
 
+    internal void SetCatalogForTest(PiperCatalog catalog)
+    {
+        _catalog = catalog;
+        _catalogLoaded = true;
+    }
+
     private PiperVoiceInstaller Installer() => new(_config.ModelsRoot);
 
     /// <summary>
@@ -73,7 +79,15 @@ public sealed partial class DaemonServer
         var catalog = Catalog();
         var notes = new List<string>();
 
-        var def = VoiceId.Parse(EffectiveVoice);
+        string effectiveVoice;
+        string defaultVoice;
+        lock (_configGate)
+        {
+            effectiveVoice = EffectiveVoice;
+            defaultVoice = _config.Settings.DefaultVoice;
+        }
+
+        var def = VoiceId.Parse(effectiveVoice);
 
         // The prefix wins over the store. `supertonic:M1` means Supertonic even
         // on a machine where a Piper voice happens to be installed under the
@@ -111,7 +125,7 @@ public sealed partial class DaemonServer
                 Id: VoiceId.ForSupertonic(
                         defaultIsStyle ? def.Bare
                         : styles.FirstOrDefault(
-                            st => string.Equals(st, _config.Settings.DefaultVoice, StringComparison.OrdinalIgnoreCase))
+                            st => string.Equals(st, defaultVoice, StringComparison.OrdinalIgnoreCase))
                           ?? styles[0]).ToString(),
                 Engine: "supertonic",
                 Name: "Supertonic",
@@ -131,7 +145,7 @@ public sealed partial class DaemonServer
 
         if (!defaultIsPiper && !defaultIsStyle)
         {
-            notes.Add($"the configured default voice '{EffectiveVoice}' is not installed — " +
+            notes.Add($"the configured default voice '{effectiveVoice}' is not installed — " +
                       "the next press will refuse until another is chosen.");
         }
 
@@ -331,11 +345,13 @@ public sealed partial class DaemonServer
                 {
                     try
                     {
+                        long received = p.OverallBytesTotal > 0 ? p.OverallBytesReceived : p.BytesReceived;
+                        long total = p.OverallBytesTotal > 0 ? p.OverallBytesTotal : p.BytesTotal;
                         writer.WriteLine(Protocol.Encode(new Response
                         {
                             Ok = true,
                             VoiceProgress = new VoiceProgress(
-                                voice.Id, Path.GetFileName(p.Path), p.BytesReceived, p.BytesTotal),
+                                voice.Id, Path.GetFileName(p.Path), received, total),
                         }));
                     }
                     catch (IOException) { }
@@ -369,42 +385,20 @@ public sealed partial class DaemonServer
                 return;
             }
 
-            // The store caches by directory mtime, and creating a directory under
-            // it moves that — but the config cache is keyed per voice and this
-            // one has never been read. Touching it now means the reply's
-            // "calibrating" claim is made against a store that can already see
-            // the voice.
-            _config.PiperVoices.Config(voice.Id);
-
             // THE STORE MUST SEE IT BEFORE ANYTHING ASKS. The download lands two
             // files INSIDE piper/<id>/, which does not change piper/'s own
             // timestamp — so a scan that ran during the download cached the set
-            // without this voice and had no reason to look again. Observed
-            // 2026-09-01: the voice below installed, was invisible to the router
-            // fifteen seconds later, and five presses in a row went to Supertonic
-            // with a Piper voice id. The calibration a line down could not see it
-            // either, which is why that install has no "; calibrating".
+            // without this voice and had no reason to look again.
             //
-            // PiperVoiceStore.StoreStamp now notices this on its own; this makes
-            // it certain on the one path that KNOWS the store just changed.
+            // Invalidate both stores BEFORE reading Config(voice.Id) so the
+            // reply's "calibrating" claim is made against a store that can
+            // already see the newly installed voice.
             _engines?.Voices.Invalidate();
+            _config.PiperVoices.Invalidate();
+            _config.PiperVoices.Config(voice.Id);
 
-            bool calibrating = _engines?.StartCalibration(voice.Id, line =>
-            {
-                lock (writeLock)
-                {
-                    try
-                    {
-                        writer.WriteLine(Protocol.Encode(new Response
-                        {
-                            Ok = true,
-                            VoiceProgress = new VoiceProgress(voice.Id, Message: line),
-                        }));
-                    }
-                    catch (IOException) { }
-                    catch (ObjectDisposedException) { }
-                }
-            }) ?? false;
+            bool calibrating = _engines?.StartCalibration(
+                voice.Id, line => Log($"calibrate: {line}")) ?? false;
 
             Log($"voice install: {result.Message}" + (calibrating ? "; calibrating" : ""));
 
@@ -429,60 +423,67 @@ public sealed partial class DaemonServer
 
     private Response VoiceRemove(Request request)
     {
-        RefreshConfig(force: false);
-
         if (string.IsNullOrWhiteSpace(request.Voice))
             return Response.Fail("voice remove needs a voice id");
 
-        var wanted = VoiceId.Parse(request.Voice);
-        var installer = Installer();
-
-        if (!installer.IsInstalled(wanted.Bare))
-            return Response.Fail($"'{wanted.Bare}' is not installed");
-
-        // Removing the voice the next press will ask for leaves the daemon with a
-        // setting it cannot honour, and the first symptom would be a hotkey that
-        // refuses with a sentence about a missing voice. Better in front of the
-        // person doing the removing.
-        var def = VoiceId.Parse(EffectiveVoice);
-        if (string.Equals(def.Bare, wanted.Bare, StringComparison.OrdinalIgnoreCase) && !(request.Force ?? false))
+        lock (_utteranceGate)
         {
-            return Response.Fail(
-                $"'{wanted.Bare}' is the configured default voice — choose another voice first, " +
-                "or re-send with force.");
+            RefreshConfig(force: false);
+
+            var wanted = VoiceId.Parse(request.Voice);
+            var installer = Installer();
+
+            if (!installer.IsInstalled(wanted.Bare))
+                return Response.Fail($"'{wanted.Bare}' is not installed");
+
+            // Removing the voice the next press will ask for leaves the daemon with a
+            // setting it cannot honour, and the first symptom would be a hotkey that
+            // refuses with a sentence about a missing voice. Better in front of the
+            // person doing the removing.
+            string effectiveVoice;
+            lock (_configGate) effectiveVoice = EffectiveVoice;
+            var def = VoiceId.Parse(effectiveVoice);
+            if (string.Equals(def.Bare, wanted.Bare, StringComparison.OrdinalIgnoreCase) && !(request.Force ?? false))
+            {
+                return Response.Fail(
+                    $"'{wanted.Bare}' is the configured default voice — choose another voice first, " +
+                    "or re-send with force.");
+            }
+
+            // Speaking through the voice being deleted. Linux will let the file go
+            // while the session holds it open and the utterance would finish
+            // normally, but the next press would find nothing; refusing is the
+            // honest answer for the two seconds it costs.
+            // A render does not use the session, so it is asked about separately.
+            if (_engines?.IsRendering(wanted.Bare) == true
+                || _engines?.PiperVoice is { } speaking
+                && string.Equals(speaking, wanted.Bare, StringComparison.OrdinalIgnoreCase)
+                && _session.State != SpeechState.Idle)
+            {
+                return Response.Fail($"'{wanted.Bare}' is speaking right now — stop it first");
+            }
+
+            var result = installer.Remove(wanted.Bare);
+            if (result.Ok)
+            {
+                // Same reason as the install path: the directory is gone and nothing
+                // may go on answering with it. Removing DOES move piper/'s own
+                // timestamp, so this is belt and braces rather than a fix — but the
+                // two paths should not differ in whether they say so.
+                _engines?.Voices.Invalidate();
+                _config.PiperVoices.Invalidate();
+                _engines?.ForgetCalibration(wanted.Bare);
+                _engines?.UnloadPiperVoice(wanted.Bare);
+                Log($"voice remove: {result.Message}");
+            }
+
+            return new Response
+            {
+                Ok = result.Ok,
+                Error = result.Ok ? null : result.Message,
+                Voice = new VoiceActionPayload(wanted.Bare, false, result.Path, result.Message),
+            };
         }
-
-        // Speaking through the voice being deleted. Linux will let the file go
-        // while the session holds it open and the utterance would finish
-        // normally, but the next press would find nothing; refusing is the
-        // honest answer for the two seconds it costs.
-        // A render does not use the session, so it is asked about separately.
-        if (_engines?.IsRendering(wanted.Bare) == true
-            || _engines?.PiperVoice is { } speaking
-            && string.Equals(speaking, wanted.Bare, StringComparison.OrdinalIgnoreCase)
-            && _session.State != SpeechState.Idle)
-        {
-            return Response.Fail($"'{wanted.Bare}' is speaking right now — stop it first");
-        }
-
-        var result = installer.Remove(wanted.Bare);
-        if (result.Ok)
-        {
-            // Same reason as the install path: the directory is gone and nothing
-            // may go on answering with it. Removing DOES move piper/'s own
-            // timestamp, so this is belt and braces rather than a fix — but the
-            // two paths should not differ in whether they say so.
-            _engines?.Voices.Invalidate();
-            _engines?.ForgetCalibration(wanted.Bare);
-            Log($"voice remove: {result.Message}");
-        }
-
-        return new Response
-        {
-            Ok = result.Ok,
-            Error = result.Ok ? null : result.Message,
-            Voice = new VoiceActionPayload(wanted.Bare, false, result.Path, result.Message),
-        };
     }
 }
 

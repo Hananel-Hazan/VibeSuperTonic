@@ -182,6 +182,9 @@ jobs:
       - name: Check install.sh's autostart and menu entries
         run: bash build/check-autostart.sh
 
+      - name: Check appimage-speechd.sh symlink guard
+        run: bash build/check-appimage-speechd.sh --negative-control
+
       # THE STORE PACKAGES' EXPORT FFMPEG (build/build-ffmpeg.sh), built here as
       # the snap's part builds it, then: its check passing, every sabotage of
       # that check, of the manifests' pins and of the recipe's own refusals
@@ -223,7 +226,8 @@ jobs:
             echo "acknowledgement budget, spent before any work begins."
             exit 1
           fi
-          file out/ctl/vst-ctl | grep -q 'ELF 64-bit.*executable' || {
+          ctl_file="$(file out/ctl/vst-ctl)"
+          grep -q 'ELF 64-bit.*executable' <<<"$ctl_file" || {
             echo "vst-ctl is not a native ELF executable:"; file out/ctl/vst-ctl; exit 1
           }
           echo "OK: $(file -b out/ctl/vst-ctl | cut -d, -f1-2), $(du -h out/ctl/vst-ctl | cut -f1)"
@@ -463,7 +467,7 @@ jobs:
         run: |
           mkdir -p /tmp/release
           tar -xzf dist/VibeSuperTonic-*.tar.gz -C /tmp/release
-          ls -la /tmp/release/VibeSuperTonic | head
+          ls -la /tmp/release/VibeSuperTonic | sed -n '1,10p'
 
       # NO BASHISMS IN THIS JOB. A container job runs its steps with `sh -e`, not
       # `bash -e` — so `set -o pipefail` here failed with "Illegal option" under
@@ -508,11 +512,11 @@ jobs:
   # snapd.
   snap:
     runs-on: ubuntu-24.04
-    # linux and speechd too, because this job can publish: the snap ships
+    # linux, speechd and parity too, because this job can publish: the snap ships
     # sandbox-setup.sh (checked in linux) and speechd-install.sh (restore-
-    # tested in speechd), and a snap whose installer failed its restore test
-    # must not reach the store. Both run beside pack, so this costs no time.
-    needs: [pack, linux, speechd, smoke]
+    # tested in speechd), and a snap whose phoneme parity or installer failed
+    # must not reach the store. All run beside pack, so this costs no time.
+    needs: [pack, linux, speechd, smoke, parity]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
 
@@ -604,7 +608,7 @@ jobs:
   # Flathub's servers use. --privileged because bubblewrap needs namespaces.
   flatpak:
     runs-on: ubuntu-latest
-    needs: [pack, linux, speechd, smoke]
+    needs: [pack, linux, speechd, smoke, parity]
     container:
       image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08
       options: --privileged

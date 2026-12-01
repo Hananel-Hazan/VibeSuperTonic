@@ -204,4 +204,105 @@ public sealed class SubscriberStressTests : IDisposable
 
         Assert.Equal(Events, received);
     }
+
+    // ------------------------------------------------------------------ #128
+
+    [Fact]
+    public async Task Ui_subscriber_attach_detach_and_slow_drop_fire_UiAttachedChanged_with_accurate_UiAttached()
+    {
+        var states = new System.Collections.Concurrent.ConcurrentQueue<bool>();
+        using var changedSignal = new SemaphoreSlim(0);
+        void OnChanged()
+        {
+            states.Enqueue(_server.UiAttached);
+            changedSignal.Release();
+        }
+        _server.UiAttachedChanged += OnChanged;
+
+        try
+        {
+            using (var ui = new Client())
+            {
+                await using var stream = new NetworkStream(ui.Socket, ownsSocket: false);
+                await using var writer = new StreamWriter(stream, leaveOpen: true) { AutoFlush = true };
+                await writer.WriteLineAsync(Protocol.Encode(new Request
+                {
+                    Verb = RequestVerb.Subscribe,
+                    ClientKind = Request.ClientKindUi,
+                    ClientPid = 42424,
+                }));
+                var snapshot = Protocol.TryDecode<Response>(await ui.Reader.ReadLineAsync(_cts.Token) ?? "");
+                Assert.True(snapshot is { Ok: true, Status: not null });
+
+                Assert.True(await changedSignal.WaitAsync(TimeSpan.FromSeconds(5), _cts.Token));
+                Assert.True(states.TryDequeue(out bool attachedState));
+                Assert.True(attachedState, "UiAttached must already be true when UiAttachedChanged fires on attach");
+            }
+
+            Assert.True(await changedSignal.WaitAsync(TimeSpan.FromSeconds(5), _cts.Token));
+            Assert.True(states.TryDequeue(out bool detachedState));
+            Assert.False(detachedState, "UiAttached must be false when UiAttachedChanged fires on detach");
+            Assert.False(_server.UiAttached);
+
+            // Slow-client drop path for a UI subscriber.
+            using var stalledUi = new Client(receiveBuffer: 4096);
+            await using (var stream = new NetworkStream(stalledUi.Socket, ownsSocket: false))
+            await using (var writer = new StreamWriter(stream, leaveOpen: true) { AutoFlush = true })
+            {
+                await writer.WriteLineAsync(Protocol.Encode(new Request
+                {
+                    Verb = RequestVerb.Subscribe,
+                    ClientKind = Request.ClientKindUi,
+                    ClientPid = 42425,
+                }));
+                var snapshot = Protocol.TryDecode<Response>(await stalledUi.Reader.ReadLineAsync(_cts.Token) ?? "");
+                Assert.True(snapshot is { Ok: true, Status: not null });
+                Assert.True(await changedSignal.WaitAsync(TimeSpan.FromSeconds(5), _cts.Token));
+                Assert.True(states.TryDequeue(out bool reattached));
+                Assert.True(reattached);
+
+                for (int i = 0; i < 50_000; i++) _server.RaiseWindow();
+
+                Assert.True(await changedSignal.WaitAsync(TimeSpan.FromSeconds(10), _cts.Token),
+                    "slow-client drop must fire UiAttachedChanged");
+                Assert.True(states.TryDequeue(out bool droppedState));
+                Assert.False(droppedState);
+                Assert.False(_server.UiAttached);
+            }
+        }
+        finally
+        {
+            _server.UiAttachedChanged -= OnChanged;
+        }
+    }
+
+    // ------------------------------------------------------------------ #130
+
+    [Fact]
+    public async Task IsOwnUiPid_tracks_attached_ui_subscribers_only()
+    {
+        using (var anon = new Client())
+        using (var ui = new Client())
+        {
+            await anon.SubscribeAsync(_cts.Token);
+
+            await using var stream = new NetworkStream(ui.Socket, ownsSocket: false);
+            await using var writer = new StreamWriter(stream, leaveOpen: true) { AutoFlush = true };
+            await writer.WriteLineAsync(Protocol.Encode(new Request
+            {
+                Verb = RequestVerb.Subscribe,
+                ClientKind = Request.ClientKindUi,
+                ClientPid = 424242,
+            }));
+            var snapshot = Protocol.TryDecode<Response>(await ui.Reader.ReadLineAsync(_cts.Token) ?? "");
+            Assert.True(snapshot is { Ok: true, Status: not null });
+
+            Assert.True(_server.IsOwnUiPid(424242));
+            Assert.False(_server.IsOwnUiPid(Environment.ProcessId));
+            Assert.False(_server.IsOwnUiPid(0));
+            Assert.False(_server.IsOwnUiPid(-1));
+        }
+
+        Assert.True(SpinWait.SpinUntil(() => !_server.IsOwnUiPid(424242), TimeSpan.FromSeconds(5)));
+    }
 }

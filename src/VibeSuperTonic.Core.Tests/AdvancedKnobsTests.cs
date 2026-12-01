@@ -204,6 +204,7 @@ public sealed class AdvancedKnobsTests
         string all = SettingsReset.Describe(SettingsScopeKind.All, "Piper", "x");
         Assert.Contains("overrides on an engine or a single voice", all);
         Assert.Contains("voice choice is kept", all);
+        Assert.Contains("three checkboxes", all);
 
         string voice = SettingsReset.Describe(SettingsScopeKind.Voice, "Piper", "cori-high");
         Assert.Contains("cori-high", voice);

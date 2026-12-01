@@ -23,7 +23,10 @@ internal sealed class LineReader
     /// <summary>speech-dispatcher talks to a module on its standard input.</summary>
     internal const int StdinFd = 0;
 
-    private const short PollIn = 0x001;
+    internal const short PollIn = 0x001;
+    internal const short PollErr = 0x008;
+    internal const short PollHup = 0x010;
+    private const int Eintr = 4;
 
     /// <summary>
     /// The descriptor readiness is asked about, which must be the one
@@ -41,6 +44,10 @@ internal sealed class LineReader
     private readonly List<byte> _pending = new();
     private readonly byte[] _chunk = new byte[4096];
     private bool _eof;
+
+    internal bool HasFd => _fd >= 0;
+    internal int Fd => _fd;
+    internal bool IsEof => _eof;
 
     internal LineReader(Stream stream, int fd = StdinFd)
     {
@@ -180,12 +187,17 @@ internal sealed class LineReader
         if (fd < 0) return true;                 // a stream that cannot block
 
         var fds = new PollFd { Fd = fd, Events = PollIn, Revents = 0 };
-        int ready = poll(ref fds, 1, 0);
-        return ready > 0 && (fds.Revents & PollIn) != 0;
+        int ready;
+        do
+        {
+            ready = poll(ref fds, 1, 0);
+        }
+        while (ready < 0 && Marshal.GetLastPInvokeError() == Eintr);
+        return ready > 0 && (fds.Revents & (PollIn | PollHup | PollErr)) != 0;
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct PollFd
+    internal struct PollFd
     {
         internal int Fd;
         internal short Events;
@@ -193,5 +205,8 @@ internal sealed class LineReader
     }
 
     [DllImport("libc", SetLastError = true)]
-    private static extern int poll(ref PollFd fds, nuint nfds, int timeoutMs);
+    internal static extern int poll(ref PollFd fds, nuint nfds, int timeoutMs);
+
+    [DllImport("libc", SetLastError = true)]
+    internal static extern int poll([In, Out] PollFd[] fds, nuint nfds, int timeoutMs);
 }

@@ -1,10 +1,14 @@
-using Avalonia.Automation;
+using System.Collections.ObjectModel;
+using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
+using Avalonia.Threading;
 using VibeSuperTonic.Core.Settings;
 using VibeSuperTonic.Core.Ipc;
 using VibeSuperTonic.Core.Text;
@@ -50,6 +54,7 @@ public sealed class PronunciationsTab : UserControl
     private readonly TextBlock _status = Ui.Label("");
 
     private readonly List<JsonObject> _rules = [];
+    private readonly ObservableCollection<string> _listLabels = new();
 
     /// <summary>
     /// Whether a reload may replace these rules.
@@ -64,6 +69,10 @@ public sealed class PronunciationsTab : UserControl
     private readonly PendingEdits _edits = new();
     private JsonObject _root = new();
     private string? _path;
+    private int _selectedIndex = -1;
+    private int _refreshSeq;
+    private int _pendingForceSeq;
+    private int _statusSeq;
     private bool _loading;
     private bool _rebuilding;
 
@@ -71,7 +80,21 @@ public sealed class PronunciationsTab : UserControl
     {
         _client = client;
 
-        _list.SelectionChanged += (_, _) => ShowSelected();
+        _list.ItemsSource = _listLabels;
+        _list.SelectionChanged += (_, _) =>
+        {
+            if (_rebuilding) return;
+            int outgoing = _selectedIndex;
+            int nextIndex = _list.SelectedIndex;
+            if (outgoing >= 0 && outgoing < _rules.Count && outgoing != nextIndex)
+            {
+                WriteBack(outgoing);
+                if (outgoing < _listLabels.Count && _listLabels[outgoing] != Describe(_rules[outgoing]))
+                    Dispatcher.UIThread.Post(() => UpdateLabelAt(outgoing));
+            }
+            _selectedIndex = nextIndex;
+            ShowSelected();
+        };
         AutomationProperties.SetName(_list, "Pronunciation rules");
         AutomationProperties.SetName(_match, "Match: the text to replace");
         AutomationProperties.SetName(_replace, "Replace with");
@@ -81,7 +104,12 @@ public sealed class PronunciationsTab : UserControl
         foreach (var box in new[] { _match, _replace, _notes })
         {
             box.TextChanged += (_, _) => WriteBack();     // WriteBack marks the edit
-            box.LostFocus += (_, _) => RefreshLabels();
+            box.LostFocus += (_, _) =>
+            {
+                WriteBack();
+                int idx = _selectedIndex >= 0 ? _selectedIndex : _list.SelectedIndex;
+                if (idx >= 0) Dispatcher.UIThread.Post(() => UpdateLabelAt(idx));
+            };
         }
 
         foreach (var check in new[] { _wholeWord, _caseSensitive, _ruleEnabled })
@@ -107,11 +135,7 @@ public sealed class PronunciationsTab : UserControl
         // The one button that is allowed to lose work, because it is the one
         // somebody pressed to lose it.
         var revert = new Button { Content = "Revert" };
-        revert.Click += async (_, _) =>
-        {
-            _edits.Discard(() => { });
-            await RefreshAsync();
-        };
+        revert.Click += async (_, _) => await RefreshAsync(force: true);
 
         // Review item 99: share the rules as a file.
         var import = new Button { Content = "Import…" };
@@ -164,24 +188,64 @@ public sealed class PronunciationsTab : UserControl
 
     // ------------------------------------------------------------------ file
 
-    private async Task RefreshAsync()
+    public Task RefreshAsync() => RefreshAsync(force: false);
+
+    private async Task RefreshAsync(bool force)
     {
-        var config = await _client.SendAsync(new Request { Verb = RequestVerb.Config });
-        if (config?.Config is not { } c)
+        if (!force && _pendingForceSeq != 0) return;
+
+        int seq = ++_refreshSeq;
+        int statusSeq = ++_statusSeq;
+        if (force) _pendingForceSeq = seq;
+
+        Response? reply;
+        try
         {
-            _status.Text = "no daemon is running, so there is nothing to read or write yet.";
+            reply = await _client.SendAsync(new Request { Verb = RequestVerb.Config });
+        }
+        finally
+        {
+            if (force && _pendingForceSeq == seq) _pendingForceSeq = 0;
+        }
+        if (seq != _refreshSeq) return;
+
+        ConfigPayload? c = reply is { Ok: true, Config: { } cfg } ? cfg : null;
+        string path;
+        if (c is { DataDir: string dir })
+        {
+            path = Path.Combine(dir, "pronunciations.json");
+        }
+        else if (force && _path is not null)
+        {
+            path = _path;
+        }
+        else
+        {
+            if (force || statusSeq == _statusSeq)
+            {
+                _statusSeq++;
+                _status.Text = reply is null
+                    ? "no daemon is running, so there is nothing to read or write yet."
+                    : (reply.Error ?? "no daemon is running, so there is nothing to read or write yet.");
+            }
             return;
         }
 
-        _path = Path.Combine(c.DataDir, "pronunciations.json");
-
-        try { _root = SettingsFile.Read(_path); }
+        JsonObject loaded;
+        try { loaded = SettingsFile.Read(path); }
         catch (Exception ex)
         {
-            _status.Text = $"{_path} could not be read: {ex.Message}. Saving is disabled until it parses.";
+            if (force || statusSeq == _statusSeq)
+            {
+                _statusSeq++;
+                _status.Text = $"{path} could not be read: {ex.Message}. Saving is disabled until it parses.";
+            }
             _path = null;
             return;
         }
+
+        _path = path;
+        if (force) _edits.Discard(() => { });
 
         // ONLY WHEN THERE IS NOTHING TO LOSE. This runs on every visit to the
         // tab, which includes switching away and back, and it used to clear the
@@ -189,28 +253,44 @@ public sealed class PronunciationsTab : UserControl
         bool filled = _edits.Load(() =>
         {
             _loading = true;
-            _rules.Clear();
-            if (_root["Rules"] is JsonArray array)
-                foreach (var node in array)
-                    if (node is JsonObject rule) _rules.Add(rule);
+            try
+            {
+                _root = loaded;
+                _rules.Clear();
+                if (_root["Rules"] is JsonArray array)
+                    foreach (var node in array)
+                        if (node is JsonObject rule) _rules.Add(rule);
 
-            _enabledAll.IsChecked = _root.Bool("Enabled") ?? true;
-            RebuildList(select: _rules.Count > 0 ? 0 : -1);
-            _loading = false;
+                _enabledAll.IsChecked = _root.Bool("Enabled") ?? true;
+                RebuildList(select: _rules.Count > 0 ? 0 : -1);
+            }
+            finally
+            {
+                _loading = false;
+            }
         });
 
         // And SAY which of the two is on screen. A tab that silently ignores the
         // file is as confusing as one that silently discards the edit.
-        _status.Text = filled
-            ? $"{_rules.Count} rule{(_rules.Count == 1 ? "" : "s")} in {_path}"
-              + (c.DataDirWritable ? "" : " — this data directory is NOT writable, so a save will fail")
-            : $"{_rules.Count} rule{(_rules.Count == 1 ? "" : "s")}, and these are YOUR unsaved edits "
-              + $"rather than what is in {_path}. Save keeps them; Revert discards them.";
+        if (force || statusSeq == _statusSeq)
+        {
+            _statusSeq++;
+            _status.Text = filled
+                ? $"{_rules.Count} rule{(_rules.Count == 1 ? "" : "s")} in {_path}"
+                  + (c is { DataDirWritable: false } ? " — this data directory is NOT writable, so a save will fail" : "")
+                : $"{_rules.Count} rule{(_rules.Count == 1 ? "" : "s")}, and these are YOUR unsaved edits "
+                  + $"rather than what is in {_path}. Save keeps them; Revert discards them.";
+        }
         Preview();
     }
 
     private async Task SaveAsync()
     {
+        WriteBack();
+        RefreshLabels();
+        int saveSeq = ++_refreshSeq;
+        int statusSeq = ++_statusSeq;
+        _pendingForceSeq = 0;
         if (_path is null) { _status.Text = "nothing to save to."; return; }
 
         _root["Enabled"] = JsonValue.Create(_enabledAll.IsChecked == true);
@@ -224,14 +304,24 @@ public sealed class PronunciationsTab : UserControl
         // The daemon reloads on mtime by itself; asking makes the answer
         // immediate and gives it somewhere to report a rule that will not
         // compile.
-        await _client.SendAsync(new Request { Verb = RequestVerb.Reload });
+        _pendingForceSeq = saveSeq;
+        try
+        {
+            await _client.SendAsync(new Request { Verb = RequestVerb.Reload });
+            if (saveSeq != _refreshSeq) return;
 
-        var config = await _client.SendAsync(new Request { Verb = RequestVerb.Config });
-        _status.Text = config?.Config is { } c
-            ? $"saved. The daemon loaded {c.RuleCount} rule{(c.RuleCount == 1 ? "" : "s")}, "
-              + (c.RulesEnabled ? "applied." : "currently disabled.")
-              + (c.Notes.Count > 0 ? " " + string.Join(" ", c.Notes) : "")
-            : "saved.";
+            var config = await _client.SendAsync(new Request { Verb = RequestVerb.Config });
+            if (saveSeq != _refreshSeq || statusSeq != _statusSeq) return;
+            _status.Text = config?.Config is { } c
+                ? $"saved. The daemon loaded {c.RuleCount} rule{(c.RuleCount == 1 ? "" : "s")}, "
+                  + (c.RulesEnabled ? "applied." : "currently disabled.")
+                  + (c.Notes.Count > 0 ? " " + string.Join(" ", c.Notes) : "")
+                : "saved.";
+        }
+        finally
+        {
+            if (_pendingForceSeq == saveSeq) _pendingForceSeq = 0;
+        }
     }
 
     // ----------------------------------------------------- import and export
@@ -250,18 +340,46 @@ public sealed class PronunciationsTab : UserControl
             DefaultExtension = "json",
             FileTypeChoices = [JsonType],
         });
-        if (file?.TryGetLocalPath() is not { } path) return;
+        if (file is null) return;
+
+        string display = file.TryGetLocalPath() ?? file.Name;
+        int statusSeq = ++_statusSeq;
         try
         {
-            var root = new JsonObject
-            {
-                ["Enabled"] = JsonValue.Create(_enabledAll.IsChecked == true),
-                ["Rules"] = new JsonArray(_rules.Select(r => (JsonNode)r.DeepClone()).ToArray()),
-            };
-            SettingsFile.Write(path, root);
-            _status.Text = $"exported {_rules.Count} rule{(_rules.Count == 1 ? "" : "s")} to {path}";
+            await using var stream = await file.OpenWriteAsync();
+            if (statusSeq != _statusSeq) return;
+            await ExportToStreamCoreAsync(stream, display, statusSeq);
         }
-        catch (Exception ex) { _status.Text = $"could not export to {path}: {ex.Message}"; }
+        catch (Exception ex)
+        {
+            if (statusSeq == _statusSeq)
+                _status.Text = $"could not export to {display}: {ex.Message}";
+        }
+    }
+
+    internal async Task ExportToStreamAsync(Stream stream, string displayName)
+    {
+        int statusSeq = ++_statusSeq;
+        await ExportToStreamCoreAsync(stream, displayName, statusSeq);
+    }
+
+    private async Task ExportToStreamCoreAsync(Stream stream, string displayName, int statusSeq)
+    {
+        WriteBack();
+        RefreshLabels();
+        int exportedCount = _rules.Count;
+        var root = new JsonObject
+        {
+            ["Enabled"] = JsonValue.Create(_enabledAll.IsChecked == true),
+            ["Rules"] = new JsonArray(_rules.Select(r => (JsonNode)r.DeepClone()).ToArray()),
+        };
+
+        if (stream.CanSeek) stream.SetLength(0);
+        await using var writer = new StreamWriter(stream, new UTF8Encoding(false), leaveOpen: true);
+        await writer.WriteAsync(root.ToJsonString(SettingsFile.Pretty) + "\n");
+        await writer.FlushAsync();
+        if (statusSeq != _statusSeq) return;
+        _status.Text = $"exported {exportedCount} rule{(exportedCount == 1 ? "" : "s")} to {displayName}";
     }
 
     /// <summary>
@@ -279,29 +397,83 @@ public sealed class PronunciationsTab : UserControl
             AllowMultiple = false,
             FileTypeFilter = [JsonType, FilePickerFileTypes.All],
         });
-        if (files.Count == 0 || files[0].TryGetLocalPath() is not { } path) return;
-        ImportFrom(path);
+        if (files.Count == 0) return;
+
+        await ImportFromFileAsync(files[0]);
+    }
+
+    internal async Task ImportFromFileAsync(IStorageFile file)
+    {
+        string display = file.TryGetLocalPath() ?? file.Name;
+        int seq = ++_refreshSeq;
+        int statusSeq = ++_statusSeq;
+        _pendingForceSeq = 0;
+        try
+        {
+            await using var stream = await file.OpenReadAsync();
+            if (seq != _refreshSeq) return;
+            await ImportFromStreamCoreAsync(stream, display, seq);
+        }
+        catch (Exception ex)
+        {
+            if (seq == _refreshSeq && statusSeq == _statusSeq)
+                _status.Text = $"{display} could not be read: {ex.Message}";
+        }
+    }
+
+    internal async Task ImportFromStreamAsync(Stream stream, string displayName)
+    {
+        int seq = ++_refreshSeq;
+        _statusSeq++;
+        _pendingForceSeq = 0;
+        await ImportFromStreamCoreAsync(stream, displayName, seq);
+    }
+
+    private async Task ImportFromStreamCoreAsync(Stream stream, string displayName, int seq)
+    {
+        using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true);
+        string text = await reader.ReadToEndAsync();
+        if (seq != _refreshSeq) return;
+        ImportFromJsonText(text, displayName);
     }
 
     internal void ImportFrom(string path)
     {
-        JsonArray? incoming;
-        try { incoming = SettingsFile.Read(path)["Rules"] as JsonArray; }
-        catch (Exception ex) { _status.Text = $"{path} could not be read: {ex.Message}"; return; }
-
-        if (incoming is null) { _status.Text = $"{path} has no \"Rules\" list, so nothing was imported."; return; }
-
-        var fresh = new List<JsonObject>();
-        int bad = 0;
-        foreach (var node in incoming)
+        ++_refreshSeq;
+        _statusSeq++;
+        _pendingForceSeq = 0;
+        try
         {
-            if (node is not JsonObject r || r["Match"] is not JsonValue m || !m.TryGetValue<string>(out var match)
-                || string.IsNullOrEmpty(match)) { bad++; continue; }
-            string replace = r["Replace"] is JsonValue rv && rv.TryGetValue<string>(out var rs) ? rs : "";
-            bool dup = _rules.Concat(fresh).Any(x =>
-                (x["Match"]?.GetValue<string>() ?? "") == match && (x["Replace"]?.GetValue<string>() ?? "") == replace);
-            if (!dup) fresh.Add((JsonObject)r.DeepClone());
+            string text = File.ReadAllText(path);
+            ImportFromJsonText(text, path);
         }
+        catch (Exception ex) { _status.Text = $"{path} could not be read: {ex.Message}"; }
+    }
+
+    private void ImportFromJsonText(string text, string displayName)
+    {
+        ++_refreshSeq;
+        _statusSeq++;
+        _pendingForceSeq = 0;
+        JsonArray? incoming;
+        try
+        {
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                _status.Text = $"{displayName} has no \"Rules\" list, so nothing was imported.";
+                return;
+            }
+            var parsed = JsonNode.Parse(text, documentOptions: SettingsFile.Lenient) as JsonObject
+                ?? throw new InvalidDataException($"{displayName} is not a JSON object.");
+            incoming = parsed["Rules"] as JsonArray;
+        }
+        catch (Exception ex) { _status.Text = $"{displayName} could not be read: {ex.Message}"; return; }
+
+        if (incoming is null) { _status.Text = $"{displayName} has no \"Rules\" list, so nothing was imported."; return; }
+
+        WriteBack();
+        RefreshLabels();
+        var (fresh, bad) = PronunciationRuleImport.Merge(_rules, incoming);
 
         if (fresh.Count > 0)
         {
@@ -310,8 +482,8 @@ public sealed class PronunciationsTab : UserControl
             RebuildList(select: _rules.Count - fresh.Count);
             Preview();
         }
-        _status.Text = $"imported {fresh.Count} rule{(fresh.Count == 1 ? "" : "s")} from {path}"
-            + (bad > 0 ? $"; skipped {bad} without a Match" : "")
+        _status.Text = $"imported {fresh.Count} rule{(fresh.Count == 1 ? "" : "s")} from {displayName}"
+            + (bad > 0 ? $"; skipped {bad} invalid rule{(bad == 1 ? "" : "s")}" : "")
             + (fresh.Count > 0 ? ". Not saved yet: Save keeps them, Revert drops them." : ".");
     }
 
@@ -319,6 +491,8 @@ public sealed class PronunciationsTab : UserControl
 
     private void Add()
     {
+        WriteBack();
+        RefreshLabels();
         _rules.Add(new JsonObject
         {
             ["Enabled"] = true,
@@ -336,7 +510,8 @@ public sealed class PronunciationsTab : UserControl
 
     private void Remove()
     {
-        int index = _list.SelectedIndex;
+        WriteBack();
+        int index = _selectedIndex >= 0 ? _selectedIndex : _list.SelectedIndex;
         if (index < 0 || index >= _rules.Count) return;
 
         _edits.Edited();
@@ -345,32 +520,64 @@ public sealed class PronunciationsTab : UserControl
         Preview();
     }
 
-    /// <summary>Redraw the labels in place, keeping whatever is selected.</summary>
+    /// <summary>Redraw the current rule's label in place without replacing ItemsSource.</summary>
     private void RefreshLabels()
     {
         if (_rebuilding) return;
-        RebuildList(_list.SelectedIndex);
+        int i = _selectedIndex >= 0 ? _selectedIndex : _list.SelectedIndex;
+        UpdateLabelAt(i);
+    }
+
+    private void UpdateLabelAt(int idx)
+    {
+        if (_rebuilding) return;
+        if (idx < 0 || idx >= _rules.Count || idx >= _listLabels.Count) return;
+        string label = Describe(_rules[idx]);
+        if (_listLabels[idx] == label) return;
+
+        // ObservableCollection Replace on a selected index clears ListBox.SelectedIndex
+        // transiently; guard with _rebuilding and restore selection so we don't clear the
+        // active editor boxes or disturb another selected item.
+        _rebuilding = true;
+        try
+        {
+            int selected = _list.SelectedIndex;
+            _listLabels[idx] = label;
+            if (_list.SelectedIndex != selected) _list.SelectedIndex = selected;
+            _selectedIndex = _list.SelectedIndex;
+        }
+        finally
+        {
+            _rebuilding = false;
+        }
     }
 
     private void RebuildList(int select)
     {
-        // Assigning ItemsSource takes SelectedIndex to -1 first, and the
+        // Modifying _listLabels clears SelectedIndex during Reset, and the
         // SelectionChanged that comes with it must not be mistaken for the user
         // choosing a different rule.
         _rebuilding = true;
-
-        _list.ItemsSource = _rules.Select(Describe).ToList();
-        _list.SelectedIndex = select;
-
-        _rebuilding = false;
+        try
+        {
+            _listLabels.Clear();
+            foreach (var rule in _rules)
+                _listLabels.Add(Describe(rule));
+            _list.SelectedIndex = select;
+            _selectedIndex = _list.SelectedIndex;
+        }
+        finally
+        {
+            _rebuilding = false;
+        }
         ShowSelected();
     }
 
     private static string Describe(JsonObject rule)
     {
-        string match = rule["Match"]?.GetValue<string>() ?? "";
-        string replace = rule["Replace"]?.GetValue<string>() ?? "";
-        bool enabled = rule["Enabled"]?.GetValue<bool>() ?? true;
+        string match = PronunciationRuleImport.SafeString(rule, "Match");
+        string replace = PronunciationRuleImport.SafeString(rule, "Replace");
+        bool enabled = PronunciationRuleImport.SafeBool(rule, "Enabled", true);
 
         string body = match.Length == 0 ? "(new rule)" : $"{match}  →  {replace}";
         return enabled ? body : $"{body}   (off)";
@@ -384,19 +591,24 @@ public sealed class PronunciationsTab : UserControl
         bool has = index >= 0 && index < _rules.Count;
 
         _loading = true;
-        var rule = has ? _rules[index] : null;
+        try
+        {
+            var rule = has ? _rules[index] : null;
 
-        _match.Text = rule?["Match"]?.GetValue<string>() ?? "";
-        _replace.Text = rule?["Replace"]?.GetValue<string>() ?? "";
-        _notes.Text = rule?["Notes"]?.GetValue<string>() ?? "";
-        _ruleEnabled.IsChecked = rule?["Enabled"]?.GetValue<bool>() ?? true;
-        _wholeWord.IsChecked = rule?["WholeWord"]?.GetValue<bool>() ?? true;
-        _caseSensitive.IsChecked = rule?["CaseSensitive"]?.GetValue<bool>() ?? true;
+            _match.Text = PronunciationRuleImport.SafeString(rule, "Match");
+            _replace.Text = PronunciationRuleImport.SafeString(rule, "Replace");
+            _notes.Text = PronunciationRuleImport.SafeString(rule, "Notes");
+            _ruleEnabled.IsChecked = PronunciationRuleImport.SafeBool(rule, "Enabled", true);
+            _wholeWord.IsChecked = PronunciationRuleImport.SafeBool(rule, "WholeWord", true);
+            _caseSensitive.IsChecked = PronunciationRuleImport.SafeBool(rule, "CaseSensitive", true);
 
-        foreach (var control in new Control[] { _match, _replace, _notes, _ruleEnabled, _wholeWord, _caseSensitive })
-            control.IsEnabled = has;
-
-        _loading = false;
+            foreach (var control in new Control[] { _match, _replace, _notes, _ruleEnabled, _wholeWord, _caseSensitive })
+                control.IsEnabled = has;
+        }
+        finally
+        {
+            _loading = false;
+        }
     }
 
     /// <summary>
@@ -404,22 +616,37 @@ public sealed class PronunciationsTab : UserControl
     /// fields this editor owns are touched, so anything else in the object
     /// survives the round trip.
     /// </summary>
-    private void WriteBack()
+    private void WriteBack(int? targetIndex = null)
     {
         if (_loading) return;
 
-        int index = _list.SelectedIndex;
+        int index = targetIndex ?? (_selectedIndex >= 0 ? _selectedIndex : _list.SelectedIndex);
         if (index < 0 || index >= _rules.Count) return;
+
+        var rule = _rules[index];
+        string match = _match.Text ?? "";
+        string replace = _replace.Text ?? "";
+        string notes = _notes.Text ?? "";
+        bool enabled = _ruleEnabled.IsChecked != false;
+        bool wholeWord = _wholeWord.IsChecked != false;
+        bool caseSensitive = _caseSensitive.IsChecked != false;
+
+        if (match == PronunciationRuleImport.SafeString(rule, "Match")
+            && replace == PronunciationRuleImport.SafeString(rule, "Replace")
+            && notes == PronunciationRuleImport.SafeString(rule, "Notes")
+            && enabled == PronunciationRuleImport.SafeBool(rule, "Enabled", true)
+            && wholeWord == PronunciationRuleImport.SafeBool(rule, "WholeWord", true)
+            && caseSensitive == PronunciationRuleImport.SafeBool(rule, "CaseSensitive", true))
+            return;
 
         _edits.Edited();
 
-        var rule = _rules[index];
-        rule["Match"] = _match.Text ?? "";
-        rule["Replace"] = _replace.Text ?? "";
-        rule["Notes"] = _notes.Text ?? "";
-        rule["Enabled"] = _ruleEnabled.IsChecked == true;
-        rule["WholeWord"] = _wholeWord.IsChecked == true;
-        rule["CaseSensitive"] = _caseSensitive.IsChecked == true;
+        rule["Match"] = match;
+        rule["Replace"] = replace;
+        rule["Notes"] = notes;
+        rule["Enabled"] = enabled;
+        rule["WholeWord"] = wholeWord;
+        rule["CaseSensitive"] = caseSensitive;
 
         // The label is refreshed when the field loses focus, NOT here. Replacing
         // ItemsSource resets SelectedIndex to -1 on the way through, which fires
@@ -454,11 +681,11 @@ public sealed class PronunciationsTab : UserControl
 
     private static PronunciationRule ToRule(JsonObject rule) => new()
     {
-        Enabled = rule["Enabled"]?.GetValue<bool>() ?? true,
-        Match = rule["Match"]?.GetValue<string>() ?? "",
-        Replace = rule["Replace"]?.GetValue<string>() ?? "",
-        WholeWord = rule["WholeWord"]?.GetValue<bool>() ?? true,
-        CaseSensitive = rule["CaseSensitive"]?.GetValue<bool>() ?? true,
-        Notes = rule["Notes"]?.GetValue<string>() ?? "",
+        Enabled = PronunciationRuleImport.SafeBool(rule, "Enabled", true),
+        Match = PronunciationRuleImport.SafeString(rule, "Match"),
+        Replace = PronunciationRuleImport.SafeString(rule, "Replace"),
+        WholeWord = PronunciationRuleImport.SafeBool(rule, "WholeWord", true),
+        CaseSensitive = PronunciationRuleImport.SafeBool(rule, "CaseSensitive", true),
+        Notes = PronunciationRuleImport.SafeString(rule, "Notes"),
     };
 }

@@ -223,4 +223,78 @@ public class TimeStretchTests
             if (score[lag] >= peak * 0.9) return lag;
         return minLag;
     }
+
+    // --------------------------------------------------- #126 speed validation
+
+    [Theory]
+    [InlineData(0.0)]
+    [InlineData(-1.0)]
+    [InlineData(double.NaN)]
+    [InlineData(double.PositiveInfinity)]
+    [InlineData(double.NegativeInfinity)]
+    public void Invalid_stretch_factors_are_refused(double factor)
+    {
+        var input = Voiced(SampleRate);
+        var ex = Assert.Throws<ArgumentOutOfRangeException>(() => TimeStretch.Stretch(input, factor, SampleRate));
+        Assert.Equal("factor", ex.ParamName);
+    }
+
+    [Theory]
+    [InlineData(0, 1.0f)]
+    [InlineData(-44100, 1.0f)]
+    [InlineData(1, 1.5f)]
+    [InlineData(64, 1.5f)]
+    [InlineData(44100, 0.0f)]
+    [InlineData(44100, -1.0f)]
+    [InlineData(44100, float.NaN)]
+    [InlineData(44100, float.PositiveInfinity)]
+    [InlineData(44100, float.NegativeInfinity)]
+    public void Sonic_constructor_refuses_invalid_rate_or_speed(int sampleRate, float speed)
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => new Sonic(sampleRate, speed));
+    }
+
+    [Fact]
+    public void Sonic_with_tiny_speed_terminates_without_looping()
+    {
+        var input = Voiced(SampleRate);
+        var sonic = new Sonic(SampleRate, 0.001f);
+        sonic.WriteSamples(input, 0, input.Length);
+        sonic.Flush();
+        Assert.True(sonic.NumOutputSamples > 0);
+    }
+
+    [Fact]
+    public void Stretch_with_tiny_positive_factor_does_not_overflow_or_overallocate()
+    {
+        var zeros = TimeStretch.Stretch(new short[30_000], 1e-5, SampleRate);
+        Assert.NotEmpty(zeros);
+
+        var voiced = TimeStretch.Stretch(Voiced(4096), 1e-5, SampleRate);
+        Assert.NotEmpty(voiced);
+
+        var underflowEx = Assert.Throws<ArgumentOutOfRangeException>(
+            () => TimeStretch.Stretch(Voiced(SampleRate), 1e-50, SampleRate));
+        Assert.Equal("factor", underflowEx.ParamName);
+
+        var overflowEx = Assert.Throws<ArgumentOutOfRangeException>(
+            () => TimeStretch.Stretch(Voiced(SampleRate), 1e300, SampleRate));
+        Assert.Equal("factor", overflowEx.ParamName);
+    }
+
+    [Fact]
+    public void Stretch_refuses_sample_rate_below_Sonic_minimum()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => TimeStretch.Stretch(new short[100], 1.5, 64));
+        Assert.Throws<ArgumentOutOfRangeException>(() => TimeStretch.Stretch(new short[100], 1.5, 1));
+    }
+
+    [Fact]
+    public void Sonic_at_minimum_sample_rate_65_terminates()
+    {
+        var s = new Sonic(65, 1.5f);
+        s.WriteSamples(new short[512], 0, 512);
+        s.Flush();
+        Assert.True(s.NumOutputSamples > 0);
+    }
 }

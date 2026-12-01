@@ -28,6 +28,31 @@ public sealed class DaemonClient
     /// <summary>How long to wait before looking for a daemon again.</summary>
     private const int RetryMs = 1000;
 
+    private readonly Func<Request, CancellationToken, Task<Response?>>? _send;
+    private readonly Func<Request, Action<Response>, CancellationToken, Task<Response?>>? _stream;
+    private readonly Func<Request, RenderSession?>? _openRender;
+    private readonly bool _isFake;
+
+    public DaemonClient() { }
+
+    internal DaemonClient(
+        Func<Request, CancellationToken, Task<Response?>> send,
+        Func<Request, Action<Response>, CancellationToken, Task<Response?>> stream)
+        : this(send, stream, null) { }
+
+    internal DaemonClient(
+        Func<Request, CancellationToken, Task<Response?>> send,
+        Func<Request, Action<Response>, CancellationToken, Task<Response?>> stream,
+        Func<Request, RenderSession?>? openRender)
+    {
+        ArgumentNullException.ThrowIfNull(send);
+        ArgumentNullException.ThrowIfNull(stream);
+        _send = send;
+        _stream = stream;
+        _openRender = openRender;
+        _isFake = true;
+    }
+
     /// <summary>
     /// Fired for every line of the event stream, on a background thread. The
     /// caller marshals — the daemon is not made to wait for a repaint.
@@ -40,8 +65,14 @@ public sealed class DaemonClient
     /// <summary>Connected or not. The window stays open either way, and says which.</summary>
     public event Action<bool>? ConnectedChanged;
 
+    internal void RaiseSnapshotted(StatusPayload status) => Snapshotted?.Invoke(status);
+    internal void RaiseReceived(SessionEvent evt) => Received?.Invoke(evt);
+    internal void RaiseConnectedChanged(bool connected) => ConnectedChanged?.Invoke(connected);
+
     public async Task RunAsync(CancellationToken token)
     {
+        if (_isFake) return;
+
         bool mayStartDaemon = true;
 
         while (!token.IsCancellationRequested)
@@ -136,6 +167,9 @@ public sealed class DaemonClient
     /// <returns>The daemon's reply, or null when there is no daemon to ask.</returns>
     public async Task<Response?> SendAsync(Request request, CancellationToken token = default)
     {
+        if (_send is not null) return await _send(request, token);
+        if (_isFake) return null;
+
         using Socket? socket = Connect();
         if (socket is null) return null;
 
@@ -179,6 +213,8 @@ public sealed class DaemonClient
         Request request, Action<Response> onReply, CancellationToken token = default)
     {
         ArgumentNullException.ThrowIfNull(onReply);
+        if (_stream is not null) return await _stream(request, onReply, token);
+        if (_isFake) return null;
 
         using Socket? socket = Connect();
         if (socket is null) return null;
@@ -226,6 +262,8 @@ public sealed class DaemonClient
     /// </summary>
     public RenderSession? OpenRender(Request request)
     {
+        if (_isFake) return _openRender?.Invoke(request);
+
         Socket? socket = Connect();
         if (socket is null) return null;
 

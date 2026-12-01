@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using VibeSuperTonic.Core.Audio;
 
 namespace VibeSuperTonic.Core.Synthesis.Piper;
 
@@ -105,8 +106,12 @@ public sealed class PiperRateCalibration
     /// speed as 1.0 makes "no speed change" 16% faster than the voice was meant
     /// to sound.
     /// </param>
-    public static PiperRatePlan Reciprocal(double requestedRate, float defaultLengthScale = 1.0f) =>
-        new((float)(defaultLengthScale / Math.Clamp(requestedRate, 0.1, 10.0)), 1.0);
+    public static PiperRatePlan Reciprocal(double requestedRate, float defaultLengthScale = 1.0f)
+    {
+        if (!double.IsFinite(requestedRate) || requestedRate <= 0) requestedRate = 1.0;
+        if (!float.IsFinite(defaultLengthScale) || defaultLengthScale <= 0) defaultLengthScale = 1.0f;
+        return new((float)(defaultLengthScale / Math.Clamp(requestedRate, 0.1, 10.0)), 1.0);
+    }
 
     /// <summary>
     /// The <c>length_scale</c> that delivers <paramref name="requestedRate"/>,
@@ -120,19 +125,23 @@ public sealed class PiperRateCalibration
     /// </summary>
     public PiperRatePlan Plan(double requestedRate)
     {
-        if (double.IsNaN(requestedRate) || requestedRate <= 0) requestedRate = 1.0;
+        if (!double.IsFinite(requestedRate) || requestedRate <= 0) requestedRate = 1.0;
 
         // Past the wall: the model gives what it can and the stretch does the
         // rest. This is the one case the "speed comes from Piper" decision
         // cannot cover, and the reason the shared stretch had to learn about
         // sample rates before this phase could use it.
         if (requestedRate > MaxRate)
-            return new PiperRatePlan(Points[^1].LengthScale, requestedRate / MaxRate);
+            return new PiperRatePlan(
+                Points[^1].LengthScale,
+                Math.Clamp(requestedRate / MaxRate, SpeechRate.MinStretch, SpeechRate.MaxStretch));
 
         // Slower than anything measured. Symmetric, and reached only by a
         // setting well below 0.5x.
         if (requestedRate < MinRate)
-            return new PiperRatePlan(Points[0].LengthScale, requestedRate / MinRate);
+            return new PiperRatePlan(
+                Points[0].LengthScale,
+                Math.Clamp(requestedRate / MinRate, SpeechRate.MinStretch, SpeechRate.MaxStretch));
 
         for (int i = 1; i < Points.Count; i++)
         {

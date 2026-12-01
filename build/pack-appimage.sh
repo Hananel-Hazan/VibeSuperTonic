@@ -11,8 +11,8 @@
 # composed, at dist/release-linux/VibeSuperTonic, and refuses to run if that
 # tree is absent or reports a different version.
 #
-# That is the whole design. The tarball's six assertions — one version across
-# three binaries, a native vst-ctl rather than a managed apphost, no models, no
+# That is the whole design. The tarball's twelve assertions — one version across
+# four binaries, a native vst-ctl rather than a managed apphost, no models, no
 # 330 MB CUDA provider, install-gpu.sh fetching the ORT version the daemon links,
 # and a glibc floor that has not risen — are properties of a composed tree, so
 # consuming that tree inherits them instead of copying them somewhere they can
@@ -100,7 +100,7 @@ for tool in mksquashfs curl sha256sum; do
        squashfs-tools provides mksquashfs."
 done
 
-# ASSERTION 1, inherited and re-asked of THIS tree. pack-tar.sh asserts the three
+# ASSERTION 1, inherited and re-asked of THIS tree. pack-tar.sh asserts the four
 # binaries agree before it archives; asking again here is what catches the
 # sequence that actually happens — a tarball built yesterday, a rebuild since,
 # and an AppImage packaged from whatever is on disk now.
@@ -168,7 +168,7 @@ mkdir -p "$appdir/usr/lib/vibesupertonic" \
 cp -a "$staging/." "$appdir/usr/lib/vibesupertonic/"
 
 # AppRun. One entry point, several programs — an AppImage has exactly one, and
-# this product is three binaries plus two shell scripts.
+# this product is four binaries plus shell helpers.
 #
 # Dispatch on the first argument rather than on argv[0] alone, because the file
 # a user downloads is named for the release and nobody symlinks it. argv[0] is

@@ -65,8 +65,9 @@ public sealed class TrayPressTests
         {
             // Run the click as the bus would, and give it a second to come back.
             var click = Task.Run(() => ReadRow(tray).Click());
-            Assert.True(click.Wait(TimeSpan.FromSeconds(1)),
-                "the click held its thread until the capture finished");
+            bool completed = await Task.WhenAny(click, Task.Delay(TimeSpan.FromSeconds(1))) == click;
+            Assert.True(completed, "the click held its thread until the capture finished");
+            await click;
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
         }
         finally

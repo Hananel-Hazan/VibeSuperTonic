@@ -43,10 +43,15 @@ namespace VibeSuperTonic.Core.Audio;
 /// </summary>
 public sealed class LazyAudioSink : IAudioSink
 {
+    private static readonly TimeSpan DisposeDrainTimeout = TimeSpan.FromSeconds(5);
+
     private readonly Func<int, IAudioSink> _open;
     private readonly object _gate = new();
+    private readonly ManualResetEventSlim _drained = new(initialState: true);
 
     private IAudioSink? _inner;
+    private int _inFlight;
+    private string? _pendingLoss;
     private bool _disposed;
     private int _reconnects;
 
@@ -104,22 +109,41 @@ public sealed class LazyAudioSink : IAudioSink
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sampleRate);
 
-        lock (_gate)
+        while (true)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            if (sampleRate == SampleRate) return false;
-
-            // Not counted as a reconnect and not recorded as a loss: nothing
-            // went wrong, and a field report's "this daemon has already survived
-            // something" reading of Reconnects has to stay true.
-            if (_inner is not null)
+            lock (_gate)
             {
-                try { _inner.Dispose(); } catch { /* replacing it either way */ }
-                _inner = null;
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                if (sampleRate == SampleRate) return false;
+
+                // Not counted as a reconnect and not recorded as a loss: nothing
+                // went wrong, and a field report's "this daemon has already survived
+                // something" reading of Reconnects has to stay true.
+                if (_inner is null)
+                {
+                    SampleRate = sampleRate;
+                    return true;
+                }
+
+                if (_inFlight == 0)
+                {
+                    try { _inner.Dispose(); } catch { /* replacing it either way */ }
+                    _inner = null;
+                    SampleRate = sampleRate;
+                    return true;
+                }
             }
 
-            SampleRate = sampleRate;
-            return true;
+            try
+            {
+                if (!_drained.Wait(DisposeDrainTimeout))
+                    throw new TimeoutException("audio sink did not drain before retune");
+            }
+            catch (ObjectDisposedException)
+            {
+                lock (_gate) ObjectDisposedException.ThrowIf(_disposed, this);
+                throw;
+            }
         }
     }
 
@@ -149,7 +173,7 @@ public sealed class LazyAudioSink : IAudioSink
     /// </remarks>
     public bool IsAlive
     {
-        get { lock (_gate) return _inner is null || _inner.IsAlive; }
+        get { lock (_gate) return _inner is null || (_inFlight > 0 ? _pendingLoss is null : _inner.IsAlive); }
     }
 
     /// <summary>
@@ -175,37 +199,47 @@ public sealed class LazyAudioSink : IAudioSink
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            return TryOpenLocked(out error);
+        }
+    }
 
-            if (_inner is not null)
+    private bool TryOpenLocked(out string? error)
+    {
+        if (_inner is not null)
+        {
+            if (_inFlight > 0)
             {
-                if (_inner.IsAlive) { error = null; return true; }
-                DropLocked("the audio device went away");
-            }
-
-            try
-            {
-                var sink = _open(SampleRate);
-
-                // A sink that opened at a rate other than the one the clock was
-                // told about would desynchronise every boundary by the ratio,
-                // silently -- and a wrong word-boundary offset sounds exactly
-                // like a right one, so nothing downstream would catch it.
-                if (sink.SampleRate != SampleRate)
-                {
-                    sink.Dispose();
-                    error = $"audio device opened at {sink.SampleRate} Hz, expected {SampleRate} Hz";
-                    return false;
-                }
-
-                _inner = sink;
+                if (_pendingLoss is not null) { error = _pendingLoss; return false; }
                 error = null;
                 return true;
             }
-            catch (Exception ex)
+            if (_inner.IsAlive) { error = null; return true; }
+            DropLocked("the audio device went away");
+        }
+
+        try
+        {
+            var sink = _open(SampleRate);
+
+            // A sink that opened at a rate other than the one the clock was
+            // told about would desynchronise every boundary by the ratio,
+            // silently -- and a wrong word-boundary offset sounds exactly
+            // like a right one, so nothing downstream would catch it.
+            if (sink.SampleRate != SampleRate)
             {
-                error = ex.Message;
+                sink.Dispose();
+                error = $"audio device opened at {sink.SampleRate} Hz, expected {SampleRate} Hz";
                 return false;
             }
+
+            _inner = sink;
+            error = null;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            return false;
         }
     }
 
@@ -222,6 +256,7 @@ public sealed class LazyAudioSink : IAudioSink
     /// </remarks>
     private void DropLocked(string reason)
     {
+        _pendingLoss = null;
         if (_inner is null) return;
 
         try { _inner.Dispose(); } catch { /* it is already gone; that is the point */ }
@@ -230,22 +265,40 @@ public sealed class LazyAudioSink : IAudioSink
         LastLoss = reason;
     }
 
-    private IAudioSink Opened()
+    private IAudioSink AcquireForWrite()
     {
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_inner is not null) return _inner;
+            if (_pendingLoss is not null)
+                throw new AudioDeviceLostException(_pendingLoss);
+
+            // Reached only if something writes without asking first. Not silently
+            // opened here: the request path is where a failure can be reported to a
+            // caller, and an open that happens on the audio thread instead would
+            // surface as a mid-utterance Error event with no request to blame.
+            if (_inner is null && !TryOpenLocked(out string? error))
+                throw new InvalidOperationException(error ?? "no audio device");
+
+            if (_inFlight++ == 0) _drained.Reset();
+            return _inner!;
         }
+    }
 
-        // Reached only if something writes without asking first. Not silently
-        // opened here: the request path is where a failure can be reported to a
-        // caller, and an open that happens on the audio thread instead would
-        // surface as a mid-utterance Error event with no request to blame.
-        if (!TryOpen(out string? error))
-            throw new InvalidOperationException(error ?? "no audio device");
+    private void ReleaseInFlight(IAudioSink sink, bool lost, string? lossReason)
+    {
+        lock (_gate)
+        {
+            if (lost && ReferenceEquals(_inner, sink))
+                _pendingLoss ??= lossReason ?? "the audio device went away";
 
-        lock (_gate) return _inner!;
+            if (--_inFlight == 0)
+            {
+                if (_pendingLoss is { } reason)
+                    DropLocked(reason);
+                _drained.Set();
+            }
+        }
     }
 
     /// <inheritdoc/>
@@ -271,15 +324,22 @@ public sealed class LazyAudioSink : IAudioSink
     /// </remarks>
     public void Write(ReadOnlySpan<short> pcm)
     {
-        var sink = Opened();
+        var sink = AcquireForWrite();
+        bool lost = false;
+        string? lossReason = null;
         try
         {
             sink.Write(pcm);
         }
         catch (AudioDeviceLostException ex)
         {
-            lock (_gate) { if (ReferenceEquals(_inner, sink)) DropLocked(ex.Message); }
+            lost = true;
+            lossReason = ex.Message;
             throw;
+        }
+        finally
+        {
+            ReleaseInFlight(sink, lost, lossReason);
         }
     }
 
@@ -293,9 +353,17 @@ public sealed class LazyAudioSink : IAudioSink
     public void Drain()
     {
         IAudioSink? sink;
-        lock (_gate) sink = _inner;
-        if (sink is null) return;
+        lock (_gate)
+        {
+            if (_disposed || _inner is null) return;
+            if (_pendingLoss is not null)
+                throw new AudioDeviceLostException(_pendingLoss);
+            sink = _inner;
+            if (_inFlight++ == 0) _drained.Reset();
+        }
 
+        bool lost = false;
+        string? lossReason = null;
         try
         {
             sink.Drain();
@@ -306,20 +374,32 @@ public sealed class LazyAudioSink : IAudioSink
             // here costs only the tail. It still has to be dropped, or the next
             // utterance opens the request path against a sink that is already
             // known to be gone.
-            lock (_gate) { if (ReferenceEquals(_inner, sink)) DropLocked(ex.Message); }
+            lost = true;
+            lossReason = ex.Message;
             throw;
+        }
+        finally
+        {
+            ReleaseInFlight(sink, lost, lossReason);
         }
     }
 
     public void Dispose()
     {
-        IAudioSink? inner;
         lock (_gate)
         {
             if (_disposed) return;
             _disposed = true;
+        }
+
+        bool drained = _drained.Wait(DisposeDrainTimeout);
+
+        IAudioSink? inner;
+        lock (_gate)
+        {
             inner = _inner;
             _inner = null;
+            _pendingLoss = null;
         }
 
         // Guarded, because shutdown and the audio server going away are the same
@@ -330,6 +410,10 @@ public sealed class LazyAudioSink : IAudioSink
         // which this codebase has already paid for twice — exit 134 and a core
         // file, read by journald as a crash and by a restart policy as a reason
         // to act.
-        try { inner?.Dispose(); } catch { /* it is going away; that was the goal */ }
+        if (drained)
+        {
+            try { inner?.Dispose(); } catch { /* it is going away; that was the goal */ }
+            _drained.Dispose();
+        }
     }
 }

@@ -260,4 +260,200 @@ public class LazyAudioSinkTests
         Assert.Contains("44100", error);
         Assert.Contains("22050", error);
     }
+
+    // --------------------------------------------------------- #112 concurrency
+
+    private sealed class ProbingFakeSink : IAudioSink
+    {
+        private int _activeWrites;
+        public ManualResetEventSlim WriteEntered { get; } = new(false);
+        public ManualResetEventSlim ReleaseWrite { get; } = new(false);
+        public bool Alive { get; set; } = true;
+        public int IsAliveChecksWhileWriting { get; private set; }
+        public bool Disposed { get; private set; }
+
+        public int SampleRate => 44100;
+        public long WrittenFrames => 0;
+        public long LatencyUsec => 0;
+
+        public bool IsAlive
+        {
+            get
+            {
+                if (Volatile.Read(ref _activeWrites) > 0)
+                    IsAliveChecksWhileWriting++;
+                return Alive;
+            }
+        }
+
+        public void Write(ReadOnlySpan<short> pcm)
+        {
+            Interlocked.Increment(ref _activeWrites);
+            try
+            {
+                WriteEntered.Set();
+                ReleaseWrite.Wait(TimeSpan.FromSeconds(5));
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _activeWrites);
+            }
+        }
+
+        public void Flush() { }
+        public void RequestFlush() { }
+        public void Drain() { }
+        public void Dispose() => Disposed = true;
+    }
+
+    [Fact]
+    public async Task TryOpen_and_IsAlive_skip_probing_while_Write_is_in_flight()
+    {
+        var inner = new ProbingFakeSink { Alive = false };
+        using var lazy = new LazyAudioSink(44100, _ => inner);
+        inner.Alive = true;
+        Assert.True(lazy.TryOpen(out _));
+        inner.Alive = false;
+
+        var writeTask = Task.Run(() => lazy.Write(new short[10]));
+        Assert.True(inner.WriteEntered.Wait(TimeSpan.FromSeconds(5)));
+
+        try
+        {
+            Assert.True(lazy.IsAlive);
+            Assert.True(lazy.TryOpen(out _));
+            Assert.Equal(0, inner.IsAliveChecksWhileWriting);
+            Assert.False(inner.Disposed);
+        }
+        finally
+        {
+            inner.ReleaseWrite.Set();
+            await writeTask.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    [Fact]
+    public async Task Dispose_and_Retune_wait_for_in_flight_Write_before_disposing_inner()
+    {
+        // Case 1: Retune waits for in-flight Write before disposing inner.
+        {
+            var inner = new ProbingFakeSink();
+            using var lazy = new LazyAudioSink(44100, _ => inner);
+            Assert.True(lazy.TryOpen(out _));
+
+            var writeTask = Task.Run(() => lazy.Write(new short[10]));
+            Assert.True(inner.WriteEntered.Wait(TimeSpan.FromSeconds(5)));
+
+            var retuneTask = Task.Run(() => lazy.Retune(22050));
+            await Task.Delay(80);
+            Assert.False(retuneTask.IsCompleted);
+            Assert.False(inner.Disposed);
+
+            inner.ReleaseWrite.Set();
+            await writeTask.WaitAsync(TimeSpan.FromSeconds(5));
+            bool retuned = await retuneTask.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(retuned);
+            Assert.True(inner.Disposed);
+            Assert.Equal(22050, lazy.SampleRate);
+        }
+
+        // Case 2: Dispose waits for in-flight Write before disposing inner.
+        {
+            var inner = new ProbingFakeSink();
+            var lazy = new LazyAudioSink(44100, _ => inner);
+            Assert.True(lazy.TryOpen(out _));
+
+            var writeTask = Task.Run(() => lazy.Write(new short[10]));
+            Assert.True(inner.WriteEntered.Wait(TimeSpan.FromSeconds(5)));
+
+            var disposeTask = Task.Run(() => lazy.Dispose());
+            await Task.Delay(80);
+            Assert.False(disposeTask.IsCompleted);
+            Assert.False(inner.Disposed);
+
+            inner.ReleaseWrite.Set();
+            await writeTask.WaitAsync(TimeSpan.FromSeconds(5));
+            await disposeTask.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(inner.Disposed);
+        }
+    }
+
+    private sealed class ConcurrentLossFakeSink : IAudioSink
+    {
+        private int _disposeCount;
+        private int _disposedFlag;
+        public ManualResetEventSlim FirstWriteEntered { get; } = new(false);
+        public ManualResetEventSlim ReleaseFirstWrite { get; } = new(false);
+        public int DisposeCount => Volatile.Read(ref _disposeCount);
+        public bool SawDisposedInsideWrite { get; private set; }
+
+        public int SampleRate => 44100;
+        public long WrittenFrames => 0;
+        public long LatencyUsec => 0;
+        public bool IsAlive => Volatile.Read(ref _disposedFlag) == 0;
+
+        public void Write(ReadOnlySpan<short> pcm)
+        {
+            if (pcm.Length > 0 && pcm[0] == 1)
+            {
+                FirstWriteEntered.Set();
+                ReleaseFirstWrite.Wait(TimeSpan.FromSeconds(5));
+                if (Volatile.Read(ref _disposedFlag) != 0)
+                    SawDisposedInsideWrite = true;
+                return;
+            }
+            if (pcm.Length > 0 && pcm[0] == 2)
+                throw new AudioDeviceLostException("gone");
+        }
+
+        public void Flush() { }
+        public void RequestFlush() { }
+        public void Drain() { }
+        public void Dispose()
+        {
+            Volatile.Write(ref _disposedFlag, 1);
+            Interlocked.Increment(ref _disposeCount);
+        }
+    }
+
+    [Fact]
+    public async Task Concurrent_Write_hitting_device_loss_defers_dispose_until_peer_Write_exits()
+    {
+        var inner = new ConcurrentLossFakeSink();
+        int opens = 0;
+        using var lazy = new LazyAudioSink(44100, _ => opens++ == 0 ? inner : new FakeSink());
+        Assert.True(lazy.TryOpen(out _));
+
+        var t1 = Task.Run(() => lazy.Write(new short[] { 1 }));
+        Assert.True(inner.FirstWriteEntered.Wait(TimeSpan.FromSeconds(5)));
+
+        try
+        {
+            var t2 = Task.Run(() => lazy.Write(new short[] { 2 }));
+            await Assert.ThrowsAsync<AudioDeviceLostException>(() => t2.WaitAsync(TimeSpan.FromSeconds(5)));
+
+            // While t1 is still inside Write, inner must NOT be disposed and new work must be blocked.
+            Assert.Equal(0, inner.DisposeCount);
+            Assert.False(lazy.IsAlive);
+            Assert.False(lazy.TryOpen(out string? err));
+            Assert.Equal("gone", err);
+            Assert.Throws<AudioDeviceLostException>(() => lazy.Write(new short[] { 3 }));
+            Assert.Throws<AudioDeviceLostException>(() => lazy.Drain());
+        }
+        finally
+        {
+            inner.ReleaseFirstWrite.Set();
+        }
+
+        await t1.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(inner.SawDisposedInsideWrite);
+        Assert.Equal(1, inner.DisposeCount);
+        Assert.False(lazy.IsOpen);
+        Assert.Equal(1, lazy.Reconnects);
+        Assert.Equal("gone", lazy.LastLoss);
+
+        // Next open succeeds with a fresh sink.
+        Assert.True(lazy.TryOpen(out _));
+        Assert.Equal(2, opens);
+    }
 }

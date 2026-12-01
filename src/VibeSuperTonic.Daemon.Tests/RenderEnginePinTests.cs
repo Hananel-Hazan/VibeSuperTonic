@@ -213,7 +213,7 @@ public class RenderEnginePinTests : IDisposable
     }
 
     [Fact]
-    public void Many_concurrent_renders_and_presses_each_keep_their_own_engine()
+    public async Task Many_concurrent_renders_and_presses_each_keep_their_own_engine()
     {
         // The stress version: eight render streams alternating two Piper voices
         // and Supertonic, while a ninth thread plays the hotkey and switches the
@@ -270,9 +270,11 @@ public class RenderEnginePinTests : IDisposable
             }
         })).ToArray();
 
-        bool finished = Task.WaitAll(renders, TimeSpan.FromSeconds(30));
+        var allRenders = Task.WhenAll(renders);
+        bool finished = await Task.WhenAny(allRenders, Task.Delay(TimeSpan.FromSeconds(30))) == allRenders;
+        if (finished) await allRenders;
         stop.Cancel();
-        presses.Wait(TimeSpan.FromSeconds(5));
+        await presses.WaitAsync(TimeSpan.FromSeconds(5));
 
         Assert.True(finished, "the renders did not finish");
         Assert.True(failures.IsEmpty,

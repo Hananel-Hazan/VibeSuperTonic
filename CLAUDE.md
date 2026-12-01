@@ -17,7 +17,7 @@ obvious; the project ships two products from one repository.
 
 **Linux ships two artifacts, and the tarball is the canonical one.** Decided
 2026-08-24. The AppImage is built *from the tree pack-tar.sh composed* — it
-publishes nothing itself — so all six of the tarball's assertions are inherited
+publishes nothing itself — so all twelve of the tarball's assertions are inherited
 rather than copied. A run that produces both is:
 
 ```bash
@@ -164,7 +164,7 @@ artifacts, on either platform. The Windows script is canonical because it:
 
 ### The Linux packer — what it asserts, and why
 
-Written 2026-08-22. `bash build/pack-tar.sh [-v X.Y.Z]`. It publishes all three
+Written 2026-08-22. `bash build/pack-tar.sh [-v X.Y.Z]`. It publishes all four
 binaries into freshly emptied directories, composes the portable layout
 (binaries at the root, `models/` and `data/` beside them — no `engine/` split,
 because Linux has no COM bitness problem), writes `install.sh`, `uninstall.sh`,
@@ -175,7 +175,7 @@ because Linux has no COM bitness problem), writes `install.sh`, `uninstall.sh`,
 against the finished tarball as well — and each exists because the failure it
 catches is silent:
 
-- **All three binaries report the same version**, asked of the shipped files via
+- **All four binaries report the same version**, asked of the shipped files via
   `--version`. Guards a stale binary surviving in an output folder and a UI
   shipping that disagrees with its daemon.
 - **The shipped `vst-ctl` is native, not a managed apphost.** `file` reports
@@ -438,7 +438,7 @@ truthfully reporting the old version.
 ### Before you run it: settle the version
 
 The script defaults to `<VstVersion>` in
-[Directory.Build.props](Directory.Build.props) — the last shipped version,
+[Directory.Build.props](Directory.Build.props) — the version being built,
 shared with the Linux packer so one number produces both artifacts. Before
 invoking it, **ask the user** whether to bump the version, and propose a bump
 based on what changed:
@@ -504,9 +504,7 @@ collides with nothing. What it does mean: **`dist/` may still hold a
 `0.2.13` tarball from before the renumber, and it is not a release.** Delete it
 rather than reasoning about it.
 
-`0.2.19`, the read-key fixes, was chosen on 2026-11-08. **Everything after it is a decision to ask
-about** — propose a bump from what changed, and use
-`AskUserQuestion`.
+`0.3.0` **shipped 2026-11-30** (`3ce1201`), and `<VstVersion>` is `0.3.1` on `Dev` for Batch 1 (Linux safety, 0.3.0 regressions, packaging & docs; Windows Batch 2 follows separately). **Everything after it is a decision to ask about** — propose a bump from what changed, and use `AskUserQuestion`.
 
 **`<VstVersion>` names the version being built, not the last one shipped**, and
 that rule changed on 2026-08-27 when CI started packing. It was "the version just
@@ -551,7 +549,7 @@ both at the end; relay them verbatim.
 artifacts were packed from, with that version's release notes as the message:
 
 ```bash
-git tag -a v<X.Y.Z> -m "$(sed -n '/^# VibeSuperTonic v<X.Y.Z>$/,/^---$/p' RELEASE_NOTES.md)"
+git tag -a --cleanup=verbatim v<X.Y.Z> -m "$(sed -n '/^# VibeSuperTonic v<X.Y.Z>$/,/^---$/p' RELEASE_NOTES.md)"
 # push it when the user asks — tags are theirs to publish
 ```
 

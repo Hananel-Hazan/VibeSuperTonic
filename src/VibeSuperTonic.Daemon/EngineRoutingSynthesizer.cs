@@ -201,7 +201,7 @@ public sealed class EngineRoutingSynthesizer : ISynthesizer
             {
                 if (_currentPiperVoice is null)
                 {
-                    _log(requested is { MayBePiper: true }
+                    _log(requested is { Engine: VoiceEngine.Piper }
                         ? $"engine: '{voiceId}' is not installed; supertonic instead, loaded on first use"
                         : $"engine: supertonic for '{voiceId ?? "(default)"}', loaded on first use");
                     return new Selection(false, 0, null);
@@ -414,6 +414,34 @@ public sealed class EngineRoutingSynthesizer : ISynthesizer
     {
         if (string.IsNullOrWhiteSpace(voiceId)) return;
         lock (_gate) _calibrationAttempted.Remove(voiceId);
+    }
+
+    /// <summary>
+    /// Release the loaded Piper session for <paramref name="voiceId"/> if it is
+    /// currently active, switching back to Supertonic so a removed (or
+    /// reinstalled) voice cannot be served from the deleted session.
+    /// </summary>
+    public bool UnloadPiperVoice(string voiceId)
+    {
+        if (!VoiceId.TryParse(voiceId, out var parsed) || !parsed.MayBePiper)
+            return false;
+        string bare = parsed.Bare;
+
+        lock (_gate)
+        {
+            if (!string.Equals(_currentPiperVoice, bare, StringComparison.OrdinalIgnoreCase))
+                return false;
+            if (_sessionIdle() != SpeechStateProbe.Idle)
+                return false;
+
+            var previous = _piper;
+            _current = _supertonic;
+            _currentPiperVoice = null;
+            _piper = null;
+            DisposeOffGate(previous, $"removed Piper voice '{bare}'");
+            _log($"engine: unloaded Piper voice '{bare}' -> supertonic");
+            return true;
+        }
     }
 
     /// <summary>

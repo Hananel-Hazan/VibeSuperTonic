@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (e.g. 0.1.0)'
-        required: true
-        default: '0.1.0'
+        description: 'Release version (e.g. 0.3.1; empty reads Directory.Build.props)'
+        required: false
+        default: ''
 
 permissions:
   contents: write   # needed to create the GitHub Release
@@ -35,7 +35,11 @@ jobs:
           $tag = $env:REF_NAME
           if ($tag -match '^v(.+)$') { $version = $Matches[1] }
           elseif ($env:INPUT_VERSION -ne '') { $version = $env:INPUT_VERSION }
-          else { $version = '0.0.0-' + $env:SHA.Substring(0, 7) }
+          else {
+            [xml]$props = Get-Content Directory.Build.props
+            $version = ($props.Project.PropertyGroup.VstVersion | Where-Object { $_ } | Select-Object -First 1).Trim()
+            if (-not $version) { throw 'No <VstVersion> found in Directory.Build.props' }
+          }
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           Write-Host "Building version: $version"
 
@@ -50,18 +54,19 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          # Same range CLAUDE.md uses for the tag message: from this version's
-          # "# VibeSuperTonic v<X>" heading to the next "---" line.
+          # Same range CLAUDE.md uses for the tag message, minus the heading and
+          # trailing separator so GitHub Release's title isn't duplicated.
           $lines = Get-Content RELEASE_NOTES.md
           $head = "# VibeSuperTonic v$($env:VERSION)"
           $start = [Array]::IndexOf($lines, $head)
           if ($start -lt 0) { throw "RELEASE_NOTES.md has no section '$head'" }
           $out = @()
-          for ($i = $start; $i -lt $lines.Count; $i++) {
-            $out += $lines[$i]
+          for ($i = $start + 1; $i -lt $lines.Count; $i++) {
             if ($lines[$i] -eq '---') { break }
+            $out += $lines[$i]
           }
-          $out | Set-Content -Path release-body.md -Encoding utf8
+          $body = ($out -join "`n").Trim()
+          $body | Set-Content -Path release-body.md -Encoding utf8
 
       - name: Locate ZIP
         id: zip
@@ -75,7 +80,7 @@ jobs:
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2.6.2
         with:
           name: VibeSuperTonic ${{ steps.version.outputs.version }}
-          tag_name: ${{ github.ref_name }}
+          tag_name: v${{ steps.version.outputs.version }}
           draft: ${{ github.event_name == 'workflow_dispatch' }}
           prerelease: ${{ contains(steps.version.outputs.version, '-') }}
           body_path: release-body.md

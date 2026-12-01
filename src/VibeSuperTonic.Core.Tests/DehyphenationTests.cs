@@ -152,4 +152,29 @@ public sealed class DehyphenationTests
     [Fact]
     public void Joins_across_a_unicode_hyphen() =>
         Assert.Equal("configurations", Join("configu\u2010\nrations"));
+
+    // --------------------------------------------------- #127 soft-hyphen break
+
+    [Fact]
+    public void A_soft_hyphen_before_a_newline_joins_the_word_and_preserves_offsets()
+    {
+        const string source = "Configu\u00AD\nrations end.";
+        string joined = Dehyphenator.Join(source, out var map);
+
+        Assert.Equal("Configurations end.", joined);
+        Assert.Equal(9, map.ToSource("Configu".Length));
+        Assert.Equal(source.Length, map.SourceLength);
+    }
+
+    [Fact]
+    public void A_soft_hyphen_before_a_paragraph_break_keeps_the_break()
+    {
+        Assert.Equal("ends\n\nand begins", Join("ends\u00AD\n\nand begins"));
+    }
+
+    [Fact]
+    public void A_soft_hyphen_before_a_capital_after_newline_drops_only_the_soft_hyphen()
+    {
+        Assert.Equal("Ground\nTruth", Join("Ground\u00AD\nTruth"));
+    }
 }

@@ -37,6 +37,8 @@ namespace VibeSuperTonic.Daemon;
 public sealed class X11SelectionSource : ISelectionSource, IClipboardCapture
 {
     private readonly bool _clipboardFallback;
+    private readonly Func<int, bool>? _isOwnPid;
+    private readonly object _lastPrimaryGate = new();
 
     /// <summary>
     /// PRIMARY's owner and ownership time as of the last capture that read it.
@@ -48,8 +50,11 @@ public sealed class X11SelectionSource : ISelectionSource, IClipboardCapture
     /// </summary>
     private SelectionStamp? _lastPrimary;
 
-    public X11SelectionSource(bool clipboardFallback = false) =>
+    public X11SelectionSource(bool clipboardFallback = false, Func<int, bool>? isOwnPid = null)
+    {
         _clipboardFallback = clipboardFallback;
+        _isOwnPid = isOwnPid;
+    }
     /// <summary>R-9. Roughly a long article; Ctrl+A in a book is the case this exists for.</summary>
     public const int MaxChars = 100 * 1024;
 
@@ -242,21 +247,26 @@ public sealed class X11SelectionSource : ISelectionSource, IClipboardCapture
         // not compare against a stamp this one could not refresh.
         if (primaryTime is not uint stampTime)
         {
-            _lastPrimary = null;
+            lock (_lastPrimaryGate) _lastPrimary = null;
             return ReadSelection(replies, primary, utf8);
         }
 
         var stamp = new SelectionStamp((ulong)owner.ToInt64(), stampTime);
+        SelectionStamp? lastPrimary;
+        lock (_lastPrimaryGate) lastPrimary = _lastPrimary;
+
         SelectionStamp? clipboardStamp = null;
 
         if (clipOwner != X11Native.None
+            && lastPrimary is { } last
+            && stamp == last
             && SelectionTime(replies, dpy, window, clipboard, timestamp) is uint clipTime)
         {
             clipboardStamp = new SelectionStamp((ulong)clipOwner.ToInt64(), clipTime);
         }
 
         SelectionUse use = SelectionFreshness.Decide(
-            stamp, _lastPrimary, clipboardStamp, _clipboardFallback);
+            stamp, lastPrimary, clipboardStamp, _clipboardFallback);
 
         if (use == SelectionUse.Clipboard)
         {
@@ -272,7 +282,7 @@ public sealed class X11SelectionSource : ISelectionSource, IClipboardCapture
         // did with it. Updating it on a failed read would make the next press
         // call a genuinely new selection stale.
         if (result.Ok || use != SelectionUse.Clipboard)
-            _lastPrimary = stamp;
+            lock (_lastPrimaryGate) _lastPrimary = stamp;
 
         if (!result.Ok) return result;
 
@@ -505,7 +515,7 @@ public sealed class X11SelectionSource : ISelectionSource, IClipboardCapture
     /// harmless; the other direction would refuse to read a legitimate
     /// selection and look broken.</para>
     /// </summary>
-    private static bool OwnerIsThisProcess(IntPtr dpy, IntPtr owner)
+    private bool OwnerIsThisProcess(IntPtr dpy, IntPtr owner)
     {
         IntPtr pidAtom = X11Native.XInternAtom(dpy, "_NET_WM_PID", true);
         if (pidAtom == X11Native.None) return false;
@@ -530,7 +540,9 @@ public sealed class X11SelectionSource : ISelectionSource, IClipboardCapture
             // endian by luck and is wrong; ReadInt64 is what Xlib actually
             // wrote.
             long pid = Marshal.ReadInt64(data);
-            return pid == Environment.ProcessId;
+            if (pid <= 0 || pid > int.MaxValue) return false;
+            int ownerPid = (int)pid;
+            return ownerPid == Environment.ProcessId || (_isOwnPid?.Invoke(ownerPid) ?? false);
         }
         finally
         {

@@ -266,7 +266,7 @@ public static class SsmlDocument
 
         internal List<SsmlFragment>? Run()
         {
-            int i = 0;
+            int i = Ssml.SkipProlog(_s, 0);
             while (i < _s.Length)
             {
                 if (_s[i] == '<')

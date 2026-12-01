@@ -46,8 +46,10 @@ public static class EdgeSilence
         int speechStart = lo * frame;
         int speechEnd = hi == frames ? pcm.Length : hi * frame;
 
-        int start = keepLeadMs < 0 ? 0 : Math.Max(0, speechStart - (int)((long)sampleRate * keepLeadMs / 1000));
-        int end = keepTrailMs < 0 ? pcm.Length : Math.Min(pcm.Length, speechEnd + (int)((long)sampleRate * keepTrailMs / 1000));
+        long keepLeadSamples = keepLeadMs < 0 ? 0 : (long)sampleRate * keepLeadMs / 1000;
+        long keepTrailSamples = keepTrailMs < 0 ? 0 : (long)sampleRate * keepTrailMs / 1000;
+        int start = keepLeadMs < 0 ? 0 : (int)Math.Clamp((long)speechStart - keepLeadSamples, 0L, pcm.Length);
+        int end = keepTrailMs < 0 ? pcm.Length : (int)Math.Clamp((long)speechEnd + keepTrailSamples, 0L, pcm.Length);
         return start == 0 && end == pcm.Length ? pcm : pcm[start..end];
     }
 

@@ -39,7 +39,7 @@ a category, set by the listing:
 
 The snap and the Flatpak are **repackagings of the tarball**, the same design as
 the AppImage. Neither compiles anything of ours (the one exception, an export
-ffmpeg, is below), so the tarball's eleven assertions apply to both, and each
+ffmpeg, is below), so the tarball's twelve assertions apply to both, and each
 re-asks the cheap ones against the tree it packages
 ([check-composed-tree.sh](../build/check-composed-tree.sh)). The Flatpak checks
 the tree inside the tarball, because on Flathub the tarball is its only source.
@@ -245,7 +245,7 @@ daemon; snapd applies a held refresh when the apps stop. The notification closes
 on either answer. Speech Dispatcher's module is left `<defunct>` (speechd never
 reaps it, and a zombie does not hold a refresh), after which speechd speaks
 through espeak-ng until it is restarted; the notification and the window say so.
-`SnapRefreshWatch` remains in the daemon but does nothing, since `current` cannot
+`SnapRefreshWatch` was removed from the daemon, since `current` cannot
 move while the daemon runs. The workaround for an unattended refresh is
 `vibesupertonic.ctl shutdown`, `systemctl --user stop speech-dispatcher.service`,
 and closing the window.
@@ -291,7 +291,7 @@ and closing the window.
 - The real host-side `vst-ctl` in a Flatpak deployment layout looks for the
   daemon in the shared runtime directory.
 - `sandbox-setup.sh` against a fake snap mount and a fake Flatpak installation,
-  with three negative controls.
+  with four negative controls.
 - `pack-snap.sh` asserts, on the finished snap: the version; **strict**
   confinement; all five apps (`vibesupertonic`, `daemon`, `ctl`, `speechd`,
   `setup`); `network-bind` and `unity7` (the tray's session bus) on the four that

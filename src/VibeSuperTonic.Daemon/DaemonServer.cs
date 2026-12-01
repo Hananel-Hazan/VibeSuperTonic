@@ -39,6 +39,29 @@ public sealed partial class DaemonServer : IDisposable
     private readonly object _gateLock = new();
 
     /// <summary>
+    /// Serializes utterance planning, provider re-evaluation, engine selection,
+    /// sink retuning, and <see cref="SpeechSession.Speak"/>/<see cref="SpeechSession.Restart"/>
+    /// against <c>RenderAsync</c> and startup selection.
+    /// Strict lock order: <c>_utteranceGate</c> before <c>_gateLock</c>, never reverse.
+    /// </summary>
+    private readonly object _utteranceGate = new();
+
+    /// <summary>
+    /// Pure leaf lock guarding all mutable <see cref="HostConfig"/> reads and
+    /// <see cref="HostConfig.Reload"/> calls on this server.
+    /// Never acquire <c>_utteranceGate</c>, <c>_gateLock</c>, <c>Subscriber.Lock</c>,
+    /// <c>_session</c>, <c>_engines</c>, <c>_switch</c>, or perform socket/log I/O inside it.
+    /// Lock order: <c>_utteranceGate</c> -> <c>_configGate</c>, and
+    /// <c>Subscriber.Lock</c> -> <c>_configGate</c>.
+    /// </summary>
+    private readonly object _configGate = new();
+    private bool _utteranceStarted;
+    private string? _activeVoice;
+    private string? _activeLanguage;
+    private string? _pendingVoice;
+    private string? _pendingLanguage;
+
+    /// <summary>
     /// The hotkey speed step (<see cref="RequestVerb.Rate"/>, review item 92),
     /// under <see cref="_gateLock"/>. In memory on purpose: it is a listening
     /// adjustment, not a setting, and settings.json has one writer.
@@ -199,6 +222,37 @@ public sealed partial class DaemonServer : IDisposable
     /// </summary>
     public bool UiAttached =>
         _subscribers.Values.Any(s => s.Kind == Request.ClientKindUi);
+
+    /// <summary>
+    /// Whether <paramref name="pid"/> belongs to an attached UI subscriber.
+    /// <c>vibesupertonic-ui</c> owns its X11 windows in its own process, so
+    /// <see cref="X11SelectionSource"/> asks this alongside <c>Environment.ProcessId</c>.
+    /// </summary>
+    public bool IsOwnUiPid(int pid) =>
+        pid > 0 && _subscribers.Values.Any(s => s.Kind == Request.ClientKindUi && s.Pid == pid);
+
+    internal void RunStartupSelection()
+    {
+        try
+        {
+            lock (_utteranceGate)
+            {
+                if (_utteranceStarted || _session.State != SpeechState.Idle) return;
+                if (_engines is { } engines)
+                {
+                    string startupVoice;
+                    lock (_configGate)
+                        startupVoice = EngineRoutingSynthesizer.StartupVoice(NonBlank(_options.VoiceOverride), _config);
+                    if (engines.SelectAtStartup(startupVoice) is { Error: { } engineError })
+                        Log($"engine: {engineError}");
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Log($"engine: startup selection failed, the first press selects instead: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
 
     /// <summary>Raised when that answer changes, so the tray icon can redraw.</summary>
     public event Action? UiAttachedChanged;
@@ -533,16 +587,6 @@ public sealed partial class DaemonServer : IDisposable
                         Abort = abort,
                     };
 
-                    // Only identified clients are logged. An anonymous subscriber
-                    // is someone running `vst-ctl subscribe | jq`, and a line per
-                    // debugging session is noise in the file that exists to make
-                    // a silent press explainable.
-                    if (subscriber.Kind is { } kind)
-                    {
-                        Log($"{kind} attached (pid {subscriber.Pid?.ToString() ?? "unknown"})");
-                        if (kind == Request.ClientKindUi) UiAttachedChanged?.Invoke();
-                    }
-
                     // The snapshot goes through the queue like every event after
                     // it, so the ordering argument above still holds: anything
                     // raised concurrently queues behind it.
@@ -551,6 +595,16 @@ public sealed partial class DaemonServer : IDisposable
                         _subscribers[id] = subscriber;
                         subscriber.Queue.Writer.TryWrite(Protocol.Encode(
                             new Response { Ok = true, Status = Snapshot() }));
+                    }
+
+                    // Only identified clients are logged. An anonymous subscriber
+                    // is someone running `vst-ctl subscribe | jq`, and a line per
+                    // debugging session is noise in the file that exists to make
+                    // a silent press explainable.
+                    if (subscriber.Kind is { } kind)
+                    {
+                        Log($"{kind} attached (pid {subscriber.Pid?.ToString() ?? "unknown"})");
+                        if (kind == Request.ClientKindUi) UiAttachedChanged?.Invoke();
                     }
 
                     // The connection now belongs to the event stream. Park here
@@ -562,7 +616,7 @@ public sealed partial class DaemonServer : IDisposable
                     catch (OperationCanceledException) when (!token.IsCancellationRequested) { }
                     finally
                     {
-                        _subscribers.TryRemove(new KeyValuePair<Guid, Subscriber>(id, subscriber));
+                        RemoveSubscriber(id, subscriber);
                         abort.Cancel();
                         await pump;
                     }
@@ -625,12 +679,33 @@ public sealed partial class DaemonServer : IDisposable
         catch (Exception ex) { Log($"connection error: {ex.GetType().Name}: {ex.Message}"); }
         finally
         {
-            if (_subscribers.TryRemove(id, out var gone) && gone.Kind is { } kind)
-            {
-                Log($"{kind} detached (pid {gone.Pid?.ToString() ?? "unknown"})");
-                if (kind == Request.ClientKindUi) UiAttachedChanged?.Invoke();
-            }
+            RemoveSubscriber(id);
         }
+    }
+
+    private bool RemoveSubscriber(Guid id, Subscriber? expected = null, string? droppedReason = null)
+    {
+        Subscriber? gone;
+        if (expected is not null)
+        {
+            if (!_subscribers.TryRemove(new KeyValuePair<Guid, Subscriber>(id, expected)))
+                return false;
+            gone = expected;
+        }
+        else if (!_subscribers.TryRemove(id, out gone))
+        {
+            return false;
+        }
+
+        if (gone.Kind is { } kind)
+        {
+            Log(droppedReason is null
+                ? $"{kind} detached (pid {gone.Pid?.ToString() ?? "unknown"})"
+                : $"{kind} dropped: {droppedReason}");
+            if (kind == Request.ClientKindUi) UiAttachedChanged?.Invoke();
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -792,11 +867,10 @@ public sealed partial class DaemonServer : IDisposable
                 return new Response { Ok = true, Status = Snapshot() };
 
             case RequestVerb.Reload:
-                RefreshConfig(force: true);
                 return new Response
                 {
                     Ok = true,
-                    Notice = _config.Notes.Count > 0 ? string.Join(" ", _config.Notes) : null,
+                    Notice = RefreshConfig(force: true),
                 };
 
             case RequestVerb.Config:
@@ -856,8 +930,18 @@ public sealed partial class DaemonServer : IDisposable
     /// engine-qualified. <c>ConfiguredVoice</c> resolves the two settings keys;
     /// a --voice override on the command line still wins over both.
     /// </summary>
-    private string EffectiveVoice => _options.VoiceOverride ?? _config.ConfiguredVoice;
-    private string EffectiveLanguage => _options.LanguageOverride ?? _config.Settings.Language;
+    private static string? NonBlank(string? value) =>
+        string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+
+    private string EffectiveVoice
+    {
+        get { lock (_configGate) return NonBlank(_options.VoiceOverride) ?? _config.ConfiguredVoice; }
+    }
+
+    private string EffectiveLanguage
+    {
+        get { lock (_configGate) return NonBlank(_options.LanguageOverride) ?? _config.Settings.Language; }
+    }
 
     /// <summary>
     /// Two notices, or whichever of them exists. The capture path already has
@@ -897,23 +981,46 @@ public sealed partial class DaemonServer : IDisposable
     /// </param>
     /// <returns>The options to speak with, or null when <paramref name="refusal"/> says why not.</returns>
     private SynthesisOptions? PlanUtterance(
-        string? voice, string? language, bool interrupting, out Response? refusal, out string? note)
+        string? voice, string? language, bool interrupting,
+        out Response? refusal, out string? note, out SpeechSessionOptions sessionOptions)
     {
         int rateSteps;
         lock (_gateLock) rateSteps = _rateSteps;
-        var plan = _config.Utterance(
-            voice ?? _options.VoiceOverride,
-            language ?? _options.LanguageOverride,
-            // The hotkey speed step, as a factor on the configured rate: the
-            // same seam the speechd rate uses (item 92). 1.0 at step 0, which
-            // keeps the unscoped fast path.
-            rateSteps == 0 ? 1.0 : Protocol.RateScale(rateSteps));
+        string? requestedVoice = NonBlank(voice) ?? NonBlank(_options.VoiceOverride);
+        string? requestedLanguage = NonBlank(language) ?? NonBlank(_options.LanguageOverride);
+        double rateScale = rateSteps == 0 ? 1.0 : Protocol.RateScale(rateSteps);
+
+        HostConfig.UtterancePlan plan;
+        SpeechSessionOptions baseSessionOptions;
+        string effectiveVoice;
+        lock (_configGate)
+        {
+            plan = _config.Utterance(
+                requestedVoice,
+                requestedLanguage,
+                // The hotkey speed step, as a factor on the configured rate: the
+                // same seam the speechd rate uses (item 92). 1.0 at step 0, which
+                // keeps the unscoped fast path.
+                rateScale);
+            // Scoped to the voice about to speak, not to the file's globals: chunk
+            // sizes, volume trim and inter-chunk silence are as much "how this voice
+            // sounds" as its rate is, so they follow the same PerEngine/PerVoice
+            // rules. Identical to SessionOptions — the same object — when nothing is
+            // overridden, which is every install that has not used the scope
+            // selector.
+            // The SAME expression the plan was built from, override included: asking
+            // for one voice's plan and another's chunking is a bug that would only
+            // show as slightly wrong pacing on a --voice request.
+            baseSessionOptions = _config.SessionOptionsFor(requestedVoice);
+            effectiveVoice = requestedVoice ?? _config.ConfiguredVoice;
+        }
         note = plan.Note;
         refusal = null;
+        sessionOptions = null!;
 
         if (_engines is { } engines)
         {
-            var selection = engines.Select(plan.Synthesis.VoiceId);
+            var selection = engines.Select(effectiveVoice);
 
             if (selection.NeedsIdle && interrupting)
             {
@@ -923,7 +1030,7 @@ public sealed partial class DaemonServer : IDisposable
                 // worker must not hold the client's request open forever.
                 _session.Stop();
                 try { _session.Completion.Wait(3000); } catch { /* faulted or cancelled; it is done */ }
-                selection = engines.Select(plan.Synthesis.VoiceId);
+                selection = engines.Select(effectiveVoice);
             }
 
             if (selection.NeedsIdle)
@@ -945,17 +1052,8 @@ public sealed partial class DaemonServer : IDisposable
                 Log($"audio: re-tuned to {selection.SampleRate} Hz for {plan.Engine}");
         }
 
-        // Scoped to the voice about to speak, not to the file's globals: chunk
-        // sizes, volume trim and inter-chunk silence are as much "how this voice
-        // sounds" as its rate is, so they follow the same PerEngine/PerVoice
-        // rules. Identical to SessionOptions — the same object — when nothing is
-        // overridden, which is every install that has not used the scope
-        // selector.
-        // The SAME expression the plan was built from, override included: asking
-        // for one voice's plan and another's chunking is a bug that would only
-        // show as slightly wrong pacing on a --voice request.
-        _session.Options = _config.SessionOptionsFor(voice ?? _options.VoiceOverride)
-            with { StretchFactor = plan.StretchFactor };
+        sessionOptions = baseSessionOptions with { StretchFactor = plan.StretchFactor };
+        _session.Options = sessionOptions;
         return plan.Synthesis;
     }
 
@@ -964,26 +1062,70 @@ public sealed partial class DaemonServer : IDisposable
     /// to the session. Cheap: two stats, and a rebuild only when a timestamp
     /// actually moved.
     /// </summary>
-    private void RefreshConfig(bool force)
+    private string? RefreshConfig(bool force)
     {
-        if (_config.Reload(force))
-            _session.Options = _config.SessionOptions;
+        lock (_utteranceGate)
+        {
+            SpeechSessionOptions? updated = null;
+            IReadOnlyList<string> notes;
+            lock (_configGate)
+            {
+                if (_config.Reload(force))
+                    updated = _config.SessionOptions;
+                notes = _config.Notes;
+            }
+            if (updated is not null)
+                _session.Options = updated;
+            return notes.Count > 0 ? string.Join(" ", notes) : null;
+        }
     }
 
     private ConfigPayload ConfigSnapshot()
     {
+        IReadOnlyList<string> configNotes;
+        bool writable;
+        int ruleCount;
+        bool pronEnabled;
+        string effectiveVoice;
+        string effectiveLanguage;
+        int totalStep;
+        int maxChunkChars;
+        int minChunkChars;
+        int interChunkSilenceMs;
+        bool isPiperUtterance;
+        string benchmarkVoice;
+        int benchmarkTotalStep;
+
+        lock (_configGate)
+        {
+            configNotes = _config.Notes;
+            writable = _config.Writable;
+            ruleCount = _config.Pronunciations.Rules.Count;
+            pronEnabled = _config.Pronunciations.Enabled;
+            effectiveVoice = EffectiveVoice;
+            effectiveLanguage = EffectiveLanguage;
+            totalStep = _config.TotalStepFor(effectiveVoice);
+            maxChunkChars = _config.Settings.MaxChunkChars;
+            minChunkChars = _config.Settings.MinChunkChars;
+            interChunkSilenceMs = _config.Settings.InterChunkSilenceMs;
+            isPiperUtterance = _engines is not null
+                && string.Equals(_config.Utterance(NonBlank(_options.VoiceOverride), NonBlank(_options.LanguageOverride)).Engine, "piper", StringComparison.Ordinal);
+            benchmarkVoice = _config.BenchmarkVoiceFor(effectiveVoice);
+            benchmarkTotalStep = _config.TotalStepFor(benchmarkVoice);
+        }
+
         // The store's reason belongs with the other non-fatal explanations
         // rather than in the field itself: FirstRunView writes 383 MB to this
         // path, and a client that has to strip a parenthesis off it before
         // calling Path.Combine is a client that will one day forget.
         var notes = LinuxDataPaths.IsAppImage
-            ? _config.Notes
+            ? configNotes
                 .Append($"running from {LinuxDataPaths.AppImageFile} — models and data are in " +
                         $"{LinuxDataPaths.StoreRoot} ({LinuxDataPaths.Store.Reason}), " +
                         "not beside the program, because an AppImage is read-only.")
                 .ToList()
             : LinuxDataPaths.Sandbox is { } sandbox
-                ? _config.Notes
+                ? configNotes
                     .Append($"running as a {(sandbox.Kind == LinuxDataPaths.SandboxKind.Snap ? "snap" : "Flatpak")} " +
                             $"({sandbox.Id}) — models and data are in {LinuxDataPaths.StoreRoot} " +
                             $"({LinuxDataPaths.Store.Reason}), not beside the program, because the " +
@@ -994,7 +1136,7 @@ public sealed partial class DaemonServer : IDisposable
                             $"{LinuxDataPaths.SetupCommand(sandbox, "bind")} and " +
                             $"{LinuxDataPaths.SetupCommand(sandbox, "speechd-install")}")
                     .ToList()
-                : _config.Notes;
+                : configNotes;
 
         // The benchmark measured Supertonic, and it still governs the Supertonic
         // session correctly — so this is a note rather than a staleness reason.
@@ -1004,8 +1146,7 @@ public sealed partial class DaemonServer : IDisposable
         // 399 -> 116 ms and the `medium` tier only 72 -> 61, against a whole
         // Supertonic pipeline; a count that is right for one is an extrapolation
         // for the other. Saying so beats a number that looks measured and is not.
-        if (_engines is not null
-            && string.Equals(_config.Utterance(null, null).Engine, "piper", StringComparison.Ordinal)
+        if (isPiperUtterance
             && BenchmarkStore.Load(LinuxDataPaths.BenchmarkFile(_config.DataDir)) is { } measured
             && measured.Machine.Engine is not "piper")
         {
@@ -1028,25 +1169,25 @@ public sealed partial class DaemonServer : IDisposable
         LinuxDataPaths.BaseDir,
         _config.DataDir,
         _config.ModelsRoot,
-        _config.Writable,
+        writable,
         File.Exists(_config.SettingsPath),
         File.Exists(_config.PronunciationsPath),
-        _config.Pronunciations.Rules.Count,
-        _config.Pronunciations.Enabled,
-        EffectiveVoice,
-        EffectiveLanguage,
+        ruleCount,
+        pronEnabled,
+        effectiveVoice,
+        effectiveLanguage,
         // The steps the EFFECTIVE VOICE runs at, not the file's top level: a
         // Status tab that reports a number no utterance uses is worse than one
         // that reports nothing.
-        _config.TotalStepFor(EffectiveVoice),
-        _config.Settings.MaxChunkChars,
-        _config.Settings.MinChunkChars,
-        _config.Settings.InterChunkSilenceMs,
+        totalStep,
+        maxChunkChars,
+        minChunkChars,
+        interChunkSilenceMs,
         notes,
         Execution.Provider,
         Execution.Threads,
         Execution.Reason,
-        BenchmarkSnapshot(),
+        BenchmarkSnapshot(benchmarkVoice, benchmarkTotalStep, effectiveLanguage),
         LinuxDataPaths.StoreRoot,
         _installCheck,
         File.Exists(SteppedAsidePath() ?? ""));
@@ -1069,7 +1210,8 @@ public sealed partial class DaemonServer : IDisposable
     /// happening — and the moment a user asks <c>config</c> why their benchmark
     /// stopped applying is exactly when the answer needs to be current.</para>
     /// </summary>
-    private BenchmarkSummary? BenchmarkSnapshot()
+    private BenchmarkSummary? BenchmarkSnapshot(
+        string benchmarkVoice, int totalStep, string effectiveLanguage)
     {
         var stored = BenchmarkStore.Load(LinuxDataPaths.BenchmarkFile(_config.DataDir));
         if (stored is null) return null;
@@ -1078,9 +1220,8 @@ public sealed partial class DaemonServer : IDisposable
         // is a Supertonic measurement, so comparing it against a Piper voice's
         // step count reports a difference that means nothing and offers a
         // re-measure that cannot run — see HostConfig.BenchmarkVoice.
-        string benchmarkVoice = _config.BenchmarkVoiceFor(EffectiveVoice);
         var now = MachineFacts.Current(
-            _config.ModelsRoot, _config.TotalStepFor(benchmarkVoice), benchmarkVoice, EffectiveLanguage);
+            _config.ModelsRoot, totalStep, benchmarkVoice, effectiveLanguage);
 
         var staleness = stored.StalenessAgainst(now);
 
@@ -1176,12 +1317,21 @@ public sealed partial class DaemonServer : IDisposable
             // effective voice here asked for a Supertonic style named after a
             // Piper voice — "Voice style not found for 'en_US-hfc_male-medium'",
             // every row, on every sweep the reporting user ran.
-            string benchmarkVoice = _config.BenchmarkVoiceFor(EffectiveVoice);
+            string benchmarkVoice;
+            string effectiveLanguage;
+            int totalStep;
+            SynthesisOptions options;
+            lock (_configGate)
+            {
+                string effectiveVoice = EffectiveVoice;
+                effectiveLanguage = EffectiveLanguage;
+                benchmarkVoice = _config.BenchmarkVoiceFor(effectiveVoice);
+                totalStep = _config.TotalStepFor(benchmarkVoice);
+                options = _config.Synthesis(benchmarkVoice, effectiveLanguage);
+            }
             var machine = MachineFacts.Current(
-                _config.ModelsRoot, _config.TotalStepFor(benchmarkVoice),
-                benchmarkVoice, EffectiveLanguage, Math.Max(load, 0));
-
-            var options = _config.Synthesis(benchmarkVoice, EffectiveLanguage);
+                _config.ModelsRoot, totalStep,
+                benchmarkVoice, effectiveLanguage, Math.Max(load, 0));
             var writeLock = new object();
 
             Log($"benchmark: sweeping {BenchmarkSweep.Candidates(machine.LogicalProcessors).Count} " +
@@ -1225,7 +1375,8 @@ public sealed partial class DaemonServer : IDisposable
             // It can still legitimately NOT be in force: the profile may have
             // picked the GPU on a machine that has since been unplugged. Reporting
             // the decision rather than the profile is what tells those apart.
-            bool rebuilt = _switch?.ReevaluateWhenIdle() ?? false;
+            bool rebuilt;
+            lock (_utteranceGate) rebuilt = _switch?.ReevaluateWhenIdle() ?? false;
 
             bool appliesNow =
                 profile.Threads == Execution.Threads &&
@@ -1295,10 +1446,20 @@ public sealed partial class DaemonServer : IDisposable
         var snap = _diagnostics.Snapshot(includeSnippet);
         var decision = Execution;
 
+        string voiceId;
+        HostConfig.UtterancePlan plan;
+        lock (_configGate)
+        {
+            voiceId = EffectiveVoice;
+            // The settings the NEXT utterance will speak with, resolved through the
+            // voice's own scope so a per-voice step count is what is reported.
+            plan = _config.Utterance(NonBlank(_options.VoiceOverride), NonBlank(_options.LanguageOverride));
+        }
+
         snap.SchemaVersion = 1;
         snap.Pid = Environment.ProcessId;
         snap.ProcessName = "vibesupertonicd";
-        snap.VoiceId = EffectiveVoice;
+        snap.VoiceId = voiceId;
         snap.UnderrunCount = _session.UnderrunCount;
         snap.UptimeSec = Math.Round((DateTime.UtcNow - _startedUtc).TotalSeconds, 1);
         snap.Provider = _switch is null ? "" : decision.Provider;
@@ -1306,9 +1467,6 @@ public sealed partial class DaemonServer : IDisposable
         snap.OnnxInterOpThreads = _switch?.InterOpThreads ?? 0;
         snap.ProfileApplied = decision.FromProfile;
 
-        // The settings the NEXT utterance will speak with, resolved through the
-        // voice's own scope so a per-voice step count is what is reported.
-        var plan = _config.Utterance(null, null);
         if (plan.Synthesis is SupertonicOptions st)
         {
             snap.TotalStep = st.TotalStep;
@@ -1347,20 +1505,31 @@ public sealed partial class DaemonServer : IDisposable
     private StatusPayload Snapshot()
     {
         var at = _session.LastBoundary;
+        string voice;
+        string language;
+        string? engine;
+        lock (_configGate)
+        {
+            voice = EffectiveVoice;
+            language = EffectiveLanguage;
+            // Which engine the CURRENT voice belongs to. Asked of the config
+            // rather than of the router, so it answers for the voice that would
+            // speak next rather than for the one that spoke last — those differ
+            // exactly when someone has edited settings.json since.
+            engine = _engines is null
+                ? null
+                : _config.Utterance(NonBlank(_options.VoiceOverride), NonBlank(_options.LanguageOverride)).Engine;
+        }
         return new StatusPayload(
             _session.State, _session.IsPaused, _modelLoaded,
-            EffectiveVoice, EffectiveLanguage, _options.Version,
+            voice, language, _options.Version,
             _session.CurrentText, at?.SourceOffset, at?.SourceLength,
             TrayStatus?.Invoke(),
             // Asked of the switch every time rather than cached: it is the one
             // status field that changes without anything being spoken, which is
             // the whole point of the battery rule.
             _switch is null ? null : Execution.Describe(),
-            // Which engine the CURRENT voice belongs to. Asked of the config
-            // rather than of the router, so it answers for the voice that would
-            // speak next rather than for the one that spoke last — those differ
-            // exactly when someone has edited settings.json since.
-            _engines is null ? null : _config.Utterance(null, null).Engine,
+            engine,
             RateStepsNow() is var steps && steps != 0 ? steps : null);
     }
 
@@ -1436,23 +1605,53 @@ public sealed partial class DaemonServer : IDisposable
             }
         }
 
-        if (NotReadyToSpeak() is { } refusal) return refusal;
+        lock (_utteranceGate)
+        {
+            _utteranceStarted = true;
+            _session.Stop();
+            try { _session.Completion.Wait(3000); } catch { /* faulted or cancelled; it is done */ }
 
-        var options = PlanUtterance(request.Voice, request.Language, interrupting: true,
-            out var engineRefusal, out var engineNote);
-        if (options is null) return engineRefusal!;
-        notice = Combine(notice, engineNote);
+            if (NotReadyToSpeak() is { } refusal) return refusal;
 
-        // The notice goes out on BOTH paths, and they are not redundant. The
-        // response answers this caller — vst-ctl, which prints to a stderr that
-        // in the hotkey path nobody is looking at. The Preparing event reaches
-        // every subscriber, which is where the tray and the Reader tab are, and
-        // is therefore the only one of the two a user actually sees.
-        if (!_session.Restart(text!, options, notice: notice))
-            return Refuse($"busy ({_session.State})");
+            _switch?.ReevaluateWhenIdle();
 
-        _modelLoaded = true;
-        return new Response { Ok = true, Action = ToggleAction.Speak, Notice = notice };
+            var options = PlanUtterance(request.Voice, request.Language, interrupting: false,
+                out var engineRefusal, out var engineNote, out var sessionOptions);
+            if (options is null) return engineRefusal!;
+            notice = Combine(notice, engineNote);
+
+            lock (_gateLock)
+            {
+                _pendingVoice = NonBlank(request.Voice);
+                _pendingLanguage = NonBlank(request.Language);
+            }
+
+            // The notice goes out on BOTH paths, and they are not redundant. The
+            // response answers this caller — vst-ctl, which prints to a stderr that
+            // in the hotkey path nobody is looking at. The Preparing event reaches
+            // every subscriber, which is where the tray and the Reader tab are, and
+            // is therefore the only one of the two a user actually sees.
+            bool started;
+            try
+            {
+                started = _session.Speak(text!, options, notice: notice, sessionOptions: sessionOptions);
+            }
+            finally
+            {
+                lock (_gateLock)
+                {
+                    _pendingVoice = null;
+                    _pendingLanguage = null;
+                }
+            }
+            if (!started)
+                return Refuse($"busy ({_session.State})");
+
+            lock (_gateLock) _gate.NoteState(_session.State);
+
+            _modelLoaded = true;
+            return new Response { Ok = true, Action = ToggleAction.Speak, Notice = notice };
+        }
     }
 
     /// <summary>
@@ -1470,41 +1669,80 @@ public sealed partial class DaemonServer : IDisposable
     /// </summary>
     private Response Seek(Request request)
     {
-        // CurrentText while a reading is in progress, LastText after it ended.
-        // The second is the ordinary case rather than the exotic one: the reading
-        // finishes, the text is still on screen, and the user clicks a word in it.
-        string? text = request.Text ?? _session.CurrentText ?? _session.LastText;
-
-        int offset;
-        if (request.Sentences is int skip)
+        lock (_utteranceGate)
         {
-            // Review item 93: relative, from the word being heard. The text is
-            // the session's own; a Text sent with --sentence would make "the one
-            // being heard" mean nothing.
-            text = _session.CurrentText ?? _session.LastText;
-            if (string.IsNullOrEmpty(text))
-                return Response.Fail("nothing has been read yet, so there is no sentence to skip to");
-            bool idle = _session.State == SpeechState.Idle;
-            if (SentenceTarget(text, idle ? null : _session.LastBoundary?.SourceOffset, idle, skip)
-                    is not int target)
-                return Response.Fail(skip > 0 ? "there is no sentence after this one" : "the reading has finished");
-            offset = target;
-        }
-        else
-        {
-            if (request.Offset is not int at)
-                return Response.Fail("seek needs an offset");
-            if (at < 0)
-                return Response.Fail("offset cannot be negative");
-            if (string.IsNullOrEmpty(text))
-                return Response.Fail("nothing has been read yet, so there is nothing to seek in");
-            offset = at;
-        }
+            bool idle;
+            int position;
+            string? currentText;
+            string? lastText;
+            string? activeVoice;
+            string? activeLanguage;
+            lock (_gateLock)
+            {
+                position = _session.LastBoundary?.SourceOffset ?? _session.CurrentStartOffset;
+                Thread.MemoryBarrier();
+                currentText = _session.CurrentText;
+                lastText = _session.LastText;
+                idle = _session.State == SpeechState.Idle || currentText is null;
+                activeVoice = _activeVoice;
+                activeLanguage = _activeLanguage;
+            }
 
-        if (offset >= text.Length)
-            return Response.Fail($"offset {offset} is past the end of {text.Length} characters");
+            // CurrentText while a reading is in progress, LastText after it ended.
+            // The second is the ordinary case rather than the exotic one: the reading
+            // finishes, the text is still on screen, and the user clicks a word in it.
+            string? text = request.Text ?? currentText ?? lastText;
 
-        return RestartAt(text, offset, request, keepPaused: false);
+            int offset;
+            if (request.Sentences is int skip)
+            {
+                // Review item 93: relative, from the word being heard. The text is
+                // the session's own; a Text sent with --sentence would make "the one
+                // being heard" mean nothing.
+                text = currentText ?? lastText;
+                if (string.IsNullOrEmpty(text))
+                    return Response.Fail("nothing has been read yet, so there is no sentence to skip to");
+                if (SentenceTarget(
+                        text,
+                        idle ? null : position,
+                        idle,
+                        skip) is not int target)
+                {
+                    if (SentenceStarts(text).Count == 0)
+                        return Response.Fail("no sentences in this text");
+                    return Response.Fail(skip > 0 ? "there is no sentence after this one" : "the reading has finished");
+                }
+                offset = target;
+            }
+            else
+            {
+                if (request.Offset is not int at)
+                    return Response.Fail("seek needs an offset");
+                if (at < 0)
+                    return Response.Fail("offset cannot be negative");
+                if (string.IsNullOrEmpty(text))
+                    return Response.Fail("nothing has been read yet, so there is nothing to seek in");
+                offset = at;
+            }
+
+            if (offset >= text.Length)
+                return Response.Fail($"offset {offset} is past the end of {text.Length} characters");
+
+            var effective = request;
+            if (!idle && NonBlank(request.Voice) is null)
+            {
+                if (activeVoice is not null || (NonBlank(request.Language) is null && activeLanguage is not null))
+                {
+                    effective = request with
+                    {
+                        Voice = activeVoice,
+                        Language = NonBlank(request.Language) ?? activeLanguage,
+                    };
+                }
+            }
+
+            return RestartAtLocked(text, offset, effective, keepPaused: false);
+        }
     }
 
     /// <summary>
@@ -1620,39 +1858,81 @@ public sealed partial class DaemonServer : IDisposable
             notice += ", the limit";
         Log($"rate: {notice}");
 
-        string? text = _session.CurrentText;
-        if (_session.State == SpeechState.Idle || text is null ||
-            _session.LastBoundary is not { } at || at.SourceOffset >= text.Length)
+        lock (_utteranceGate)
         {
-            // Nothing heard yet, or nothing playing: the next utterance takes it.
-            return new Response { Ok = true, Notice = notice };
-        }
+            SpeechState state;
+            int offset;
+            string? text;
+            bool keepPaused;
+            string? voice;
+            string? language;
+            lock (_gateLock)
+            {
+                state = _session.State;
+                offset = _session.LastBoundary?.SourceOffset ?? _session.CurrentStartOffset;
+                text = _session.CurrentText;
+                keepPaused = _session.IsPaused;
+                voice = _activeVoice;
+                language = _activeLanguage;
+            }
 
-        var restarted = RestartAt(text, at.SourceOffset, new Request { Verb = RequestVerb.Seek },
-            keepPaused: _session.IsPaused);
-        return restarted.Ok ? restarted with { Action = null, Notice = notice } : restarted;
+            if (state is not (SpeechState.Preparing or SpeechState.Speaking) ||
+                text is null || offset >= text.Length)
+            {
+                // Nothing playing, or already past the end: the next utterance takes it.
+                return new Response { Ok = true, Notice = notice };
+            }
+
+            var restarted = RestartAtLocked(
+                text, offset,
+                new Request { Verb = RequestVerb.Seek, Voice = voice, Language = language },
+                keepPaused: keepPaused);
+            return restarted.Ok ? restarted with { Action = null, Notice = notice } : restarted;
+        }
     }
 
     /// <summary>The second half of <see cref="Seek"/>, shared with <see cref="StepRate"/>.</summary>
-    private Response RestartAt(string text, int offset, Request request, bool keepPaused)
+    private Response RestartAtLocked(string text, int offset, Request request, bool keepPaused)
     {
         // Snapped in the daemon, not the client, so every client agrees about
         // where a word starts -- and agrees with the boundary events that drew
         // the highlight the user clicked on.
         int start = BoundaryPlanner.SnapToWordStart(text, offset);
 
+        _utteranceStarted = true;
+        _session.Stop();
+        try { _session.Completion.Wait(3000); } catch { /* faulted or cancelled; it is done */ }
+
         if (NotReadyToSpeak() is { } refusal) return refusal;
 
-        var options = PlanUtterance(request.Voice, request.Language, interrupting: true,
-            out var engineRefusal, out _);
+        _switch?.ReevaluateWhenIdle();
+
+        var options = PlanUtterance(request.Voice, request.Language, interrupting: false,
+            out var engineRefusal, out _, out var sessionOptions);
         if (options is null) return engineRefusal!;
 
-        if (!_session.Restart(text, options, startOffset: start))
-            return Refuse($"busy ({_session.State})");
+        lock (_gateLock)
+        {
+            _pendingVoice = NonBlank(request.Voice);
+            _pendingLanguage = NonBlank(request.Language);
+        }
 
-        // Pause in Preparing holds the first write (batch 3, item 43), so the
-        // restarted reading waits, at its new speed, for the resume.
-        if (keepPaused) _session.Pause();
+        bool started;
+        try
+        {
+            started = _session.Restart(text, options, timeoutMs: 0, startOffset: start,
+                sessionOptions: sessionOptions, startPaused: keepPaused);
+        }
+        finally
+        {
+            lock (_gateLock)
+            {
+                _pendingVoice = null;
+                _pendingLanguage = null;
+            }
+        }
+        if (!started)
+            return Refuse($"busy ({_session.State})");
 
         lock (_gateLock) _gate.NoteState(_session.State);
         _modelLoaded = true;
@@ -1697,9 +1977,8 @@ public sealed partial class DaemonServer : IDisposable
                 // that it was cut is something to say afterwards, not instead.
                 // It is dropped if the speak itself failed, where it would only
                 // dilute the reason.
-                var started = StartSpeaking(selection.Text, request, selection.Notice)
+                return StartSpeaking(selection.Text, request, selection.Notice)
                     with { Action = action };
-                return started.Ok ? started with { Notice = selection.Notice } : started;
 
             case ToggleAction.Stop:
                 _session.Stop();
@@ -1797,33 +2076,58 @@ public sealed partial class DaemonServer : IDisposable
     /// </param>
     private Response StartSpeaking(string text, Request request, string? notice = null)
     {
-        if (NotReadyToSpeak() is { } refusal) return refusal;
-
-        // THE START OF AN UTTERANCE, which is the only moment a provider may
-        // change. The power lead may have moved, settings.json may have been
-        // edited, a benchmark may have been written — this is where all three are
-        // noticed, and it is a no-op that costs one file read when none of them
-        // has. It does nothing at all unless the session is idle, so the answer
-        // cannot change underneath a render already in flight.
-        //
-        // Before Speak rather than after: rebuilding takes about a second, and
-        // paying it after the session has begun scheduling boundaries would put
-        // the highlight a second behind the audio for the first chunk.
-        _switch?.ReevaluateWhenIdle();
-
-        var options = PlanUtterance(request.Voice, request.Language, interrupting: false,
-            out var engineRefusal, out var engineNote);
-        if (options is null) return engineRefusal!;
-        notice = Combine(notice, engineNote);
-
-        if (!_session.Speak(text, options, notice: notice))
+        lock (_utteranceGate)
         {
-            lock (_gateLock) _gate.NoteState(_session.State);
-            return Response.Fail($"busy ({_session.State})");
-        }
+            _utteranceStarted = true;
+            if (NotReadyToSpeak() is { } refusal) return refusal;
 
-        _modelLoaded = true;   // the first Speak forces the load
-        return Response.Success();
+            // THE START OF AN UTTERANCE, which is the only moment a provider may
+            // change. The power lead may have moved, settings.json may have been
+            // edited, a benchmark may have been written — this is where all three are
+            // noticed, and it is a no-op that costs one file read when none of them
+            // has. It does nothing at all unless the session is idle, so the answer
+            // cannot change underneath a render already in flight.
+            //
+            // Before Speak rather than after: rebuilding takes about a second, and
+            // paying it after the session has begun scheduling boundaries would put
+            // the highlight a second behind the audio for the first chunk.
+            _switch?.ReevaluateWhenIdle();
+
+            var options = PlanUtterance(request.Voice, request.Language, interrupting: false,
+                out var engineRefusal, out var engineNote, out var sessionOptions);
+            if (options is null) return engineRefusal!;
+            notice = Combine(notice, engineNote);
+
+            lock (_gateLock)
+            {
+                _pendingVoice = NonBlank(request.Voice);
+                _pendingLanguage = NonBlank(request.Language);
+            }
+
+            bool started;
+            try
+            {
+                started = _session.Speak(text, options, notice: notice, sessionOptions: sessionOptions);
+            }
+            finally
+            {
+                lock (_gateLock)
+                {
+                    _pendingVoice = null;
+                    _pendingLanguage = null;
+                }
+            }
+            if (!started)
+            {
+                lock (_gateLock) _gate.NoteState(_session.State);
+                return Response.Fail($"busy ({_session.State})");
+            }
+
+            lock (_gateLock) _gate.NoteState(_session.State);
+
+            _modelLoaded = true;   // the first Speak forces the load
+            return new Response { Ok = true, Notice = notice };
+        }
     }
 
     // ------------------------------------------------------------------ events
@@ -1833,7 +2137,21 @@ public sealed partial class DaemonServer : IDisposable
         lock (_gateLock)
         {
             if (e.Kind == SessionEventKind.StateChanged && e.State is { } state)
+            {
                 _gate.NoteState(state);
+                if (state == SpeechState.Preparing)
+                {
+                    _activeVoice = _pendingVoice;
+                    _activeLanguage = _pendingLanguage;
+                    _pendingVoice = null;
+                    _pendingLanguage = null;
+                }
+                else if (state == SpeechState.Idle)
+                {
+                    _activeVoice = null;
+                    _activeLanguage = null;
+                }
+            }
         }
 
         // An utterance that failed is the single most useful line this daemon can
@@ -1878,9 +2196,8 @@ public sealed partial class DaemonServer : IDisposable
             // A whole queue behind, or already gone. Either way it is let go
             // rather than waited for: one stalled client must not stop the
             // speech everyone else is listening to.
-            if (_subscribers.TryRemove(new KeyValuePair<Guid, Subscriber>(id, sub)))
+            if (RemoveSubscriber(id, sub, $"{Subscriber.QueueLines} events behind"))
             {
-                if (sub.Kind is { } kind) Log($"{kind} dropped: {Subscriber.QueueLines} events behind");
                 try { sub.Abort.Cancel(); } catch (ObjectDisposedException) { }
             }
         }

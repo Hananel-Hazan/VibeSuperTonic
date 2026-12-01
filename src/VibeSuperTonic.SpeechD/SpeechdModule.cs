@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Text;
 using VibeSuperTonic.Core.SpeechD;
 using VibeSuperTonic.Core.Text;
@@ -416,13 +418,14 @@ internal sealed class SpeechdModule
         bool wantsMarks = fragments?.Any(f => f.Kind == SsmlFragmentKind.Mark) == true;
 
         bool spoke = false;
+        SpeechdVoice? pick = null;
         if (chose == RenderVoice.Neural)
         {
             // Resolved per utterance, off the same live read the voice list
             // answers from, because a client sets a voice once at connect and a
             // voice can be installed at any point in a session that lasts as long
             // as the login does.
-            var pick = VoiceList.Resolve(
+            pick = VoiceList.Resolve(
                 _installed.Read(), _synthesisVoice, _symbolicVoice, _language);
 
             if (pick is null && !string.IsNullOrWhiteSpace(_synthesisVoice))
@@ -440,6 +443,10 @@ internal sealed class SpeechdModule
                     text, pick?.RenderVoice, pick?.RenderLanguage, _rate, _volume, wantsMarks),
                 "neural");
         }
+        else if (!echoChosen && !string.IsNullOrWhiteSpace(_synthesisVoice))
+        {
+            pick = VoiceList.Resolve(_installed.Read(), _synthesisVoice, null, null);
+        }
 
         // TRAP 16. Anything that went wrong with the neural voice — no daemon, a
         // model still loading, no voice installed, a refusal because the hotkey
@@ -448,7 +455,7 @@ internal sealed class SpeechdModule
         // sounds different" is a different kind of day from "my screen reader
         // stopped".
         if (!spoke && !Interrupted)
-            spoke = SpeakEspeak(fragments, plain, echo);
+            spoke = SpeakEspeak(fragments, plain, echo, pick?.RenderLanguage ?? pick?.Language ?? _language);
 
         if (_stopRequested) Reply("703 STOP");
 
@@ -474,12 +481,13 @@ internal sealed class SpeechdModule
     /// own language and pace, a <c>&lt;break&gt;</c> becomes silence and a
     /// <c>&lt;mark&gt;</c> is reported where the audio before it ends.
     /// </summary>
-    private bool SpeakEspeak(IReadOnlyList<SsmlFragment>? fragments, string plain, EspeakEcho echo)
+    private bool SpeakEspeak(
+        IReadOnlyList<SsmlFragment>? fragments, string plain, EspeakEcho echo, string? language)
     {
         // Not a document, or one that did not parse: the stripped text, in one
         // run. espeak-ng would otherwise be handed "<speak>" and read it.
         if (fragments is null)
-            return RunEspeak(plain, _language, 0, echo);
+            return RunEspeak(plain, language, 0, echo);
 
         bool any = false;
         int silenceLeft = MaxSilenceMs;
@@ -501,7 +509,7 @@ internal sealed class SpeechdModule
                     break;
 
                 default:
-                    any |= RunEspeak(fragment.Text, fragment.Lang ?? _language, fragment.RateAdj, echo);
+                    any |= RunEspeak(fragment.Text, fragment.Lang ?? language, fragment.RateAdj, echo);
                     break;
             }
         }
@@ -735,8 +743,9 @@ internal sealed class SpeechdModule
         {
             if (DrainCommandsAndCheckInterrupt()) return null;
 
-            int n = stdout.Read(chunk, 0, chunk.Length);
-            if (n <= 0) return (new HeldSilence(zeros, [], stdout), false);
+            int n = ReadPcm(stdout, chunk, 0, chunk.Length);
+            if (n < 0 || Interrupted) return null;
+            if (n == 0) return (new HeldSilence(zeros, [], stdout), false);
 
             if (chunk.AsSpan(0, n).IndexOfAnyExcept((byte)0) < 0)
             {
@@ -756,6 +765,9 @@ internal sealed class SpeechdModule
     {
         private long _zeros = zeros;
         private int _headAt;
+
+        internal bool HasBuffered => _zeros > 0 || _headAt < head.Length;
+        internal Stream Rest => rest;
 
         public override int Read(byte[] buffer, int offset, int count)
         {
@@ -809,6 +821,80 @@ internal sealed class SpeechdModule
         return true;
     }
 
+    private const int Eintr = 4;
+
+    private static SafeHandle? StreamHandle(Stream stream) => stream switch
+    {
+        PipeStream ps => ps.SafePipeHandle,
+        FileStream fs => fs.SafeFileHandle,
+        _ => null,
+    };
+
+    private bool WaitForAudioOrInterrupt(SafeHandle outHandle)
+    {
+        bool refAdded = false;
+        try
+        {
+            outHandle.DangerousAddRef(ref refAdded);
+            int outFd = checked((int)outHandle.DangerousGetHandle());
+            var fds = new LineReader.PollFd[2];
+
+            while (true)
+            {
+                if (DrainCommandsAndCheckInterrupt()) return false;
+
+                bool watchIn = _in.HasFd && !_in.IsEof;
+                nuint nfds = watchIn ? 2u : 1u;
+                if (watchIn)
+                {
+                    fds[0] = new LineReader.PollFd { Fd = _in.Fd, Events = LineReader.PollIn, Revents = 0 };
+                    fds[1] = new LineReader.PollFd { Fd = outFd, Events = LineReader.PollIn, Revents = 0 };
+                }
+                else
+                {
+                    fds[0] = new LineReader.PollFd { Fd = outFd, Events = LineReader.PollIn, Revents = 0 };
+                }
+
+                int ready = LineReader.poll(fds, nfds, -1);
+                if (ready < 0)
+                {
+                    if (Marshal.GetLastPInvokeError() == Eintr) continue;
+                    return true;
+                }
+
+                if (watchIn && (fds[0].Revents & (LineReader.PollIn | LineReader.PollHup | LineReader.PollErr)) != 0)
+                {
+                    if (DrainCommandsAndCheckInterrupt()) return false;
+                }
+
+                short outRevents = watchIn ? fds[1].Revents : fds[0].Revents;
+                if ((outRevents & (LineReader.PollIn | LineReader.PollHup | LineReader.PollErr)) != 0)
+                    return true;
+            }
+        }
+        finally
+        {
+            if (refAdded) outHandle.DangerousRelease();
+        }
+    }
+
+    private int ReadPcm(Stream source, byte[] buffer, int offset, int count)
+    {
+        if (source is HeldSilence hs && hs.HasBuffered)
+            return source.Read(buffer, offset, count);
+
+        Stream underlying = source is HeldSilence h ? h.Rest : source;
+        if (_in.HasFd && StreamHandle(underlying) is { IsInvalid: false, IsClosed: false } handle)
+        {
+            if (!WaitForAudioOrInterrupt(handle)) return -1;
+            return source.Read(buffer, offset, count);
+        }
+
+        var read = Task.Run(() => source.Read(buffer, offset, count));
+        if (!AwaitAside(read)) return -1;
+        return read.GetAwaiter().GetResult();
+    }
+
     /// <summary>
     /// The audio loop, and its shape is the reason a stop works: one block, then
     /// a look at stdin, then the next block.
@@ -823,7 +909,7 @@ internal sealed class SpeechdModule
         {
             if (DrainCommandsAndCheckInterrupt()) return total;
 
-            int n = pcmSource.Read(buffer, held, buffer.Length - held);
+            int n = ReadPcm(pcmSource, buffer, held, buffer.Length - held);
             if (n <= 0) break;
 
             held += n;

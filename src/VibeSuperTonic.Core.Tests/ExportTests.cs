@@ -381,7 +381,8 @@ public sealed class ExportTests : IDisposable
         string? Read()
         {
             // Cancel after the first audio chunk has been written.
-            return ++reads switch { 1 => Format(), 2 => Chunk(1000), 3 => ((cancel = true) ? Chunk(1000) : null), _ => Final() };
+            if (++reads == 3) { cancel = true; return Chunk(1000); }
+            return reads switch { 1 => Format(), 2 => Chunk(1000), _ => Final() };
         }
 
         var outcome = ExportRunner.Run(Read, ExportFormat.Wav, target, null, () => cancel);
@@ -535,13 +536,30 @@ public sealed class ExportTests : IDisposable
     }
 
     [Fact]
+    public void An_ffmpeg_that_emits_more_than_20_stderr_lines_reports_the_trailing_error()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        string target = Path.Combine(_dir, "out.mp3");
+
+        var noisyFail = Fake("cat > /dev/null\nfor i in $(seq 1 24); do echo \"noise $i\" >&2; done\necho 'fatal line 25' >&2\nexit 1");
+        var outcome = ExportRunner.Run(Lines(GoodRender()), ExportFormat.Mp3, target, noisyFail);
+
+        Assert.Equal(ExportStatus.Failed, outcome.Status);
+        Assert.Contains("fatal line 25", outcome.Message);
+    }
+
+    [Fact]
     public void Cancelling_during_an_encode_kills_ffmpeg_and_leaves_nothing()
     {
         if (OperatingSystem.IsWindows()) return;
         string target = Path.Combine(_dir, "out.mp3");
         bool cancel = false;
         int reads = 0;
-        string? Read() => ++reads switch { 1 => Format(), 2 => Chunk(500), 3 => ((cancel = true) ? Chunk(500) : null), _ => Final() };
+        string? Read()
+        {
+            if (++reads == 3) { cancel = true; return Chunk(500); }
+            return reads switch { 1 => Format(), 2 => Chunk(500), _ => Final() };
+        }
 
         // Would run for a minute if it were not killed.
         var slow = Fake("for a; do out=\"$a\"; done\ncat > \"$out\" &\nsleep 60");
@@ -621,7 +639,11 @@ public sealed class ExportTests : IDisposable
 
         bool cancel = false;
         int reads = 0;
-        string? Read() => ++reads switch { 1 => Format(), 2 => Chunk(1000), 3 => ((cancel = true) ? Chunk(1000) : null), _ => Final() };
+        string? Read()
+        {
+            if (++reads == 3) { cancel = true; return Chunk(1000); }
+            return reads switch { 1 => Format(), 2 => Chunk(1000), _ => Final() };
+        }
         var cancelled = ExportRunner.Run(Read, ExportFormat.Wav, target, null, () => cancel, staging: Refusing());
         Assert.Equal(ExportStatus.Cancelled, cancelled.Status);
 

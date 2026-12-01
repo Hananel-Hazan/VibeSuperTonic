@@ -42,7 +42,7 @@ run_case() {
         tarball="$work_tar"
     fi
 
-    out="$(bash build/check-budgets.sh "$work" $tarball 2>&1)"; rc=$?
+    out="$(bash build/check-budgets.sh "$work" ${tarball:+"$tarball"} 2>&1)"; rc=$?
     if (( rc == 0 )); then
         printf '  \033[31mNOT CAUGHT\033[0m   %s\n' "$label"; fail=$((fail + 1))
     elif grep -qi -- "$expect" <<< "$out"; then

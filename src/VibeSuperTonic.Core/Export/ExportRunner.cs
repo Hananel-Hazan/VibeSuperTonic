@@ -295,7 +295,11 @@ public static class ExportRunner
             process.ErrorDataReceived += (_, e) =>
             {
                 if (e.Data is { Length: > 0 } line)
-                    lock (ffmpegErrors) { if (ffmpegErrors.Count < 20) ffmpegErrors.Add(line); }
+                    lock (ffmpegErrors)
+                    {
+                        if (ffmpegErrors.Count == 20) ffmpegErrors.RemoveAt(0);
+                        ffmpegErrors.Add(line);
+                    }
             };
             process.OutputDataReceived += (_, _) => { };
             process.BeginErrorReadLine();

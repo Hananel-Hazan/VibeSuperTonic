@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.IO.Pipes;
 using System.Text;
 using VibeSuperTonic.Core.Ipc;
 using VibeSuperTonic.Core.SpeechD;
@@ -505,5 +507,183 @@ public sealed class ReviewFixTests : IDisposable
 
             base.Write(buffer);
         }
+    }
+
+    // ------------------------------------------------------------ #122 / #55 / #139
+
+    private sealed class ThreadSafeOutput : Stream
+    {
+        private readonly MemoryStream _inner = new();
+        private readonly object _gate = new();
+        private readonly string? _waitNeedle;
+        private readonly ManualResetEventSlim _seen = new();
+
+        public ThreadSafeOutput(string? waitNeedle = null) => _waitNeedle = waitNeedle;
+
+        public bool WaitForNeedle(TimeSpan timeout) => _seen.Wait(timeout);
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            lock (_gate)
+            {
+                _inner.Write(buffer, offset, count);
+                CheckNeedle();
+            }
+        }
+
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            lock (_gate)
+            {
+                _inner.Write(buffer);
+                CheckNeedle();
+            }
+        }
+
+        private void CheckNeedle()
+        {
+            if (_waitNeedle is null || _seen.IsSet) return;
+            if (Encoding.Latin1.GetString(_inner.ToArray()).Contains(_waitNeedle, StringComparison.Ordinal))
+                _seen.Set();
+        }
+
+        public string[] Replies()
+        {
+            lock (_gate)
+                return Encoding.UTF8.GetString(_inner.ToArray())
+                    .Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        }
+
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+    }
+
+    [Fact]
+    public async Task A_stop_during_mid_utterance_synthesis_stall_interrupts_without_waiting_for_next_chunk()
+    {
+        string root = Install(ctl:
+            "cat > /dev/null\n" +
+            "cat '$ROOT/speech.wav'\n" +
+            "touch '$ROOT/chunk1-sent'\n" +
+            "i=0; while [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done\n" +
+            "cat '$ROOT/raw.pcm'");
+
+        using var pipeIn = new AnonymousPipeServerStream(PipeDirection.In);
+        using var pipeOut = new AnonymousPipeClientStream(PipeDirection.Out, pipeIn.ClientSafePipeHandle);
+        int fd = (int)pipeIn.SafePipeHandle.DangerousGetHandle();
+        var output = new ThreadSafeOutput("\n705 AUDIO\n");
+
+        var moduleTask = Task.Run(() =>
+            new SpeechdModule(pipeIn, output, new Voices(root, root), _ => { }, inputFd: fd).Run());
+
+        await using var writer = new StreamWriter(pipeOut, new UTF8Encoding(false)) { AutoFlush = true };
+        await writer.WriteAsync("SPEAK\nhello\n.\n");
+
+        var waitDeadline = DateTime.UtcNow.AddSeconds(5);
+        while (!File.Exists(Path.Combine(root, "chunk1-sent")) && DateTime.UtcNow < waitDeadline)
+            await Task.Delay(10);
+        Assert.True(File.Exists(Path.Combine(root, "chunk1-sent")));
+        Assert.True(output.WaitForNeedle(TimeSpan.FromSeconds(5)), "first 705 AUDIO block was not written");
+
+        var clock = Stopwatch.StartNew();
+        await writer.WriteAsync("STOP\n");
+
+        var repliesDeadline = DateTime.UtcNow.AddSeconds(5);
+        while (!output.Replies().Contains("703 STOP") && DateTime.UtcNow < repliesDeadline)
+            await Task.Delay(10);
+        clock.Stop();
+
+        writer.Close();
+        await moduleTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var replies = output.Replies();
+        Assert.Contains("703 STOP", replies);
+        Assert.DoesNotContain("702 END", replies);
+        Assert.True(clock.ElapsedMilliseconds < 1500,
+            $"STOP waited {clock.ElapsedMilliseconds} ms on mid-utterance pcmSource.Read");
+    }
+
+    [Fact]
+    public async Task A_pause_during_espeak_leading_silence_stall_interrupts_without_waiting()
+    {
+        string root = Install();
+        Script(Path.Combine(root, "espeak", "espeak-ng"),
+            "cat > /dev/null\n" +
+            "cat '$ROOT/silence.wav'\n" +
+            "touch '$ROOT/leading-sent'\n" +
+            "i=0; while [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done\n" +
+            "cat '$ROOT/speech.wav'", root);
+
+        using var pipeIn = new AnonymousPipeServerStream(PipeDirection.In);
+        using var pipeOut = new AnonymousPipeClientStream(PipeDirection.Out, pipeIn.ClientSafePipeHandle);
+        int fd = (int)pipeIn.SafePipeHandle.DangerousGetHandle();
+        var output = new ThreadSafeOutput();
+
+        var moduleTask = Task.Run(() =>
+            new SpeechdModule(pipeIn, output, new Voices(root, root), _ => { }, inputFd: fd).Run());
+
+        await using var writer = new StreamWriter(pipeOut, new UTF8Encoding(false)) { AutoFlush = true };
+        await writer.WriteAsync("SET\nlanguage=fr\n.\nCHAR\na\n.\n");
+
+        var waitDeadline = DateTime.UtcNow.AddSeconds(5);
+        while (!File.Exists(Path.Combine(root, "leading-sent")) && DateTime.UtcNow < waitDeadline)
+            await Task.Delay(10);
+        Assert.True(File.Exists(Path.Combine(root, "leading-sent")));
+        await Task.Delay(50);
+
+        var clock = Stopwatch.StartNew();
+        await writer.WriteAsync("PAUSE\n");
+
+        var repliesDeadline = DateTime.UtcNow.AddSeconds(5);
+        while (!output.Replies().Contains("704 PAUSE") && DateTime.UtcNow < repliesDeadline)
+            await Task.Delay(10);
+        clock.Stop();
+
+        writer.Close();
+        await moduleTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var replies = output.Replies();
+        Assert.Contains("704 PAUSE", replies);
+        Assert.DoesNotContain("702 END", replies);
+        Assert.True(clock.ElapsedMilliseconds < 1500,
+            $"PAUSE waited {clock.ElapsedMilliseconds} ms on HoldLeadingSilence stdout.Read");
+    }
+
+    [Fact]
+    public void LineReader_reads_unterminated_trailing_line_on_closed_pipe_during_non_blocking_read()
+    {
+        using var pipeIn = new AnonymousPipeServerStream(PipeDirection.In);
+        using var pipeOut = new AnonymousPipeClientStream(PipeDirection.Out, pipeIn.ClientSafePipeHandle);
+        int fd = (int)pipeIn.SafePipeHandle.DangerousGetHandle();
+        var reader = new LineReader(pipeIn, fd);
+
+        byte[] partial = Encoding.UTF8.GetBytes("STOP");
+        pipeOut.Write(partial, 0, partial.Length);
+        pipeOut.Dispose();
+
+        // First non-blocking ReadUnseen consumes "STOP\n" (no newline -> returned on EOF)
+        Assert.Equal("STOP", reader.ReadUnseen(out bool data));
+        Assert.False(data);
+    }
+
+    [Fact]
+    public void LineReader_detects_eof_on_closed_pipe_during_non_blocking_read()
+    {
+        using var pipeIn = new AnonymousPipeServerStream(PipeDirection.In);
+        using var pipeOut = new AnonymousPipeClientStream(PipeDirection.Out, pipeIn.ClientSafePipeHandle);
+        int fd = (int)pipeIn.SafePipeHandle.DangerousGetHandle();
+        var reader = new LineReader(pipeIn, fd);
+
+        pipeOut.Dispose(); // POLLHUP with 0 bytes
+
+        Assert.Null(reader.ReadUnseen(out _));
+        Assert.True(reader.IsEof);
     }
 }

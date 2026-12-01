@@ -10,7 +10,7 @@
 # Screen reader: vibesupertonic speechd-install
 
 pkgname=vibesupertonic-appimage
-pkgver=0.2.18
+pkgver=0.3.1
 pkgrel=1
 pkgdesc="Private, offline text to speech (TTS): reads selected text aloud; also a Speech Dispatcher voice for Orca and other screen readers"
 arch=('x86_64')
@@ -34,11 +34,14 @@ source=("VibeSuperTonic-${pkgver}-x86_64.AppImage::${url}/releases/download/v${p
         "vibesupertonic-${pkgver}.png::${_raw}/build/vibesupertonic.png"
         "LICENSE-${pkgver}::${_raw}/LICENSE")
 noextract=("VibeSuperTonic-${pkgver}-x86_64.AppImage")
-sha256sums=('c1550d47ab8947cee5df667e55990705e37a0d63a6030f64c2254c5a511d515d'
-            '27e355f8a9ccf010e3ef32e312bb62618253063e5dd4251b7f1500eae92c474d'
-            '572d5cfddf492c6b16cfaee83831aceeeb27f5ce43811fcb146167fed3ff5709'
-            '871cadfe48d6d62e8deeb1b49017db5e04e380e35617362608cd3dfd872e7959'
-            '4f403c0b8e3a6a6a35b4a1eeb53579b31d23eb5a08e8d7c914a4a1827ec912f6')
+# Release-tag-dependent SHA-256 sums: recompute with `updpkgsums` and regenerate
+# .SRCINFO (`makepkg --printsrcinfo > .SRCINFO`) once tag v0.3.1 and its
+# GitHub Release AppImage exist (see docs/RELEASING.md).
+sha256sums=('SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP')
 
 package() {
     # One fixed path across upgrades, so the install check never reports the

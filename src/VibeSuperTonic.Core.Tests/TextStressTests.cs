@@ -245,6 +245,7 @@ public class TextStressTests
     [InlineData("bare ampersands", "&", 100_000)]
     [InlineData("ampersand-hash", "&#", 50_000)]
     [InlineData("less-than pairs", "<<", 50_000)]
+    [InlineData("unterminated comments", "<!--", 40_000)]
     public void Pathological_ssml_is_read_in_linear_time(string name, string unit, int repeat)
     {
         var sb = new StringBuilder("<speak>");

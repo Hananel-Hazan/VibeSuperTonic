@@ -212,6 +212,12 @@ public sealed class SpeechSession : IDisposable
     public string? CurrentText { get; private set; }
 
     /// <summary>
+    /// The <c>startOffset</c> passed to <see cref="Speak"/> for the active
+    /// utterance, or 0 when idle.
+    /// </summary>
+    public int CurrentStartOffset { get; private set; }
+
+    /// <summary>
     /// The most recent utterance, <em>retained after it ends</em> — unlike
     /// <see cref="CurrentText"/>, which is cleared on the terminal event.
     ///
@@ -264,13 +270,14 @@ public sealed class SpeechSession : IDisposable
     /// update), not a normal path.
     /// </returns>
     public bool Speak(string text, SynthesisOptions synthesisOptions, int startOffset = 0,
-        string? notice = null)
+        string? notice = null, SpeechSessionOptions? sessionOptions = null, bool startPaused = false)
     {
         ArgumentNullException.ThrowIfNull(text);
         ArgumentNullException.ThrowIfNull(synthesisOptions);
         if (startOffset < 0 || startOffset > text.Length)
             throw new ArgumentOutOfRangeException(nameof(startOffset));
 
+        var effectiveOptions = sessionOptions ?? _options;
         CancellationTokenSource cts;
         lock (_emitGate)
         {
@@ -286,7 +293,8 @@ public sealed class SpeechSession : IDisposable
                 // Pause that had found the PREVIOUS utterance speaking could
                 // reset the event after this set it, and the new utterance sat
                 // paused before making a sound, with nothing anywhere saying why.
-                _unpaused.Set();
+                if (startPaused) _unpaused.Reset();
+                else _unpaused.Set();
             }
 
             // Set BEFORE the event, not after. A subscriber's natural reaction to
@@ -297,26 +305,34 @@ public sealed class SpeechSession : IDisposable
             // it or a client that uses both sees two different answers for one
             // utterance.
             CurrentText = text;
+            CurrentStartOffset = startOffset;
             LastText = text;
             LastBoundary = null;
 
             // Under _emitGate, so a Stop() racing this cannot announce Stopping
             // before the Preparing it is stopping.
             Emit(SessionEvent.Preparing(text, startOffset, notice));
-        }
 
-        // A DEDICATED THREAD, not the pool. This task blocks for the whole
-        // utterance — paced by the device, seconds at a time — and so does the
-        // renderer it starts, which is the textbook case for LongRunning. On the
-        // pool, the renderer was queued from this worker onto its thread's LOCAL
-        // queue, and the worker then blocked waiting for it: unless another pool
-        // thread happened to be idle to steal it, the first word waited for the
-        // pool's starvation injection, about a second. CI measured 971 ms for one
-        // short sentence against a no-op sink; a busy daemon pays the same second
-        // between a keypress and speech. One thread start per utterance costs
-        // tens of microseconds. See SpeechSessionStressTests, pool starvation.
-        _worker = Task.Factory.StartNew(() => Run(text, startOffset, synthesisOptions, cts),
-            CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            // A DEDICATED THREAD, not the pool. This task blocks for the whole
+            // utterance — paced by the device, seconds at a time — and so does the
+            // renderer it starts, which is the textbook case for LongRunning. On the
+            // pool, the renderer was queued from this worker onto its thread's LOCAL
+            // queue, and the worker then blocked waiting for it: unless another pool
+            // thread happened to be idle to steal it, the first word waited for the
+            // pool's starvation injection, about a second. CI measured 971 ms for one
+            // short sentence against a no-op sink; a busy daemon pays the same second
+            // between a keypress and speech. One thread start per utterance costs
+            // tens of microseconds. See SpeechSessionStressTests, pool starvation.
+            //
+            // Started inside _emitGate and assigned under _gate (matching lock
+            // order: _emitGate, then _gate) so Dispose() cannot observe Preparing
+            // and yet wait on the previous utterance's completed _worker.
+            lock (_gate)
+            {
+                _worker = Task.Factory.StartNew(() => Run(text, startOffset, synthesisOptions, effectiveOptions, cts),
+                    CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            }
+        }
         return true;
     }
 
@@ -378,7 +394,7 @@ public sealed class SpeechSession : IDisposable
         // was stopped and B started — reset the event B's Speak had just set.
         lock (_gate)
         {
-            if (_state is not (SpeechState.Preparing or SpeechState.Speaking)) return;
+            if (_disposed || _state is not (SpeechState.Preparing or SpeechState.Speaking)) return;
             AfterPauseCheck?.Invoke();
             _unpaused.Reset();
         }
@@ -402,7 +418,22 @@ public sealed class SpeechSession : IDisposable
     [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
     public TimeSpan RendererStopTimeout { get; set; } = TimeSpan.FromSeconds(10);
 
-    public void Resume() => _unpaused.Set();
+    /// <summary>
+    /// How long <see cref="Dispose"/> waits for the worker thread to finish
+    /// before leaving <see cref="_unpaused"/> for the garbage collector instead of
+    /// disposing it under a still-running worker. Never set outside tests.
+    /// </summary>
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public TimeSpan DisposeTimeout { get; set; } = TimeSpan.FromSeconds(10);
+
+    public void Resume()
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _unpaused.Set();
+        }
+    }
 
     /// <summary>
     /// Stop whatever is playing and immediately speak <paramref name="text"/>
@@ -423,7 +454,8 @@ public sealed class SpeechSession : IDisposable
     /// </summary>
     /// <returns>False if the previous utterance did not release in time.</returns>
     public bool Restart(string text, SynthesisOptions synthesisOptions, int timeoutMs = 3000,
-        int startOffset = 0, string? notice = null)
+        int startOffset = 0, string? notice = null, SpeechSessionOptions? sessionOptions = null,
+        bool startPaused = false)
     {
         ArgumentNullException.ThrowIfNull(text);
         ArgumentNullException.ThrowIfNull(synthesisOptions);
@@ -438,7 +470,7 @@ public sealed class SpeechSession : IDisposable
         Stop();                                   // returns immediately if already Idle
         try { worker.Wait(timeoutMs); } catch { /* faulted or cancelled: either way it is done */ }
 
-        return Speak(text, synthesisOptions, startOffset, notice);
+        return Speak(text, synthesisOptions, startOffset, notice, sessionOptions, startPaused);
     }
 
     /// <summary>Wait for the current utterance to finish or stop. For tests and shutdown.</summary>
@@ -466,15 +498,9 @@ public sealed class SpeechSession : IDisposable
     /// would make the offsets depend on text nobody is going to hear.</para>
     /// </param>
     private void Run(string text, int startOffset, SynthesisOptions synthesisOptions,
-        CancellationTokenSource cts)
+        SpeechSessionOptions options, CancellationTokenSource cts)
     {
         var token = cts.Token;
-
-        // Snapshot once. Options is swappable (reload), and every read below
-        // has to see the same generation of config: the pipeline map, the chunk
-        // boundaries and the offset maps are all computed from it and are only
-        // consistent with each other.
-        var options = _options;
 
         var scheduler = new BoundaryScheduler();
         var clock = new PlaybackClock(_sink.SampleRate, options.PrimeMs);
@@ -870,6 +896,7 @@ public sealed class SpeechSession : IDisposable
         // Cleared after the terminal event, not before: a subscriber reacting to
         // Finished may want to know what finished.
         CurrentText = null;
+        CurrentStartOffset = 0;
         LastBoundary = null;
 
         SetStateLocked(SpeechState.Idle);
@@ -938,7 +965,10 @@ public sealed class SpeechSession : IDisposable
         }
 
         Stop();
-        try { _worker.Wait(TimeSpan.FromSeconds(10)); } catch { /* stopping */ }
-        _unpaused.Dispose();
+        Task worker;
+        lock (_gate) worker = _worker;
+        bool completed = false;
+        try { completed = worker.Wait(DisposeTimeout); } catch { completed = true; }
+        if (completed) _unpaused.Dispose();
     }
 }

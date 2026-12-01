@@ -85,10 +85,10 @@ public static class Dehyphenator
 
         for (int i = first; i < text.Length; i++)
         {
-            if (text[i] == SoftHyphen) continue;
-
             int drop = DropLength(text, i);
             if (drop > 0) { i += drop - 1; continue; }
+
+            if (text[i] == SoftHyphen) continue;
 
             sb.Append(text[i]);
             origins[kept++] = i;
@@ -131,6 +131,6 @@ public static class Dehyphenator
         return i - at;
     }
 
-    /// <summary>The hyphen-minus and U+2010, the Unicode hyphen.</summary>
-    private static bool IsHyphen(char c) => c == '-' || c == '\u2010';
+    /// <summary>The hyphen-minus, U+2010, and the soft hyphen U+00AD.</summary>
+    private static bool IsHyphen(char c) => c == '-' || c == '\u2010' || c == SoftHyphen;
 }

@@ -54,8 +54,6 @@ public sealed partial class DaemonServer
     /// </summary>
     private async Task RenderAsync(StreamWriter writer, Request request, CancellationToken token)
     {
-        RefreshConfig(force: false);
-
         // TRAP 11, AND IT ARRIVES WHETHER ANYONE ASKED FOR IT. speechd clients
         // can set SSML mode, and the gate probe measured what that means here: a
         // plain `spd-say "hello"` reaches a module as <speak>hello</speak>. Fed
@@ -85,9 +83,65 @@ public sealed partial class DaemonServer
         // SynthTextPipeline the hotkey and the Windows engine run, so
         // pronunciation rules, hyphen joins and the invisible-character strip
         // apply to a screen reader as they do everywhere else.
-        var renderOptions = _config.SessionOptionsFor(request.Voice);
-        var steps = PlanRender(_config, fragments, renderOptions, request);
-        int chunkCount = steps.Count(x => x.Text is not null);
+        //
+        // ROUTE FIRST, AND REFUSE ON ERROR RATHER THAN RENDERING ANYWAY. Select
+        // is what discovers "there are no models yet", and since 2026-08-27 it
+        // reports that instead of throwing.
+        //
+        // AND HOLD THE ENGINE IT CHOSE UNTIL THE LAST CHUNK. This loop used to
+        // route once and then synthesise every chunk through the router, which
+        // answers with whatever is selected NOW — and a render does not keep the
+        // session busy, so a hotkey press or another render could switch engines
+        // halfway through. The rest of the sentence then reached Supertonic with
+        // PiperOptions (or the reverse), Require threw, and the screen reader
+        // was cut off mid-word. Reported 2026-10-04; see Select(id, out lease)
+        // for why this pins instead of making renders count as busy.
+        SpeechSessionOptions renderOptions;
+        List<RenderStep> steps;
+        int chunkCount;
+        EngineRoutingSynthesizer.EngineLease? lease = null;
+        string? refusal = null;
+        bool noEngines = false;
+
+        lock (_utteranceGate)
+        {
+            RefreshConfig(force: false);
+
+            string? requestedVoice = NonBlank(request.Voice);
+            string? requestedLanguage = NonBlank(request.Language);
+            string renderVoice;
+            lock (_configGate)
+            {
+                renderOptions = _config.SessionOptionsFor(requestedVoice);
+                steps = PlanRender(
+                    _config,
+                    fragments,
+                    renderOptions,
+                    request with { Voice = requestedVoice, Language = requestedLanguage });
+                renderVoice = requestedVoice ?? _config.ConfiguredVoice;
+            }
+
+            chunkCount = steps.Count(x => x.Text is not null);
+            if (chunkCount > 0)
+            {
+                if (_engines is not { } engines)
+                {
+                    noEngines = true;
+                }
+                else
+                {
+                    _utteranceStarted = true;
+                    _switch?.ReevaluateWhenIdle();
+                    var selection = engines.Select(renderVoice, out lease);
+                    // The whole admission policy, decided rather than emergent — trap 12 and
+                    // trap 14. It lives in Core because it is otherwise reachable only
+                    // through a fully built DaemonServer, which is to say not testable at
+                    // all; see RenderAdmission for why the press wins and what that costs.
+                    refusal = RenderAdmission.Refuse(_session.State, selection.NeedsIdle, selection.Error);
+                }
+            }
+        }
+        using var engine = lease;
 
         if (chunkCount == 0)
         {
@@ -102,32 +156,13 @@ public sealed partial class DaemonServer
             return;
         }
 
-        if (_engines is not { } engines)
+        if (noEngines)
         {
             await WriteAsync(writer, Response.Fail("this daemon has no engine"));
             return;
         }
 
-        // ROUTE FIRST, AND REFUSE ON ERROR RATHER THAN RENDERING ANYWAY. Select
-        // is what discovers "there are no models yet", and since 2026-08-27 it
-        // reports that instead of throwing.
-        //
-        // AND HOLD THE ENGINE IT CHOSE UNTIL THE LAST CHUNK. This loop used to
-        // route once and then synthesise every chunk through the router, which
-        // answers with whatever is selected NOW — and a render does not keep the
-        // session busy, so a hotkey press or another render could switch engines
-        // halfway through. The rest of the sentence then reached Supertonic with
-        // PiperOptions (or the reverse), Require threw, and the screen reader
-        // was cut off mid-word. Reported 2026-10-04; see Select(id, out lease)
-        // for why this pins instead of making renders count as busy.
-        var selection = engines.Select(request.Voice, out var lease);
-        using var engine = lease;
-
-        // The whole admission policy, decided rather than emergent — trap 12 and
-        // trap 14. It lives in Core because it is otherwise reachable only
-        // through a fully built DaemonServer, which is to say not testable at
-        // all; see RenderAdmission for why the press wins and what that costs.
-        if (RenderAdmission.Refuse(_session.State, selection.NeedsIdle, selection.Error) is { } refusal)
+        if (refusal is not null)
         {
             await WriteAsync(writer, Response.Fail(refusal));
             return;
@@ -320,8 +355,8 @@ public sealed partial class DaemonServer
                     // A fragment's language beats the request's, which beats the
                     // configured one — null falls through each, as on Windows.
                     var plan = config.Utterance(
-                        request.Voice,
-                        fragment.Lang ?? request.Language,
+                        NonBlank(request.Voice),
+                        NonBlank(fragment.Lang) ?? NonBlank(request.Language),
                         speechdScale * SpeechRate.RateAdjScale(fragment.RateAdj));
 
                     // The hotkey path's lead cap, on the first chunk of the

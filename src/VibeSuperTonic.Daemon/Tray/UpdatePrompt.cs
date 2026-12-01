@@ -77,6 +77,7 @@ internal sealed class UpdatePrompt : IDisposable
                     if (e.Action == ActionUpdate) _updateNow();
                     else _log("update: the user chose Later");
                 },
+                flags: ObserverFlags.None,
                 emitOnCapturedContext: false);
 
             _id = await _connection.CallMethodAsync(Build(revision), (Message m, object? _) => m.GetBodyReader().ReadUInt32());

@@ -25,6 +25,7 @@
     <Project Path="src/VibeSuperTonic.SpeechD/VibeSuperTonic.SpeechD.csproj" />
     <Project Path="src/VibeSuperTonic.SpeechD.Tests/VibeSuperTonic.SpeechD.Tests.csproj" />
     <Project Path="src/VibeSuperTonic.Ui/VibeSuperTonic.Ui.csproj" />
+    <Project Path="src/VibeSuperTonic.Ui.Tests/VibeSuperTonic.Ui.Tests.csproj" />
   </Folder>
   <Folder Name="/spike/">
     <Project Path="spike/phase0-linux/Phase0.csproj" />

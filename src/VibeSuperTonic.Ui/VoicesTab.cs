@@ -57,8 +57,15 @@ public sealed class VoicesTab : UserControl
     /// <summary>Where settings.json is, learned from <c>config</c>. Null until the first refresh.</summary>
     private string? _settingsPath;
 
-    /// <summary>One install at a time here as well as in the daemon, so the buttons can say so.</summary>
-    private bool _busy;
+    /// <summary>One install at a time here as well as in the daemon, surviving row rebuilds.</summary>
+    private readonly VoiceDownloadTracker _tracker = new();
+    private (string VoiceId, Button Install, ProgressBar Bar, TextBlock Text)? _activeRow;
+    private int _refreshSeq;
+    private int _pendingForceSeq;
+    private int _statusSeq;
+    private int _installSeq;
+    private bool _loading;
+    internal Func<VoiceEntry, Task<bool>>? ConfirmLicenceForTest { get; set; }
 
     public VoicesTab(DaemonClient client)
     {
@@ -68,19 +75,20 @@ public sealed class VoicesTab : UserControl
         AutomationProperties.SetName(_quality, "Filter by quality");
 
         var refresh = new Button { Content = "Refresh" };
-        refresh.Click += async (_, _) => await RefreshAsync();
+        refresh.Click += async (_, _) => await RefreshAsync(null, force: true);
 
         _search.TextChanged += (_, _) => Render();
-        _language.SelectionChanged += (_, _) => Render();
+        _language.SelectionChanged += (_, _) => { if (!_loading) Render(); };
         _quality.SelectionChanged += (_, _) => Render();
+
+        refresh.SetValue(DockPanel.DockProperty, Dock.Left);
+        refresh.Margin = new Thickness(0, 0, 8, 0);
 
         Content = new ScrollViewer
         {
             Content = Ui.Page(
-                new StackPanel
+                new DockPanel
                 {
-                    Orientation = Orientation.Horizontal,
-                    Spacing = 8,
                     Children = { refresh, _status },
                 },
                 Heading("INSTALLED"),
@@ -114,47 +122,86 @@ public sealed class VoicesTab : UserControl
 
     // ------------------------------------------------------------------ refresh
 
-    private async Task RefreshAsync()
+    public Task RefreshAsync() => RefreshAsync(null, force: false);
+
+    private async Task RefreshAsync(string? statusOverride = null, bool force = false)
     {
-        var reply = await _client.SendAsync(new Request { Verb = RequestVerb.Voices });
-        if (reply?.Voices is not { } payload)
+        bool protect = force || statusOverride is not null;
+        if (!protect && _pendingForceSeq != 0) return;
+
+        int seq = ++_refreshSeq;
+        int statusSeq = ++_statusSeq;
+        if (protect) _pendingForceSeq = seq;
+
+        try
         {
-            _status.Text = "no daemon is running — the next hotkey press starts one.";
-            _installed.Children.Clear();
-            _available.Children.Clear();
-            return;
+            var reply = await _client.SendAsync(new Request { Verb = RequestVerb.Voices });
+            if (seq != _refreshSeq) return;
+
+            if (reply?.Voices is not { } payload)
+            {
+                if (statusOverride is not null || statusSeq == _statusSeq)
+                {
+                    _statusSeq++;
+                    _status.Text = statusOverride ?? "no daemon is running — the next hotkey press starts one.";
+                }
+                _payload = null;
+                _activeRow = null;
+                _installed.Children.Clear();
+                _available.Children.Clear();
+                return;
+            }
+
+            // Where to write a choice. Asked once per refresh rather than cached for
+            // the life of the window: an AppImage's data directory is decided at
+            // start and a user can move the store between runs.
+            var config = await _client.SendAsync(new Request { Verb = RequestVerb.Config });
+            if (seq != _refreshSeq) return;
+
+            _payload = payload;
+            _settingsPath = config?.Config is { } c ? Path.Combine(c.DataDir, "settings.json") : null;
+
+            var languages = payload.Available
+                .Select(v => v.Language)
+                .Where(l => !string.IsNullOrWhiteSpace(l))
+                .Distinct()
+                .OrderBy(l => l, StringComparer.CurrentCulture)
+                .ToList();
+            languages.Insert(0, "all languages");
+
+            _loading = true;
+            try
+            {
+                string? chosen = _language.SelectedItem as string;
+                _language.ItemsSource = languages;
+                _language.SelectedItem = chosen is not null && languages.Contains(chosen) ? chosen : languages[0];
+            }
+            finally
+            {
+                _loading = false;
+            }
+
+            if (statusOverride is not null || statusSeq == _statusSeq)
+            {
+                _statusSeq++;
+                _status.Text = statusOverride
+                               ?? $"{payload.Installed.Count} installed, {payload.Available.Count} available" +
+                                  (payload.CatalogRevision is { } rev ? $" (catalog pinned to {rev})" : "");
+            }
+
+            Render();
         }
-
-        _payload = payload;
-
-        // Where to write a choice. Asked once per refresh rather than cached for
-        // the life of the window: an AppImage's data directory is decided at
-        // start and a user can move the store between runs.
-        var config = await _client.SendAsync(new Request { Verb = RequestVerb.Config });
-        _settingsPath = config?.Config is { } c ? Path.Combine(c.DataDir, "settings.json") : null;
-
-        var languages = payload.Available
-            .Select(v => v.Language)
-            .Where(l => !string.IsNullOrWhiteSpace(l))
-            .Distinct()
-            .OrderBy(l => l, StringComparer.CurrentCulture)
-            .ToList();
-        languages.Insert(0, "all languages");
-
-        string? chosen = _language.SelectedItem as string;
-        _language.ItemsSource = languages;
-        _language.SelectedItem = chosen is not null && languages.Contains(chosen) ? chosen : languages[0];
-
-        _status.Text = $"{payload.Installed.Count} installed, {payload.Available.Count} available" +
-                       (payload.CatalogRevision is { } rev ? $" (catalog pinned to {rev})" : "");
-
-        Render();
+        finally
+        {
+            if (protect && _pendingForceSeq == seq) _pendingForceSeq = 0;
+        }
     }
 
     private void Render()
     {
         _installed.Children.Clear();
         _available.Children.Clear();
+        _activeRow = null;
 
         if (_payload is not { } payload) return;
 
@@ -268,12 +315,20 @@ public sealed class VoicesTab : UserControl
 
         var sample = new Button { Content = "Sample" };
         AutomationProperties.SetName(sample, $"Sample {v.Id}");
-        sample.Click += async (_, _) => await _client.SendAsync(new Request
+        sample.Click += async (_, _) =>
         {
-            Verb = RequestVerb.Speak,
-            Voice = Chosen(),
-            Text = SampleText(v),
-        });
+            int statusSeq = ++_statusSeq;
+            var reply = await _client.SendAsync(new Request
+            {
+                Verb = RequestVerb.Seek,
+                Offset = 0,
+                Voice = Chosen(),
+                Text = SampleText(v),
+            });
+            if (statusSeq != _statusSeq) return;
+            if (reply is null) { _statusSeq++; _status.Text = "no daemon is running — the next hotkey press starts one."; }
+            else if (!reply.Ok) { _statusSeq++; _status.Text = reply.Error ?? "the daemon refused to speak."; }
+        };
         buttons.Children.Add(sample);
 
         // Supertonic has no Remove: it is the product's default engine and one
@@ -312,7 +367,17 @@ public sealed class VoicesTab : UserControl
 
         var install = new Button { Content = "Download" };
         AutomationProperties.SetName(install, $"Download {v.Id}");
-        install.Click += async (_, _) => await InstallAsync(v, install, progress, progressText);
+        install.Click += async (_, _) => await InstallAsync(v);
+
+        if (_tracker.IsDownloading(v.Id))
+        {
+            install.IsEnabled = false;
+            install.Content = "Downloading…";
+            progress.IsVisible = true;
+            progress.Value = _tracker.ProgressFraction;
+            progressText.Text = _tracker.StatusText;
+            _activeRow = (v.Id, install, progress, progressText);
+        }
 
         // FIXED COLUMNS, and the button before the licence. The licence text runs
         // from nothing to a full Creative Commons URL, so with it in front every
@@ -374,6 +439,7 @@ public sealed class VoicesTab : UserControl
     {
         if (_settingsPath is not { } path)
         {
+            _statusSeq++;
             _status.Text = "cannot write settings — no daemon answered `config`.";
             return;
         }
@@ -391,14 +457,14 @@ public sealed class VoicesTab : UserControl
         }
         catch (Exception ex)
         {
+            _statusSeq++;
             _status.Text = $"could not write {path}: {ex.Message}";
             return;
         }
 
         // No verb needed: the daemon notices the mtime and re-reads. The refresh
         // is so the dot moves now rather than at the next press.
-        _status.Text = $"{qualifiedId} will be used from the next utterance.";
-        await RefreshAsync();
+        await RefreshAsync($"{qualifiedId} will be used from the next utterance.", force: true);
     }
 
     private async Task RemoveAsync(VoiceEntry v)
@@ -412,24 +478,34 @@ public sealed class VoicesTab : UserControl
         // The daemon refuses to remove the configured default, and that refusal
         // is the useful one — it is shown rather than swallowed, and the fix is
         // to click Use on another row first.
-        _status.Text = reply?.Voice?.Message ?? reply?.Error ?? "no daemon answered.";
-        await RefreshAsync();
+        string status = reply?.Voice?.Message ?? reply?.Error ?? "no daemon answered.";
+        await RefreshAsync(status, force: true);
     }
 
-    private async Task InstallAsync(VoiceEntry v, Button install, ProgressBar bar, TextBlock text)
+    private async Task InstallAsync(VoiceEntry v)
     {
-        if (_busy)
+        if (_tracker.IsActive)
         {
+            _statusSeq++;
             _status.Text = "one download at a time.";
             return;
         }
 
-        if (!await ConfirmLicenceAsync(v)) return;
+        bool accepted = ConfirmLicenceForTest is { } testConfirm
+            ? await testConfirm(v)
+            : await ConfirmLicenceAsync(v);
+        if (!accepted) return;
 
-        _busy = true;
-        install.IsEnabled = false;
-        install.Content = "Downloading…";
-        bar.IsVisible = true;
+        if (!_tracker.TryBegin(v.Id))
+        {
+            _statusSeq++;
+            _status.Text = "one download at a time.";
+            return;
+        }
+
+        int installSeq = ++_installSeq;
+        Render();
+        string? status = null;
 
         try
         {
@@ -442,35 +518,40 @@ public sealed class VoicesTab : UserControl
                 },
                 reply => Dispatcher.UIThread.Post(() =>
                 {
+                    if (installSeq != _installSeq) return;
                     if (reply.VoiceProgress is not { } p) return;
 
-                    if (p.Message is { } message) { text.Text = message; return; }
-                    if (p.BytesTotal <= 0) return;
-
-                    bar.Value = (double)p.BytesReceived / p.BytesTotal;
-                    text.Text = $"{p.BytesReceived / (1024 * 1024)}/{p.BytesTotal / (1024 * 1024)} MB";
+                    _tracker.Update(p);
+                    if (_activeRow is { } row && _tracker.IsDownloading(row.VoiceId))
+                    {
+                        row.Bar.Value = _tracker.ProgressFraction;
+                        row.Text.Text = _tracker.StatusText;
+                    }
                 }));
 
             if (final is null)
             {
-                _status.Text = "the daemon closed the connection mid-download.";
+                status = "the daemon closed the connection mid-download.";
                 return;
             }
 
-            _status.Text = final.Voice?.Message ?? final.Error ?? "install finished.";
+            status = final.Voice?.Message ?? final.Error ?? "install finished.";
 
             // Calibration continues in the background after the reply, so the row
             // is refreshed and the notice kept: the voice works now, and its rate
             // is approximate for the next few seconds.
-            if (final.Notice is { } notice) _status.Text += "  " + notice;
+            if (final.Notice is { } notice) status += "  " + notice;
+        }
+        catch (Exception ex)
+        {
+            status = $"install failed: {ex.Message}";
         }
         finally
         {
-            _busy = false;
-            install.IsEnabled = true;
-            install.Content = "Download";
-            bar.IsVisible = false;
-            await RefreshAsync();
+            ++_installSeq;
+            _tracker.Complete();
+            _activeRow = null;
+            await RefreshAsync(status, force: true);
         }
     }
 

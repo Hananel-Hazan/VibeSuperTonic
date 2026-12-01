@@ -8,7 +8,7 @@
 #     vst_check_composed_tree  "$staging" "$version"   # dies on the first failure
 #     vst_check_store_metadata "$staging" "$version"
 #
-# pack-tar.sh composes dist/release-linux/VibeSuperTonic and asserts eleven
+# pack-tar.sh composes dist/release-linux/VibeSuperTonic and asserts twelve
 # things about it. The snap and the Flatpak are built from that tree, as the
 # AppImage is, so they inherit those assertions rather than copying them. What
 # this file re-asks is the cheap subset whose failure the SEQUENCE can cause: a
@@ -61,6 +61,10 @@ vst_check_composed_tree() {
     found="$(find "$staging" -name 'ffmpeg' -print -quit)"
     [[ -z "$found" ]] || die "the composed tree contains an ffmpeg ($found). Only the store packages
        carry one, added after this tree by build/build-ffmpeg.sh."
+
+    found="$(find "$staging" -maxdepth 1 -name '.espeak-*' -print -quit)"
+    [[ -z "$found" ]] || die "stray espeak probe file in the composed tree ($found).
+       _assert_espeak in pack-tar.sh must write probe files to a temp directory, not \$staging."
 
     [[ -x "$staging/sandbox-setup.sh" ]] || die "sandbox-setup.sh is missing from the composed tree.
        Without it a snap or Flatpak user has no way to bind the hotkeys."
