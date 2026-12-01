@@ -266,10 +266,59 @@ Every item from `CODE-REVIEW-2026-11-09.md` that is still open or partially fixe
 
 ---
 
-## Suggested order
+## 7. Post-v0.3.1 bug hunt (2026-12-01, items 154–164)
 
-1. **Patch release (`0.3.1`) — Fix First safety & 0.3.0 regressions:** #112 (`LazyAudioSink` thread safety), #114 (`ReadSelection` provider re-evaluation), #115 (`PiperVoiceInstaller` resume + verify-before-move), #116 (leaked `.espeak-*.wav`), #119–121 (UI 4C/2D fixes + `VoicesTab` status/progress), #122/55 (SpeechD `SendAudio` non-blocking reads), #128 (`UiAttachedChanged` on detach), #147 (`appimage-speechd.sh --check`).
-2. **Windows safety & CLI/settings catch-up:** #113 (`SupertonicAdapter` watchdog disposal + `SPVES_ABORT` terminate), #117 (Launcher CLI parser + `--set` validation), #118 (`TelemetryWriter` lock), #141 (`SupertonicSdk` DML fallback / `SessionOptions` / read-only cache), #142–145 (all-users checks, repair dedup, broken settings, `ResetToDefaults`).
-3. **Core & Daemon edge cases:** #123 (`CutSecondAtClause` multi-sentence + CJK), #124 (`ModelDownloader` progress/206/cancel), #125 (`Ssml` BOM & comment apostrophes), #126 (`Sonic` zero-speed guard), #129–136 (Daemon races, X11 UI PID & `CLIPBOARD TIMESTAMP` stall, `PortalCopyKey`, `StepRate`, `VoiceInstallAsync`, `CtlArgs`), #109 (Wayland offer lifetime).
-4. **CI, docs & warnings polish:** #148–152 (`release.yml`, `--cleanup=verbatim` tag rule, `parity` in `needs:`, `RELEASE_NOTES.md`, `README.md`, `INSTALL.txt` + item 111 AT-SPI note), #69 (last 2 `Tmds.DBus` `CS0618` warnings), #73–74 (remaining counts & early-exiting pipelines), #153 (targeted regression tests).
-5. **Next feature release:** #97 (voice per language by script) paired with #99 (per-language pronunciation rule sets), and deciding whether to bring #84's edge trimming to Export, SpeechD, Windows, and chunk 0's leading 0.5 s silence.
+Read-only audit of `v0.3.1` Batch 1 (`5ffb10e..3df47f2`) and surrounding paths. Numbering continues at **154** so earlier item references stay intact. All items below were verified directly in live source.
+
+### High severity
+
+154. **Fixed in `v0.3.1` pre-push hotfix (2026-12-01) — Batch 1 regression (`#133` × `#120`): `DaemonServer.Seek` inherits the interrupted utterance's `_activeVoice`/`_activeLanguage` onto brand-new utterances.** Re-checked. `Daemon/DaemonServer.cs:1731-1744` applied `_activeVoice`/`_activeLanguage` whenever `!idle && NonBlank(request.Voice) is null` without checking `request.Text is null`. Fixed to inherit active voice/language only when `request.Sentences is not null || request.Text is null`, verified with `UtterancePipelineTests.Seek_with_new_text_does_not_inherit_interrupted_voice_or_language`.
+
+155. **Fixed in `v0.3.1` pre-push hotfix (2026-12-01) — `VoicesTab`: explicit `Foreground = null` hides licence text on all 55 non-NC voices.** Re-checked. `Ui/VoicesTab.cs:360, 616` initialized `TextBlock` with `Foreground = v.LicenceClass == "nc" ? Brushes.OrangeRed : null`, overriding Avalonia 11 theme inheritance. Fixed to omit `Foreground` unless `"nc"`, verified with `VoicesTabTests.VoicesTab_non_NC_licence_text_leaves_Foreground_unset_and_NC_uses_OrangeRed`.
+
+156. **Linux native use-after-free on drain timeout in `OrtSynthesizer.Dispose()` and `PiperSynthesizer.Dispose()`, plus GPU `SessionOptions` leak.** Re-checked. `Onnx.Ort/OrtSynthesizer.cs:293-305` and `Onnx.Ort/PiperSynthesizer.cs:293-303` wait `_drained.Wait(DisposeDrainTimeout)` and deliberately skip `_drained.Dispose()` when `!drained`, yet unconditionally call `_tts?.Dispose()` / `_session?.Dispose()` underneath a still-running native `Run()` (Linux counterpart to Windows `#113`). Also `PiperSynthesizer.cs:263-275` leaks `SessionOptions` on the GPU happy path. Fix: dispose `_tts`/`_session` only inside `if (drained)` (matching `LazyAudioSink.Dispose()`), and wrap `sessionOptions` in `using var`.
+
+157. **Snap tray-opened document portal I/O still fails on Batch 1 stream pickers, and `SnapDocumentGrant`/`ExportTab.ExportAsync` swallow/escape errors.** Re-checked. `Ui/PronunciationsTab.cs:349, 413`, `Ui/ExportTab.cs:258, 428-544`, `Ui/ReaderTab.cs:610`, `Ui/SnapDocumentGrant.cs:44-53`: Batch 1's `OpenReadAsync()`/`OpenWriteAsync()` fixes Flatpak, but a tray-opened Snap window (`snap.vibesupertonic_ctl`) still needs `org.freedesktop.portal.Documents.GrantPermissions` (read or read+write) before touching `/run/user/<uid>/doc/...`. `SnapDocumentGrant` also catches only `DBusException` (missing connect `IOException`/`SocketException`), and `ExportTab.ExportAsync` has `try/finally` with no `catch`, letting failures escape `async void`. Fix: add read/write `SnapDocumentGrant.EnsureAccessibleAsync(path, write)` catching `Exception`, call it before `OpenReadAsync`/`OpenWriteAsync` when `TryGetLocalPath()` is non-null, and add a `catch` block in `ExportTab.ExportAsync`.
+
+### Medium severity
+
+158. **Fixed in `v0.3.1` pre-push hotfix (2026-12-01) — `PronunciationsTab.ExportAsync` can truncate an existing file to 0 bytes; `TuneTab.ResetAsync` clears `_togglesTouched` on non-Global scopes.** Re-checked. Removed the post-`OpenWriteAsync()` early return in `Ui/PronunciationsTab.cs` (leaving only the `_status.Text` guard) and guarded `_togglesTouched = false` on `kind == SettingsScopeKind.All` in `Ui/TuneTab.cs:907`; verified with `PronunciationsTabTests.PronunciationsTab_ExportToFile_writes_JSON_even_if_statusSeq_advances_during_OpenWriteAsync` and `TuneTabAndSettingsFileTests.TuneTab_ResetAsync_non_Global_scope_preserves_unsaved_togglesTouched`.
+
+159. **Incomplete `#112` & `#135` in `DaemonServer`: `TryOpen()` ordering, dropped `engineNote` in `RestartAtLocked`, and `--voice`/`--lang` ignored in `RenderAsync`.** Re-checked.
+     - `Daemon/DaemonServer.cs:2082`: `StartSpeaking` calls `NotReadyToSpeak()` (`_sink.TryOpen()`) before checking `_session.State != SpeechState.Idle`, so a non-interrupting `Speak` while paused/between writes can drop/reopen the sink before failing `"busy"`. All three speak paths (`:1614, :1906, :2082`) also call `TryOpen()` *before* `PlanUtterance()` calls `_sink.Retune(sampleRate)`, immediately tearing down and deferring the real open onto the worker thread.
+     - `Daemon/DaemonServer.cs:1910-1939`: `RestartAtLocked` discards `engineNote` (`out _`), dropping uncalibrated-Piper notices from all UI speak buttons after `#120` (and `StepRate` overwrites `Notice` instead of combining).
+     - `Daemon/DaemonServer.Render.cs:110-121`: `RenderAsync` does not fall back to `_options.VoiceOverride` / `_options.LanguageOverride`.
+     - Fix: check idle first in `StartSpeaking`, run `_sink.TryOpen()` after `PlanUtterance()`/`Retune()`, propagate `engineNote` through `RestartAtLocked`/`StepRate`, and fall back to daemon overrides in `RenderAsync`.
+
+160. **Unlocked `HostConfig.Reload()` vs `ProviderSwitchingSynthesizer` race, and background Piper calibration resurrecting removed voice directories.** Re-checked.
+     - `Daemon/HostConfig.cs:736-737` sets `_rawSettings = null` and calls `_scoped.Clear()` unlocked while `ProviderSwitchingSynthesizer.FallBackToCpu()`/`:563` `Unlatch()` call `HostConfig.SettingsFor()` on worker threads without holding `_configGate`/`_utteranceGate`. Fix: swap an immutable `(LinuxSettings, JsonObject?, ConcurrentDictionary)` snapshot atomically on reload.
+     - `Daemon/EngineRoutingSynthesizer.cs:345-402` & `Core/Synthesis/Piper/PiperRate.cs:203-221`: `VoiceRemove` deletes `models/piper/<id>/` without cancelling an in-flight `StartCalibration` task; when calibration finishes, `TrySave()` recreates the directory and writes stale `calibration.json` (and `_calibration` is never cancelled on `Dispose()`). Fix: per-voice `CancellationTokenSource` cancelled in `ForgetCalibration` and `Dispose`, checking voice presence before saving.
+
+161. **Batch 1 UI edge cases (`ReaderTab`, `MainWindow`/`DaemonClient`, `ExportTab`, UTF-16 surrogates).** Re-checked.
+     - `Ui/ReaderTab.cs:325, 397-400, 457-500, 510`: soft-wrapped visual-line `End`/`Up`/`Down` lands on the next line's first character or skips lines; cross-slice Shift selection + `Enter` reads clamped `_sliceStart + _text.SelectionStart` instead of `Math.Min(_caretAnchor, _caretActive)`; `BringIntoView` calls `_text.Measure(new Size(0, ...))` when detached/before layout.
+     - `Ui/MainWindow.cs:44, 225-244, 366-376` & `Ui/DaemonClient.cs:78-116`: `_verbNotice` never clears on reconnect/Preparing; initial failed connect/autostart never emits `ConnectedChanged(false)`, leaving `EngineOfflineBar` hidden.
+     - `Ui/ExportTab.cs:148, 231-249, 424-499, 554-567`: `SetBusy` omits `_stopPreview`; `LoadFileAsync` lacks `_exporting` guard and `ChosenVoice`/`ChosenBitrate` are read after pre-render awaits.
+     - `Ui/ReaderSlice.cs:22-30`, `Ui/ReaderNavigation.cs:19-20`, `Ui/ReaderTab.cs:353`, `Ui/ExportTab.cs:384`: UTF-16 surrogate pairs can be split during slicing, Left/Right stepping, or truncation.
+
+162. **CI, AUR & packaging script defects.** Re-checked.
+     - **Fixed in `v0.3.1` pre-push hotfix (2026-12-01):** `.github/workflows/build.yml:133-135` dropped hardcoded `LogFileName=results.trx` so all 4 Linux test projects emit distinct `.trx` files under `TestResults/`.
+     - `build/aur/PKGBUILD:40-44` & `.SRCINFO:25-29`: all 5 `sha256sums` are `'SKIP'`; populate the 4 deterministic repo-file hashes and update the AppImage hash on release.
+     - `build/sandbox-setup.sh:169-185` & `build/appimage-speechd.sh:72-80`: Flatpak `--help`/`-h` and unknown typo flags (e.g. `--chekc`) still clobber `~/.local/bin/vst-speechd` before `speechd-install.sh` validates args.
+     - `build/vst-autotune.sh:104-112, 146-149, 202`: `nvidia-smi` fallback wedges autotune on `Provider=gpu` when `runtime/cuda` is not installed; raw `eval` on JSON values lacks `int()`/`float()` coercion; `write_provider` lacks `os.makedirs(d, exist_ok=True)`.
+     - `.github/workflows/release.yml:35-38, 60, 83`: `workflow_dispatch` on a `v*` branch overrides `inputs.version` (missing `github.ref_type == 'tag'` check) and doesn't strip an optional leading `v`; `build/pack-appimage.sh:290` `AppRun --help` (`sed -n '3,25p'`) cuts off mid-sentence before the `pkill` command (`3,36p`).
+
+163. **Windows `Launcher/Ui/ExportTab.cs`: `SoundPlayer.PlaySync()` freezes WinForms UI and leaks preview temp WAV on cancel.** Re-checked. `Launcher/Ui/ExportTab.cs:364-388` calls `player.PlaySync()` on the WinForms UI thread after `await Task.Run(...)`, freezing the Control Panel for 5–20 s; early return on `ct.IsCancellationRequested` (`:370`) or render exception skips the `finally` delete at `:384-387`. Fix: wrap render + off-thread playback in a single `try/finally` deleting `tempWav` and register `ct.Register(player.Stop)`.
+
+### Low severity
+
+164. **Small Linux Core, Daemon & SpeechD edge cases.** Re-checked.
+     - `Core/Models/ModelDownloader.cs:252-337`: on single-source Piper downloads (0 mirrors), a resumed `206` `Content-Range`, length, or SHA-256 mismatch deletes `.part` and returns `false` instead of retrying from byte 0 (`have = 0; continue;` when `have > 0 && attempt == 0`, matching HTTP `416`).
+     - `SpeechD/SpeechdModule.cs:858-873` & `SpeechD/LineReader.cs:185-197`: `poll(2)` loops omit `POLLNVAL` (`0x020`), risking a tight spin if a polled fd is invalid.
+     - `Core/Session/SpeechSession.cs:384` & `Daemon/Program.cs:516-557`: `SpeechSession.Stop()` calls `_unpaused.Set()` outside `_gate` without a `_disposed` check; `Daemon/Program.cs` disposes `TrayIcon` before `DaemonServer` without unsubscribing events or nulling `_connection`.
+
+---
+
+## Suggested order (updated 2026-12-01)
+
+1. **Patch release `v0.3.1` (Batch 1 + pre-push hotfix — packed & tagged locally, pending user test-drive & push):** Tracks 1A–1D (`#112`, `#114`–`#116`, `#119`–`#129`, `#130`–`#131`, `#133`–`#135`, `#138`–`#140` Linux UI, `#147`–`#153` Linux, `#45`, `#55`, `#69` Linux, `#73`–`#74`, `#39`/`#111`) plus pre-push hotfixes `#154`, `#155`, `#158`, and `#162` (`build.yml` `results.trx`).
+2. **Release `0.4.0` — everything after `v0.3.1` folded into one release:** See [docs/0.4.0-PLAN.md](0.4.0-PLAN.md) for the full batch structure covering Windows catch-up (`#113`, `#117`–`#118`, `#141`–`#146`, `#149` Windows, `#163`, `#140` `RenderHost`, `#69` `TestHarness`), remaining Linux review & bug-hunt items (`#156`–`#157`, `#159`–`#162` remaining, `#164`, `#132`, `#136`–`#137`, `#109`, `#44`/`#110`, `#42`, `#100`, `#15`, `#29`, `#59`, `#65`, `#68`/`#90`), and the `0.4.0` feature pillars (`#97` voice per language by script, `#99` per-language pronunciations, `#84` Export/SpeechD/Windows/chunk-0 parity, Linux pitch shifting, MPRIS2 headphone/media controls, in-app Shortcuts + `GlobalShortcuts`/`Background` portals, AutoCopy clipboard restore, diagnostics bundle, and Reader paste/progress).
