@@ -66,19 +66,19 @@
   </description>
 
   <!-- Pinned to the release tag so the URLs never move (Flathub asks for that).
-       They resolve once v0.3.1 is pushed; the build validates with no network. -->
+       They resolve once v0.3.2 is pushed; the build validates with no network. -->
   <screenshots>
     <screenshot type="default">
       <caption>Reading the selection aloud, highlighting each word</caption>
-      <image>https://raw.githubusercontent.com/Hananel-Hazan/VibeSuperTonic/v0.3.1/docs/screenshots/reader.png</image>
+      <image>https://raw.githubusercontent.com/Hananel-Hazan/VibeSuperTonic/v0.3.2/docs/screenshots/reader.png</image>
     </screenshot>
     <screenshot>
       <caption>Downloading voices, with each voice's licence shown first</caption>
-      <image>https://raw.githubusercontent.com/Hananel-Hazan/VibeSuperTonic/v0.3.1/docs/screenshots/voices.png</image>
+      <image>https://raw.githubusercontent.com/Hananel-Hazan/VibeSuperTonic/v0.3.2/docs/screenshots/voices.png</image>
     </screenshot>
     <screenshot>
       <caption>Engine, voice, speed and quality, for all voices or just one</caption>
-      <image>https://raw.githubusercontent.com/Hananel-Hazan/VibeSuperTonic/v0.3.1/docs/screenshots/tune.png</image>
+      <image>https://raw.githubusercontent.com/Hananel-Hazan/VibeSuperTonic/v0.3.2/docs/screenshots/tune.png</image>
     </screenshot>
   </screenshots>
 
@@ -113,6 +113,19 @@
 
   <releases>
     <!-- The date is the day it is packed; docs/RELEASING.md step 1 sets it. -->
+    <release version="0.3.2" date="2026-12-06" type="stable">
+      <description>
+        <p>Multilingual voice routing, smart text cleanup, headphone and desktop media controls, in-app shortcuts, and cross-platform reliability fixes.</p>
+        <ul>
+          <li>Automatic script detection routes mixed-language passages to per-language voices and per-language pronunciation rules</li>
+          <li>Smart speech text cleanup strips noisy Markdown, URLs, code blocks, dividers, emojis, and long hashes while keeping word highlights aligned</li>
+          <li>MPRIS2 media controls let headphone buttons and desktop media widgets play, pause, skip sentences, and stop while reading</li>
+          <li>In-app Shortcuts tab supports live XDG GlobalShortcuts configuration on Plasma 6 and GNOME alongside autostart setup</li>
+          <li>Duration-preserving pitch shifting, chunk-edge and leading-silence trimming, chapter-split long exports, AutoCopy clipboard restore, optional earcons, and redacted diagnostics bundles</li>
+          <li>Windows SAPI engine safety, Launcher CLI and settings validation, all-users HKLM/HKCU parity, deduplicated repairs, and responsive Export previews</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.3.1" date="2026-12-01" type="stable">
       <description>
         <p>Batch 1 patch release: Linux safety, 0.3.0 regressions, packaging and documentation (Windows fixes follow in Batch 2).</p>
