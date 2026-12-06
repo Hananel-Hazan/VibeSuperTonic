@@ -70,8 +70,13 @@ fi
 
 bindir="$home/.local/bin"
 installing=1
+removing=0
 for arg in "$@"; do
-    [[ "$arg" == --remove || "$arg" == --check || "$arg" == -h || "$arg" == --help ]] && installing=0
+    case "$arg" in
+        --no-restart|--force) ;;
+        --remove)             installing=0; removing=1 ;;
+        *)                    installing=0 ;;
+    esac
 done
 if (( installing )); then
     mkdir -p "$bindir"
@@ -96,11 +101,9 @@ bash "$here/speechd-install.sh" "$@" || rc=$?
 # --remove takes the symlink with it. Left behind, it is a dangling link in the
 # user's PATH the day they move the image — and this script's whole job is that
 # path staying true.
-for arg in "$@"; do
-    if [[ "$arg" == "--remove" && $rc -eq 0 ]]; then
-        rm -f "$bindir/vst-speechd"
-        info "removed $bindir/vst-speechd"
-    fi
-done
+if (( removing && rc == 0 )); then
+    rm -f "$bindir/vst-speechd"
+    info "removed $bindir/vst-speechd"
+fi
 
 exit $rc

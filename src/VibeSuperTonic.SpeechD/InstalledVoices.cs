@@ -27,6 +27,11 @@ namespace VibeSuperTonic.SpeechD;
 internal sealed class InstalledVoices
 {
     private readonly string _modelsRoot;
+    private readonly object _gate = new();
+    private (string Path, long Ticks, long Length)[]? _cachedStamp;
+    private IReadOnlyList<SpeechdVoice>? _cached;
+
+    internal int RebuildCount { get; private set; }
 
     internal InstalledVoices(string modelsRoot) => _modelsRoot = modelsRoot;
 
@@ -42,15 +47,60 @@ internal sealed class InstalledVoices
     {
         try
         {
-            return VoiceList.Build(
-                SupertonicStyles(),
-                new PiperVoiceInstaller(_modelsRoot).Installed(),
-                SupertonicLanguages.All.Select(l => l.Code).ToArray());
+            var stamp = SnapshotStamp();
+            lock (_gate)
+            {
+                if (_cached is not null && _cachedStamp is not null
+                    && stamp.AsSpan().SequenceEqual(_cachedStamp))
+                {
+                    return _cached;
+                }
+
+                RebuildCount++;
+                var built = VoiceList.Build(
+                    SupertonicStyles(),
+                    new PiperVoiceInstaller(_modelsRoot).Installed(),
+                    SupertonicLanguages.All.Select(l => l.Code).ToArray());
+                _cachedStamp = stamp;
+                _cached = built;
+                return built;
+            }
         }
         catch
         {
             return Array.Empty<SpeechdVoice>();
         }
+    }
+
+    private (string Path, long Ticks, long Length)[] SnapshotStamp()
+    {
+        var entries = new List<(string Path, long Ticks, long Length)>();
+
+        var stylesDir = new DirectoryInfo(Path.Combine(_modelsRoot, "voice_styles"));
+        if (stylesDir.Exists)
+        {
+            entries.Add(("styles:", stylesDir.LastWriteTimeUtc.Ticks, 0));
+            foreach (var f in stylesDir.EnumerateFiles("*.json").OrderBy(x => x.Name, StringComparer.Ordinal))
+                entries.Add(("style:" + f.Name, f.LastWriteTimeUtc.Ticks, f.Length));
+        }
+
+        var piperDir = new DirectoryInfo(Path.Combine(_modelsRoot, "piper"));
+        if (piperDir.Exists)
+        {
+            entries.Add(("piper:", piperDir.LastWriteTimeUtc.Ticks, 0));
+            foreach (var sub in piperDir.EnumerateDirectories().OrderBy(x => x.Name, StringComparer.Ordinal))
+            {
+                entries.Add(("pdir:" + sub.Name, sub.LastWriteTimeUtc.Ticks, 0));
+                var onnx = new FileInfo(Path.Combine(sub.FullName, sub.Name + ".onnx"));
+                if (onnx.Exists)
+                    entries.Add(("ponnx:" + sub.Name, onnx.LastWriteTimeUtc.Ticks, onnx.Length));
+                var cfg = new FileInfo(Path.Combine(sub.FullName, sub.Name + ".onnx.json"));
+                if (cfg.Exists)
+                    entries.Add(("pcfg:" + sub.Name, cfg.LastWriteTimeUtc.Ticks, cfg.Length));
+            }
+        }
+
+        return entries.ToArray();
     }
 
     /// <summary>

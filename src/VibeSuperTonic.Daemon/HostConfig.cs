@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using VibeSuperTonic.Core.Settings;
@@ -287,10 +288,21 @@ internal partial class HostConfigJsonContext : JsonSerializerContext { }
 /// </summary>
 public sealed class HostConfig
 {
+    private sealed record ConfigState(
+        LinuxSettings Settings,
+        JsonObject? RawSettings,
+        ConcurrentDictionary<string, LinuxSettings> Scoped,
+        PronunciationsConfig Pronunciations,
+        IReadOnlyList<Regex?> Compiled,
+        SpeechSessionOptions SessionOptions,
+        float SynthSpeed,
+        double SupertonicStretch,
+        double RequestedRate,
+        bool Writable,
+        IReadOnlyList<string> Notes);
+
     private readonly object _gate = new();
-    private float _synthSpeed = SpeechRate.DefaultEngineSpeed;
-    private double _supertonicStretch = 1.0;
-    private double _requestedRate = SpeechRate.DefaultEngineSpeed;
+    private volatile ConfigState _state;
     private long _settingsMtime = long.MinValue;
     private long _pronMtime = long.MinValue;
     private bool _everLoaded;
@@ -300,10 +312,18 @@ public sealed class HostConfig
         DataDir = dataDir;
         ModelsRoot = modelsRoot;
         PiperVoices = new PiperVoiceStore(modelsRoot);
-        Settings = new LinuxSettings();
-        Pronunciations = new PronunciationsConfig();
-        Compiled = Array.Empty<Regex?>();
-        SessionOptions = new SpeechSessionOptions();
+        _state = new ConfigState(
+            Settings: new LinuxSettings(),
+            RawSettings: null,
+            Scoped: new ConcurrentDictionary<string, LinuxSettings>(StringComparer.Ordinal),
+            Pronunciations: new PronunciationsConfig(),
+            Compiled: Array.Empty<Regex?>(),
+            SessionOptions: new SpeechSessionOptions(),
+            SynthSpeed: SpeechRate.DefaultEngineSpeed,
+            SupertonicStretch: 1.0,
+            RequestedRate: SpeechRate.DefaultEngineSpeed,
+            Writable: false,
+            Notes: Array.Empty<string>());
     }
 
     public string DataDir { get; }
@@ -318,9 +338,9 @@ public sealed class HostConfig
     public string SettingsPath => LinuxDataPaths.SettingsFile(DataDir);
     public string PronunciationsPath => LinuxDataPaths.PronunciationsFile(DataDir);
 
-    public LinuxSettings Settings { get; private set; }
-    public PronunciationsConfig Pronunciations { get; private set; }
-    public IReadOnlyList<Regex?> Compiled { get; private set; }
+    public LinuxSettings Settings => _state.Settings;
+    public PronunciationsConfig Pronunciations => _state.Pronunciations;
+    public IReadOnlyList<Regex?> Compiled => _state.Compiled;
 
     /// <summary>
     /// Built from the two files, ready to hand to
@@ -329,13 +349,13 @@ public sealed class HostConfig
     /// utterance — a regex compile inside the press-to-speech budget is exactly
     /// what Phase 4b was told not to do.
     /// </summary>
-    public SpeechSessionOptions SessionOptions { get; private set; }
+    public SpeechSessionOptions SessionOptions => _state.SessionOptions;
 
     /// <summary>True when the data directory exists and can be written to.</summary>
-    public bool Writable { get; private set; }
+    public bool Writable => _state.Writable;
 
     /// <summary>Non-fatal problems from the last load, for <c>config</c> to report.</summary>
-    public IReadOnlyList<string> Notes { get; private set; } = Array.Empty<string>();
+    public IReadOnlyList<string> Notes => _state.Notes;
 
     /// <summary>
     /// Re-read if the files have changed, or unconditionally when
@@ -354,21 +374,20 @@ public sealed class HostConfig
 
             var notes = new List<string>();
 
-            Writable = LinuxDataPaths.TryEnsureWritable(DataDir);
-            if (!Writable)
+            bool writable = LinuxDataPaths.TryEnsureWritable(DataDir);
+            if (!writable)
                 notes.Add($"{DataDir} is not writable — settings load but cannot be saved.");
 
-            Settings = LoadSettings(SettingsPath, notes);
-            Pronunciations = LoadPronunciations(PronunciationsPath, notes);
+            var settings = LoadSettings(SettingsPath, notes, out var rawSettings);
+            var pronunciations = LoadPronunciations(PronunciationsPath, notes);
 
-            var compiled = new Regex?[Pronunciations.Rules.Count];
-            for (int i = 0; i < Pronunciations.Rules.Count; i++)
+            var compiled = new Regex?[pronunciations.Rules.Count];
+            for (int i = 0; i < pronunciations.Rules.Count; i++)
             {
-                compiled[i] = PronunciationsConfig.Compile(Pronunciations.Rules[i]);
-                if (compiled[i] is null && Pronunciations.Rules[i].Enabled)
-                    notes.Add($"pronunciation rule {i + 1} (\"{Pronunciations.Rules[i].Match}\") did not compile and is skipped.");
+                compiled[i] = PronunciationsConfig.Compile(pronunciations.Rules[i]);
+                if (compiled[i] is null && pronunciations.Rules[i].Enabled)
+                    notes.Add($"pronunciation rule {i + 1} (\"{pronunciations.Rules[i].Match}\") did not compile and is skipped.");
             }
-            Compiled = compiled;
 
             // Chunk sizes are clamped by SentenceChunker at the point of use —
             // the two sliders' ranges overlap, so min > max has always been
@@ -377,31 +396,40 @@ public sealed class HostConfig
             // The model takes what it can and the stretch absorbs the rest, so
             // both halves come from one computation and must not drift apart.
             var (synthSpeed, stretch) = SpeechRate.Compute(
-                Settings.EngineSpeed, Settings.DspRate, Settings.RateClampCeiling);
-            _synthSpeed = synthSpeed;
-            _supertonicStretch = stretch;
+                settings.EngineSpeed, settings.DspRate, settings.RateClampCeiling);
 
             // The SAME number both engines are asked for, and the reason one
             // settings.json speaks at one speed whichever voice is selected.
             // Supertonic splits it between the model and the stretch because it
             // degrades past ~1.3; Piper gives the whole of it to length_scale
             // until the model saturates. See PiperRateCalibration.
-            float engine = Settings.EngineSpeed > 0 ? Settings.EngineSpeed : SpeechRate.DefaultEngineSpeed;
-            float dsp = Settings.DspRate > 0 ? Settings.DspRate : 1.0f;
-            _requestedRate = engine * dsp;
+            float engine = settings.EngineSpeed > 0 ? settings.EngineSpeed : SpeechRate.DefaultEngineSpeed;
+            float dsp = settings.DspRate > 0 ? settings.DspRate : 1.0f;
+            double requestedRate = engine * dsp;
 
-            SessionOptions = new SpeechSessionOptions(
-                Pronunciations: Pronunciations.Enabled ? Pronunciations : null,
-                CompiledPronunciations: Pronunciations.Enabled ? Compiled : null,
-                MaxChunkChars: Settings.MaxChunkChars,
-                MinChunkChars: Settings.MinChunkChars,
+            var sessionOptions = new SpeechSessionOptions(
+                Pronunciations: pronunciations.Enabled ? pronunciations : null,
+                CompiledPronunciations: pronunciations.Enabled ? compiled : null,
+                MaxChunkChars: settings.MaxChunkChars,
+                MinChunkChars: settings.MinChunkChars,
                 StretchFactor: stretch,
-                VolumeScale: SpeechRate.VolumeScale(Settings.VolumeTrimDb),
-                InterChunkSilenceMs: ClampSilence(Settings.InterChunkSilenceMs),
+                VolumeScale: SpeechRate.VolumeScale(settings.VolumeTrimDb),
+                InterChunkSilenceMs: ClampSilence(settings.InterChunkSilenceMs),
                 CutSecondAtClause: true,
                 TrimChunkEdges: true);
 
-            Notes = notes;
+            _state = new ConfigState(
+                Settings: settings,
+                RawSettings: rawSettings,
+                Scoped: new ConcurrentDictionary<string, LinuxSettings>(StringComparer.Ordinal),
+                Pronunciations: pronunciations,
+                Compiled: compiled,
+                SessionOptions: sessionOptions,
+                SynthSpeed: synthSpeed,
+                SupertonicStretch: stretch,
+                RequestedRate: requestedRate,
+                Writable: writable,
+                Notes: notes);
             _settingsMtime = s;
             _pronMtime = p;
             _everLoaded = true;
@@ -435,78 +463,41 @@ public sealed class HostConfig
     /// a voice belongs to exactly one engine, so a setting that could disagree
     /// with the voice is a setting that eventually will.</para>
     /// </summary>
-    /// <summary>The raw settings object, for resolving scoped overrides.</summary>
-    private JsonObject? _rawSettings;
-
-    /// <summary>Merged settings per scope key, cleared whenever the file reloads.</summary>
-    private readonly Dictionary<string, LinuxSettings> _scoped = new(StringComparer.Ordinal);
-
-    /// <summary>
-    /// The settings that apply to one voice: the file's own values, with this
-    /// engine's overrides on top, with this voice's on top of those.
-    ///
-    /// <para>Returns the global settings unchanged when nothing is overridden,
-    /// which is every install until somebody uses the scope selector — so the
-    /// common path allocates nothing and behaves exactly as it did.</para>
-    /// </summary>
-    /// <summary>
-    /// The diffusion steps THIS VOICE runs at, which is not always the file's
-    /// top-level number.
-    ///
-    /// <para><b>Reported 2026-08-30, and it made the benchmark measure a
-    /// configuration nothing uses.</b> Scoped settings arrived in 0.2.11, so
-    /// <c>TotalStep</c> can be set per engine or per voice — and four places
-    /// went on reading the global one: what <c>config</c> reports, what the
-    /// benchmark records, what the staleness guard re-tests, and what the
-    /// startup decision is made from. On an install with
-    /// <c>PerEngine.supertonic.TotalStep 6</c> under a global 12, every
-    /// utterance ran at 6 while all four of those said 12 — and the guard whose
-    /// whole job is to notice "the measurement no longer describes this daemon"
-    /// compared 12 against 12 and reported everything was fine.</para>
-    ///
-    /// <para>Synthesis has always used the scoped value
-    /// (<see cref="Utterance"/>); this is the same answer for everything that
-    /// only wanted the number.</para>
-    /// </summary>
     public int TotalStepFor(string? voice) => SettingsFor(voice).TotalStep;
 
-    public LinuxSettings SettingsFor(string? voice)
-    {
-        if (_rawSettings is null) return Settings;
+    public LinuxSettings SettingsFor(string? voice) => SettingsFor(_state, voice);
 
-        var id = VoiceId.Parse(voice ?? ConfiguredVoice);
+    private LinuxSettings SettingsFor(ConfigState state, string? voice)
+    {
+        if (state.RawSettings is null) return state.Settings;
+
+        string configured = ConfiguredVoiceOf(state.Settings);
+        var id = VoiceId.Parse(voice ?? configured);
         string engine = id.MayBePiper && PiperVoices.Config(id.Bare) is not null ? "piper"
             : id.Engine == VoiceEngine.Piper ? "piper" : "supertonic";
         string key = SettingsScope.KeyFor(id);
 
-        if (!SettingsScope.Has(_rawSettings, SettingsScopeKind.Engine, engine, key)
-            && !SettingsScope.Has(_rawSettings, SettingsScopeKind.Voice, engine, key))
+        if (!SettingsScope.Has(state.RawSettings, SettingsScopeKind.Engine, engine, key)
+            && !SettingsScope.Has(state.RawSettings, SettingsScopeKind.Voice, engine, key))
         {
-            return Settings;
+            return state.Settings;
         }
 
         string cacheKey = engine + "|" + key;
-        lock (_scoped)
+        return state.Scoped.GetOrAdd(cacheKey, _ =>
         {
-            if (_scoped.TryGetValue(cacheKey, out var cached)) return cached;
-        }
-
-        var merged = SettingsScope.Merge(_rawSettings, engine, key);
-
-        LinuxSettings resolved;
-        try
-        {
-            resolved = merged.Deserialize(HostConfigJsonContext.Default.LinuxSettings) ?? Settings;
-        }
-        catch (JsonException)
-        {
-            // A hand-edited override that does not parse must not take the voice
-            // down with it: the global settings still speak.
-            resolved = Settings;
-        }
-
-        lock (_scoped) _scoped[cacheKey] = resolved;
-        return resolved;
+            var merged = SettingsScope.Merge(state.RawSettings, engine, key);
+            try
+            {
+                return merged.Deserialize(HostConfigJsonContext.Default.LinuxSettings) ?? state.Settings;
+            }
+            catch (JsonException)
+            {
+                // A hand-edited override that does not parse must not take the voice
+                // down with it: the global settings still speak.
+                return state.Settings;
+            }
+        });
     }
 
     /// <summary>
@@ -526,11 +517,12 @@ public sealed class HostConfig
     /// </summary>
     public SpeechSessionOptions SessionOptionsFor(string? voice)
     {
-        var s = SettingsFor(voice);
-        if (ReferenceEquals(s, Settings)) return SessionOptions;
+        var state = _state;
+        var s = SettingsFor(state, voice);
+        if (ReferenceEquals(s, state.Settings)) return state.SessionOptions;
 
         var (_, stretch) = SpeechRate.Compute(s.EngineSpeed, s.DspRate, s.RateClampCeiling);
-        return SessionOptions with
+        return state.SessionOptions with
         {
             MaxChunkChars = s.MaxChunkChars,
             MinChunkChars = s.MinChunkChars,
@@ -551,10 +543,12 @@ public sealed class HostConfig
     /// </param>
     public UtterancePlan Utterance(string? voice, string? language, double rateScale = 1.0)
     {
+        var state = _state;
+        string configured = ConfiguredVoiceOf(state.Settings);
         // The one place the qualified form is unwrapped. Everything downstream —
         // the options record, the store, the calibration file, the engine router
         // — works in bare ids, because a bare id is what names a directory.
-        var requested = VoiceId.Parse(voice ?? ConfiguredVoice);
+        var requested = VoiceId.Parse(voice ?? configured);
         string voiceId = requested.Bare;
 
         // A caller that sends nonsense must not be able to ask for a rate the
@@ -568,9 +562,9 @@ public sealed class HostConfig
         // unless somebody has scoped something to this engine or this voice, and
         // reference-equal in that case, so the rate below is the same arithmetic
         // it always was for every install that has no overrides.
-        var scoped = SettingsFor(voice);
-        double rate = (ReferenceEquals(scoped, Settings)
-            ? _requestedRate
+        var scoped = SettingsFor(state, voice);
+        double rate = (ReferenceEquals(scoped, state.Settings)
+            ? state.RequestedRate
             : (scoped.EngineSpeed > 0 ? scoped.EngineSpeed : SpeechRate.DefaultEngineSpeed)
               * (scoped.DspRate > 0 ? scoped.DspRate : 1.0f)) * rateScale;
 
@@ -598,8 +592,8 @@ public sealed class HostConfig
                     : null);
         }
 
-        if (ReferenceEquals(scoped, Settings) && rateScale == 1.0)
-            return new UtterancePlan(Synthesis(voiceId, language), _supertonicStretch, "supertonic", null);
+        if (ReferenceEquals(scoped, state.Settings) && rateScale == 1.0)
+            return new UtterancePlan(Synthesis(state, voiceId, language), state.SupertonicStretch, "supertonic", null);
 
         // THE SCALE GOES TO THE DSP HALF, not to the model's. Supertonic degrades
         // past its ceiling, so the model keeps the quality point the settings
@@ -622,6 +616,9 @@ public sealed class HostConfig
             stretch, "supertonic", null);
     }
 
+    private static string ConfiguredVoiceOf(LinuxSettings settings) =>
+        string.IsNullOrWhiteSpace(settings.VoiceId) ? settings.DefaultVoice : settings.VoiceId.Trim();
+
     /// <summary>
     /// The configured default voice, as written — the engine-qualified
     /// <c>VoiceId</c> when the file sets one, otherwise <c>DefaultVoice</c>.
@@ -631,8 +628,7 @@ public sealed class HostConfig
     /// than empty: the file is hand-edited, and a key someone cleared should
     /// behave like a key they deleted.</para>
     /// </summary>
-    public string ConfiguredVoice =>
-        string.IsNullOrWhiteSpace(Settings.VoiceId) ? Settings.DefaultVoice : Settings.VoiceId.Trim();
+    public string ConfiguredVoice => ConfiguredVoiceOf(_state.Settings);
 
     /// <summary>
     /// The Supertonic voice the BENCHMARK measures — which is not always the
@@ -703,18 +699,21 @@ public sealed class HostConfig
     /// stamped with another. Two halves of one answer must come from one place.
     /// </para>
     /// </summary>
-    public SynthesisOptions Synthesis(string? voice, string? language)
+    public SynthesisOptions Synthesis(string? voice, string? language) =>
+        Synthesis(_state, voice, language);
+
+    private SynthesisOptions Synthesis(ConfigState state, string? voice, string? language)
     {
-        var s = SettingsFor(voice);
-        float synthSpeed = ReferenceEquals(s, Settings)
-            ? _synthSpeed
+        var s = SettingsFor(state, voice);
+        float synthSpeed = ReferenceEquals(s, state.Settings)
+            ? state.SynthSpeed
             : SpeechRate.Compute(s.EngineSpeed, s.DspRate, s.RateClampCeiling).SynthSpeed;
 
         return new SupertonicOptions(
             // Bare, for the same reason Utterance unwraps: a Supertonic style
             // names models/voice_styles/<style>.json, and "supertonic:M1" is not
             // a filename.
-            VoiceId.Parse(voice ?? ConfiguredVoice).Bare,
+            VoiceId.Parse(voice ?? ConfiguredVoiceOf(state.Settings)).Bare,
             SupertonicLanguages.Normalize(language ?? s.Language),
             s.TotalStep,
             // The CLAMPED speed, not EngineSpeed: the model is only well behaved
@@ -731,10 +730,9 @@ public sealed class HostConfig
         catch { return long.MinValue; }
     }
 
-    private LinuxSettings LoadSettings(string path, List<string> notes)
+    private static LinuxSettings LoadSettings(string path, List<string> notes, out JsonObject? rawSettings)
     {
-        _rawSettings = null;
-        _scoped.Clear();
+        rawSettings = null;
 
         if (!File.Exists(path)) return new LinuxSettings();
         try
@@ -751,19 +749,20 @@ public sealed class HostConfig
             // is a question only the raw JSON can answer. A typed override would
             // have to say it with sentinels — 0 means unset — which cannot
             // express VolumeTrimDb 0, and that is a real setting.
-            _rawSettings = JsonNode.Parse(fs, nodeOptions: default,
+            rawSettings = JsonNode.Parse(fs, nodeOptions: default,
                 documentOptions: new JsonDocumentOptions
                 {
                     CommentHandling = JsonCommentHandling.Skip,
                     AllowTrailingCommas = true,
                 }) as JsonObject;
 
-            if (_rawSettings is null) return new LinuxSettings();
-            return _rawSettings.Deserialize(HostConfigJsonContext.Default.LinuxSettings)
+            if (rawSettings is null) return new LinuxSettings();
+            return rawSettings.Deserialize(HostConfigJsonContext.Default.LinuxSettings)
                    ?? new LinuxSettings();
         }
         catch (Exception ex)
         {
+            rawSettings = null;
             // Defaults, and say so. Silently falling back would present as
             // "my settings stopped applying" with nothing anywhere to explain it.
             notes.Add($"could not read {path}: {ex.Message} — using defaults.");

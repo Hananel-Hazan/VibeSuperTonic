@@ -299,4 +299,43 @@ public class CtlArgsTests
         Assert.Equal(CtlOutcome.Error, r.Outcome);
         Assert.Contains("rate needs a step", r.Error);
     }
+
+    // ---- #136 verb-scoped render flags, .aac/.ogg, verb --help ----------------
+
+    [Theory]
+    [InlineData("speak", "--rate", "50", "hi")]
+    [InlineData("read", "--rate", "50")]
+    [InlineData("speak", "--volume", "-10", "hi")]
+    [InlineData("speak", "--marks", "hi")]
+    [InlineData("speak", "--out", "/tmp/x.wav", "hi")]
+    [InlineData("read", "--format", "wav")]
+    public void RenderOnlyFlagsAreRefusedOnNonRenderVerbs(params string[] args)
+    {
+        var r = P(args);
+        Assert.Equal(CtlOutcome.Error, r.Outcome);
+    }
+
+    [Fact]
+    public void ExplicitFormatAacWithDotAacExtensionIsRefused()
+    {
+        var r = P("render", "hi", "--format", "aac", "--out", "foo.aac");
+        Assert.Equal(CtlOutcome.Error, r.Outcome);
+        Assert.Contains(".m4a", r.Error);
+    }
+
+    [Fact]
+    public void UnknownOutExtensionWithoutExplicitFormatIsRefused()
+    {
+        var r = P("render", "hi", "--out", "foo.ogg");
+        Assert.Equal(CtlOutcome.Error, r.Outcome);
+    }
+
+    [Theory]
+    [InlineData("speak", "--help")]
+    [InlineData("render", "-h")]
+    [InlineData("seek", "--help")]
+    public void HelpFlagAfterVerbReturnsHelpOutcome(params string[] args)
+    {
+        Assert.Equal(CtlOutcome.Help, P(args).Outcome);
+    }
 }

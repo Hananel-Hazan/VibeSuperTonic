@@ -26,6 +26,7 @@ internal sealed class LineReader
     internal const short PollIn = 0x001;
     internal const short PollErr = 0x008;
     internal const short PollHup = 0x010;
+    internal const short PollNval = 0x020;
     private const int Eintr = 4;
 
     /// <summary>
@@ -41,13 +42,18 @@ internal sealed class LineReader
 
     private readonly Stream _stream;
     private readonly Queue<string> _pushedBack = new();
-    private readonly List<byte> _pending = new();
+    private byte[] _buf = new byte[4096];
+    private int _start;
+    private int _end;
+    private int _scanFrom;
     private readonly byte[] _chunk = new byte[4096];
     private bool _eof;
+    private bool _fdInvalid;
 
-    internal bool HasFd => _fd >= 0;
+    internal bool HasFd => _fd >= 0 && !_fdInvalid;
     internal int Fd => _fd;
     internal bool IsEof => _eof;
+    internal void NoteInvalidFd() => _fdInvalid = true;
 
     internal LineReader(Stream stream, int fd = StdinFd)
     {
@@ -133,7 +139,7 @@ internal sealed class LineReader
             if (TakeLine() is { } line) return line;
             if (_eof) return null;
 
-            if (!block && !Readable(_fd)) return null;
+            if (!block && !Readable()) return null;
 
             int n;
             try { n = _stream.Read(_chunk, 0, _chunk.Length); }
@@ -149,26 +155,74 @@ internal sealed class LineReader
                 return TakeRemainder();
             }
 
-            _pending.AddRange(_chunk.AsSpan(0, n));
+            Append(_chunk.AsSpan(0, n));
         }
+    }
+
+    private void Append(ReadOnlySpan<byte> data)
+    {
+        if (data.IsEmpty) return;
+
+        int unread = _end - _start;
+        if (_buf.Length - _end < data.Length)
+        {
+            if (_start > 0 && _buf.Length - unread >= data.Length)
+            {
+                Buffer.BlockCopy(_buf, _start, _buf, 0, unread);
+                _scanFrom = Math.Max(0, _scanFrom - _start);
+                _start = 0;
+                _end = unread;
+            }
+            else
+            {
+                int newCap = Math.Max(_buf.Length * 2, unread + data.Length);
+                var grown = new byte[newCap];
+                if (unread > 0)
+                    Buffer.BlockCopy(_buf, _start, grown, 0, unread);
+                _buf = grown;
+                _scanFrom = Math.Max(0, _scanFrom - _start);
+                _start = 0;
+                _end = unread;
+            }
+        }
+
+        data.CopyTo(_buf.AsSpan(_end));
+        _end += data.Length;
     }
 
     private string? TakeLine()
     {
-        int at = _pending.IndexOf((byte)'\n');
-        if (at < 0) return null;
+        int searchFrom = Math.Max(_start, _scanFrom);
+        if (searchFrom >= _end) return null;
 
-        string line = Decode(0, at);
-        _pending.RemoveRange(0, at + 1);
+        int rel = _buf.AsSpan(searchFrom, _end - searchFrom).IndexOf((byte)'\n');
+        if (rel < 0)
+        {
+            _scanFrom = _end;
+            return null;
+        }
+
+        int nl = searchFrom + rel;
+        string line = Decode(_start, nl - _start);
+        _start = nl + 1;
+        _scanFrom = _start;
+        if (_start == _end)
+        {
+            _start = 0;
+            _end = 0;
+            _scanFrom = 0;
+        }
         return line;
     }
 
     private string? TakeRemainder()
     {
-        if (_pending.Count == 0) return null;
+        if (_start >= _end) return null;
 
-        string line = Decode(0, _pending.Count);
-        _pending.Clear();
+        string line = Decode(_start, _end - _start);
+        _start = 0;
+        _end = 0;
+        _scanFrom = 0;
         return line;
     }
 
@@ -177,22 +231,28 @@ internal sealed class LineReader
         // \r is trimmed rather than kept: the protocol is \n-delimited, but a
         // command compared with == against "STOP" would silently never match if
         // one ever arrived with a carriage return.
-        while (count > start && _pending[start + count - 1] == (byte)'\r') count--;
-        return System.Text.Encoding.UTF8.GetString(_pending.GetRange(start, count).ToArray());
+        while (count > 0 && _buf[start + count - 1] == (byte)'\r') count--;
+        return count == 0 ? "" : System.Text.Encoding.UTF8.GetString(_buf, start, count);
     }
 
     /// <summary>Is there anything to read right now?</summary>
-    private static bool Readable(int fd)
+    private bool Readable()
     {
-        if (fd < 0) return true;                 // a stream that cannot block
+        if (_fdInvalid) return false;
+        if (_fd < 0) return true;                 // a stream that cannot block
 
-        var fds = new PollFd { Fd = fd, Events = PollIn, Revents = 0 };
+        var fds = new PollFd { Fd = _fd, Events = PollIn, Revents = 0 };
         int ready;
         do
         {
             ready = poll(ref fds, 1, 0);
         }
         while (ready < 0 && Marshal.GetLastPInvokeError() == Eintr);
+        if (ready > 0 && (fds.Revents & PollNval) != 0)
+        {
+            _fdInvalid = true;
+            return false;
+        }
         return ready > 0 && (fds.Revents & (PollIn | PollHup | PollErr)) != 0;
     }
 

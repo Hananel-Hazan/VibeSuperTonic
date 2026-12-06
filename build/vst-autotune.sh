@@ -86,26 +86,45 @@ guard="$data/gpu-guard.json"
 # disagreeing about which flush they came from.
 read_usage() {
     python3 - "$usage" <<'PY'
-import json, sys
+import json, math, sys
 try:
     with open(sys.argv[1]) as f:
         doc = json.load(f)
+    if not isinstance(doc, dict):
+        doc = {}
 except Exception:
     doc = {}
 
-by = {p.get("Provider",""): p for p in doc.get("Providers", [])}
+providers = doc.get("Providers", [])
+if not isinstance(providers, list):
+    providers = []
+by = {p.get("Provider", ""): p for p in providers if isinstance(p, dict)}
 
-def field(name, key, default="0"):
-    p = by.get(name)
-    if not p: return default
-    v = p.get(key, default)
-    return str(v)
+def safe_int(v):
+    try:
+        n = int(v)
+        return n if n >= 0 else 0
+    except Exception:
+        return 0
+
+def safe_float(v):
+    try:
+        x = float(v)
+        return x if math.isfinite(x) and x >= 0 else 0.0
+    except Exception:
+        return 0.0
 
 for name in ("cpu", "cuda", "openvino", "webgpu"):
-    p = by.get(name) or {}
-    print(f'{name}_n={len(p.get("Recent", []))}')
-    print(f'{name}_total={p.get("Count", 0)}')
-    print(f'{name}_rtf={p.get("MedianRtf", 0) or 0}')
+    p = by.get(name)
+    if not isinstance(p, dict):
+        p = {}
+    recent = p.get("Recent", [])
+    n = len(recent) if isinstance(recent, list) else 0
+    total = safe_int(p.get("Count", 0))
+    rtf = safe_float(p.get("MedianRtf", 0))
+    print(f"{name}_n={n}")
+    print(f"{name}_total={total}")
+    print(f"{name}_rtf={rtf:.8f}")
 PY
 }
 
@@ -135,17 +154,14 @@ except Exception:
     fi
 fi
 if (( ! has_gpu )); then
+    store_root="$(dirname "$data")"
     for p in cuda openvino webgpu; do
-        if [[ -d "$data/../runtime/$p" ]]; then
+        if [[ -d "$store_root/runtime/$p" ]]; then
             gpu_name="$p"
             has_gpu=1
             break
         fi
     done
-fi
-if (( ! has_gpu )) && command -v nvidia-smi >/dev/null 2>&1; then
-    gpu_name="cuda"
-    has_gpu=1
 fi
 
 fmt() { python3 -c 'import sys; v=float(sys.argv[1]); print("n/a" if v<=0 else f"{v:.4f}")' "$1"; }
@@ -199,6 +215,7 @@ except FileNotFoundError:
     doc = {}
 doc["Provider"] = value
 d = os.path.dirname(path) or "."
+os.makedirs(d, exist_ok=True)
 fd, tmp = tempfile.mkstemp(dir=d, prefix=".settings-", suffix=".json")
 with os.fdopen(fd, "w") as f:
     json.dump(doc, f, indent=2)

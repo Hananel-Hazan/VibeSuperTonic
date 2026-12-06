@@ -341,14 +341,22 @@ public sealed class PronunciationsTab : UserControl
             FileTypeChoices = [JsonType],
         });
         if (file is null) return;
-        await ExportWithOpenWriteAsync(() => file.OpenWriteAsync(), file.TryGetLocalPath() ?? file.Name);
+        string? localPath = file.TryGetLocalPath();
+        await ExportWithOpenWriteAsync(() => file.OpenWriteAsync(), localPath ?? file.Name, localPath);
     }
 
-    internal async Task ExportWithOpenWriteAsync(Func<Task<Stream>> openWrite, string display)
+    internal async Task ExportWithOpenWriteAsync(Func<Task<Stream>> openWrite, string display, string? localPath = null)
     {
         int statusSeq = ++_statusSeq;
         try
         {
+            if (localPath is not null
+                && await SnapDocumentGrant.EnsureAccessibleAsync(localPath, write: true) is { } grantError)
+            {
+                if (statusSeq == _statusSeq)
+                    _status.Text = $"could not export to {display}: {grantError}";
+                return;
+            }
             await using var stream = await openWrite();
             await ExportToStreamCoreAsync(stream, display, statusSeq);
         }
@@ -406,12 +414,20 @@ public sealed class PronunciationsTab : UserControl
 
     internal async Task ImportFromFileAsync(IStorageFile file)
     {
-        string display = file.TryGetLocalPath() ?? file.Name;
+        string? localPath = file.TryGetLocalPath();
+        string display = localPath ?? file.Name;
         int seq = ++_refreshSeq;
         int statusSeq = ++_statusSeq;
         _pendingForceSeq = 0;
         try
         {
+            if (localPath is not null
+                && await SnapDocumentGrant.EnsureAccessibleAsync(localPath, write: false) is { } grantError)
+            {
+                if (seq == _refreshSeq && statusSeq == _statusSeq)
+                    _status.Text = $"{display} could not be read: {grantError}";
+                return;
+            }
             await using var stream = await file.OpenReadAsync();
             if (seq != _refreshSeq) return;
             await ImportFromStreamCoreAsync(stream, display, seq);

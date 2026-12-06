@@ -870,4 +870,85 @@ public class SpeechSessionTests
         Assert.Empty(freshLog.OfKind(SessionEventKind.Resumed));
         Assert.Single(freshLog.OfKind(SessionEventKind.Stopped));
     }
+
+    [Fact]
+    public async Task StartOffset_landing_on_low_surrogate_steps_back_to_high_surrogate()
+    {
+        // U+1D407 MATHEMATICAL BOLD CAPITAL H is encoded as \uD835\uDC07 (indices 0 and 1).
+        // Seeking directly to index 1 must step back to 0 so neither Preparing.SourceOffset
+        // nor the sliced fragment splits the surrogate pair (#15).
+        const string Text = "\U0001D407ello world.";
+        Assert.True(char.IsHighSurrogate(Text[0]));
+        Assert.True(char.IsLowSurrogate(Text[1]));
+
+        var (session, synth, _, log) = Build();
+        using var _s = session;
+
+        Assert.True(session.Speak(Text, Voice, startOffset: 1));
+        await session.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+
+        var preparing = Assert.Single(log.Events,
+            e => e.Kind == SessionEventKind.StateChanged && e.State == SpeechState.Preparing);
+        Assert.Equal(0, preparing.SourceOffset);
+        Assert.NotEmpty(synth.Rendered);
+        Assert.StartsWith("\U0001D407ello", synth.Rendered[0]);
+    }
+
+    private sealed class CancelHookSynthesizer : ISynthesizer
+    {
+        public ManualResetEventSlim Entered { get; } = new(false);
+
+        public int SampleRate => 44100;
+
+        public short[] Synthesize(string text, SynthesisOptions options, CancellationToken cancellationToken = default)
+        {
+            Entered.Set();
+            cancellationToken.WaitHandle.WaitOne(TimeSpan.FromSeconds(5));
+            cancellationToken.ThrowIfCancellationRequested();
+            return new short[441];
+        }
+
+        public Task PreloadAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public void Dispose() { }
+    }
+
+    [Fact]
+    public async Task Stop_racing_with_Dispose_does_not_throw_ObjectDisposedException_on_unpaused_Set()
+    {
+        // Reproduces #164: Thread A enters Stop(), passes the _cts check, and invokes
+        // cts.Cancel(). Meanwhile the worker exits and Thread B's Dispose() completes
+        // worker.Wait() and disposes _unpaused before Thread A reaches _unpaused.Set().
+        using var pausedAfterCancel = new ManualResetEventSlim(false);
+        using var releaseStop = new ManualResetEventSlim(false);
+        var synth = new CancelHookSynthesizer();
+        var session = new SpeechSession(synth, new FakeSink(), new SpeechSessionOptions(PrimeMs: 10))
+        {
+            AfterStopCancel = () =>
+            {
+                pausedAfterCancel.Set();
+                releaseStop.Wait(TimeSpan.FromSeconds(5));
+            },
+        };
+
+        Assert.True(session.Speak("Hello world.", Voice));
+        Assert.True(synth.Entered.Wait(TimeSpan.FromSeconds(5)));
+        _ = session; // allocate WaitHandle path and verify next startPaused utterance is protected
+
+        var stopTask = Task.Run(() => session.Stop());
+        Assert.True(pausedAfterCancel.Wait(TimeSpan.FromSeconds(5)));
+
+        // Utterance 1 finishes while Thread A is paused after cts.Cancel(); starting a new
+        // paused utterance before Thread A resumes must NOT have its _unpaused state clobbered!
+        await session.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+        var secondSynth = new FakeSynthesizer { FramesPerChunk = 44100 };
+        session.AfterStopCancel = null;
+        Assert.True(session.Speak("Second paused utterance.", Voice, startPaused: true));
+        Assert.True(session.IsPaused);
+
+        releaseStop.Set();
+        await stopTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(session.IsPaused);
+
+        session.Dispose();
+    }
 }

@@ -28,13 +28,18 @@ jobs:
         id: version
         shell: pwsh
         env:
+          REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_VERSION: ${{ inputs.version }}
           SHA: ${{ github.sha }}
         run: |
-          $tag = $env:REF_NAME
-          if ($tag -match '^v(.+)$') { $version = $Matches[1] }
-          elseif ($env:INPUT_VERSION -ne '') { $version = $env:INPUT_VERSION }
+          [string]$inputVer = "$($env:INPUT_VERSION)".Trim()
+          if ($env:REF_TYPE -eq 'tag' -and $env:REF_NAME -match '^v(.+)$') {
+            $version = $Matches[1]
+          }
+          elseif ($inputVer -ne '') {
+            $version = $inputVer -replace '^v', ''
+          }
           else {
             [xml]$props = Get-Content Directory.Build.props
             $version = ($props.Project.PropertyGroup.VstVersion | Where-Object { $_ } | Select-Object -First 1).Trim()

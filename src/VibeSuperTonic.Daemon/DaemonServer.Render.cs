@@ -107,8 +107,8 @@ public sealed partial class DaemonServer
         {
             RefreshConfig(force: false);
 
-            string? requestedVoice = NonBlank(request.Voice);
-            string? requestedLanguage = NonBlank(request.Language);
+            string? requestedVoice = NonBlank(request.Voice) ?? NonBlank(_options.VoiceOverride);
+            string? requestedLanguage = NonBlank(request.Language) ?? NonBlank(_options.LanguageOverride);
             string renderVoice;
             lock (_configGate)
             {

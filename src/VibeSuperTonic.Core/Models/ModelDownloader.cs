@@ -274,9 +274,17 @@ public sealed class ModelDownloader
                     long? rangeFrom = resp.Content.Headers.ContentRange?.From;
                     if (rangeFrom != have)
                     {
+                        try { File.Delete(tmp); } catch { }
+                        if (attempt == 0)
+                        {
+                            log?.Report($"     {f.Path}: server returned 206 with Content-Range start " +
+                                        $"{rangeFrom?.ToString() ?? "missing"}, expected {have}; retrying from byte 0");
+                            reportProgress?.Invoke(0);
+                            have = 0;
+                            continue;
+                        }
                         log?.Report($"FAIL {f.Path}: server returned 206 with Content-Range start " +
                                     $"{rangeFrom?.ToString() ?? "missing"}, expected {have}; partial discarded");
-                        try { File.Delete(tmp); } catch { }
                         return false;
                     }
                 }
@@ -290,8 +298,15 @@ public sealed class ModelDownloader
                 long expected = f.Bytes > 0 ? f.Bytes - have : -1;
                 if (declared is long d && expected >= 0 && d != expected)
                 {
-                    log?.Report($"FAIL {f.Path}: server declares {d} bytes, expected {expected}; refused before download");
                     try { File.Delete(tmp); } catch { }
+                    if (have > 0 && attempt == 0)
+                    {
+                        log?.Report($"     {f.Path}: server declares {d} bytes on resume, expected {expected}; retrying from byte 0");
+                        reportProgress?.Invoke(0);
+                        have = 0;
+                        continue;
+                    }
+                    log?.Report($"FAIL {f.Path}: server declares {d} bytes, expected {expected}; refused before download");
                     return false;
                 }
 
@@ -328,6 +343,13 @@ public sealed class ModelDownloader
                 if (!await VerifyAsync(tmp, f, ct))
                 {
                     try { File.Delete(tmp); } catch { }
+                    if (have > 0 && attempt == 0)
+                    {
+                        log?.Report($"     hash mismatch on resumed {f.Path}; retrying from byte 0");
+                        reportProgress?.Invoke(0);
+                        have = 0;
+                        continue;
+                    }
                     log?.Report($"FAIL hash mismatch on {f.Path} from {Shorten(url)}");
                     return false;
                 }

@@ -57,6 +57,12 @@ run_checks() {
         printf '#!/bin/sh\nexit 0\n' > "$dir/vst-ctl"; chmod 755 "$dir/vst-ctl"
         cat > "$dir/speechd-install.sh" <<'STUB'
 #!/usr/bin/env bash
+for arg in "$@"; do
+    case "$arg" in
+        --check|--remove|--no-restart|--force|-h|--help) ;;
+        *) echo "unknown argument: $arg" >&2; exit 2 ;;
+    esac
+done
 printf 'MODULE=%s\nSTORE=%s\nSELF=%s\nARGS=%s\n' \
     "$VST_SPEECHD_MODULE" "$VST_SPEECHD_STORE" "$VST_SPEECHD_SELF" "$*"
 STUB
@@ -143,6 +149,26 @@ FAKE
         || { red "flatpak: speechd-install --check failed: $out"; return 1; }
     [[ ! -e "$wrapper" ]] \
         || { red "flatpak: --check wrote the module wrapper; a check must change nothing"; return 1; }
+
+    for hflag in --help -h; do
+        out="$("${env_base[@]}" bash "$from" speechd-install "$hflag" 2>&1)" \
+            || { red "flatpak: speechd-install $hflag failed: $out"; return 1; }
+        [[ ! -e "$wrapper" ]] \
+            || { red "flatpak: $hflag wrote the module wrapper; help must change nothing"; return 1; }
+    done
+
+    out="$("${env_base[@]}" bash "$from" speechd-install --chekc 2>&1)" \
+        && { red "flatpak: speechd-install --chekc unexpectedly succeeded: $out"; return 1; }
+    [[ ! -e "$wrapper" ]] \
+        || { red "flatpak: --chekc wrote the module wrapper; unknown flags must change nothing"; return 1; }
+
+    mkdir -p "$(dirname "$wrapper")"
+    printf 'SENTINEL\n' > "$wrapper"
+    out="$("${env_base[@]}" bash "$from" speechd-install --force --chekc 2>&1)" \
+        && { red "flatpak: speechd-install --force --chekc unexpectedly succeeded: $out"; return 1; }
+    [[ "$(cat "$wrapper")" == "SENTINEL" ]] \
+        || { red "flatpak: --force --chekc clobbered existing $wrapper"; return 1; }
+    rm -f "$wrapper"
 
     out="$("${env_base[@]}" bash "$from" speechd-install 2>&1)" \
         || { red "flatpak: speechd-install failed: $out"; return 1; }
@@ -280,7 +306,9 @@ if [[ "${1:-}" == --negative-control ]]; then
     declare -A breaks=(
         [flatpak-commit-path]='s|stable_deploy="$(dirname "$deploy")/active"|stable_deploy="$deploy"|'
         [snap-ctl-in-mount]='s|\[\[ "$kind" == snap \]\] \&\& VST_KB_CTL_COMMAND="$ctl_cmd"|:|'
-        [wrapper-on-check]='s/\[\[ "$arg" == --remove || "$arg" == --check \]\]/[[ "$arg" == --remove ]]/'
+        [wrapper-on-check]='s/--no-restart|--force)/--no-restart|--force|--check)/'
+        [wrapper-on-help]='s/--no-restart|--force)/--no-restart|--force|-h|--help)/'
+        [wrapper-on-typo]='s/\*) *installing=0 ;;/\*) ;;/'
         [menu-entry-visible]='s|export VST_KB_KDE_NO_DISPLAY=1|:|'
     )
     for name in "${!breaks[@]}"; do

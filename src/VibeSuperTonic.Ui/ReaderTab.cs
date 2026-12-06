@@ -8,6 +8,7 @@ using Avalonia.Interactivity;
 using Avalonia.Controls.Primitives;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Media.TextFormatting;
 using Avalonia.Platform.Storage;
 using VibeSuperTonic.Core.Ipc;
 using VibeSuperTonic.Core.Session;
@@ -84,6 +85,7 @@ public sealed class ReaderTab : UserControl
     private int _length;
     private int _caretAnchor;
     private int _caretActive;
+    private (int Start, int End) _programmaticSelection;
     private int _seekSeq;
     private int _noticeSeq;
 
@@ -251,6 +253,7 @@ public sealed class ReaderTab : UserControl
         // itself on the next press.
         _state.Text = "not connected — the next hotkey press starts the engine again";
         _text.SelectionStart = _text.SelectionEnd = 0;
+        _programmaticSelection = (0, 0);
 
         // A daemon that is gone is reading nothing; without this the Export
         // tab's "busy" message would wait for an Idle that never arrives.
@@ -284,6 +287,7 @@ public sealed class ReaderTab : UserControl
             _text.Text = "";
             _text.SelectionStart = 0;
             _text.SelectionEnd = 0;
+            _programmaticSelection = (0, 0);
             return;
         }
 
@@ -295,11 +299,23 @@ public sealed class ReaderTab : UserControl
         ResliceForOffset(_offset);
 
         int local = _offset - _sliceStart;
-        int sliceLength = _text.Text?.Length ?? 0;
-        _text.SelectionStart = Math.Clamp(local, 0, sliceLength);
-        _text.SelectionEnd = Math.Clamp(local + Math.Max(_length, 1), 0, sliceLength);
+        string sliceText = _text.Text ?? "";
+        int sliceLength = sliceText.Length;
+        int start = Math.Clamp(local, 0, sliceLength);
+        if (start > 0 && start < sliceLength
+            && char.IsLowSurrogate(sliceText[start])
+            && char.IsHighSurrogate(sliceText[start - 1]))
+        {
+            start--;
+        }
+        int minWidth = (start + 1 < sliceLength
+            && char.IsHighSurrogate(sliceText[start])
+            && char.IsLowSurrogate(sliceText[start + 1])) ? 2 : 1;
+        _text.SelectionStart = start;
+        _text.SelectionEnd = Math.Clamp(start + Math.Max(_length, minWidth), 0, sliceLength);
+        _programmaticSelection = (_text.SelectionStart, _text.SelectionEnd);
 
-        BringIntoView(local);
+        BringIntoView(start);
     }
 
     /// <summary>
@@ -313,13 +329,15 @@ public sealed class ReaderTab : UserControl
         if (!ReaderSlice.NeedsReslice(_sliceStart, offset, _document.Length, WindowChars, ReslicMargin))
             return;
 
-        var (start, length) = ReaderSlice.ComputeSlice(offset, _document.Length, WindowChars);
+        var (start, length) = ReaderSlice.ComputeSlice(_document, offset, WindowChars);
         _sliceStart = start;
         _text.Text = _document.Substring(start, length);
     }
 
     private void BringIntoView(int localOffset)
     {
+        if (_scroller.Viewport.Width <= 0) return;
+
         // The layout has to exist before it can be hit-tested; after a re-cut it
         // does not yet.
         _text.Measure(new Size(_scroller.Viewport.Width, double.PositiveInfinity));
@@ -350,7 +368,11 @@ public sealed class ReaderTab : UserControl
     private static string Summarize(string text)
     {
         string one = text.ReplaceLineEndings(" ").Trim();
-        return one.Length <= 90 ? one : one[..90] + "…";
+        if (one.Length <= 90) return one;
+        int cut = 90;
+        if (char.IsHighSurrogate(one[cut - 1]) && char.IsLowSurrogate(one[cut]))
+            cut--;
+        return one[..cut] + "…";
     }
 
     // ------------------------------------------------------- click a word
@@ -375,7 +397,8 @@ public sealed class ReaderTab : UserControl
         // Local to whole-text, once, here. The daemon snaps to the start of the
         // containing word, so the click need not be precise — and it uses the
         // same word rule the highlight does.
-        int offset = ReaderNavigation.ClampSeekOffset(_sliceStart + hit.TextPosition, _document.Length);
+        int offset = ReaderNavigation.ClampSeekOffset(_document, _sliceStart + hit.TextPosition);
+        _caretAnchor = _caretActive = offset;
 
         int seq = ++_seekSeq;
         int noticeSeq = _noticeSeq;
@@ -394,10 +417,17 @@ public sealed class ReaderTab : UserControl
         if (e.Key == Key.Enter)
         {
             e.Handled = true;
-            int selStart = _text.SelectionStart != _text.SelectionEnd
-                ? _sliceStart + Math.Min(_text.SelectionStart, _text.SelectionEnd)
+            int curSelMin = Math.Min(_text.SelectionStart, _text.SelectionEnd);
+            int curSelMax = Math.Max(_text.SelectionStart, _text.SelectionEnd);
+            int progMin = Math.Min(_programmaticSelection.Start, _programmaticSelection.End);
+            int progMax = Math.Max(_programmaticSelection.Start, _programmaticSelection.End);
+            bool mouseSelection = _text.SelectionStart != _text.SelectionEnd
+                && (curSelMin != progMin || curSelMax != progMax);
+
+            int selStart = mouseSelection
+                ? _sliceStart + curSelMin
                 : Math.Min(_caretAnchor, _caretActive);
-            int offset = ReaderNavigation.ClampSeekOffset(selStart, _document.Length);
+            int offset = ReaderNavigation.ClampSeekOffset(_document, selStart);
             int seq = ++_seekSeq;
             int noticeSeq = _noticeSeq;
             var reply = await _client.SendAsync(new Request { Verb = RequestVerb.Seek, Offset = offset });
@@ -415,8 +445,8 @@ public sealed class ReaderTab : UserControl
         int next = ComputeNextCaretOffset(e.Key, e.KeyModifiers);
         bool shift = e.KeyModifiers.HasFlag(KeyModifiers.Shift);
         next = shift
-            ? Math.Clamp(next, 0, _document.Length)
-            : ReaderNavigation.ClampSeekOffset(next, _document.Length);
+            ? ReaderNavigation.SnapOffLowSurrogate(_document, Math.Clamp(next, 0, _document.Length))
+            : ReaderNavigation.ClampSeekOffset(_document, next);
 
         if (shift) _caretActive = next;
         else _caretAnchor = _caretActive = next;
@@ -435,10 +465,34 @@ public sealed class ReaderTab : UserControl
         return ReaderNavigation.NextOffset(_document, _caretActive, key, modifiers);
     }
 
+    private static int VisualLineMaxIndex(IReadOnlyList<TextLine> lines, int lineIndex, string sliceText)
+    {
+        var line = lines[lineIndex];
+        int end;
+        if (line.NewLineLength == 0 && lineIndex + 1 < lines.Count)
+        {
+            end = Math.Max(line.FirstTextSourceIndex, lines[lineIndex + 1].FirstTextSourceIndex - 1);
+        }
+        else
+        {
+            end = line.FirstTextSourceIndex + Math.Max(0, line.Length - line.NewLineLength);
+        }
+
+        if (end > line.FirstTextSourceIndex && end < sliceText.Length
+            && char.IsLowSurrogate(sliceText[end])
+            && char.IsHighSurrogate(sliceText[end - 1]))
+        {
+            end--;
+        }
+
+        return end;
+    }
+
     private bool TryVisualLineMove(Key key, out int wholeOffset)
     {
         wholeOffset = _caretActive;
-        int sliceLen = _text.Text?.Length ?? 0;
+        string sliceText = _text.Text ?? "";
+        int sliceLen = sliceText.Length;
         if (sliceLen == 0) return false;
 
         if (_text.TextLayout.TextLines.Count == 0)
@@ -461,12 +515,8 @@ public sealed class ReaderTab : UserControl
                 return true;
 
             case Key.End:
-            {
-                var line = lines[lineIndex];
-                int end = line.FirstTextSourceIndex + Math.Max(0, line.Length - line.NewLineLength);
-                wholeOffset = _sliceStart + end;
+                wholeOffset = _sliceStart + VisualLineMaxIndex(lines, lineIndex, sliceText);
                 return true;
-            }
 
             case Key.Up:
                 if (lineIndex == 0)
@@ -478,8 +528,14 @@ public sealed class ReaderTab : UserControl
                 else
                 {
                     double x = lines[lineIndex].GetDistanceFromCharacterHit(new CharacterHit(local));
-                    var hit = lines[lineIndex - 1].GetCharacterHitFromDistance(x);
-                    wholeOffset = _sliceStart + hit.FirstCharacterIndex + hit.TrailingLength;
+                    int targetLine = lineIndex - 1;
+                    var hit = lines[targetLine].GetCharacterHitFromDistance(x);
+                    int targetLocal = Math.Clamp(
+                        hit.FirstCharacterIndex + hit.TrailingLength,
+                        lines[targetLine].FirstTextSourceIndex,
+                        VisualLineMaxIndex(lines, targetLine, sliceText));
+                    targetLocal = ReaderNavigation.SnapOffLowSurrogate(sliceText, targetLocal);
+                    wholeOffset = _sliceStart + targetLocal;
                     return true;
                 }
 
@@ -493,8 +549,14 @@ public sealed class ReaderTab : UserControl
                 else
                 {
                     double x = lines[lineIndex].GetDistanceFromCharacterHit(new CharacterHit(local));
-                    var hit = lines[lineIndex + 1].GetCharacterHitFromDistance(x);
-                    wholeOffset = _sliceStart + hit.FirstCharacterIndex + hit.TrailingLength;
+                    int targetLine = lineIndex + 1;
+                    var hit = lines[targetLine].GetCharacterHitFromDistance(x);
+                    int targetLocal = Math.Clamp(
+                        hit.FirstCharacterIndex + hit.TrailingLength,
+                        lines[targetLine].FirstTextSourceIndex,
+                        VisualLineMaxIndex(lines, targetLine, sliceText));
+                    targetLocal = ReaderNavigation.SnapOffLowSurrogate(sliceText, targetLocal);
+                    wholeOffset = _sliceStart + targetLocal;
                     return true;
                 }
 
@@ -506,15 +568,20 @@ public sealed class ReaderTab : UserControl
     private void ApplyCaretSelection()
     {
         ResliceForOffset(_caretActive);
-        int sliceLen = _text.Text?.Length ?? 0;
+        string sliceText = _text.Text ?? "";
+        int sliceLen = sliceText.Length;
         int localAnchor = Math.Clamp(_caretAnchor - _sliceStart, 0, sliceLen);
         int localActive = Math.Clamp(_caretActive - _sliceStart, 0, sliceLen);
 
         if (_caretAnchor == _caretActive)
         {
             int start = Math.Clamp(localActive, 0, Math.Max(0, sliceLen - 1));
+            start = ReaderNavigation.SnapOffLowSurrogate(sliceText, start);
+            int width = (start + 1 < sliceLen
+                && char.IsHighSurrogate(sliceText[start])
+                && char.IsLowSurrogate(sliceText[start + 1])) ? 2 : 1;
             _text.SelectionStart = start;
-            _text.SelectionEnd = Math.Min(start + 1, sliceLen);
+            _text.SelectionEnd = Math.Min(start + width, sliceLen);
         }
         else
         {
@@ -522,6 +589,7 @@ public sealed class ReaderTab : UserControl
             _text.SelectionEnd = Math.Max(localAnchor, localActive);
         }
 
+        _programmaticSelection = (_text.SelectionStart, _text.SelectionEnd);
         BringIntoView(localActive);
     }
 
@@ -607,6 +675,17 @@ public sealed class ReaderTab : UserControl
         int noticeSeq = _noticeSeq;
         try
         {
+            if (file.TryGetLocalPath() is { } localPath)
+            {
+                string? grantErr = await SnapDocumentGrant.EnsureAccessibleAsync(localPath, write: false);
+                if (seq != _seekSeq || noticeSeq != _noticeSeq) return;
+                if (grantErr is not null)
+                {
+                    ShowNotice(grantErr);
+                    return;
+                }
+            }
+
             await using var stream = await file.OpenReadAsync();
             if (seq != _seekSeq || noticeSeq != _noticeSeq) return;
             if (stream.CanSeek && stream.Length > MaxDroppedFileBytes)

@@ -42,7 +42,7 @@ internal interface ICopyKey
 /// <para>The session stays open for the daemon's life: closing it revokes the
 /// grant. A call that fails drops it, and the next press sets up again.</para>
 /// </summary>
-internal sealed class PortalCopyKey : ICopyKey
+internal sealed class PortalCopyKey : ICopyKey, IDisposable
 {
     private const string Service = "org.freedesktop.portal.Desktop";
     private const string ObjectPath = "/org/freedesktop/portal/desktop";
@@ -65,17 +65,39 @@ internal sealed class PortalCopyKey : ICopyKey
 
     private readonly string _tokenFile;
     private readonly Action<string> _log;
+    private readonly Func<Task>? _setUpOverride;
     private readonly object _lock = new();
     private Task? _setup;
     private Connection? _connection;
     private string? _session;
     private string? _setupFailure;
+    private bool _disposed;
     private int _requestCounter;
 
-    public PortalCopyKey(string dataDir, Action<string> log)
+    public PortalCopyKey(string dataDir, Action<string> log, Func<Task>? setUpOverride = null)
     {
         _tokenFile = Path.Combine(dataDir, "remotedesktop.token");
         _log = log;
+        _setUpOverride = setUpOverride;
+    }
+
+    internal void RecordSetupFailureForTest(string why)
+    {
+        lock (_lock) _setupFailure = why;
+    }
+
+    public void Dispose()
+    {
+        Connection? conn;
+        lock (_lock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            conn = _connection;
+            _connection = null;
+            _session = null;
+        }
+        conn?.Dispose();
     }
 
     public CopyKeyResult Send()
@@ -84,17 +106,24 @@ internal sealed class PortalCopyKey : ICopyKey
         string? session;
         lock (_lock)
         {
+            if (_disposed)
+                return new CopyKeyResult(false, "the portal key helper is shutting down");
+
             connection = _connection;
             session = _session;
             if (session is null)
             {
                 if (_setup is null || _setup.IsCompleted)
                 {
-                    string? last = _setupFailure;
-                    _setupFailure = null;
-                    _setup = Task.Run(SetUpAsync);
-                    if (last is not null)
-                        return new CopyKeyResult(false, last);
+                    // Surface the previous setup failure/denial first WITHOUT immediately
+                    // popping the permission dialog back up (#132). Only the next press
+                    // ("Press again to be asked once more") starts a fresh SetUpAsync.
+                    if (_setupFailure is { } last)
+                    {
+                        _setupFailure = null;
+                        return new CopyKeyResult(false, last, Pending: false);
+                    }
+                    _setup = Task.Run(_setUpOverride ?? SetUpAsync);
                 }
                 return new CopyKeyResult(false,
                     "waiting for your permission to press Ctrl+C for you. Approve the " +
@@ -111,23 +140,34 @@ internal sealed class PortalCopyKey : ICopyKey
         }
         catch (Exception ex)
         {
-            // The session is gone (the desktop revoked it, or restarted). Drop it so
-            // the next press asks again instead of failing the same way forever.
+            // The session is gone (the desktop revoked it, or restarted). Drop and
+            // dispose the dead D-Bus connection so fds never leak (#132).
             _log($"auto-copy: sending Ctrl+C failed: {ex.GetType().Name}: {ex.Message}");
-            lock (_lock) { _session = null; _connection = null; }
+            bool disposeConn = false;
+            lock (_lock)
+            {
+                if (ReferenceEquals(_connection, connection))
+                {
+                    _session = null;
+                    _connection = null;
+                    disposeConn = true;
+                }
+            }
+            if (disposeConn) connection?.Dispose();
             return new CopyKeyResult(false, "the desktop refused the Ctrl+C key press; press the hotkey again to set it up again.");
         }
     }
 
     private async Task SetUpAsync()
     {
+        Connection? connection = null;
         try
         {
             string? address = Environment.GetEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS");
             if (string.IsNullOrEmpty(address))
                 throw new InvalidOperationException("no session bus, so the daemon was started outside the desktop session");
 
-            var connection = new Connection(address);
+            connection = new Connection(address);
             await connection.ConnectAsync();
             string sender = connection.UniqueName![1..].Replace('.', '_');
 
@@ -145,11 +185,31 @@ internal sealed class PortalCopyKey : ICopyKey
             if (started.TryGetValue("restore_token", out var fresh))
                 WriteToken(fresh.GetString());
 
-            lock (_lock) { _connection = connection; _session = session; }
+            bool keep;
+            lock (_lock)
+            {
+                if (_disposed)
+                {
+                    keep = false;
+                }
+                else
+                {
+                    _connection = connection;
+                    _session = session;
+                    keep = true;
+                }
+            }
+            if (!keep)
+            {
+                connection.Dispose();
+                return;
+            }
+            connection = null;
             _log("auto-copy: the desktop granted keyboard access");
         }
         catch (Exception ex)
         {
+            connection?.Dispose();
             string why = ex is PortalDeniedException
                 ? "the desktop did not allow the key press, so the hotkey will keep reading the selection only. Press again to be asked once more."
                 : $"could not set up the key press ({ex.Message})";

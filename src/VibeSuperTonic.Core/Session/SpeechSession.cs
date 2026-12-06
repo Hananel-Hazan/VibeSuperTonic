@@ -131,6 +131,7 @@ public sealed class SpeechSession : IDisposable
     private Task _worker = Task.CompletedTask;
     private SpeechState _state = SpeechState.Idle;
     private bool _disposed;
+    private bool _unpausedDisposed;
 
     // Pause is a modifier on Preparing and Speaking rather than a state of its
     // own: the hotkey contract has four states and adding a fifth would change
@@ -277,6 +278,13 @@ public sealed class SpeechSession : IDisposable
         if (startOffset < 0 || startOffset > text.Length)
             throw new ArgumentOutOfRangeException(nameof(startOffset));
 
+        if (startOffset > 0 && startOffset < text.Length
+            && char.IsLowSurrogate(text[startOffset])
+            && char.IsHighSurrogate(text[startOffset - 1]))
+        {
+            startOffset--;
+        }
+
         var effectiveOptions = sessionOptions ?? _options;
         CancellationTokenSource cts;
         lock (_emitGate)
@@ -383,7 +391,12 @@ public sealed class SpeechSession : IDisposable
             // is about to be thrown away, then release the writer — which may be
             // blocked inside the sink and will only notice between blocks.
             try { cts.Cancel(); } catch (ObjectDisposedException) { /* raced with completion */ }
-            _unpaused.Set();                 // a paused writer must wake to see the flush
+            AfterStopCancel?.Invoke();
+            lock (_gate)
+            {
+                if (!_unpausedDisposed && ReferenceEquals(_cts, cts))
+                    _unpaused.Set();         // a paused writer must wake to see the flush
+            }
             try { _sink.RequestFlush(); } catch { /* the worker's teardown covers it */ }
         }
     }
@@ -415,6 +428,9 @@ public sealed class SpeechSession : IDisposable
     /// </summary>
     [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
     public Action? AfterPauseCheck { get; set; }
+
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public Action? AfterStopCancel { get; set; }
 
     /// <summary>
     /// How long an utterance's teardown waits for its renderer to return after
@@ -981,6 +997,13 @@ public sealed class SpeechSession : IDisposable
         lock (_gate) worker = _worker;
         bool completed = false;
         try { completed = worker.Wait(DisposeTimeout); } catch { completed = true; }
-        if (completed) _unpaused.Dispose();
+        if (completed)
+        {
+            lock (_gate)
+            {
+                _unpausedDisposed = true;
+                _unpaused.Dispose();
+            }
+        }
     }
 }

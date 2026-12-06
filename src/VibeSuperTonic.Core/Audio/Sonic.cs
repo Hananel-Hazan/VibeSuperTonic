@@ -44,6 +44,7 @@ public sealed class Sonic
     private const int MinPitchHz = 65;
     private const int MaxPitchHz = 400;
     internal const int MinSampleRate = MinPitchHz;
+    internal static int MinGripSamples(int sampleRate) => (sampleRate / MinPitchHz) * 2;
 
     private readonly int _minPeriod;
     private readonly int _maxPeriod;

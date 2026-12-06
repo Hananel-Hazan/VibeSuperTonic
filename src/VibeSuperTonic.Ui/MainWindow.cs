@@ -221,6 +221,9 @@ public sealed class MainWindow : Window
         // Deliberately after the window exists: a fresh install has no models,
         // and the screen that fixes that is the first thing it should show.
         AttachedToVisualTree += async (_, _) => await ShowFirstRunIfNeededAsync();
+        Activated += (_, _) => _client.SetWindowFocused(true);
+        Deactivated += (_, _) => _client.SetWindowFocused(false);
+        Closed += (_, _) => _client.SetWindowFocused(false);
 
         client.Snapshotted += status => Dispatcher.UIThread.Post(async () =>
         {
@@ -228,6 +231,8 @@ public sealed class MainWindow : Window
             _connected = true;
             _daemonVersion = status.Version;
             _connection.Text = $"connected — daemon {status.Version}";
+            _verbNotice.Text = "";
+            _verbNotice.IsVisible = false;
             _offline.Show(false);
             _reader.ApplySnapshot(status);
             // On every connect, unlike the install banner: after an update the
@@ -264,6 +269,12 @@ public sealed class MainWindow : Window
             {
                 Close();
                 return;
+            }
+
+            if (evt.Kind == SessionEventKind.StateChanged && evt.State == SpeechState.Preparing)
+            {
+                _verbNotice.Text = "";
+                _verbNotice.IsVisible = false;
             }
 
             _reader.Apply(evt);

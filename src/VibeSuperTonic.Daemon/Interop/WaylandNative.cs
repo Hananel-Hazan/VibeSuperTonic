@@ -65,6 +65,7 @@ internal static unsafe class WaylandNative
     private struct PollFd { public int Fd; public short Events; public short Revents; }
 
     private const short POLLIN = 0x001;
+    private const int EINTR = 4;
     private const uint WlDisplayGetRegistry = 1;
     private const uint WlRegistryBind = 0;
 
@@ -87,8 +88,95 @@ internal static unsafe class WaylandNative
     // true rather than hoped.
     private static uint _managerName, _managerVersion, _seatName, _seatVersion;
     private static bool _sawManager, _sawSeat, _finished;
-    private static IntPtr _primaryOffer, _clipboardOffer;
-    private static readonly Dictionary<IntPtr, List<string>> OfferMimes = new();
+    private static readonly OfferTracker LiveOffers = new(offer => DestroyRequest(offer, OfferDestroy));
+
+    /// <summary>
+    /// Tracks Wayland <c>ext_data_control_offer_v1</c> lifetimes across multi-turn
+    /// compositor roundtrips (#109). An unassigned <c>data_offer</c> is kept until
+    /// <c>selection</c> or <c>primary_selection</c> arrives; an offer is queued for
+    /// destruction only when a subsequent selection event overwrites it.
+    /// </summary>
+    internal sealed class OfferTracker(Action<IntPtr> destroyOffer)
+    {
+        private readonly HashSet<IntPtr> _replaced = new();
+        public IntPtr PrimaryOffer { get; private set; }
+        public IntPtr ClipboardOffer { get; private set; }
+        public Dictionary<IntPtr, List<string>> Offers { get; } = new();
+
+        public void Reset()
+        {
+            PrimaryOffer = ClipboardOffer = IntPtr.Zero;
+            Offers.Clear();
+            _replaced.Clear();
+        }
+
+        public void ReleaseAll()
+        {
+            foreach (IntPtr offer in Offers.Keys)
+                destroyOffer(offer);
+            Reset();
+        }
+
+        public void OnDataOffer(IntPtr offer)
+        {
+            Offers[offer] = new List<string>();
+            _replaced.Remove(offer);
+        }
+
+        public void OnOfferMime(IntPtr offer, string mime)
+        {
+            if (Offers.TryGetValue(offer, out var list)) list.Add(mime);
+        }
+
+        public void OnSelection(IntPtr offer)
+        {
+            IntPtr previous = ClipboardOffer;
+            ClipboardOffer = offer;
+            if (offer != IntPtr.Zero) _replaced.Remove(offer);
+            if (previous != IntPtr.Zero && previous != offer && previous != PrimaryOffer)
+                _replaced.Add(previous);
+        }
+
+        public void OnPrimarySelection(IntPtr offer)
+        {
+            IntPtr previous = PrimaryOffer;
+            PrimaryOffer = offer;
+            if (offer != IntPtr.Zero) _replaced.Remove(offer);
+            if (previous != IntPtr.Zero && previous != offer && previous != ClipboardOffer)
+                _replaced.Add(previous);
+        }
+
+        public void DestroyReplacedOffers()
+        {
+            if (_replaced.Count == 0) return;
+            foreach (IntPtr offer in _replaced.ToArray())
+            {
+                if (offer != PrimaryOffer && offer != ClipboardOffer)
+                {
+                    if (Offers.Remove(offer))
+                        destroyOffer(offer);
+                }
+                _replaced.Remove(offer);
+            }
+        }
+    }
+
+    internal static int PollWithRetry(Func<int, (int Ready, int Errno)> pollCall, int allowedMs)
+    {
+        long start = System.Diagnostics.Stopwatch.GetTimestamp();
+        while (true)
+        {
+            int elapsed = (int)System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+            int remaining = Math.Max(0, allowedMs - elapsed);
+            var (ready, errno) = pollCall(remaining);
+            if (ready < 0 && errno == EINTR)
+            {
+                if (remaining == 0 && allowedMs > 0) return 0;
+                continue;
+            }
+            return ready;
+        }
+    }
 
     /// <summary>What a capture attempt saw at the protocol level.</summary>
     internal readonly record struct WaylandCapture(
@@ -282,13 +370,13 @@ internal readonly record struct ReceiveResult(string Text, bool TimedOut, bool S
                 return new WaylandCapture(true, true, false, null,
                     "another data-control client took over the seat");
 
-            DestroyReplacedOffers();
+            LiveOffers.DestroyReplacedOffers();
 
-            IntPtr chosen = primary ? _primaryOffer : _clipboardOffer;
+            IntPtr chosen = primary ? LiveOffers.PrimaryOffer : LiveOffers.ClipboardOffer;
             if (chosen == IntPtr.Zero)
                 return new WaylandCapture(true, true, false, null, null);
 
-            var offered = OfferMimes.TryGetValue(chosen, out var m) ? m : new List<string>();
+            var offered = LiveOffers.Offers.TryGetValue(chosen, out var m) ? m : new List<string>();
             string? mime = PickTextMime(offered);
             if (mime is null)
                 return new WaylandCapture(true, true, true, null,
@@ -300,21 +388,6 @@ internal readonly record struct ReceiveResult(string Text, bool TimedOut, bool S
             return new WaylandCapture(true, true, true, received.Text, null, received.TimedOut);
         }
 
-        /// <summary>Offers that are neither selection any more. Nothing can read them again.</summary>
-        private static void DestroyReplacedOffers()
-        {
-            List<IntPtr>? stale = null;
-            foreach (IntPtr offer in OfferMimes.Keys)
-                if (offer != _primaryOffer && offer != _clipboardOffer)
-                    (stale ??= new()).Add(offer);
-            if (stale is null) return;
-            foreach (IntPtr offer in stale)
-            {
-                DestroyRequest(offer, OfferDestroy);
-                OfferMimes.Remove(offer);
-            }
-        }
-
         /// <summary>
         /// Every proxy this session created, children first, then the connection.
         /// The destroy requests free the client's side; the compositor drops its
@@ -324,9 +397,7 @@ internal readonly record struct ReceiveResult(string Text, bool TimedOut, bool S
         {
             if (_display == IntPtr.Zero) return;
 
-            foreach (IntPtr offer in OfferMimes.Keys) DestroyRequest(offer, OfferDestroy);
-            OfferMimes.Clear();
-            _primaryOffer = _clipboardOffer = IntPtr.Zero;
+            LiveOffers.ReleaseAll();
 
             if (_device != IntPtr.Zero) DestroyRequest(_device, DeviceDestroy);
             if (_manager != IntPtr.Zero) DestroyRequest(_manager, ManagerDestroy);
@@ -413,8 +484,7 @@ internal readonly record struct ReceiveResult(string Text, bool TimedOut, bool S
     {
         _sawManager = _sawSeat = _finished = false;
         _managerName = _managerVersion = _seatName = _seatVersion = 0;
-        _primaryOffer = _clipboardOffer = IntPtr.Zero;
-        OfferMimes.Clear();
+        LiveOffers.Reset();
     }
 
     private static IntPtr Bind(IntPtr registry, uint name, IntPtr iface, string ifaceName, uint version)
@@ -496,12 +566,21 @@ internal readonly record struct ReceiveResult(string Text, bool TimedOut, bool S
                 budget,
                 allowedMs =>
                 {
-                    PollFd pfd = new() { Fd = fds[0], Events = POLLIN };
-                    int ready = poll(&pfd, 1, allowedMs);
+                    int ready = PollWithRetry(ms =>
+                    {
+                        PollFd pfd = new() { Fd = fds[0], Events = POLLIN };
+                        int r = poll(&pfd, 1, ms);
+                        return (r, r < 0 ? Marshal.GetLastPInvokeError() : 0);
+                    }, allowedMs);
                     if (ready == 0) return new ChunkResult(ChunkOutcome.Timeout, 0);
-                    if (ready < 0) return new ChunkResult(ChunkOutcome.Timeout, 0);
+                    if (ready < 0) return new ChunkResult(ChunkOutcome.Error, 0);
 
-                    nint n = read(fds[0], pinned, (nuint)buf.Length);
+                    nint n;
+                    do
+                    {
+                        n = read(fds[0], pinned, (nuint)buf.Length);
+                    }
+                    while (n < 0 && Marshal.GetLastPInvokeError() == EINTR);
                     if (n == 0) return new ChunkResult(ChunkOutcome.Eof, 0);
                     if (n < 0) return new ChunkResult(ChunkOutcome.Error, 0);
 
@@ -718,7 +797,7 @@ internal readonly record struct ReceiveResult(string Text, bool TimedOut, bool S
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
     private static void OnDataOffer(IntPtr data, IntPtr device, IntPtr offer)
     {
-        OfferMimes[offer] = new List<string>();
+        LiveOffers.OnDataOffer(offer);
         wl_proxy_add_listener(offer, _offerListener, IntPtr.Zero);
     }
 
@@ -726,14 +805,14 @@ internal readonly record struct ReceiveResult(string Text, bool TimedOut, bool S
     private static void OnOfferMime(IntPtr data, IntPtr offer, IntPtr mime)
     {
         string? s = Marshal.PtrToStringUTF8(mime);
-        if (s is not null && OfferMimes.TryGetValue(offer, out var list)) list.Add(s);
+        if (s is not null) LiveOffers.OnOfferMime(offer, s);
     }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-    private static void OnSelection(IntPtr data, IntPtr device, IntPtr offer) => _clipboardOffer = offer;
+    private static void OnSelection(IntPtr data, IntPtr device, IntPtr offer) => LiveOffers.OnSelection(offer);
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-    private static void OnPrimarySelection(IntPtr data, IntPtr device, IntPtr offer) => _primaryOffer = offer;
+    private static void OnPrimarySelection(IntPtr data, IntPtr device, IntPtr offer) => LiveOffers.OnPrimarySelection(offer);
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
     private static void OnFinished(IntPtr data, IntPtr device) => _finished = true;

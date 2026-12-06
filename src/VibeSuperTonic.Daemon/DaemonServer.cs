@@ -211,6 +211,7 @@ public sealed partial class DaemonServer : IDisposable
         /// an anonymous subscriber, which is what `vst-ctl subscribe` is.</summary>
         public string? Kind { get; init; }
         public int? Pid { get; init; }
+        public volatile bool UiFocused;
 
         public object Lock { get; } = new();
     }
@@ -230,6 +231,17 @@ public sealed partial class DaemonServer : IDisposable
     /// </summary>
     public bool IsOwnUiPid(int pid) =>
         pid > 0 && _subscribers.Values.Any(s => s.Kind == Request.ClientKindUi && s.Pid == pid);
+
+    /// <summary>
+    /// True while an attached <see cref="Request.ClientKindUi"/> subscriber reports
+    /// that our own window holds keyboard focus (#44/#110).
+    /// </summary>
+    public bool UiFocused =>
+        _subscribers.Values.Any(s => s.Kind == Request.ClientKindUi && s.UiFocused);
+
+    internal const int DefaultMaxRequestChars = 16 * 1024 * 1024;
+    internal const int MaxSubscriberLineChars = 4096;
+    internal int MaxRequestChars { get; set; } = DefaultMaxRequestChars;
 
     internal void RunStartupSelection()
     {
@@ -544,14 +556,20 @@ public sealed partial class DaemonServer : IDisposable
             // at all rather than "unparseable request".
             using var reader = new StreamReader(
                 stream, new UTF8Encoding(false), detectEncodingFromByteOrderMarks: false);
+            var bounded = new BoundedLineReader(reader);
             var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
 
             while (!token.IsCancellationRequested)
             {
-                string? line = await reader.ReadLineAsync(token);
-                if (line is null) break;              // client hung up
+                var (line, eof, tooLong) = await bounded.ReadLineAsync(MaxRequestChars, token);
+                if (eof) break;                       // client hung up
+                if (tooLong)
+                {
+                    await WriteAsync(writer, Response.Fail($"request too large (limit {MaxRequestChars:N0} characters)"));
+                    continue;
+                }
 
-                var request = Protocol.TryDecode<Request>(line);
+                var request = Protocol.TryDecode<Request>(line!);
                 if (request is null)
                 {
                     await WriteAsync(writer, Response.Fail("unparseable request"));
@@ -584,6 +602,7 @@ public sealed partial class DaemonServer : IDisposable
                         Writer = writer,
                         Kind = request.ClientKind,
                         Pid = request.ClientPid,
+                        UiFocused = request.ClientKind == Request.ClientKindUi && request.UiFocused == true,
                         Abort = abort,
                     };
 
@@ -609,10 +628,23 @@ public sealed partial class DaemonServer : IDisposable
 
                     // The connection now belongs to the event stream. Park here
                     // until the client goes away, or until it is dropped for
-                    // falling behind; anything it sends afterwards is ignored,
-                    // because a subscription is not a session.
+                    // falling behind. Bounded per-line reads (#59) discard any
+                    // anonymous chatter while allowing an attached UI subscriber
+                    // to report window focus changes (#44/#110).
                     var pump = PumpAsync(subscriber);
-                    try { await reader.ReadToEndAsync(abort.Token); }
+                    try
+                    {
+                        while (!abort.Token.IsCancellationRequested)
+                        {
+                            var (subLine, subEof, subTooLong) = await bounded.ReadLineAsync(MaxSubscriberLineChars, abort.Token);
+                            if (subEof) break;
+                            if (!subTooLong && subscriber.Kind == Request.ClientKindUi && subLine is { Length: > 0 }
+                                && Protocol.TryDecode<Request>(subLine) is { UiFocused: bool focused })
+                            {
+                                subscriber.UiFocused = focused;
+                            }
+                        }
+                    }
                     catch (OperationCanceledException) when (!token.IsCancellationRequested) { }
                     finally
                     {
@@ -1611,13 +1643,14 @@ public sealed partial class DaemonServer : IDisposable
             _session.Stop();
             try { _session.Completion.Wait(3000); } catch { /* faulted or cancelled; it is done */ }
 
-            if (NotReadyToSpeak() is { } refusal) return refusal;
+            if (CheckModelsReady() is { } refusal) return refusal;
 
             _switch?.ReevaluateWhenIdle();
 
             var options = PlanUtterance(request.Voice, request.Language, interrupting: false,
                 out var engineRefusal, out var engineNote, out var sessionOptions);
             if (options is null) return engineRefusal!;
+            if (CheckSinkReady() is { } sinkRefusal) return sinkRefusal;
             notice = Combine(notice, engineNote);
 
             lock (_gateLock)
@@ -1886,13 +1919,14 @@ public sealed partial class DaemonServer : IDisposable
             var restarted = RestartAtLocked(
                 text, offset,
                 new Request { Verb = RequestVerb.Seek, Voice = voice, Language = language },
-                keepPaused: keepPaused);
-            return restarted.Ok ? restarted with { Action = null, Notice = notice } : restarted;
+                keepPaused: keepPaused,
+                notice: notice);
+            return restarted.Ok ? restarted with { Action = null } : restarted;
         }
     }
 
     /// <summary>The second half of <see cref="Seek"/>, shared with <see cref="StepRate"/>.</summary>
-    private Response RestartAtLocked(string text, int offset, Request request, bool keepPaused)
+    private Response RestartAtLocked(string text, int offset, Request request, bool keepPaused, string? notice = null)
     {
         // Snapped in the daemon, not the client, so every client agrees about
         // where a word starts -- and agrees with the boundary events that drew
@@ -1903,13 +1937,15 @@ public sealed partial class DaemonServer : IDisposable
         _session.Stop();
         try { _session.Completion.Wait(3000); } catch { /* faulted or cancelled; it is done */ }
 
-        if (NotReadyToSpeak() is { } refusal) return refusal;
+        if (CheckModelsReady() is { } refusal) return refusal;
 
         _switch?.ReevaluateWhenIdle();
 
         var options = PlanUtterance(request.Voice, request.Language, interrupting: false,
-            out var engineRefusal, out _, out var sessionOptions);
+            out var engineRefusal, out var engineNote, out var sessionOptions);
         if (options is null) return engineRefusal!;
+        if (CheckSinkReady() is { } sinkRefusal) return sinkRefusal;
+        notice = Combine(notice, engineNote);
 
         lock (_gateLock)
         {
@@ -1921,7 +1957,7 @@ public sealed partial class DaemonServer : IDisposable
         try
         {
             started = _session.Restart(text, options, timeoutMs: 0, startOffset: start,
-                sessionOptions: sessionOptions, startPaused: keepPaused);
+                notice: notice, sessionOptions: sessionOptions, startPaused: keepPaused);
         }
         finally
         {
@@ -1936,7 +1972,7 @@ public sealed partial class DaemonServer : IDisposable
 
         lock (_gateLock) _gate.NoteState(_session.State);
         _modelLoaded = true;
-        return Response.Success(ToggleAction.Speak);
+        return new Response { Ok = true, Action = ToggleAction.Speak, Notice = notice };
     }
 
     /// <summary>
@@ -2010,7 +2046,7 @@ public sealed partial class DaemonServer : IDisposable
     /// per Speak, reparse only when the timestamp moved.</para>
     /// </summary>
     /// <returns>The refusal to send back, or null when speech may proceed.</returns>
-    private Response? NotReadyToSpeak()
+    private Response? CheckModelsReady()
     {
         RefreshConfig(force: false);
 
@@ -2019,20 +2055,20 @@ public sealed partial class DaemonServer : IDisposable
                 $"no models under {_config.ModelsRoot}. Open VibeSuperTonic and " +
                 "accept the model licence to download them.");
 
-        // The message carries libpulse's own reason rather than a generic one:
-        // "Connection refused" and "No such entity" send the reader somewhere
-        // different, and this is the first thing a field report needs.
+        return null;
+    }
+
+    private Response? CheckSinkReady()
+    {
+        // Called AFTER PlanUtterance has retuned the sink to the selected engine's
+        // sample rate (#159), so switching from 44.1 kHz Supertonic to 22.05 kHz
+        // Piper never opens 44.1 kHz only to drop it immediately.
         if (_sink is not null)
         {
             int before = _sink.Reconnects;
             if (!_sink.TryOpen(out string? audioError))
                 return Refuse($"no audio device available: {audioError}");
 
-            // TryOpen verifies a cached device rather than trusting it, so this
-            // is where an audio-server restart is noticed — before the utterance
-            // that would otherwise have died on it. Logged because a daemon that
-            // silently healed is indistinguishable from one that never broke, and
-            // the difference is the whole content of a field report.
             if (_sink.Reconnects != before)
                 Log($"audio device was lost ({_sink.LastLoss}) — reopened, " +
                     $"{_sink.Reconnects} time(s) this run");
@@ -2078,8 +2114,14 @@ public sealed partial class DaemonServer : IDisposable
     {
         lock (_utteranceGate)
         {
+            if (_session.State != SpeechState.Idle)
+            {
+                lock (_gateLock) _gate.NoteState(_session.State);
+                return Response.Fail($"busy ({_session.State})");
+            }
+
             _utteranceStarted = true;
-            if (NotReadyToSpeak() is { } refusal) return refusal;
+            if (CheckModelsReady() is { } refusal) return refusal;
 
             // THE START OF AN UTTERANCE, which is the only moment a provider may
             // change. The power lead may have moved, settings.json may have been
@@ -2096,6 +2138,7 @@ public sealed partial class DaemonServer : IDisposable
             var options = PlanUtterance(request.Voice, request.Language, interrupting: false,
                 out var engineRefusal, out var engineNote, out var sessionOptions);
             if (options is null) return engineRefusal!;
+            if (CheckSinkReady() is { } sinkRefusal) return sinkRefusal;
             notice = Combine(notice, engineNote);
 
             lock (_gateLock)
@@ -2164,6 +2207,10 @@ public sealed partial class DaemonServer : IDisposable
         {
             Log($"utterance failed: {e.Message}");
             _diagnostics.RecordError(e.Message);
+        }
+        else if (e.Kind == SessionEventKind.Notice && (e.Notice ?? e.Message) is { Length: > 0 } noticeText)
+        {
+            Log($"notice: {noticeText}");
         }
 
         // The diagnostics tracker follows the same events a window does. Cheap and
@@ -2272,6 +2319,77 @@ public sealed partial class DaemonServer : IDisposable
         // ClearStaleSocket on the next start does the rest.
         _listener?.Dispose();
         _listener = null;
+    }
+
+    /// <summary>
+    /// Reads newline-delimited frames with a hard character ceiling per line (#59)
+    /// while keeping pipelined lines buffered across calls on persistent sockets.
+    /// </summary>
+    private sealed class BoundedLineReader(StreamReader reader)
+    {
+        private readonly char[] _buf = new char[4096];
+        private int _pos;
+        private int _len;
+
+        public async ValueTask<(string? Line, bool Eof, bool TooLong)> ReadLineAsync(
+            int maxChars, CancellationToken token)
+        {
+            var sb = new StringBuilder();
+            bool overflow = false;
+
+            while (true)
+            {
+                if (_pos < _len)
+                {
+                    int nl = Array.IndexOf(_buf, '\n', _pos, _len - _pos);
+                    if (nl >= 0)
+                    {
+                        int chunkLen = nl - _pos;
+                        if (!overflow)
+                        {
+                            if (sb.Length + chunkLen > maxChars)
+                            {
+                                overflow = true;
+                                sb.Clear();
+                            }
+                            else
+                            {
+                                sb.Append(_buf, _pos, chunkLen);
+                            }
+                        }
+                        _pos = nl + 1;
+                        if (overflow) return (null, false, true);
+                        if (sb.Length > 0 && sb[^1] == '\r') sb.Length--;
+                        return (sb.ToString(), false, false);
+                    }
+
+                    int rem = _len - _pos;
+                    if (!overflow)
+                    {
+                        if (sb.Length + rem > maxChars)
+                        {
+                            overflow = true;
+                            sb.Clear();
+                        }
+                        else
+                        {
+                            sb.Append(_buf, _pos, rem);
+                        }
+                    }
+                    _pos = _len;
+                }
+
+                _pos = 0;
+                _len = await reader.ReadAsync(_buf.AsMemory(), token);
+                if (_len == 0)
+                {
+                    if (overflow) return (null, false, true);
+                    if (sb.Length == 0) return (null, true, false);
+                    if (sb[^1] == '\r') sb.Length--;
+                    return (sb.ToString(), false, false);
+                }
+            }
+        }
     }
 }
 

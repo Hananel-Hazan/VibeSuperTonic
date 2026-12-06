@@ -20,6 +20,35 @@ internal static class ReaderSlice
     }
 
     public static (int Start, int Length) ComputeSlice(
+        string document,
+        int offset,
+        int windowChars = WindowChars)
+    {
+        ArgumentNullException.ThrowIfNull(document);
+        var (start, length) = ComputeSlice(offset, document.Length, windowChars);
+        if (length == 0 || (start == 0 && length == document.Length))
+            return (start, length);
+
+        if (start > 0 && start < document.Length
+            && char.IsLowSurrogate(document[start])
+            && char.IsHighSurrogate(document[start - 1]))
+        {
+            start--;
+        }
+
+        length = Math.Min(windowChars, document.Length - start);
+        int end = start + length;
+        if (end > start && end < document.Length
+            && char.IsHighSurrogate(document[end - 1])
+            && char.IsLowSurrogate(document[end]))
+        {
+            length--;
+        }
+
+        return (start, length);
+    }
+
+    public static (int Start, int Length) ComputeSlice(
         int offset,
         int docLength,
         int windowChars = WindowChars)

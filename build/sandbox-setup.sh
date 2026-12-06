@@ -164,10 +164,17 @@ case "$verb" in
        Start VibeSuperTonic once, then try again."
 
         if [[ "$kind" == flatpak ]]; then
-            # Only an install writes the wrapper. --check must change nothing,
-            # and --remove deletes it afterwards.
+            # Only a valid install writes the wrapper. --check, --help/-h, and
+            # unknown typo flags must change nothing, and --remove deletes it afterwards.
             installing=1
-            for arg in "$@"; do [[ "$arg" == --remove || "$arg" == --check ]] && installing=0; done
+            removing=0
+            for arg in "$@"; do
+                case "$arg" in
+                    --no-restart|--force) ;;
+                    --remove)             installing=0; removing=1 ;;
+                    *)                    installing=0 ;;
+                esac
+            done
             if (( installing )); then
                 mkdir -p "$(dirname "$module_cmd")"
                 # A file, not a symlink: the command needs an argument, and
@@ -194,13 +201,11 @@ EOF
         # --remove takes the wrapper with it, as the AppImage adapter takes its
         # symlink: a dangling module command left in PATH is the next person's
         # mystery.
-        if [[ "$kind" == flatpak && $rc -eq 0 ]]; then
-            for arg in "$@"; do
-                if [[ "$arg" == --remove && -f "$module_cmd" ]] && grep -c 'sandbox-setup.sh' "$module_cmd" >/dev/null; then
-                    rm -f "$module_cmd"
-                    info "removed $module_cmd"
-                fi
-            done
+        if [[ "$kind" == flatpak && ${removing:-0} -eq 1 && $rc -eq 0 ]]; then
+            if [[ -f "$module_cmd" ]] && grep -c 'sandbox-setup.sh' "$module_cmd" >/dev/null; then
+                rm -f "$module_cmd"
+                info "removed $module_cmd"
+            fi
         fi
         exit $rc
         ;;

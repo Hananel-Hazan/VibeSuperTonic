@@ -862,13 +862,17 @@ internal sealed class SpeechdModule
                     return true;
                 }
 
-                if (watchIn && (fds[0].Revents & (LineReader.PollIn | LineReader.PollHup | LineReader.PollErr)) != 0)
+                if (watchIn && (fds[0].Revents & LineReader.PollNval) != 0)
+                {
+                    _in.NoteInvalidFd();
+                }
+                else if (watchIn && (fds[0].Revents & (LineReader.PollIn | LineReader.PollHup | LineReader.PollErr)) != 0)
                 {
                     if (DrainCommandsAndCheckInterrupt()) return false;
                 }
 
                 short outRevents = watchIn ? fds[1].Revents : fds[0].Revents;
-                if ((outRevents & (LineReader.PollIn | LineReader.PollHup | LineReader.PollErr)) != 0)
+                if ((outRevents & (LineReader.PollIn | LineReader.PollHup | LineReader.PollErr | LineReader.PollNval)) != 0)
                     return true;
             }
         }

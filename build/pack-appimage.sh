@@ -293,12 +293,16 @@ case "${1-}" in
         exec bash "$APP/install-webgpu.sh" --dir "$store" "$@" ;;
     --version) exec "$APP/vibesupertonicd" --version ;;
     -h|--help)
-        sed -n '3,25p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '3,36p' "$0" | sed 's/^# \{0,1\}//'
         exit 0 ;;
     *) exec "$APP/vibesupertonic-ui" "$@" ;;
 esac
 APPRUN
 chmod +x "$appdir/AppRun"
+
+help_check="$("$appdir/AppRun" --help 2>&1 || true)"
+[[ "$help_check" == *"pkill -u"* && "$help_check" == *"starts the new daemon by itself."* && "$help_check" != *"Kept to POSIX sh"* ]] \
+    || die "AppRun --help output is truncated or malformed"
 
 # The desktop entry, at the root where the AppImage spec looks for it and under
 # usr/share where a desktop that integrates the file expects to find it.

@@ -60,11 +60,11 @@ public static class TimeStretch
             throw new ArgumentOutOfRangeException(nameof(factor), factor, "stretch factor must be finite and positive");
         if (Math.Abs(factor - 1.0) < 0.001) return input;
 
-        // Sonic needs ~2× the max pitch period to grip — 1350 samples at
-        // 44.1 kHz, and proportionally fewer at a lower rate, which is why this
-        // floor scales rather than staying the 4096 it was when there was only
-        // one rate in the product.
-        if (input.Length < 4096L * sampleRate / SupertonicSampleRate) return input;
+        // Sonic needs 2× the max pitch period to grip — 1356 samples (~30.7 ms) at
+        // 44.1 kHz, 678 at 22.05 kHz, 492 at 16 kHz — so short single-word Piper
+        // and screen-reader utterances (50–90 ms) stretch cleanly rather than
+        // sitting below the old 4096-sample phase-vocoder floor (review item 65).
+        if (input.Length < Sonic.MinGripSamples(sampleRate)) return input;
 
         var sonic = new Sonic(sampleRate, speed);
         sonic.WriteSamples(input, 0, input.Length);

@@ -25,10 +25,22 @@ red()   { printf '\033[31m%s\033[0m\n' "$*"; }
 green() { printf '\033[32m%s\033[0m\n' "$*"; }
 
 run_checks() {
-    local script="$1" t out
+    local script="$1" pack_script="${2:-$root/build/pack-appimage.sh}" t out
     t="$(mktemp -d)"
     # shellcheck disable=SC2064  # expand now: $t is local
     trap "rm -rf '$t'" RETURN
+
+    # 0. AppRun --help in pack-appimage.sh must print the full header (including
+    #    the pkill command and closing sentence) without truncating mid-sentence.
+    awk '/^cat > "\$appdir\/AppRun" <<'\''APPRUN'\''/{flag=1;next}/^APPRUN$/{flag=0}flag' "$pack_script" > "$t/AppRun"
+    chmod 755 "$t/AppRun"
+    local help_out
+    help_out="$(sh "$t/AppRun" --help 2>&1)" \
+        || { red "AppRun --help failed: $help_out"; return 1; }
+    [[ "$help_out" == *"pkill -u"* && "$help_out" == *"starts the new daemon by itself."* ]] \
+        || { red "AppRun --help is truncated:"; printf '%s\n' "$help_out"; return 1; }
+    [[ "$help_out" != *"Kept to POSIX sh"* ]] \
+        || { red "AppRun --help leaked internal implementation comment:"; printf '%s\n' "$help_out"; return 1; }
 
     local home="$t/home" real_home="$t/real-home" app="$t/app" store="$t/store"
     local appimage="$t/VibeSuperTonic-0.3.1-x86_64.AppImage"
@@ -41,6 +53,12 @@ run_checks() {
 
     cat > "$app/speechd-install.sh" <<'STUB'
 #!/usr/bin/env bash
+for arg in "$@"; do
+    case "$arg" in
+        --check|--remove|--no-restart|--force|-h|--help) ;;
+        *) echo "unknown argument: $arg" >&2; exit 2 ;;
+    esac
+done
 printf 'MODULE=%s\nSTORE=%s\nSELF=%s\nXDG_CONFIG_HOME=%s\nARGS=%s\n' \
     "$VST_SPEECHD_MODULE" "$VST_SPEECHD_STORE" "$VST_SPEECHD_SELF" "${XDG_CONFIG_HOME:-}" "$*"
 STUB
@@ -64,13 +82,27 @@ HOME_STUB
     [[ "$out" == *"MODULE=$link"* && "$out" == *"STORE=$store"* && "$out" == *"ARGS=--check"* ]] \
         || { red "--check passed unexpected environment:"; printf '%s\n' "$out"; return 1; }
 
-    # 2. --help / -h must leave $HOME/.local/bin/vst-speechd absent.
+    # 2. --help / -h and typo flags (--chekc) must leave $HOME/.local/bin/vst-speechd absent
+    #    and must never overwrite an existing symlink.
     for hflag in --help -h; do
         out="$("${env_base[@]}" bash "$app/appimage-speechd.sh" "$hflag" 2>&1)" \
             || { red "$hflag failed: $out"; return 1; }
         [[ ! -e "$link" && ! -L "$link" ]] \
             || { red "$hflag created $link; help must change nothing"; return 1; }
     done
+
+    out="$("${env_base[@]}" bash "$app/appimage-speechd.sh" --chekc 2>&1)" \
+        && { red "--chekc unexpectedly succeeded: $out"; return 1; }
+    [[ ! -e "$link" && ! -L "$link" ]] \
+        || { red "--chekc created $link; unknown flags must change nothing"; return 1; }
+
+    mkdir -p "$(dirname "$link")"
+    ln -s "/existing/target" "$link"
+    out="$("${env_base[@]}" bash "$app/appimage-speechd.sh" --force --chekc 2>&1)" \
+        && { red "--force --chekc unexpectedly succeeded: $out"; return 1; }
+    [[ -L "$link" && "$(readlink "$link")" == "/existing/target" ]] \
+        || { red "--force --chekc clobbered existing $link"; return 1; }
+    rm -f "$link"
 
     # 3. Normal install creates the symlink pointing at $APPIMAGE.
     out="$("${env_base[@]}" bash "$app/appimage-speechd.sh" 2>&1)" \
@@ -115,8 +147,10 @@ if [[ "${1:-}" == --negative-control ]]; then
     trap "rm -rf '$sab'" EXIT
     # shellcheck disable=SC2016
     declare -A breaks=(
-        [symlink-on-check]='s|\[\[ "$arg" == --remove \|\| "$arg" == --check \|\| "$arg" == -h \|\| "$arg" == --help \]\]|[[ "$arg" == --remove ]]|'
-        [keep-symlink-on-remove]='s|\[\[ "$arg" == "--remove" && \$rc -eq 0 \]\]|false|'
+        [symlink-on-check]='s/--no-restart|--force)/--no-restart|--force|--check)/'
+        [symlink-on-help]='s/--no-restart|--force)/--no-restart|--force|-h|--help)/'
+        [symlink-on-typo]='s/\*) *installing=0 ;;/\*) ;;/'
+        [keep-symlink-on-remove]='s/if (( removing && rc == 0 )); then/if false; then/'
     )
     for name in "${!breaks[@]}"; do
         sed "${breaks[$name]}" "$root/build/appimage-speechd.sh" > "$sab/appimage-speechd.sh"
@@ -124,12 +158,23 @@ if [[ "${1:-}" == --negative-control ]]; then
             red "negative control '$name' changed nothing; the sabotage no longer matches the script"
             exit 1
         fi
-        if run_checks "$sab/appimage-speechd.sh" >/dev/null 2>&1; then
+        if run_checks "$sab/appimage-speechd.sh" "$root/build/pack-appimage.sh" >/dev/null 2>&1; then
             red "negative control '$name' was NOT caught"
             exit 1
         fi
         green "negative control '$name' caught"
     done
+
+    sed "s/sed -n '3,36p'/sed -n '3,25p'/" "$root/build/pack-appimage.sh" > "$sab/pack-appimage.sh"
+    if cmp -s "$sab/pack-appimage.sh" "$root/build/pack-appimage.sh"; then
+        red "negative control 'apprun-help-truncated' changed nothing; the sabotage no longer matches pack-appimage.sh"
+        exit 1
+    fi
+    if run_checks "$root/build/appimage-speechd.sh" "$sab/pack-appimage.sh" >/dev/null 2>&1; then
+        red "negative control 'apprun-help-truncated' was NOT caught"
+        exit 1
+    fi
+    green "negative control 'apprun-help-truncated' caught"
 fi
 
 if run_checks "$root/build/appimage-speechd.sh"; then

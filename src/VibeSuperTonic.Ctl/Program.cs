@@ -229,6 +229,21 @@ if (verb == RequestVerb.Speak && string.IsNullOrWhiteSpace(request.Text))
     return 2;
 }
 
+FfmpegTools? precheckedFfmpeg = null;
+if (verb == RequestVerb.Render && outPath != "-")
+{
+    ExportFormat preFormat = exportFormat ?? ExportFormat.Wav;
+    if (ExportFormats.NeedsFfmpeg(preFormat))
+    {
+        precheckedFfmpeg = FfmpegDetector.Detect();
+        if (FfmpegTools.Unavailable(preFormat, precheckedFfmpeg, FfmpegDetector.BundledPath()) is { } why)
+        {
+            Console.Error.WriteLine(why);
+            return 1;
+        }
+    }
+}
+
 string path = Protocol.SocketPath();
 
 Socket? socket = Connect(path);
@@ -301,7 +316,7 @@ using (var reader = new StreamReader(stream, Encoding.UTF8))
     if (verb == RequestVerb.VoiceInstall) return RunVoiceInstall(reader);
 
     // The third, and the only one whose payload is bytes rather than text.
-    if (verb == RequestVerb.Render) return RunRender(reader, socket, outPath, exportFormat, marks);
+    if (verb == RequestVerb.Render) return RunRender(reader, socket, outPath, exportFormat, marks, precheckedFfmpeg);
 
     string? line = reader.ReadLine();
     if (line is null)
@@ -917,7 +932,7 @@ static void PrintVoices(VoicesPayload list)
 /// dead child every time; handled, the render stops, whatever was already
 /// produced is flushed, and the exit is 0. docs/SPEECHD-PLAN.md, S1.</para>
 /// </summary>
-static int RunRender(StreamReader reader, Socket socket, string outPath, ExportFormat? format, bool reportMarks)
+static int RunRender(StreamReader reader, Socket socket, string outPath, ExportFormat? format, bool reportMarks, FfmpegTools? precheckedFfmpeg = null)
 {
     // A FILE GOES THROUGH ExportRunner: written beside the target and renamed
     // into place, so a SIGINT, a dead daemon or a full disk leaves either the
@@ -925,9 +940,9 @@ static int RunRender(StreamReader reader, Socket socket, string outPath, ExportF
     // stays the streaming path a Speech Dispatcher module depends on.
     bool toFile = outPath != "-";
     ExportFormat fileFormat = format ?? ExportFormat.Wav;
-    FfmpegTools? ffmpeg = null;
+    FfmpegTools? ffmpeg = precheckedFfmpeg;
 
-    if (toFile && ExportFormats.NeedsFfmpeg(fileFormat))
+    if (toFile && ExportFormats.NeedsFfmpeg(fileFormat) && ffmpeg is null)
     {
         ffmpeg = FfmpegDetector.Detect();
         if (FfmpegTools.Unavailable(fileFormat, ffmpeg, FfmpegDetector.BundledPath()) is { } why)

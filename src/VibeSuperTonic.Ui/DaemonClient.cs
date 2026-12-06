@@ -32,6 +32,10 @@ public sealed class DaemonClient
     private readonly Func<Request, Action<Response>, CancellationToken, Task<Response?>>? _stream;
     private readonly Func<Request, RenderSession?>? _openRender;
     private readonly bool _isFake;
+    private readonly SemaphoreSlim _subWriteGate = new(1, 1);
+    private readonly object _subWriterLock = new();
+    private StreamWriter? _subWriter;
+    private volatile bool _uiFocused;
 
     public DaemonClient() { }
 
@@ -69,11 +73,43 @@ public sealed class DaemonClient
     internal void RaiseReceived(SessionEvent evt) => Received?.Invoke(evt);
     internal void RaiseConnectedChanged(bool connected) => ConnectedChanged?.Invoke(connected);
 
+    public void SetWindowFocused(bool focused)
+    {
+        _uiFocused = focused;
+        if (_isFake) return;
+        _ = PushFocusUpdateAsync(focused);
+    }
+
+    private async Task PushFocusUpdateAsync(bool focused)
+    {
+        await _subWriteGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            StreamWriter? writer;
+            lock (_subWriterLock) writer = _subWriter;
+            if (writer is null) return;
+
+            await writer.WriteLineAsync(Protocol.Encode(new Request
+            {
+                Verb = RequestVerb.Subscribe,
+                UiFocused = focused,
+            })).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException or InvalidOperationException)
+        {
+        }
+        finally
+        {
+            _subWriteGate.Release();
+        }
+    }
+
     public async Task RunAsync(CancellationToken token)
     {
         if (_isFake) return;
 
         bool mayStartDaemon = true;
+        bool reportedDisconnected = false;
 
         while (!token.IsCancellationRequested)
         {
@@ -96,13 +132,18 @@ public sealed class DaemonClient
 
             if (socket is null)
             {
+                if (!reportedDisconnected)
+                {
+                    reportedDisconnected = true;
+                    ConnectedChanged?.Invoke(false);
+                }
                 await Task.Delay(RetryMs, token).ConfigureAwait(false);
                 continue;
             }
 
             try
             {
-                await SubscribeAsync(socket, token).ConfigureAwait(false);
+                await SubscribeAsync(socket, () => reportedDisconnected = false, token).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is IOException or SocketException)
             {
@@ -112,6 +153,7 @@ public sealed class DaemonClient
             finally
             {
                 socket.Dispose();
+                reportedDisconnected = true;
                 ConnectedChanged?.Invoke(false);
             }
 
@@ -120,41 +162,63 @@ public sealed class DaemonClient
         }
     }
 
-    private async Task SubscribeAsync(Socket socket, CancellationToken token)
+    private async Task SubscribeAsync(Socket socket, Action onConnected, CancellationToken token)
     {
         await using var stream = new NetworkStream(socket, ownsSocket: false);
         using var reader = new StreamReader(stream, Encoding.UTF8);
         await using var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
 
-        // hello, carried on the subscribe request itself — see Request.ClientKind.
-        await writer.WriteLineAsync(Protocol.Encode(new Request
+        try
         {
-            Verb = RequestVerb.Subscribe,
-            ClientKind = Request.ClientKindUi,
-            ClientPid = Environment.ProcessId,
-        })).ConfigureAwait(false);
+            await _subWriteGate.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                // hello, carried on the subscribe request itself — see Request.ClientKind.
+                await writer.WriteLineAsync(Protocol.Encode(new Request
+                {
+                    Verb = RequestVerb.Subscribe,
+                    ClientKind = Request.ClientKindUi,
+                    ClientPid = Environment.ProcessId,
+                    UiFocused = _uiFocused,
+                })).ConfigureAwait(false);
+                lock (_subWriterLock) _subWriter = writer;
+            }
+            finally
+            {
+                _subWriteGate.Release();
+            }
 
-        // The snapshot is the first line, not a second call. A client that
-        // called status and then subscribed would miss every event in between,
-        // which at three to four boundaries a second is a highlight that starts
-        // out wrong.
-        string? first = await reader.ReadLineAsync(token).ConfigureAwait(false);
-        if (first is null) return;
+            // The snapshot is the first line, not a second call. A client that
+            // called status and then subscribed would miss every event in between,
+            // which at three to four boundaries a second is a highlight that starts
+            // out wrong.
+            string? first = await reader.ReadLineAsync(token).ConfigureAwait(false);
+            if (first is null) return;
 
-        var response = Protocol.TryDecode<Response>(first);
-        if (response?.Status is { } snapshot)
-        {
-            ConnectedChanged?.Invoke(true);
-            Snapshotted?.Invoke(snapshot);
+            var response = Protocol.TryDecode<Response>(first);
+            if (response?.Status is { } snapshot)
+            {
+                onConnected();
+                ConnectedChanged?.Invoke(true);
+                Snapshotted?.Invoke(snapshot);
+            }
+
+            while (!token.IsCancellationRequested)
+            {
+                string? line = await reader.ReadLineAsync(token).ConfigureAwait(false);
+                if (line is null) return;                       // daemon went away
+
+                if (Protocol.TryDecode<SessionEvent>(line) is { } evt)
+                    Received?.Invoke(evt);
+            }
         }
-
-        while (!token.IsCancellationRequested)
+        finally
         {
-            string? line = await reader.ReadLineAsync(token).ConfigureAwait(false);
-            if (line is null) return;                       // daemon went away
-
-            if (Protocol.TryDecode<SessionEvent>(line) is { } evt)
-                Received?.Invoke(evt);
+            lock (_subWriterLock)
+            {
+                if (ReferenceEquals(_subWriter, writer))
+                    _subWriter = null;
+            }
         }
     }
 
@@ -364,10 +428,22 @@ public sealed class DaemonClient
             var proc = Process.Start(psi);
             if (proc is null) { error = "Process.Start returned null"; return false; }
 
+            proc.EnableRaisingEvents = true;
             proc.OutputDataReceived += (_, _) => { };
             proc.ErrorDataReceived += (_, _) => { };
             proc.BeginOutputReadLine();
             proc.BeginErrorReadLine();
+
+            int disposed = 0;
+            void DisposeOnce()
+            {
+                if (Interlocked.Exchange(ref disposed, 1) == 0)
+                {
+                    try { proc.Dispose(); } catch { }
+                }
+            }
+            proc.Exited += (_, _) => DisposeOnce();
+            if (proc.HasExited) DisposeOnce();
 
             error = "";
             return true;

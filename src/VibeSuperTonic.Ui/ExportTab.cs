@@ -230,6 +230,7 @@ public sealed class ExportTab : UserControl
 
     private async Task LoadFileAsync()
     {
+        if (_exporting) return;
         var top = TopLevel.GetTopLevel(this);
         if (top is null) return;
 
@@ -243,7 +244,7 @@ public sealed class ExportTab : UserControl
                 FilePickerFileTypes.All,
             ],
         });
-        if (files.Count == 0) return;
+        if (files.Count == 0 || _exporting) return;
 
         await LoadFromFileAsync(files[0]);
     }
@@ -255,6 +256,16 @@ public sealed class ExportTab : UserControl
         int statusSeq = ++_statusSeq;
         try
         {
+            if (file.TryGetLocalPath() is { } localPath
+                && await SnapDocumentGrant.EnsureAccessibleAsync(localPath, write: false) is { } grantError)
+            {
+                if (seq == _loadSeq && statusSeq == _statusSeq && !_exporting)
+                {
+                    _statusSeq++;
+                    _status.Text = $"Could not read {file.Name}: {grantError}";
+                }
+                return;
+            }
             await using var stream = await file.OpenReadAsync();
             if (seq != _loadSeq || _exporting) return;
             if (stream.CanSeek && stream.Length > MaxTextFileBytes)
@@ -381,7 +392,13 @@ public sealed class ExportTab : UserControl
             _status.Text = "Nothing to preview — the text is empty.";
             return;
         }
-        if (text.Length > PreviewChars) text = text[..PreviewChars];
+        if (text.Length > PreviewChars)
+        {
+            int cut = PreviewChars;
+            if (char.IsLowSurrogate(text[cut]) && char.IsHighSurrogate(text[cut - 1]))
+                cut--;
+            text = text[..cut];
+        }
 
         int statusSeq = ++_statusSeq;
         var reply = await _client.SendAsync(new Request
@@ -436,6 +453,8 @@ public sealed class ExportTab : UserControl
             }
 
             ExportFormat format = ChosenFormat;
+            string? voice = ChosenVoice;
+            int bitrate = ChosenBitrate;
             if (FfmpegTools.Unavailable(format, _ffmpeg, _bundled) is { } why)
             {
                 _statusSeq++;
@@ -468,7 +487,7 @@ public sealed class ExportTab : UserControl
                 path += ext;
 
             // The snap's tray-opened window gets a grant the snap cannot see.
-            if (await SnapDocumentGrant.EnsureWritableAsync(path) is { } unusable)
+            if (await SnapDocumentGrant.EnsureAccessibleAsync(path, write: true) is { } unusable)
             {
                 _statusSeq++;
                 _status.Text = $"Export failed: {unusable}";
@@ -478,7 +497,7 @@ public sealed class ExportTab : UserControl
             var session = _client.OpenRender(new Request
             {
                 Verb = RequestVerb.Render,
-                Voice = ChosenVoice,
+                Voice = voice,
                 Text = text,
             });
             if (session is null)
@@ -496,8 +515,7 @@ public sealed class ExportTab : UserControl
             _status.Text = "Rendering…";
 
             var ffmpeg = _ffmpeg;
-            int bitrate = ChosenBitrate;
-            int rate = (_voices.FirstOrDefault(v => v.Id == ChosenVoice) ?? _voices.FirstOrDefault(v => v.IsDefault))
+            int rate = (_voices.FirstOrDefault(v => v.Id == voice) ?? _voices.FirstOrDefault(v => v.IsDefault))
                 ?.SampleRate ?? 22050;
             ExportOutcome outcome = await Task.Run(() =>
             {
@@ -528,6 +546,11 @@ public sealed class ExportTab : UserControl
                 _ => _busy.FromRefusal(outcome.Message) ?? $"Export failed: {outcome.Message}",
             };
         }
+        catch (Exception ex)
+        {
+            _statusSeq++;
+            _status.Text = $"Export failed: {ex.Message}";
+        }
         finally
         {
             if (busySet)
@@ -556,6 +579,7 @@ public sealed class ExportTab : UserControl
         _export.IsEnabled = !busy;
         _cancel.IsEnabled = busy;
         _preview.IsEnabled = !busy;
+        _stopPreview.IsEnabled = !busy;
         _text.IsEnabled = !busy;
         _load.IsEnabled = !busy;
         _useReader.IsEnabled = !busy;

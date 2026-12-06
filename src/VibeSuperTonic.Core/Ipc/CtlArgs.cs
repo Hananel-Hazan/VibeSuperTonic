@@ -93,6 +93,10 @@ public sealed class CtlArgs
         // Questions about this binary, answered before anything else is judged.
         for (int i = 0; i < optionCount; i++)
         {
+            if (args[i] is "--help" or "-h") return new CtlArgs { Outcome = CtlOutcome.Help };
+        }
+        for (int i = 0; i < optionCount; i++)
+        {
             if (args[i] == "--version") return new CtlArgs { Outcome = CtlOutcome.Version };
         }
         for (int i = 0; i < optionCount; i++)
@@ -103,6 +107,7 @@ public sealed class CtlArgs
         var r = new CtlArgs();
         var positional = new List<string>(args.Length);
         string? formatText = null;
+        bool hasOut = false;
 
         for (int i = 0; i < optionCount; i++)
         {
@@ -163,7 +168,7 @@ public sealed class CtlArgs
                     r.Volume = vol; break;
                 case "--out":
                     if (string.IsNullOrEmpty(value)) return Fail("--out needs a path, or - for stdout");
-                    r.OutPath = value; break;
+                    r.OutPath = value; hasOut = true; break;
                 case "--format":
                     if (ExportFormats.Parse(value) is not { } f) return Fail("--format needs one of: wav, mp3, aac, flac");
                     r.ExportFormat = f; formatText = value; break;
@@ -173,21 +178,6 @@ public sealed class CtlArgs
                         return Fail("--sentence needs a signed count, e.g. `seek --sentence +1` or `seek --sentence -1`");
                     r.SeekSentences = skip; break;
             }
-        }
-
-        if (r.ExportFormat is { } chosen)
-        {
-            if (r.OutPath == "-" && chosen != Export.ExportFormat.Wav)
-                return Fail($"--format {formatText} needs --out FILE; only WAV can go to stdout");
-        }
-        else if (r.OutPath != "-")
-        {
-            r.ExportFormat = ExportFormats.FromPath(r.OutPath);
-            // FromPath no longer maps .aac (our AAC is an MP4 container, so the name
-            // would lie), and a null format means WAV: without this, `--out x.aac`
-            // writes a WAV file called .aac with no word to anyone.
-            if (r.ExportFormat is null && r.OutPath.EndsWith(".aac", StringComparison.OrdinalIgnoreCase))
-                return Fail("--out *.aac is not written: AAC is exported in an MP4 container, name it .m4a");
         }
 
         for (int i = end >= 0 ? end + 1 : args.Length; i < args.Length; i++) positional.Add(args[i]);
@@ -219,6 +209,30 @@ public sealed class CtlArgs
         r.Verb = verb;
         r.Positional = positional.ToArray();
 
+        if (verb != RequestVerb.Render)
+        {
+            if (r.Rate is not null) return Fail("--rate is for `render` (use `vst-ctl rate +1` to adjust hotkey speed)");
+            if (r.Volume is not null) return Fail("--volume is for `render`");
+            if (r.Marks) return Fail("--marks is for `render`");
+            if (hasOut) return Fail("--out is for `render`");
+            if (formatText is not null) return Fail("--format is for `render`");
+        }
+
+        if (r.OutPath != "-" && r.OutPath.EndsWith(".aac", StringComparison.OrdinalIgnoreCase))
+            return Fail("--out *.aac is not written: AAC is exported in an MP4 container, name it .m4a");
+
+        if (r.ExportFormat is { } chosen)
+        {
+            if (r.OutPath == "-" && chosen != Export.ExportFormat.Wav)
+                return Fail($"--format {formatText} needs --out FILE; only WAV can go to stdout");
+        }
+        else if (r.OutPath != "-")
+        {
+            r.ExportFormat = ExportFormats.FromPath(r.OutPath);
+            if (r.ExportFormat is null)
+                return Fail($"cannot infer export format from '{r.OutPath}'; name it .wav, .mp3, .m4a, .mp4 or .flac, or pass --format");
+        }
+
         if (r.SeekSentences is not null && verb != RequestVerb.Seek)
             return Fail("--sentence is for `seek`");
         if (r.FromClipboard && verb != RequestVerb.Read)
@@ -231,7 +245,7 @@ public sealed class CtlArgs
         }
         else if (verb == RequestVerb.Seek)
         {
-            if (positional.Count < 2 || !int.TryParse(positional[1], out int offset))
+            if (positional.Count < 2 || !int.TryParse(positional[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int offset))
                 return Fail("seek needs a character offset, e.g. `vst-ctl seek 42`, or `--sentence +1`");
             r.SeekOffset = offset;
         }

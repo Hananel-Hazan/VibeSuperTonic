@@ -426,9 +426,13 @@ bool useWayland = forced switch
 ICopyKey? copyKey = useWayland && config.Settings.AutoCopy
     ? new PortalCopyKey(config.DataDir, DaemonLog.Write)
     : null;
+using IDisposable? copyKeyDisposable = copyKey as IDisposable;
 DaemonServer? serverRef = null;
 ISelectionSource selectionSource = useWayland
-    ? new WaylandSelectionSource(config.Settings.ClipboardFallback, copyKey)
+    ? new WaylandSelectionSource(
+        config.Settings.ClipboardFallback,
+        copyKey,
+        () => serverRef?.UiFocused ?? false)
     : new X11SelectionSource(
         config.Settings.ClipboardFallback,
         pid => serverRef?.IsOwnUiPid(pid) ?? false);
@@ -543,6 +547,12 @@ session.Stop();
 try { await session.Completion.WaitAsync(TimeSpan.FromSeconds(5)); } catch { /* going away */ }
 // A Piper build still running must not outlive the router it is building into.
 try { await startupSelection.WaitAsync(TimeSpan.FromSeconds(5)); } catch { /* going away */ }
+
+// Unsubscribe before TrayIcon's using-scope disposes ahead of DaemonServer (#164).
+server.UpdatePending -= tray.OnUpdatePending;
+session.Emitted -= tray.OnSessionEvent;
+server.UiAttachedChanged -= tray.OnUiAttachedChanged;
+server.TrayStatus = null;
 
 foreach (var registration in signals) registration.Dispose();
 

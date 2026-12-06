@@ -485,4 +485,94 @@ public class ModelDownloaderTests : IDisposable
         });
         Assert.Equal(known.Length + unknown.Length, snapshot.Last().OverallBytesReceived);
     }
+
+    // --------------------------------------------------- #164 single-source retry
+
+    [Fact]
+    public async Task Single_source_resumed_206_Content_Range_mismatch_retries_byte_0_and_succeeds()
+    {
+        using var server = new Server();
+        var good = Bytes(120_000);
+        File.WriteAllBytes(Target + ".part", good[..40_000]);
+        server.Routes["f.bin"] = async (req, res) =>
+        {
+            if (req.Headers["Range"] is not null)
+            {
+                res.StatusCode = 206;
+                res.AddHeader("Content-Range", $"bytes 0-{good.Length - 1}/{good.Length}");
+                res.ContentLength64 = good.Length;
+                await res.OutputStream.WriteAsync(good);
+                return;
+            }
+            res.StatusCode = 200;
+            res.ContentLength64 = good.Length;
+            await res.OutputStream.WriteAsync(good);
+        };
+        var e = new ManifestEntry { Path = "f.bin", Url = server.Prefix + "f.bin", Bytes = good.Length, Sha256 = Sha(good) };
+
+        bool ok = await Make(e).EnsureAllAsync(null, CancellationToken.None);
+
+        Assert.True(ok);
+        Assert.Equal(good, File.ReadAllBytes(Target));
+        Assert.False(File.Exists(Target + ".part"));
+        lock (server.Requests)
+        {
+            Assert.Equal(2, server.Requests.Count);
+            Assert.Equal("bytes=40000-", server.Requests[0].Range);
+            Assert.Null(server.Requests[1].Range);
+        }
+    }
+
+    [Fact]
+    public async Task Single_source_resumed_ContentLength_mismatch_retries_byte_0_and_succeeds()
+    {
+        using var server = new Server();
+        var good = Bytes(120_000);
+        File.WriteAllBytes(Target + ".part", good[..40_000]);
+        server.Routes["f.bin"] = async (req, res) =>
+        {
+            if (req.Headers["Range"] is not null)
+            {
+                res.StatusCode = 206;
+                res.AddHeader("Content-Range", $"bytes 40000-{good.Length - 1}/{good.Length}");
+                res.ContentLength64 = 10_000;
+                await res.OutputStream.WriteAsync(good.AsMemory(40_000, 10_000));
+                return;
+            }
+            res.StatusCode = 200;
+            res.ContentLength64 = good.Length;
+            await res.OutputStream.WriteAsync(good);
+        };
+        var e = new ManifestEntry { Path = "f.bin", Url = server.Prefix + "f.bin", Bytes = good.Length, Sha256 = Sha(good) };
+
+        bool ok = await Make(e).EnsureAllAsync(null, CancellationToken.None);
+
+        Assert.True(ok);
+        Assert.Equal(good, File.ReadAllBytes(Target));
+        Assert.False(File.Exists(Target + ".part"));
+    }
+
+    [Fact]
+    public async Task Single_source_corrupt_part_SHA256_mismatch_retries_byte_0_and_succeeds()
+    {
+        using var server = new Server();
+        var good = Bytes(120_000);
+        var corruptPrefix = good[..50_000].ToArray();
+        corruptPrefix[0] ^= 0xFF;
+        File.WriteAllBytes(Target + ".part", corruptPrefix);
+        server.AddRanged("f.bin", good);
+        var e = new ManifestEntry { Path = "f.bin", Url = server.Prefix + "f.bin", Bytes = good.Length, Sha256 = Sha(good) };
+
+        bool ok = await Make(e).EnsureAllAsync(null, CancellationToken.None);
+
+        Assert.True(ok);
+        Assert.Equal(good, File.ReadAllBytes(Target));
+        Assert.False(File.Exists(Target + ".part"));
+        lock (server.Requests)
+        {
+            Assert.Equal(2, server.Requests.Count);
+            Assert.Equal("bytes=50000-", server.Requests[0].Range);
+            Assert.Null(server.Requests[1].Range);
+        }
+    }
 }

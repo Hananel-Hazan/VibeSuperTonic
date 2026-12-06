@@ -23,9 +23,9 @@ pkgbase = vibesupertonic-appimage
 	source = vibesupertonic-0.3.1.png::https://raw.githubusercontent.com/Hananel-Hazan/VibeSuperTonic/v0.3.1/build/vibesupertonic.png
 	source = LICENSE-0.3.1::https://raw.githubusercontent.com/Hananel-Hazan/VibeSuperTonic/v0.3.1/LICENSE
 	sha256sums = SKIP
-	sha256sums = SKIP
-	sha256sums = SKIP
-	sha256sums = SKIP
-	sha256sums = SKIP
+	sha256sums = 27e355f8a9ccf010e3ef32e312bb62618253063e5dd4251b7f1500eae92c474d
+	sha256sums = 07b64af90d057797495c5aca080861d94bb58f0455bd5befd5148fd8109809cb
+	sha256sums = 871cadfe48d6d62e8deeb1b49017db5e04e380e35617362608cd3dfd872e7959
+	sha256sums = 4f403c0b8e3a6a6a35b4a1eeb53579b31d23eb5a08e8d7c914a4a1827ec912f6
 
 pkgname = vibesupertonic-appimage

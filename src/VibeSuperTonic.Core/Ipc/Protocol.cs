@@ -385,6 +385,13 @@ public sealed record Request
     public int? ClientPid { get; init; }
 
     /// <summary>
+    /// Sent by a <see cref="ClientKindUi"/> subscriber on <see cref="RequestVerb.Subscribe"/>
+    /// (and updated over the subscription socket on window activation changes) so Wayland
+    /// AutoCopy skips pressing Ctrl+C when our own window has keyboard focus (#44/#110).
+    /// </summary>
+    public bool? UiFocused { get; init; }
+
+    /// <summary>
     /// Proceed despite a guard that would otherwise refuse. Only
     /// <see cref="RequestVerb.Benchmark"/> reads it, where the guard is "this
     /// machine is too busy to measure honestly".
