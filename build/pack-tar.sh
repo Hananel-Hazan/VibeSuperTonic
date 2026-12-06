@@ -118,6 +118,7 @@ pub_ui="$root/dist/build-linux/ui"
 pub_ctl="$root/dist/build-linux/ctl"
 pub_speechd="$root/dist/build-linux/speechd"
 rm -rf "$root/dist/build-linux" "$staging"
+trap 'rm -rf "$root/dist/build-linux"' EXIT
 mkdir -p "$pub_daemon" "$pub_ui" "$pub_ctl" "$pub_speechd"
 
 step "Publishing vibesupertonicd (linux-x64, self-contained)…"
@@ -167,6 +168,7 @@ cp -a "$pub_daemon/." "$staging/"
 cp -a "$pub_ui/."     "$staging/"
 cp -a "$pub_ctl/vst-ctl" "$staging/vst-ctl"
 cp -a "$pub_speechd/vst-speechd" "$staging/vst-speechd"
+rm -rf "$root/dist/build-linux"
 
 # Debug symbols are large and nobody diagnoses a field report from them.
 find "$staging" -name '*.pdb' -delete

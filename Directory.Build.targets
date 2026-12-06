@@ -51,6 +51,52 @@
     Removed from the publish list rather than from the package reference,
     because the reference is what puts the working libonnxruntime.so in place.
   -->
+  <!--
+    Also drop those optional GPU provider libraries from ordinary build/test
+    output directories (bin/), unless a manual GPU spike run explicitly passes
+    -p:VstKeepCudaProviderInBuild=true. Without this, MSBuild copies 330 MB of
+    libonnxruntime_providers_cuda.so into Debug and Release bin/ folders across
+    every project and spike that references Onnx.Ort (~5.3 GB across the tree),
+    even though runtime GPU support comes from the optional pack directory.
+  -->
+  <Target Name="VstRemoveOptionalGpuProvidersFromAssets"
+          AfterTargets="ResolvePackageAssets"
+          Condition="'$(VstKeepCudaProviderInBuild)' != 'true'">
+    <ItemGroup>
+      <RuntimeCopyLocalItems
+        Remove="@(RuntimeCopyLocalItems)"
+        Condition="'%(Filename)' == 'libonnxruntime_providers_cuda'
+                or '%(Filename)' == 'libonnxruntime_providers_tensorrt'" />
+      <NativeCopyLocalItems
+        Remove="@(NativeCopyLocalItems)"
+        Condition="'%(Filename)' == 'libonnxruntime_providers_cuda'
+                or '%(Filename)' == 'libonnxruntime_providers_tensorrt'" />
+      <RuntimeTargetsCopyLocalItems
+        Remove="@(RuntimeTargetsCopyLocalItems)"
+        Condition="'%(Filename)' == 'libonnxruntime_providers_cuda'
+                or '%(Filename)' == 'libonnxruntime_providers_tensorrt'" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="VstRemoveOptionalGpuProvidersFromCopyLocal"
+          BeforeTargets="_CopyOutOfDateSourceItemsToOutputDirectory;CopyFilesToOutputDirectory"
+          Condition="'$(VstKeepCudaProviderInBuild)' != 'true'">
+    <ItemGroup>
+      <ReferenceCopyLocalPaths
+        Remove="@(ReferenceCopyLocalPaths)"
+        Condition="'%(Filename)' == 'libonnxruntime_providers_cuda'
+                or '%(Filename)' == 'libonnxruntime_providers_tensorrt'" />
+      <_SourceItemsToCopyToOutputDirectory
+        Remove="@(_SourceItemsToCopyToOutputDirectory)"
+        Condition="'%(Filename)' == 'libonnxruntime_providers_cuda'
+                or '%(Filename)' == 'libonnxruntime_providers_tensorrt'" />
+      <_SourceItemsToCopyToOutputDirectoryAlways
+        Remove="@(_SourceItemsToCopyToOutputDirectoryAlways)"
+        Condition="'%(Filename)' == 'libonnxruntime_providers_cuda'
+                or '%(Filename)' == 'libonnxruntime_providers_tensorrt'" />
+    </ItemGroup>
+  </Target>
+
   <Target Name="VstRemoveOptionalGpuProviders" AfterTargets="ComputeResolvedFilesToPublishList">
     <ItemGroup>
       <ResolvedFileToPublish

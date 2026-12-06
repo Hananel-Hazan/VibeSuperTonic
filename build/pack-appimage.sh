@@ -71,6 +71,12 @@ fi
 
 staging="$root/dist/release-linux/VibeSuperTonic"
 appdir="$root/dist/build-linux/AppDir"
+squash="$root/dist/build-linux/app.squashfs"
+_cleanup_appimage_stage() {
+    rm -rf "$appdir" "$squash"
+    rmdir "$root/dist/build-linux" 2>/dev/null || true
+}
+trap _cleanup_appimage_stage EXIT
 # A FIXED RELEASE TAG, never `continuous`: that tag is rebuilt upstream (its
 # asset changed on 2026-09-28 and again 2026-10-19) and a pin on a moving target
 # goes stale. Tag 20251108 is immutable in practice; 944632 bytes. The hash
@@ -370,7 +376,7 @@ mksquashfs "$appdir" "$squash" -root-owned -noappend -comp zstd -Xcompression-le
 mkdir -p "$root/dist"
 cat "$runtime" "$squash" > "$out"
 chmod +x "$out"
-rm -f "$squash"
+_cleanup_appimage_stage
 
 # ---------------------------------------------------------------- assertions
 step "Checking what came out…"

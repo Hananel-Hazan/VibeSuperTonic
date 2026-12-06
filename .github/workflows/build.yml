@@ -98,7 +98,7 @@ jobs:
         with:
           name: VibeSuperTonic-ci-${{ github.sha }}
           path: dist/*.zip
-          retention-days: 14
+          retention-days: ${{ (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && 7 || 2 }}
 
   # ------------------------------------------------------------------ Linux
   # Builds the platform-neutral half of the tree (docs/LINUX-PORT-PLAN.md).
@@ -291,7 +291,7 @@ jobs:
           path: |
             dist/*.tar.gz
             build/smoke-test.sh
-          retention-days: 7
+          retention-days: 1
 
   # ----------------------------------------------------------------- parity
   #
@@ -562,7 +562,7 @@ jobs:
         with:
           name: linux-snap
           path: dist/*.snap
-          retention-days: 7
+          retention-days: ${{ (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && 7 || 2 }}
 
       # TO THE STORE'S EDGE CHANNEL, and only a snap that passed --test-install
       # above, since a failed step ends the job before this one. On a push to
@@ -631,4 +631,4 @@ jobs:
         with:
           name: linux-flatpak
           path: dist/*.flatpak
-          retention-days: 7
+          retention-days: ${{ (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && 7 || 2 }}
