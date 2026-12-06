@@ -312,6 +312,8 @@ public sealed class SpeechSession : IDisposable
             // Under _emitGate, so a Stop() racing this cannot announce Stopping
             // before the Preparing it is stopping.
             Emit(SessionEvent.Preparing(text, startOffset, notice));
+            if (startPaused)
+                Emit(SessionEvent.Of(SessionEventKind.Paused));
 
             // A DEDICATED THREAD, not the pool. This task blocks for the whole
             // utterance — paced by the device, seconds at a time — and so does the
@@ -389,14 +391,19 @@ public sealed class SpeechSession : IDisposable
     /// <summary>Stop feeding the device. Buffered audio plays out, then silence.</summary>
     public void Pause()
     {
-        // Check and reset under one lock. Reset after releasing it was a pause
-        // that found utterance A speaking and then — if it lost the CPU while A
-        // was stopped and B started — reset the event B's Speak had just set.
-        lock (_gate)
+        // Ordered under _emitGate -> _gate like every other state announcement,
+        // so Paused is never emitted after Stopping or Idle, and subscribers
+        // never run while _gate is held.
+        lock (_emitGate)
         {
-            if (_disposed || _state is not (SpeechState.Preparing or SpeechState.Speaking)) return;
-            AfterPauseCheck?.Invoke();
-            _unpaused.Reset();
+            lock (_gate)
+            {
+                if (_disposed || _state is not (SpeechState.Preparing or SpeechState.Speaking)) return;
+                if (!_unpaused.IsSet) return;
+                AfterPauseCheck?.Invoke();
+                _unpaused.Reset();
+            }
+            Emit(SessionEvent.Of(SessionEventKind.Paused));
         }
     }
 
@@ -428,10 +435,15 @@ public sealed class SpeechSession : IDisposable
 
     public void Resume()
     {
-        lock (_gate)
+        lock (_emitGate)
         {
-            if (_disposed) return;
-            _unpaused.Set();
+            lock (_gate)
+            {
+                if (_disposed || _state is not (SpeechState.Preparing or SpeechState.Speaking)) return;
+                if (_unpaused.IsSet) return;
+                _unpaused.Set();
+            }
+            Emit(SessionEvent.Of(SessionEventKind.Resumed));
         }
     }
 

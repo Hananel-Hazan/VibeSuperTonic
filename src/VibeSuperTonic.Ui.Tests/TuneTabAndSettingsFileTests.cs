@@ -1017,4 +1017,28 @@ public sealed class TuneTabAndSettingsFileTests
             "Resetting a non-All scope must keep _togglesTouched true so unsaved global toggles survive refresh.");
         Assert.True(clipboardFallback.IsChecked);
     }
+
+    [Fact]
+    public void SettingsFile_Write_stamps_SchemaVersion_9_without_downgrading_higher_versions_and_leaves_unstamped_files_clean()
+    {
+        using var tmp = new TempDirectory();
+        string settingsPath = tmp.File("settings.json");
+
+        SettingsFile.Write(settingsPath, new JsonObject { ["Provider"] = "cpu" });
+        var fresh = SettingsFile.Read(settingsPath);
+        Assert.Equal(9, fresh["SchemaVersion"]?.GetValue<int>());
+
+        SettingsFile.Write(settingsPath, new JsonObject { ["SchemaVersion"] = 8, ["Provider"] = "cpu" });
+        var upgraded = SettingsFile.Read(settingsPath);
+        Assert.Equal(9, upgraded["SchemaVersion"]?.GetValue<int>());
+
+        SettingsFile.Write(settingsPath, new JsonObject { ["SchemaVersion"] = 10, ["Provider"] = "cpu" });
+        var future = SettingsFile.Read(settingsPath);
+        Assert.Equal(10, future["SchemaVersion"]?.GetValue<int>());
+
+        string pronPath = tmp.File("pronunciations.json");
+        SettingsFile.Write(pronPath, new JsonObject { ["Enabled"] = true }, stampSchema: false);
+        var pron = SettingsFile.Read(pronPath);
+        Assert.Null(pron["SchemaVersion"]);
+    }
 }

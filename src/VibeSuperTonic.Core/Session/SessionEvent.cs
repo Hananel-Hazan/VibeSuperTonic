@@ -21,6 +21,20 @@ public enum SessionEventKind
     /// <summary>The utterance was stopped before it finished.</summary>
     Stopped,
 
+    /// <summary>
+    /// Playback was paused (<see cref="SpeechSession.Pause"/> or
+    /// <c>startPaused: true</c>). Emitted in causal order under <c>_emitGate</c>
+    /// while <see cref="SpeechState"/> stays <see cref="SpeechState.Preparing"/>
+    /// or <see cref="SpeechState.Speaking"/>.
+    /// </summary>
+    Paused,
+
+    /// <summary>
+    /// A paused utterance resumed (<see cref="SpeechSession.Resume"/>). Never
+    /// emitted when a paused utterance ends via <see cref="SpeechSession.Stop"/>.
+    /// </summary>
+    Resumed,
+
     /// <summary>Something failed. <c>Message</c> says what.</summary>
     Error,
 

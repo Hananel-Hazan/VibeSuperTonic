@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using VibeSuperTonic.Core.Settings;
 
 namespace VibeSuperTonic.Ui;
 
@@ -51,8 +52,11 @@ internal static class SettingsFile
                ?? throw new InvalidDataException($"{path} is not a JSON object.");
     }
 
-    public static void Write(string path, JsonObject root)
+    public static void Write(string path, JsonObject root, bool stampSchema = true)
     {
+        if (stampSchema)
+            SettingsSchema.StampSchemaVersion(root);
+
         string directory = Path.GetDirectoryName(path) ?? "";
         if (directory.Length > 0) Directory.CreateDirectory(directory);
 

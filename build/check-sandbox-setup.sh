@@ -33,10 +33,10 @@ app_id="io.github.hananel_hazan.VibeSuperTonic"
 red()   { printf '\033[31m%s\033[0m\n' "$*"; }
 green() { printf '\033[32m%s\033[0m\n' "$*"; }
 
-# One run of every check against a given copy of sandbox-setup.sh. Prints the
-# first failure and returns 1, or returns 0.
+# One run of every check against a given copy of sandbox-setup.sh (and optional
+# copy of keybindings.sh). Prints the first failure and returns 1, or returns 0.
 run_checks() {
-    local script="$1" t out
+    local script="$1" kb_script="${2:-$root/build/keybindings.sh}" t out
     t="$(mktemp -d)"
     # shellcheck disable=SC2064  # expand now: $t is local
     trap "rm -rf '$t'" RETURN
@@ -53,7 +53,7 @@ run_checks() {
         local dir="$1"
         mkdir -p "$dir"
         cp "$script" "$dir/sandbox-setup.sh"
-        cp "$root/build/keybindings.sh" "$dir/keybindings.sh"
+        cp "$kb_script" "$dir/keybindings.sh"
         printf '#!/bin/sh\nexit 0\n' > "$dir/vst-ctl"; chmod 755 "$dir/vst-ctl"
         cat > "$dir/speechd-install.sh" <<'STUB'
 #!/usr/bin/env bash
@@ -164,10 +164,109 @@ FAKE
     # against an installed deployment by pack-flatpak.sh --test-install instead.
 
     # --------------------------------------------------------------- neither
-    out="$("${env_base[@]}" bash "$root/build/sandbox-setup.sh" bind 2>&1)" \
+    out="$("${env_base[@]}" bash "$script" bind 2>&1)" \
         && { red "outside any package it did not refuse: $out"; return 1; }
     [[ "$out" == *"not running from an installed snap or Flatpak"* ]] \
         || { red "outside any package it refused with the wrong sentence: $out"; return 1; }
+
+    # ---------------------------------------- keybindings: preserve / reset / set
+    mkdir -p "$home/.config"
+    cat > "$home/.config/kglobalshortcutsrc" <<'KRC'
+[services][vibesupertonic.desktop]
+Read=Ctrl+Alt+S
+Stop=none
+KRC
+
+    # Re-bind WITHOUT --reset-bindings: Read and Stop must be preserved (never
+    # rewritten by kwriteconfig6), while newly added actions (e.g. Faster) get
+    # bound to defaults.
+    out="$("${env_base[@]}" VST_SANDBOX_SNAP_ROOT="$snap" bash "$rev/sandbox-setup.sh" bind 2>&1)" \
+        || { red "kde preserve: bind failed: $out"; return 1; }
+    [[ "$out" == *"keeping existing binding for VibeSuperTonic: Speak selection: Ctrl+Alt+S"* ]] \
+        || { red "kde preserve: custom Read binding was not preserved:"; printf '%s\n' "$out"; return 1; }
+    [[ "$out" == *"keeping VibeSuperTonic: Stop speaking unassigned"* ]] \
+        || { red "kde preserve: cleared Stop binding was not kept unassigned:"; printf '%s\n' "$out"; return 1; }
+    [[ "$out" != *"--key Read "* && "$out" != *"--key Stop "* ]] \
+        || { red "kde preserve: kwriteconfig6 overwrote Read or Stop:"; printf '%s\n' "$out"; return 1; }
+    [[ "$out" == *"--key Faster "* ]] \
+        || { red "kde preserve: missing action Faster was not bound to its default:"; printf '%s\n' "$out"; return 1; }
+
+    # --reset-bindings MUST overwrite Read and Stop back to defaults.
+    out="$("${env_base[@]}" VST_SANDBOX_SNAP_ROOT="$snap" bash "$rev/sandbox-setup.sh" bind --reset-bindings 2>&1)" \
+        || { red "kde reset: bind --reset-bindings failed: $out"; return 1; }
+    [[ "$out" == *"--key Read "* && "$out" == *"--key Stop "* ]] \
+        || { red "kde reset: --reset-bindings did not rewrite Read and Stop:"; printf '%s\n' "$out"; return 1; }
+
+    # --set Action=Accel MUST write the requested key (and clear 'none') while
+    # preserving untouched existing entries.
+    out="$("${env_base[@]}" VST_SANDBOX_SNAP_ROOT="$snap" bash "$rev/sandbox-setup.sh" bind --set Read=Ctrl+Alt+R --set=Faster=none 2>&1)" \
+        || { red "kde --set: bind --set failed: $out"; return 1; }
+    [[ "$out" == *"--key Read Ctrl+Alt+R"* ]] \
+        || { red "kde --set: Read was not set to Ctrl+Alt+R:"; printf '%s\n' "$out"; return 1; }
+    [[ "$out" == *"--key Faster ''"* ]] \
+        || { red "kde --set: Faster=none was not cleared:"; printf '%s\n' "$out"; return 1; }
+    [[ "$out" != *"--key Stop "* ]] \
+        || { red "kde --set: untouched Stop was overwritten:"; printf '%s\n' "$out"; return 1; }
+
+    # Unknown action in --set must fail cleanly.
+    out="$("${env_base[@]}" bash "$rev/keybindings.sh" bind "$rev" --set BogusAction=Ctrl+R 2>&1)" \
+        && { red "kde --set: unknown action was accepted: $out"; return 1; }
+
+    # Cinnamon / gsettings backend: custom0 already holds user-chosen <Control><Alt>s
+    # for Read; re-bind must update `command` without touching `binding` on custom0,
+    # --reset-bindings must rewrite `binding` on custom0, and --set Read=Ctrl+Alt+R
+    # must convert and write `<Control><Alt>r`.
+    cat > "$bin/gsettings" <<'FAKEGS'
+#!/usr/bin/env bash
+case "$1" in
+    list-schemas)
+        printf 'org.cinnamon.desktop.keybindings\norg.cinnamon.desktop.keybindings.custom-keybinding\n'
+        ;;
+    range)
+        printf 'type as\n'
+        ;;
+    get)
+        if [[ "$2" == "org.cinnamon.desktop.keybindings" && "$3" == "custom-list" ]]; then
+            printf "['custom0']\n"
+        elif [[ "$2" == *"/custom0/" && "$3" == "name" ]]; then
+            printf "'VibeSuperTonic: Speak selection'\n"
+        elif [[ "$2" == *"/custom0/" && "$3" == "command" ]]; then
+            printf "'/old/path/vst-ctl read'\n"
+        elif [[ "$2" == *"/custom0/" && "$3" == "binding" ]]; then
+            printf "['<Control><Alt>s']\n"
+        else
+            printf "''\n"
+        fi
+        ;;
+    list-recursively)
+        ;;
+    *)
+        ;;
+esac
+exit 0
+FAKEGS
+    chmod 755 "$bin/gsettings"
+
+    local env_cin=(env -i PATH="$bin:/usr/bin:/bin" HOME="$home"
+                   XDG_CONFIG_HOME="$home/.config" XDG_DATA_HOME="$home/.local/share"
+                   VST_KB_DRY_RUN=1 VST_KB_BACKEND=cinnamon)
+
+    out="$("${env_cin[@]}" bash "$rev/keybindings.sh" bind "$rev" 2>&1)" \
+        || { red "cinnamon preserve: bind failed: $out"; return 1; }
+    [[ "$out" == *"custom0/ command "* && "$out" != *"custom0/ binding "* ]] \
+        || { red "cinnamon preserve: custom0 command was not updated or binding was clobbered:"; printf '%s\n' "$out"; return 1; }
+    [[ "$out" == *"custom1/ binding "* ]] \
+        || { red "cinnamon preserve: missing custom1 was not bound:"; printf '%s\n' "$out"; return 1; }
+
+    out="$("${env_cin[@]}" bash "$rev/keybindings.sh" bind "$rev" --reset-bindings 2>&1)" \
+        || { red "cinnamon reset: bind --reset-bindings failed: $out"; return 1; }
+    [[ "$out" == *"custom0/ binding "* ]] \
+        || { red "cinnamon reset: --reset-bindings did not rewrite custom0 binding:"; printf '%s\n' "$out"; return 1; }
+
+    out="$("${env_cin[@]}" bash "$rev/keybindings.sh" bind "$rev" --set Read=Ctrl+Alt+R 2>&1)" \
+        || { red "cinnamon --set: bind --set failed: $out"; return 1; }
+    [[ "$out" == *"custom0/ binding "* && "$out" == *'\<Control\>\<Alt\>r'* ]] \
+        || { red "cinnamon --set: Read=Ctrl+Alt+R did not write <Control><Alt>r on custom0:"; printf '%s\n' "$out"; return 1; }
 
     return 0
 }
@@ -190,7 +289,27 @@ if [[ "${1:-}" == --negative-control ]]; then
             red "negative control '$name' changed nothing; the sabotage no longer matches the script"
             exit 1
         fi
-        if run_checks "$sab/sandbox-setup.sh" >/dev/null 2>&1; then
+        if run_checks "$sab/sandbox-setup.sh" "$root/build/keybindings.sh" >/dev/null 2>&1; then
+            red "negative control '$name' was NOT caught"
+            exit 1
+        fi
+        green "negative control '$name' caught"
+    done
+
+    # shellcheck disable=SC2016
+    declare -A kb_breaks=(
+        [kb-clobber-custom-kde]='s/if (( ! reset_bindings )) && existing="\$(_vst_kde_existing_binding/if false \&\& existing="\$(_vst_kde_existing_binding/'
+        [kb-clobber-custom-cinnamon]='s/if \[\[ -n "\$existing_id" \]\] && (( ! reset_bindings )); then/if false; then/'
+        [kb-ignore-reset-bindings]='s/reset_bindings=1/reset_bindings=0/'
+        [kb-ignore-set-flag]='s/_VST_KB_SET_PRESENT\[\$act_idx\]=1/_VST_KB_SET_PRESENT[\$act_idx]=0/'
+    )
+    for name in "${!kb_breaks[@]}"; do
+        sed "${kb_breaks[$name]}" "$root/build/keybindings.sh" > "$sab/keybindings.sh"
+        if cmp -s "$sab/keybindings.sh" "$root/build/keybindings.sh"; then
+            red "negative control '$name' changed nothing; the sabotage no longer matches keybindings.sh"
+            exit 1
+        fi
+        if run_checks "$root/build/sandbox-setup.sh" "$sab/keybindings.sh" >/dev/null 2>&1; then
             red "negative control '$name' was NOT caught"
             exit 1
         fi
@@ -198,8 +317,8 @@ if [[ "${1:-}" == --negative-control ]]; then
     done
 fi
 
-if run_checks "$root/build/sandbox-setup.sh"; then
-    green "sandbox-setup.sh: snap and Flatpak commands, module, store and refusals all correct"
+if run_checks "$root/build/sandbox-setup.sh" "$root/build/keybindings.sh"; then
+    green "sandbox-setup.sh & keybindings.sh: snap/Flatpak commands, custom-key preservation, --reset-bindings, --set, module, store and refusals all correct"
 else
     exit 1
 fi

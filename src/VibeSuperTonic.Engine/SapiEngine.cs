@@ -866,8 +866,7 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
         {
             var raw = adapter.Synthesize(chunk.Text, totalStep: totalStep, speed: synthSpeed,
                 cancellationToken: token, lang: chunk.Lang, silenceSec: silenceSec);
-            var pcm = TimeStretch.Stretch(raw, stretch, SampleRate);
-            return ShiftPitch(pcm, chunk.PitchFactor);
+            return PitchShift.Apply(raw, stretch, chunk.PitchFactor, SampleRate);
         }, token);
     }
 
@@ -884,34 +883,6 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
         double from = fromSynth * fromStretch, to = toSynth * toStretch;
         if (from <= 0 || to <= 0) return pcm;
         return TimeStretch.Stretch(pcm, Math.Clamp(to / from, 0.5, 2.0), SampleRate);
-    }
-
-    /// <summary>
-    /// SAPI's pitch, <c>&lt;pitch middle&gt;</c> and SSML <c>&lt;prosody
-    /// pitch&gt;</c>, as a frequency ratio: resampling raises the pitch and
-    /// shortens the audio by the same factor, and the pitch-preserving stretch
-    /// then puts the duration back. Review item 50: it used to be dropped.
-    /// </summary>
-    private static short[] ShiftPitch(short[] pcm, double factor)
-    {
-        if (pcm.Length == 0 || Math.Abs(factor - 1.0) < 0.01) return pcm;
-        int n = (int)(pcm.Length / factor);
-        if (n < 2) return pcm;
-        var resampled = new short[n];
-        for (int i = 0; i < n; i++)
-        {
-            double src = i * factor;
-            int j = (int)src;
-            double frac = src - j;
-            int a = pcm[Math.Min(j, pcm.Length - 1)];
-            int b = pcm[Math.Min(j + 1, pcm.Length - 1)];
-            resampled[i] = (short)Math.Clamp(Math.Round(a + (b - a) * frac), short.MinValue, short.MaxValue);
-        }
-        var restored = TimeStretch.Stretch(resampled, 1.0 / factor, SampleRate);
-        // TimeStretch leaves audio too short for its pitch search untouched; such
-        // a fragment keeps the shifted pitch and the shorter duration, which for a
-        // syllable is the lesser of the two errors.
-        return restored;
     }
 
     // <emph>: the model has no emphasis input, so it is approximated the way a

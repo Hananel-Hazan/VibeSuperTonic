@@ -296,7 +296,7 @@ public sealed class PronunciationsTab : UserControl
         _root["Enabled"] = JsonValue.Create(_enabledAll.IsChecked == true);
         _root["Rules"] = new JsonArray(_rules.Select(r => (JsonNode)r.DeepClone()).ToArray());
 
-        try { SettingsFile.Write(_path, _root); }
+        try { SettingsFile.Write(_path, _root, stampSchema: false); }
         catch (Exception ex) { _status.Text = $"could not write {_path}: {ex.Message}"; return; }
 
         _edits.Saved();

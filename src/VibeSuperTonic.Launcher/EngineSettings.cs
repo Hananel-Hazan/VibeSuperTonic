@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Win32;
 using VibeSuperTonic.Core.Audio;
+using VibeSuperTonic.Core.Settings;
 using VibeSuperTonic.Core.Synthesis;
 
 namespace VibeSuperTonic.Launcher;
@@ -14,11 +15,11 @@ internal enum QualityPreset { Draft, Balanced, Quality, HiFi, Custom }
 /// <see cref="DataPaths.SettingsFilePath"/> (default <c>&lt;BaseDir&gt;\data\settings.json</c>).
 /// The engine reads the same file via mtime-based caching.
 /// </summary>
-internal sealed class EngineSettings
+internal sealed class EngineSettings : IWindowsMigratableSettings
 {
     public QualityPreset Preset { get; set; } = QualityPreset.Balanced;
     public int TotalStep { get; set; } = 6;
-    public float EngineSpeed { get; set; } = 1.05f;
+    public float EngineSpeed { get; set; } = SettingsSchema.WindowsDefaultEngineSpeed;
     public float DspRate { get; set; } = 1.0f;
     public string DefaultVoice { get; set; } = "M1";
     /// <summary>
@@ -31,7 +32,7 @@ internal sealed class EngineSettings
 
     public int MaxChunkChars { get; set; } = 200;
     public int MinChunkChars { get; set; } = 100;
-    public int InterChunkSilenceMs { get; set; } = 200;
+    public int InterChunkSilenceMs { get; set; } = SettingsSchema.DefaultInterChunkSilenceMs;
     public float SynthesisSilenceSec { get; set; } = 0.3f;
     public float RateClampCeiling { get; set; } = 1.05f;
     public int OnnxThreads { get; set; } = 0;
@@ -50,6 +51,18 @@ internal sealed class EngineSettings
     /// </summary>
     public int TailSilenceMs { get; set; } = -1;
 
+    // --- Additive schema v9 cross-platform keys (omitted when null) ---
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? AutoDetectLanguage { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public Dictionary<string, string>? LanguageVoices { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public Dictionary<string, string>? ScriptLanguages { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public float? PitchSemitones { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? TrimChunkEdges { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? TrimLeadingSilence { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? ShortcutsMode { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? MprisEnabled { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? MprisShowTextSnippet { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public TextCleanupOptions? TextCleanup { get; set; }
+
     /// <summary>
     /// Schema version of the on-disk format. Bumped when fields are added or
     /// semantics shift; <see cref="EngineSettingsRegistry.EnsureMigrated"/>
@@ -58,6 +71,11 @@ internal sealed class EngineSettings
     public int SchemaVersion { get; set; } = 0;
 
     public Dictionary<string, VoiceOverride> PerVoice { get; set; } = new();
+
+    [JsonIgnore]
+    IEnumerable<IWindowsMigratableVoiceOverride> IWindowsMigratableSettings.VoiceOverrides => PerVoice.Values;
+
+    void IWindowsMigratableSettings.ClearVoiceOverrides() => PerVoice.Clear();
 
     /// <summary>
     /// Keys this build does not know about, carried through a read/write cycle
@@ -93,6 +111,9 @@ internal sealed class EngineSettings
     {
         var c = (EngineSettings)MemberwiseClone();
         c.PerVoice = PerVoice.ToDictionary(kv => kv.Key, kv => kv.Value.Clone());
+        c.LanguageVoices = LanguageVoices is null ? null : new Dictionary<string, string>(LanguageVoices, StringComparer.OrdinalIgnoreCase);
+        c.ScriptLanguages = ScriptLanguages is null ? null : new Dictionary<string, string>(ScriptLanguages, StringComparer.OrdinalIgnoreCase);
+        c.TextCleanup = TextCleanup?.Clone();
         // Copied rather than shared: the UI clones settings to build an "edited"
         // candidate it may discard, and a shared dictionary would let a discarded
         // edit reach the live object. JsonElement itself is immutable, so a
@@ -115,11 +136,11 @@ internal sealed class EngineSettings
 /// to say so (review item 32). Nothing in the window sets Tier B per voice; a
 /// hand-edited file still can, and the engine honours it.</para>
 /// </summary>
-internal sealed class VoiceOverride
+internal sealed class VoiceOverride : IWindowsMigratableVoiceOverride
 {
     public QualityPreset Preset { get; set; } = QualityPreset.Balanced;
     public int TotalStep { get; set; } = 6;
-    public float EngineSpeed { get; set; } = 1.05f;
+    public float EngineSpeed { get; set; } = SettingsSchema.WindowsDefaultEngineSpeed;
     public float DspRate { get; set; } = 1.0f;
     public string DefaultVoice { get; set; } = "M1";
     public string Language { get; set; } = SupertonicLanguages.Default;
@@ -132,6 +153,9 @@ internal sealed class VoiceOverride
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public float? RateClampCeiling { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? OnnxThreads { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? OnnxInterOpThreads { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public float? PitchSemitones { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? TrimChunkEdges { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? TrimLeadingSilence { get; set; }
 
     /// <summary>Carried through unchanged; see <see cref="EngineSettings.Extra"/>.</summary>
     [JsonExtensionData]
@@ -160,6 +184,9 @@ internal sealed class VoiceOverride
         if (RateClampCeiling is { } rc) s.RateClampCeiling = rc;
         if (OnnxThreads is { } ot) s.OnnxThreads = ot;
         if (OnnxInterOpThreads is { } io) s.OnnxInterOpThreads = io;
+        if (PitchSemitones is { } ps) s.PitchSemitones = ps;
+        if (TrimChunkEdges is { } tce) s.TrimChunkEdges = tce;
+        if (TrimLeadingSilence is { } tls) s.TrimLeadingSilence = tls;
         return s;
     }
 
@@ -173,6 +200,7 @@ internal sealed class VoiceOverride
 
 [JsonSourceGenerationOptions(WriteIndented = true, PropertyNameCaseInsensitive = true)]
 [JsonSerializable(typeof(EngineSettings))]
+[JsonSerializable(typeof(TextCleanupOptions))]
 internal partial class EngineSettingsJsonContext : JsonSerializerContext { }
 
 /// <summary>
@@ -185,7 +213,7 @@ internal static class EngineSettingsRegistry
     private const string LegacyRegRoot = @"SOFTWARE\VibeSuperTonic\Settings";
     private const string LegacyDefaultSub = "Default";
     private const string LegacyPerVoiceSub = "PerVoice";
-    private const int CurrentSchemaVersion = 8;
+    private const int CurrentSchemaVersion = SettingsSchema.CurrentSchemaVersion;
     private static readonly object _writeGate = new();
 
     public static EngineSettings Load()
@@ -246,7 +274,7 @@ internal static class EngineSettingsRegistry
         }
         s.PerVoice = prunedPerVoice;
 
-        if (s.SchemaVersion < CurrentSchemaVersion) s.SchemaVersion = CurrentSchemaVersion;
+        s.SchemaVersion = SettingsSchema.UpgradeSchemaVersion(s.SchemaVersion);
 
         DataPaths.EnsureExists();
         var bytes = JsonSerializer.SerializeToUtf8Bytes(s, EngineSettingsJsonContext.Default.EngineSettings);
@@ -377,23 +405,11 @@ internal static class EngineSettingsRegistry
 
     /// <summary>
     /// True when the per-voice entry has the same effective values as the global
-    /// snapshot — meaning the override is doing nothing useful and should be pruned.
+    /// snapshot and carries no unknown extension keys — meaning the override is
+    /// doing nothing useful and should be pruned.
     /// </summary>
     private static bool IsEffectivelyGlobal(VoiceOverride pv, EngineSettings global) =>
-        pv.TotalStep           == global.TotalStep
-        && pv.EngineSpeed      == global.EngineSpeed
-        && pv.DspRate          == global.DspRate
-        && pv.DefaultVoice     == global.DefaultVoice
-        && pv.Language         == global.Language
-        && pv.VolumeTrimDb     == global.VolumeTrimDb
-        // An absent Tier B value IS the global one.
-        && (pv.MaxChunkChars       ?? global.MaxChunkChars)       == global.MaxChunkChars
-        && (pv.MinChunkChars       ?? global.MinChunkChars)       == global.MinChunkChars
-        && (pv.InterChunkSilenceMs ?? global.InterChunkSilenceMs) == global.InterChunkSilenceMs
-        && (pv.SynthesisSilenceSec ?? global.SynthesisSilenceSec) == global.SynthesisSilenceSec
-        && (pv.RateClampCeiling    ?? global.RateClampCeiling)    == global.RateClampCeiling
-        && (pv.OnnxThreads         ?? global.OnnxThreads)         == global.OnnxThreads
-        && (pv.OnnxInterOpThreads  ?? global.OnnxInterOpThreads)  == global.OnnxInterOpThreads;
+        SettingsSchema.IsVoiceOverrideEffectivelyGlobal(pv, global);
 
     /// <summary>
     /// One-shot per-build migration. Applies pending behavior changes:
@@ -433,7 +449,10 @@ internal static class EngineSettingsRegistry
     ///            or not anyone chose it, and the new default would reach no
     ///            existing install. A stored 1.3 becomes 1.05; any other value
     ///            was a choice and is kept, and so are per-voice values.
-    /// Idempotent — re-running is a no-op once SchemaVersion == CurrentSchemaVersion.
+    ///   v8 → v9: untouched Windows InterChunkSilenceMs=200 moves to 0 to match
+    ///            Linux's 0.3.0 default; Linux-created files missing SchemaVersion
+    ///            start at 8 rather than 0 (#145).
+    /// Idempotent — re-running is a no-op once SchemaVersion &gt;= CurrentSchemaVersion.
     /// </summary>
     public static void EnsureMigrated()
     {
@@ -452,53 +471,18 @@ internal static class EngineSettingsRegistry
             return;
         }
 
+        string? fileJson = null;
+        if (fileExists)
+        {
+            try { fileJson = File.ReadAllText(path); }
+            catch { return; }
+        }
+
         var s = Load();
-        int schema = fileExists ? s.SchemaVersion : 0;
+        int schema = SettingsSchema.ResolveMigrationStartSchema(fileExists, fileJson, s.SchemaVersion);
         if (schema >= CurrentSchemaVersion && fileExists) return;
 
-        if (schema < 2)
-        {
-            s.UseDirectML = true;
-            s.PerVoice.Clear();
-        }
-        if (schema < 3)
-        {
-            s.EngineSpeed = 1.0f;
-            foreach (var pv in s.PerVoice.Values) pv.EngineSpeed = 1.0f;
-        }
-        if (schema < 6)
-        {
-            foreach (var pv in s.PerVoice.Values) pv.Language = s.Language;
-        }
-        if (schema < 7)
-        {
-            foreach (var pv in s.PerVoice.Values)
-            {
-                pv.MaxChunkChars = null;
-                pv.MinChunkChars = null;
-                pv.InterChunkSilenceMs = null;
-                pv.SynthesisSilenceSec = null;
-                pv.RateClampCeiling = null;
-                pv.OnnxThreads = null;
-                pv.OnnxInterOpThreads = null;
-                if (pv.Extra is not null)
-                {
-                    foreach (var k in new[] { "UseDirectML", "DirectMLDeviceId", "GpuOnBattery", "SchemaVersion", "PerVoice" })
-                        pv.Extra.Remove(k);
-                    if (pv.Extra.Count == 0) pv.Extra = null;
-                }
-            }
-        }
-        if (schema < 8 && Math.Abs(s.RateClampCeiling - 1.3f) < 0.001f)
-        {
-            s.RateClampCeiling = 1.05f;
-        }
-        // schema < 4: just persist to disk so we own the data.
-        // schema < 5: the VocoderMode field is gone — the Save() below drops it
-        //             from settings.json since the property no longer exists in
-        //             the schema. Same for any VocoderMode entries in PerVoice.
-
-        s.SchemaVersion = CurrentSchemaVersion;
+        SettingsSchema.ApplyWindowsMigrations(s, schema);
         Save(s);
 
         // Now that the JSON file is the source of truth, remove the legacy

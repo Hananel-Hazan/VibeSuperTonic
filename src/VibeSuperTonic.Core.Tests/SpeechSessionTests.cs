@@ -800,4 +800,74 @@ public class SpeechSessionTests
 
         Assert.Equal(SpeechState.Idle, session.State);
     }
+
+    [Fact]
+    public async Task Pause_and_Resume_emit_Paused_and_Resumed_events_idempotently()
+    {
+        var (session, synth, sink, log) = Build();
+        using var _s = session;
+        synth.FramesPerChunk = 44100 * 2;
+        sink.WriteDelayMs = 3;
+
+        // Idle Pause/Resume are no-ops and emit nothing.
+        session.Pause();
+        session.Resume();
+        Assert.Empty(log.Events);
+
+        Assert.True(session.Speak("One two three four five six seven eight.", Voice));
+        Assert.True(SpinUntil(() => session.State == SpeechState.Speaking));
+
+        session.Pause();
+        session.Pause(); // duplicate Pause must not emit twice
+        Assert.Single(log.OfKind(SessionEventKind.Paused));
+
+        session.Resume();
+        session.Resume(); // duplicate Resume must not emit twice
+        Assert.Single(log.OfKind(SessionEventKind.Resumed));
+
+        await session.Completion.WaitAsync(TimeSpan.FromSeconds(15));
+        Assert.Single(log.OfKind(SessionEventKind.Finished));
+
+        var kinds = log.Events.Select(e => e.Kind).ToList();
+        int idxPaused = kinds.IndexOf(SessionEventKind.Paused);
+        int idxResumed = kinds.IndexOf(SessionEventKind.Resumed);
+        int idxFinished = kinds.IndexOf(SessionEventKind.Finished);
+        Assert.True(idxPaused >= 0 && idxPaused < idxResumed && idxResumed < idxFinished);
+    }
+
+    [Fact]
+    public async Task StartPaused_emits_Paused_after_Preparing_and_Stop_while_paused_never_emits_Resumed()
+    {
+        var (session, synth, sink, log) = Build();
+        using var _s = session;
+        synth.FramesPerChunk = 44100;
+
+        Assert.True(session.Speak("First sentence. Second sentence.", Voice, startPaused: true));
+        await Task.Delay(100);
+        Assert.Equal(0, sink.WriteCount);
+
+        var initialKinds = log.Events.Select(e => e.Kind).ToList();
+        Assert.Equal(SessionEventKind.StateChanged, initialKinds[0]);
+        Assert.Equal(SpeechState.Preparing, log.Events[0].State);
+        Assert.Equal(SessionEventKind.Paused, initialKinds[1]);
+
+        session.Resume();
+        await session.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Single(log.OfKind(SessionEventKind.Paused));
+        Assert.Single(log.OfKind(SessionEventKind.Resumed));
+        Assert.Single(log.OfKind(SessionEventKind.Finished));
+
+        // Restarting with startPaused and then calling Stop() must emit Paused -> Stopped
+        // without ever emitting Resumed.
+        var freshLog = new Recorder();
+        session.Emitted += freshLog.Add;
+        Assert.True(session.Restart("Stopped while paused.", Voice, startPaused: true));
+        await Task.Delay(80);
+        session.Stop();
+        await session.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Single(freshLog.OfKind(SessionEventKind.Paused));
+        Assert.Empty(freshLog.OfKind(SessionEventKind.Resumed));
+        Assert.Single(freshLog.OfKind(SessionEventKind.Stopped));
+    }
 }

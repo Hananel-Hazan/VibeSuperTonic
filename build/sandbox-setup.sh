@@ -6,7 +6,7 @@
 #   snap:     bash /snap/vibesupertonic/current/sandbox-setup.sh bind
 #   Flatpak:  bash "$(flatpak info --show-location io.github.hananel_hazan.VibeSuperTonic)/files/lib/vibesupertonic/sandbox-setup.sh" bind
 #
-#   verbs:    bind | unbind | status | speechd-install [--check|--remove]
+#   verbs:    bind [--reset-bindings] [--set Action=Accel] | unbind | status | speechd-install [--check|--remove]
 #
 # Run inside the sandbox — `vibesupertonic.setup`, or
 # `flatpak run --command=sandbox-setup.sh <id>` — it prints the host command
@@ -151,7 +151,7 @@ case "$verb" in
         source "$here/keybindings.sh"
         case "$verb" in
             bind)   info "$kind install; the keys will run $(_vst_kb_command "$stable" read)"
-                    vst_bind "$stable" ;;
+                    vst_bind "$stable" "$@" ;;
             unbind) vst_unbind ;;
             status) vst_kb_status ;;
         esac

@@ -55,12 +55,12 @@
 # this file knows how to bind, the installer knows where things landed.
 #
 #     source build/keybindings.sh
-#     vst_bind /opt/vibesupertonic     # install dir containing vst-ctl
+#     vst_bind /opt/vibesupertonic [--reset-bindings] [--set Action=Accel ...]
 #     vst_unbind
 #
 # Standalone, for a hand install or a desktop we have no backend for:
 #
-#     bash build/keybindings.sh bind /opt/vibesupertonic
+#     bash build/keybindings.sh bind /opt/vibesupertonic [--reset-bindings] [--set Action=Accel ...]
 #     bash build/keybindings.sh unbind
 #     bash build/keybindings.sh status
 #
@@ -507,6 +507,79 @@ _vst_kb_check_arrays() {
     done
 }
 
+# Map an action id (Read, Stop, PauseToggle, ..., case-insensitive) to 0..7.
+_vst_kb_action_index() {
+    local want="${1,,}" i
+    for i in "${!VST_KB_KDE_ACTIONS[@]}"; do
+        if [[ "${VST_KB_KDE_ACTIONS[$i],,}" == "$want" ]]; then
+            printf '%d' "$i"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Convert friendly "Ctrl+Alt+R" syntax into GTK "<Control><Alt>r" when needed;
+# an accelerator already written in "<Mod>key" form passes through unchanged.
+_vst_kb_to_gtk_accel() {
+    local raw="$1"
+    if [[ -z "$raw" || "${raw,,}" == "none" ]]; then
+        printf ''
+        return 0
+    fi
+    if [[ "$raw" == \<* ]]; then
+        printf '%s' "$raw"
+        return 0
+    fi
+    local part mods="" key=""
+    local IFS='+'
+    for part in $raw; do
+        case "${part,,}" in
+            ctrl|control|primary) mods+="<Control>" ;;
+            shift)                mods+="<Shift>" ;;
+            alt)                  mods+="<Alt>" ;;
+            super|meta|logo)      mods+="<Super>" ;;
+            "") ;;
+            *) key="$part" ;;
+        esac
+    done
+    case "$key" in
+        '`')            key="grave" ;;
+        '~')            mods+="<Shift>"; key="grave" ;;
+        '=')            key="equal" ;;
+        '-')            key="minus" ;;
+        ';')            key="semicolon" ;;
+        PgDn|PgDown|pgdn|pgdown) key="Page_Down" ;;
+        PgUp|pgup)      key="Page_Up" ;;
+        ?)              key="${key,,}" ;;
+    esac
+    printf '%s%s' "$mods" "$key"
+}
+
+# Succeeds (0) and prints the stored value when [services][$VST_KB_KDE_DESKTOP_ID]
+# already defines <action-key> in kglobalshortcutsrc (including empty/"none",
+# which records that the user deliberately cleared it); returns 1 when absent.
+_vst_kde_existing_binding() {
+    local want_key="$1" rc section="" line lhs rhs
+    rc="$(_vst_kde_rc)"
+    [[ -r "$rc" ]] || return 1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ ^\[(.*)\]$ ]]; then
+            section="${BASH_REMATCH[1]}"
+            continue
+        fi
+        [[ "$section" == "services][$VST_KB_KDE_DESKTOP_ID" ]] || continue
+        [[ "$line" == *=* ]] || continue
+        lhs="${line%%=*}"
+        rhs="${line#*=}"
+        if [[ "$lhs" == "$want_key" ]]; then
+            printf '%s' "$rhs"
+            return 0
+        fi
+    done < "$rc"
+    return 1
+}
+
 # A .desktop Exec field, quoted only when it needs to be. The freedesktop spec
 # splits this with shell-like rules, so an install path containing a space breaks
 # an unquoted command — the same hazard _vst_kb_command handles for the verbs.
@@ -643,8 +716,9 @@ Exec=$(_vst_kb_command "$dir" "${VST_KB_VERBS[$i]}")
     chmod 644 "$path"
 }
 
-_vst_kde_bind() {   # <install-dir>
-    local dir="$1" rc backup i accel alt written conflicts bound=0 unassigned=0
+_vst_kde_bind() {   # <install-dir> <reset_bindings:0|1>
+    local dir="$1" reset_bindings="${2:-0}"
+    local rc backup i accel alt written existing conflicts bound=0 kept=0 unassigned=0
     rc="$(_vst_kde_rc)"
 
     # Back up before touching it. Clobbering somebody's whole shortcut config is
@@ -660,6 +734,49 @@ _vst_kde_bind() {   # <install-dir>
     [[ "${VST_KB_DRY_RUN:-0}" == "1" ]] || _vst_kb_info "installed $(_vst_kde_desktop_file)"
 
     for i in "${!VST_KB_KDE_ACTIONS[@]}"; do
+        if (( ${_VST_KB_SET_PRESENT[$i]:-0} )); then
+            accel="${_VST_KB_SET_ACCEL[$i]}"
+            if [[ -z "$accel" || "${accel,,}" == "none" ]]; then
+                _vst_kde_write --file kglobalshortcutsrc \
+                    --group services --group "$VST_KB_KDE_DESKTOP_ID" \
+                    --key "${VST_KB_KDE_ACTIONS[$i]}" ""
+                _vst_kb_info "${VST_KB_NAMES[$i]}: cleared (unassigned)"
+                unassigned=$((unassigned+1))
+                continue
+            fi
+            conflicts="$(_vst_kde_conflicts "$accel")"
+            if [[ -n "$conflicts" ]]; then
+                _vst_kb_warn "$accel is already bound to:"
+                while read -r c; do
+                    [[ -n "$c" ]] && printf '           %s\n' "$c" >&2
+                done <<<"$conflicts"
+                _vst_kb_warn "leaving ${VST_KB_NAMES[$i]} WITHOUT an accelerator — assign one in"
+                _vst_kb_warn "System Settings -> Keyboard -> Shortcuts."
+                _vst_kde_write --file kglobalshortcutsrc \
+                    --group services --group "$VST_KB_KDE_DESKTOP_ID" \
+                    --key "${VST_KB_KDE_ACTIONS[$i]}" ""
+                unassigned=$((unassigned+1))
+            else
+                _vst_kde_write --file kglobalshortcutsrc \
+                    --group services --group "$VST_KB_KDE_DESKTOP_ID" \
+                    --key "${VST_KB_KDE_ACTIONS[$i]}" "$accel"
+                _vst_kb_info "${VST_KB_NAMES[$i]}: set to $accel"
+                bound=$((bound+1))
+            fi
+            continue
+        fi
+
+        if (( ! reset_bindings )) && existing="$(_vst_kde_existing_binding "${VST_KB_KDE_ACTIONS[$i]}")"; then
+            if [[ -z "$existing" || "${existing,,}" == "none" ]]; then
+                _vst_kb_info "keeping ${VST_KB_NAMES[$i]} unassigned (pass --reset-bindings to restore default)"
+                unassigned=$((unassigned+1))
+            else
+                _vst_kb_info "keeping existing binding for ${VST_KB_NAMES[$i]}: ${existing//$'\t'/ / }"
+                kept=$((kept+1))
+            fi
+            continue
+        fi
+
         accel="${VST_KB_KDE_ACCELS[$i]}"
         alt="${VST_KB_KDE_ALT_ACCELS[$i]:-}"
         conflicts="$(_vst_kde_conflicts "$accel")"
@@ -704,7 +821,11 @@ _vst_kde_bind() {   # <install-dir>
     fi
 
     _vst_kb_info ""
-    _vst_kb_info "$bound shortcut(s) written, $unassigned left unassigned."
+    if (( kept > 0 )); then
+        _vst_kb_info "$bound shortcut(s) written, $kept existing kept, $unassigned left unassigned."
+    else
+        _vst_kb_info "$bound shortcut(s) written, $unassigned left unassigned."
+    fi
     _vst_kb_info ""
     _vst_kb_info "These take effect when kglobalaccel next starts — LOG OUT AND BACK IN."
     _vst_kb_info "Plasma 6 hosts kglobalaccel inside kwin, and there is no way to make it"
@@ -811,13 +932,68 @@ _vst_kb_backend() {
 
 vst_bind() {
     _vst_kb_check_arrays || return 2
-    local dir="${1:-}"
+
+    local dir="" reset_bindings=0 spec act_name act_val act_idx
+    local -a _VST_KB_SET_PRESENT=() _VST_KB_SET_ACCEL=()
+    local j
+    for j in "${!VST_KB_NAMES[@]}"; do
+        _VST_KB_SET_PRESENT[$j]=0
+        _VST_KB_SET_ACCEL[$j]=""
+    done
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --reset-bindings)
+                reset_bindings=1
+                shift
+                ;;
+            --set|--set=*)
+                if [[ "$1" == --set=* ]]; then
+                    spec="${1#--set=}"
+                    shift
+                else
+                    if [[ $# -lt 2 ]]; then
+                        _vst_kb_error "--set needs Action=Accel (e.g. --set Read=Ctrl+Alt+R)."
+                        return 64
+                    fi
+                    spec="$2"
+                    shift 2
+                fi
+                if [[ "$spec" != *=* ]]; then
+                    _vst_kb_error "--set expects Action=Accel (got: $spec)."
+                    return 64
+                fi
+                act_name="${spec%%=*}"
+                act_val="${spec#*=}"
+                if ! act_idx="$(_vst_kb_action_index "$act_name")"; then
+                    _vst_kb_error "unknown shortcut action '$act_name' (expected one of: ${VST_KB_KDE_ACTIONS[*]})."
+                    return 64
+                fi
+                _VST_KB_SET_PRESENT[$act_idx]=1
+                _VST_KB_SET_ACCEL[$act_idx]="$act_val"
+                ;;
+            -*)
+                _vst_kb_error "unknown option for bind: $1 (expected --reset-bindings or --set Action=Accel)."
+                return 64
+                ;;
+            *)
+                if [[ -n "$dir" ]]; then
+                    _vst_kb_error "unexpected extra argument for bind: $1"
+                    return 64
+                fi
+                dir="$1"
+                shift
+                ;;
+        esac
+    done
+
     if [[ -z "$dir" ]]; then
         _vst_kb_error "vst_bind needs the install directory containing vst-ctl."
         return 64
     fi
+    local raw_dir="$dir"
     dir="$(cd "$dir" 2>/dev/null && pwd)" || {
-        _vst_kb_error "install directory does not exist: ${1}"
+        _vst_kb_error "install directory does not exist: $raw_dir"
         return 64
     }
     if [[ ! -x "$dir/vst-ctl" ]]; then
@@ -827,7 +1003,7 @@ vst_bind() {
     fi
 
     case "$(_vst_kb_backend)" in
-        kde)      _vst_kde_bind "$dir"; return $? ;;
+        kde)      _vst_kde_bind "$dir" "$reset_bindings"; return $? ;;
         cinnamon) ;;   # falls through to the gsettings path below
         *)
             _vst_kb_error "no backend for this desktop — neither Plasma's kwriteconfig6"
@@ -848,19 +1024,71 @@ vst_bind() {
     fi
 
     local -a ids; mapfile -t ids < <(_vst_kb_list)
-    local i id cmd accel conflicts bound=0 unassigned=0
+    local i id existing_id existing_raw cmd accel conflicts bound=0 kept=0 unassigned=0
 
     for i in "${!VST_KB_NAMES[@]}"; do
         cmd="$(_vst_kb_command "$dir" "${VST_KB_VERBS[$i]}")"
-        accel="${VST_KB_ACCELS[$i]}"
-
+        existing_id=""
         if id="$(_vst_kb_find_ours "$i")"; then
-            _vst_kb_info "updating existing shortcut $id — ${VST_KB_NAMES[$i]}"
+            existing_id="$id"
         else
             id="$(_vst_kb_alloc_id_excluding "${ids[@]}")"
             ids+=("$id")
+        fi
+
+        if (( _VST_KB_SET_PRESENT[$i] )); then
+            accel="$(_vst_kb_to_gtk_accel "${_VST_KB_SET_ACCEL[$i]}")"
+            if [[ -n "$accel" ]]; then
+                conflicts="$(_vst_kb_conflicts "$accel")"
+                if [[ -n "$conflicts" ]]; then
+                    _vst_kb_warn "$accel is already bound to:"
+                    while read -r c; do
+                        [[ -n "$c" ]] && printf '           %s\n' "$c" >&2
+                    done <<<"$conflicts"
+                    _vst_kb_warn "leaving ${VST_KB_NAMES[$i]} WITHOUT an accelerator — assign one in"
+                    _vst_kb_warn "System Settings -> Keyboard -> Shortcuts -> Custom Shortcuts."
+                    accel=""
+                    unassigned=$((unassigned+1))
+                else
+                    bound=$((bound+1))
+                fi
+            else
+                unassigned=$((unassigned+1))
+            fi
+            _vst_kb_info "setting shortcut $id — ${VST_KB_NAMES[$i]}"
+            _vst_kb_set set "$(_vst_kb_sp "$id")" name    "$(_vst_kb_gv_string "${VST_KB_NAMES[$i]}")"
+            _vst_kb_set set "$(_vst_kb_sp "$id")" command "$(_vst_kb_gv_string "$cmd")"
+            if [[ "$btype" == "as" ]]; then
+                if [[ -n "$accel" ]]; then
+                    _vst_kb_set set "$(_vst_kb_sp "$id")" binding "[$(_vst_kb_gv_string "$accel")]"
+                else
+                    _vst_kb_set set "$(_vst_kb_sp "$id")" binding "@as []"
+                fi
+            else
+                _vst_kb_set set "$(_vst_kb_sp "$id")" binding "$(_vst_kb_gv_string "$accel")"
+            fi
+            continue
+        fi
+
+        if [[ -n "$existing_id" ]] && (( ! reset_bindings )); then
+            existing_raw="$(gsettings get "$(_vst_kb_sp "$id")" binding 2>/dev/null || true)"
+            _vst_kb_info "updating command on existing shortcut $id — ${VST_KB_NAMES[$i]} (keeping binding)"
+            _vst_kb_set set "$(_vst_kb_sp "$id")" command "$(_vst_kb_gv_string "$cmd")"
+            if [[ -z "$existing_raw" || "$existing_raw" == "@as []" || "$existing_raw" == "[]" || "$existing_raw" == "''" ]]; then
+                unassigned=$((unassigned+1))
+            else
+                kept=$((kept+1))
+            fi
+            continue
+        fi
+
+        if [[ -n "$existing_id" ]]; then
+            _vst_kb_info "resetting existing shortcut $id — ${VST_KB_NAMES[$i]}"
+        else
             _vst_kb_info "adding shortcut $id — ${VST_KB_NAMES[$i]}"
         fi
+
+        accel="${VST_KB_ACCELS[$i]}"
 
         # Warn, never steal. An accelerator already spoken for is left
         # unassigned so the entry still shows up in System Settings and the
@@ -897,7 +1125,11 @@ vst_bind() {
     _vst_kb_write_list "${ids[@]}"
 
     _vst_kb_info ""
-    _vst_kb_info "$bound shortcut(s) bound, $unassigned left unassigned."
+    if (( kept > 0 )); then
+        _vst_kb_info "$bound shortcut(s) bound, $kept existing kept, $unassigned left unassigned."
+    else
+        _vst_kb_info "$bound shortcut(s) bound, $unassigned left unassigned."
+    fi
     _vst_kb_info "Check them in System Settings -> Keyboard -> Shortcuts -> Custom Shortcuts."
     return 0
 }
@@ -987,14 +1219,14 @@ vst_kb_status() {
 _vst_kb_main() {
     set -euo pipefail
     case "${1:-help}" in
-        bind)   shift; vst_bind "${1:-}" ;;
+        bind)   shift; vst_bind "$@" ;;
         unbind) vst_unbind ;;
         status) vst_kb_status ;;
         *)
             cat <<EOF
 VibeSuperTonic desktop keybindings.
 
-  bash build/keybindings.sh bind <install-dir>   register the shortcuts
+  bash build/keybindings.sh bind <install-dir> [--reset-bindings] [--set Action=Accel]
   bash build/keybindings.sh unbind               remove exactly ours
   bash build/keybindings.sh status               show what is registered
 

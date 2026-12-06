@@ -17,6 +17,7 @@ public static class KnobRanges
 {
     public const double RateClampMin = 1.05, RateClampMax = 1.50;
     public const double SilenceMin = 0.0, SilenceMax = 1.0;
+    public const double PitchSemitonesMin = -6.0, PitchSemitonesMax = 6.0;
 
     /// <summary>Why <paramref name="value"/> is not acceptable for <paramref name="key"/>, or null when it is (or the key has no range).</summary>
     public static string? Check(string key, double value)
@@ -43,6 +44,11 @@ public static class KnobRanges
             case "OnnxInterOpThreads":
                 if (value != Math.Floor(value)) return "must be a whole number";
                 return value is >= 1 and <= 16 ? null : "must be between 1 and 16";
+
+            case "PitchSemitones":
+                return value is >= PitchSemitonesMin and <= PitchSemitonesMax
+                    ? null
+                    : $"must be between {Fmt(PitchSemitonesMin)} and {Fmt(PitchSemitonesMax)} semitones";
 
             default:
                 return null;
