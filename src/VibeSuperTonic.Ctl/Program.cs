@@ -135,6 +135,8 @@ string? voice = parsed.Voice;
 string? language = parsed.Language;
 int? rate = parsed.Rate;
 int? volume = parsed.Volume;
+int? pitch = parsed.Pitch;
+bool? trimLeadingSilence = parsed.TrimLeadingSilence;
 bool marks = parsed.Marks;
 bool textFromStdin = parsed.TextFromStdin;
 string outPath = parsed.OutPath;
@@ -190,7 +192,13 @@ var request = new Request
     // `render` only, and both null otherwise so neither can acquire a second
     // meaning on another verb.
     Volume = verb == RequestVerb.Render ? volume : null,
+    Pitch = verb == RequestVerb.Render ? pitch : null,
+    TrimLeadingSilence = verb == RequestVerb.Render ? trimLeadingSilence : null,
     Marks = verb == RequestVerb.Render && marks ? true : null,
+    ClientKind = verb == RequestVerb.Render
+                 && Environment.GetEnvironmentVariable("VST_CLIENT") is { Length: > 0 } clientKind
+        ? clientKind.Trim()
+        : null,
 
     // The session travels with the request, because the daemon may not have one.
     // This process was started by the keybinding, the tray or a shell — all
@@ -515,6 +523,9 @@ static void PrintUsage() =>
           --volume N   render at a speech-dispatcher volume, -100..100, as a gain
                        on top of the configured trim. `render` only; 0 changes
                        nothing, -100 is silence.
+          --pitch N    render at a speech-dispatcher pitch, -100..100 (±6 semitones
+                       on top of settings.json's PitchSemitones). `render` only;
+                       0 changes nothing.
           --marks      with an SSML document, report each <mark> on stderr as
                        `@vst-mark <sample> <percent-encoded-name>`. `render` only.
           --text-stdin (or --stdin) read the text from stdin, to its end, instead of the

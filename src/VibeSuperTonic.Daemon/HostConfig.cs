@@ -229,6 +229,14 @@ public sealed class LinuxSettings
     /// </summary>
     public bool GpuOnBattery { get; set; }
 
+    // --- Schema v9 multilingual & audio parity settings ---
+    public bool AutoDetectLanguage { get; set; }
+    public Dictionary<string, string>? LanguageVoices { get; set; }
+    public Dictionary<string, string>? ScriptLanguages { get; set; }
+    public float PitchSemitones { get; set; }
+    public bool TrimChunkEdges { get; set; } = true;
+    public bool? TrimLeadingSilence { get; set; }
+
     /// <summary>
     /// Every key this type does not declare, carried through unchanged.
     ///
@@ -257,6 +265,7 @@ public sealed class LinuxSettings
 [JsonSourceGenerationOptions(ReadCommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true)]
 [JsonSerializable(typeof(LinuxSettings))]
 [JsonSerializable(typeof(PronunciationsConfig))]
+[JsonSerializable(typeof(Dictionary<string, string>))]
 internal partial class HostConfigJsonContext : JsonSerializerContext { }
 
 /// <summary>
@@ -416,7 +425,10 @@ public sealed class HostConfig
                 VolumeScale: SpeechRate.VolumeScale(settings.VolumeTrimDb),
                 InterChunkSilenceMs: ClampSilence(settings.InterChunkSilenceMs),
                 CutSecondAtClause: true,
-                TrimChunkEdges: true);
+                TrimChunkEdges: settings.TrimChunkEdges,
+                TrimLeadingSilence: settings.TrimLeadingSilence ?? false,
+                PitchSemitones: Math.Clamp(settings.PitchSemitones, PitchShift.MinSemitones, PitchShift.MaxSemitones),
+                Language: SupertonicLanguages.Normalize(settings.Language));
 
             _state = new ConfigState(
                 Settings: settings,
@@ -519,7 +531,9 @@ public sealed class HostConfig
     {
         var state = _state;
         var s = SettingsFor(state, voice);
-        if (ReferenceEquals(s, state.Settings)) return state.SessionOptions;
+        string activeLang = LanguageForVoice(state, voice, s);
+        if (ReferenceEquals(s, state.Settings) && string.Equals(activeLang, state.SessionOptions.Language, StringComparison.Ordinal))
+            return state.SessionOptions;
 
         var (_, stretch) = SpeechRate.Compute(s.EngineSpeed, s.DspRate, s.RateClampCeiling);
         return state.SessionOptions with
@@ -529,7 +543,255 @@ public sealed class HostConfig
             StretchFactor = stretch,
             VolumeScale = SpeechRate.VolumeScale(s.VolumeTrimDb),
             InterChunkSilenceMs = ClampSilence(s.InterChunkSilenceMs),
+            TrimChunkEdges = s.TrimChunkEdges,
+            TrimLeadingSilence = s.TrimLeadingSilence ?? false,
+            PitchSemitones = Math.Clamp(s.PitchSemitones, PitchShift.MinSemitones, PitchShift.MaxSemitones),
+            Language = activeLang,
         };
+    }
+
+    /// <summary>
+    /// One script run resolved against <c>AutoDetectLanguage</c>, <c>LanguageVoices</c>
+    /// and <c>ScriptLanguages</c> (review item 97).
+    /// </summary>
+    public sealed record ResolvedScriptRun(
+        int Start,
+        int Length,
+        string Script,
+        string Language,
+        string Voice,
+        UtterancePlan Plan,
+        LinuxSettings ScopedSettings,
+        int KnownSampleRate);
+
+    /// <summary>
+    /// Split <paramref name="text"/> into script runs when <c>AutoDetectLanguage</c>
+    /// is enabled and <paramref name="explicitLanguage"/> is null, resolving each
+    /// run's target voice and language and falling back cleanly with a notice when
+    /// a mapped voice is missing or uninstalled.
+    /// </summary>
+    public IReadOnlyList<ResolvedScriptRun> ResolveScriptRuns(
+        string text,
+        string? explicitVoice,
+        string? explicitLanguage,
+        double rateScale,
+        out string? fallbackNotice)
+    {
+        var state = _state;
+        fallbackNotice = null;
+        string baseVoice = string.IsNullOrWhiteSpace(explicitVoice)
+            ? ConfiguredVoiceOf(state.Settings)
+            : explicitVoice.Trim();
+        var baseScoped = SettingsFor(state, baseVoice);
+        string baseLang = !string.IsNullOrWhiteSpace(explicitLanguage)
+            ? explicitLanguage.Trim()
+            : LanguageForVoice(state, baseVoice, baseScoped);
+
+        if (!state.Settings.AutoDetectLanguage || !string.IsNullOrWhiteSpace(explicitLanguage) || string.IsNullOrEmpty(text))
+        {
+            var singlePlan = Utterance(explicitVoice, explicitLanguage, rateScale);
+            return
+            [
+                new ResolvedScriptRun(
+                    Start: 0,
+                    Length: text.Length,
+                    Script: ScriptDetector.Common,
+                    Language: baseLang,
+                    Voice: baseVoice,
+                    Plan: singlePlan,
+                    ScopedSettings: baseScoped,
+                    KnownSampleRate: SampleRateHint(baseVoice)),
+            ];
+        }
+
+        var scriptRuns = ScriptDetector.Split(text);
+        var resolved = new List<ResolvedScriptRun>(scriptRuns.Count);
+        var notices = new List<string>();
+        var seenNoticeKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var sr in scriptRuns)
+        {
+            string slice = text.Substring(sr.Start, sr.Length);
+            string detectedLang = ScriptDetector.ResolveLanguage(
+                sr.Script, baseLang, state.Settings.ScriptLanguages, slice);
+
+            string chosenVoice;
+            if (!string.IsNullOrWhiteSpace(explicitVoice))
+            {
+                chosenVoice = explicitVoice.Trim();
+            }
+            else
+            {
+                string? mapped = ScriptDetector.LookupLanguageVoice(
+                    state.Settings.LanguageVoices, detectedLang, sr.Script);
+                if (!string.IsNullOrWhiteSpace(mapped))
+                {
+                    if (IsVoiceInstalled(mapped))
+                    {
+                        chosenVoice = mapped.Trim();
+                    }
+                    else
+                    {
+                        chosenVoice = ResolveFallbackVoice(state, baseVoice, detectedLang);
+                        if (seenNoticeKeys.Add("missing:" + mapped))
+                            notices.Add($"mapped voice '{mapped}' for '{detectedLang}' is not installed; using '{chosenVoice}' instead.");
+                    }
+                }
+                else
+                {
+                    chosenVoice = ChooseUnmappedVoice(state, baseVoice, detectedLang, seenNoticeKeys, notices);
+                }
+            }
+
+            var scoped = SettingsFor(state, chosenVoice);
+            var plan = Utterance(chosenVoice, detectedLang, rateScale);
+            resolved.Add(new ResolvedScriptRun(
+                Start: sr.Start,
+                Length: sr.Length,
+                Script: sr.Script,
+                Language: detectedLang,
+                Voice: chosenVoice,
+                Plan: plan,
+                ScopedSettings: scoped,
+                KnownSampleRate: SampleRateHint(chosenVoice)));
+        }
+
+        if (notices.Count > 0)
+            fallbackNotice = string.Join(" ", notices);
+
+        return resolved;
+    }
+
+    /// <summary>Language code associated with <paramref name="voice"/> for pronunciation filtering and script defaults.</summary>
+    public string LanguageForVoice(string? voice)
+    {
+        var state = _state;
+        return LanguageForVoice(state, voice, SettingsFor(state, voice));
+    }
+
+    private string LanguageForVoice(ConfigState state, string? voice, LinuxSettings scoped)
+    {
+        string effective = string.IsNullOrWhiteSpace(voice) ? ConfiguredVoiceOf(state.Settings) : voice.Trim();
+        var parsed = VoiceId.Parse(effective);
+        if (parsed.MayBePiper && PiperVoices.Config(parsed.Bare) is { } pv)
+        {
+            int dash = parsed.Bare.IndexOf('-');
+            if (dash > 0) return parsed.Bare[..dash];
+            if (!string.IsNullOrWhiteSpace(pv.EspeakVoice)) return pv.EspeakVoice;
+        }
+        if (parsed.Engine == VoiceEngine.Piper)
+        {
+            int dash = parsed.Bare.IndexOf('-');
+            if (dash > 0) return parsed.Bare[..dash];
+        }
+        return SupertonicLanguages.Normalize(scoped.Language);
+    }
+
+    private int SampleRateHint(string voice)
+    {
+        var parsed = VoiceId.Parse(voice);
+        if (parsed.MayBePiper && PiperVoices.Config(parsed.Bare) is { } pv)
+            return pv.SampleRate;
+        return 44100;
+    }
+
+    private static readonly HashSet<string> StandardSupertonicStyles = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "M1", "M2", "M3", "M4", "M5", "F1", "F2", "F3", "F4", "F5",
+    };
+
+    private bool IsVoiceInstalled(string voice)
+    {
+        if (!VoiceId.TryParse(voice, out var parsed)) return false;
+
+        if (parsed.Engine == VoiceEngine.Piper)
+            return PiperVoices.ModelPath(parsed.Bare) is not null;
+
+        if (parsed.Engine == VoiceEngine.Unspecified && PiperVoices.ModelPath(parsed.Bare) is not null)
+            return true;
+
+        string stylesDir = Path.Combine(ModelsRoot, "voice_styles");
+        if (Directory.Exists(stylesDir))
+            return File.Exists(Path.Combine(stylesDir, parsed.Bare + ".json"));
+
+        // Synthetic test environments without a voice_styles/ directory still have
+        // standard M1..M5 / F1..F5 Supertonic styles wired to fake synthesizers.
+        return StandardSupertonicStyles.Contains(parsed.Bare);
+    }
+
+    private string? FindInstalledPiperForLanguage(string langCode)
+    {
+        foreach (string id in PiperVoices.Voices)
+        {
+            int dash = id.IndexOf('-');
+            string prefix = dash > 0 ? id[..dash] : "";
+            string? espeak = PiperVoices.Config(id)?.EspeakVoice;
+            if ((prefix.Length > 0 && PronunciationRule.MatchesLanguage(langCode, prefix))
+                || (!string.IsNullOrWhiteSpace(espeak) && PronunciationRule.MatchesLanguage(langCode, espeak)))
+            {
+                return VoiceId.ForPiper(id).ToString();
+            }
+        }
+        return null;
+    }
+
+    private string ResolveFallbackVoice(ConfigState state, string baseVoice, string detectedLang)
+    {
+        if (FindInstalledPiperForLanguage(detectedLang) is { } matchingPiper)
+            return matchingPiper;
+        if (IsVoiceInstalled(baseVoice))
+            return baseVoice;
+
+        string defaultStyle = string.IsNullOrWhiteSpace(state.Settings.DefaultVoice) ? "M1" : state.Settings.DefaultVoice.Trim();
+        string supertonicCandidate = VoiceId.ForSupertonic(VoiceId.Parse(defaultStyle).Bare).ToString();
+        if (IsVoiceInstalled(supertonicCandidate))
+            return supertonicCandidate;
+
+        return baseVoice;
+    }
+
+    private string ChooseUnmappedVoice(
+        ConfigState state,
+        string baseVoice,
+        string detectedLang,
+        HashSet<string> seenNoticeKeys,
+        List<string> notices)
+    {
+        bool baseIsPiper = IsPiper(baseVoice);
+        if (!baseIsPiper)
+        {
+            // Base voice is Supertonic, which speaks 31 languages natively.
+            if (SupertonicLanguages.FromTag(detectedLang) is not null)
+                return baseVoice;
+
+            if (FindInstalledPiperForLanguage(detectedLang) is { } installedPiper)
+                return installedPiper;
+
+            if (seenNoticeKeys.Add("unmapped:" + detectedLang))
+                notices.Add($"no installed voice speaks '{detectedLang}'; using '{baseVoice}' instead.");
+            return baseVoice;
+        }
+
+        // Base voice is Piper (single-language). Keep it when it speaks detectedLang;
+        // otherwise prefer an installed Piper voice for detectedLang, then Supertonic.
+        string basePiperLang = LanguageForVoice(state, baseVoice, state.Settings);
+        if (PronunciationRule.MatchesLanguage(detectedLang, basePiperLang))
+            return baseVoice;
+
+        if (FindInstalledPiperForLanguage(detectedLang) is { } otherPiper)
+            return otherPiper;
+
+        if (SupertonicLanguages.FromTag(detectedLang) is not null)
+        {
+            string style = string.IsNullOrWhiteSpace(state.Settings.DefaultVoice) ? "M1" : state.Settings.DefaultVoice.Trim();
+            string supertonicFallback = VoiceId.ForSupertonic(IsPiper(style) ? "M1" : VoiceId.Parse(style).Bare).ToString();
+            if (IsVoiceInstalled(supertonicFallback))
+                return supertonicFallback;
+        }
+
+        if (seenNoticeKeys.Add("unmapped:" + detectedLang))
+            notices.Add($"no installed voice speaks '{detectedLang}'; using '{baseVoice}' instead.");
+        return baseVoice;
     }
 
     /// <param name="rateScale">

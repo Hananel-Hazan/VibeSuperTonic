@@ -25,11 +25,13 @@ public static class SynthTextPipeline
     /// <param name="pron">Rules to apply, or null to skip straight to sanitizing.</param>
     /// <param name="compiled">Cached regexes matching <c>pron.Rules</c> by index, or null to compile on demand.</param>
     /// <param name="map">Maps an index in the returned string back to an index in <paramref name="text"/>.</param>
+    /// <param name="language">Active language for per-language pronunciation rules, or null for universal rules only.</param>
     public static string Prepare(
         string text,
         PronunciationsConfig? pron,
         IReadOnlyList<Regex?>? compiled,
-        out TextOffsetMap map)
+        out TextOffsetMap map,
+        string? language = null)
     {
         if (string.IsNullOrEmpty(text))
         {
@@ -48,7 +50,7 @@ public static class SynthTextPipeline
         }
         else
         {
-            rewritten = pron.Apply(joined, compiled, out pronMap);
+            rewritten = pron.Apply(joined, compiled, language, out pronMap);
         }
 
         string spoken = TextSanitizer.SanitizeForSynth(rewritten, out var sanitizerMap);

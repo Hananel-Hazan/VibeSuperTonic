@@ -196,15 +196,33 @@ public class FidelityTests
     }
 
     [Fact]
-    public void Pitch_is_accepted_and_changes_nothing_on_either_voice()
+    public void A_pitch_of_zero_and_pitch_range_leave_both_command_lines_as_they_always_were()
     {
         string root = Install(ctl: "cat '$ROOT/audio.wav'");
 
-        var replies = Run(root, "SET", "pitch=80", "pitch_range=50", ".", "SPEAK", "hello", ".", "CHAR", "a", ".").Replies;
+        var replies = Run(root, "SET", "pitch=0", "pitch_range=50", ".", "SPEAK", "hello", ".", "CHAR", "a", ".").Replies;
 
         Assert.Equal("203 OK SETTINGS RECEIVED", replies[1]);
-        Assert.DoesNotContain("pitch", File.ReadAllText(Path.Combine(root, "ctl-args.txt")));
+        Assert.DoesNotContain("--pitch", File.ReadAllText(Path.Combine(root, "ctl-args.txt")));
         Assert.DoesNotContain("-p", EspeakArgs(Assert.Single(EspeakCalls(root))));
+    }
+
+    [Fact]
+    public void Pitch_is_forwarded_to_neural_render_and_espeak_fallback_and_client_tag_is_set()
+    {
+        string root = Install(ctl: "echo \"client=$VST_CLIENT\" > '$ROOT/ctl-env.txt'; cat '$ROOT/audio.wav'");
+
+        var replies = Run(root, "SET", "pitch=50", ".", "SPEAK", "hello", ".", "CHAR", "a", ".").Replies;
+
+        Assert.Equal("203 OK SETTINGS RECEIVED", replies[1]);
+        string ctlArgs = File.ReadAllText(Path.Combine(root, "ctl-args.txt"));
+        Assert.Contains("--pitch 50", ctlArgs);
+        Assert.Equal("client=speechd\n", File.ReadAllText(Path.Combine(root, "ctl-env.txt")));
+
+        var espeakArgs = EspeakArgs(Assert.Single(EspeakCalls(root)));
+        int pIdx = Array.IndexOf(espeakArgs, "-p");
+        Assert.True(pIdx >= 0, "expected -p flag on espeak-ng fallback");
+        Assert.Equal("74", espeakArgs[pIdx + 1]);
     }
 
     // ----------------------------------------------------------------- marks

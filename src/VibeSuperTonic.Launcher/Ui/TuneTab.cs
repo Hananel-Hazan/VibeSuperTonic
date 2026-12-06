@@ -15,6 +15,8 @@ internal sealed class TuneTab : UserControl
     private readonly Label _engineSpeedLabel;
     private readonly TrackBar _dspRate;
     private readonly Label _dspRateLabel;
+    private readonly TrackBar _pitch;
+    private readonly Label _pitchLabel;
     private readonly TrackBar _volumeTrim;
     private readonly Label _volumeTrimLabel;
     private readonly ComboBox _defaultVoice;
@@ -102,14 +104,16 @@ internal sealed class TuneTab : UserControl
         _engineSpeed.Enabled = false;
         (_dspRate,      _dspRateLabel)      = AddSliderRow(body, 3, "DSP rate (post)",        50, 200, 100, helpText:
             "Pitch-preserving time-stretch applied after the model. 1.0 = no DSP. Sonic (pitch-synchronous overlap-add) handles 0.5x - 2x cleanly — formants stay put because each output pitch period is bit-perfect from the input.");
-        (_volumeTrim,   _volumeTrimLabel)   = AddSliderRow(body, 4, "Volume trim (dB)",      -12, 6,    1, helpText:
+        (_pitch,        _pitchLabel)        = AddSliderRow(body, 4, "Pitch (semitones)",     -12, 12,    0, helpText:
+            "Duration-preserving pitch shift in half-semitone steps (-6.0 to +6.0 semitones). Combines with any SAPI <pitch> tag from the calling app.");
+        (_volumeTrim,   _volumeTrimLabel)   = AddSliderRow(body, 5, "Volume trim (dB)",      -12, 6,    1, helpText:
             "Pre-output gain on top of the SAPI client's volume slider. -6 dB = half volume; +6 dB = double (may clip).");
 
-        body.Controls.Add(new Label { Text = "Default voice", AutoSize = true, Margin = new Padding(0, 8, 12, 0) }, 0, 5);
+        body.Controls.Add(new Label { Text = "Default voice", AutoSize = true, Margin = new Padding(0, 8, 12, 0) }, 0, 6);
         _defaultVoice = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 220 };
         foreach (var v in Voices.All) _defaultVoice.Items.Add(v.DisplayName);
         _defaultVoice.SelectedIndexChanged += (_, _) => OnAnyChanged();
-        body.Controls.Add(_defaultVoice, 1, 5);
+        body.Controls.Add(_defaultVoice, 1, 6);
 
         var languageLabel = new Label { Text = "Language", AutoSize = true, Margin = new Padding(0, 8, 12, 0) };
         var languageTip = new ToolTip { AutoPopDelay = 30000, InitialDelay = 400, ReshowDelay = 400 };
@@ -118,12 +122,12 @@ internal sealed class TuneTab : UserControl
             "All 10 voices speak all 31 languages — this is not a voice change, it's how " +
             "the same voice pronounces the words. An app that sends SSML with xml:lang " +
             "overrides this for the tagged passage.");
-        body.Controls.Add(languageLabel, 0, 6);
+        body.Controls.Add(languageLabel, 0, 7);
         _language = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 220 };
         foreach (var l in SupertonicLanguages.All) _language.Items.Add(l.DisplayName);
         languageTip.SetToolTip(_language, "Applies to the scope selected above — globally, or to one voice.");
         _language.SelectedIndexChanged += (_, _) => OnAnyChanged();
-        body.Controls.Add(_language, 1, 6);
+        body.Controls.Add(_language, 1, 7);
 
         // Buttons
         var buttons = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 40, Padding = new Padding(8) };
@@ -143,6 +147,7 @@ internal sealed class TuneTab : UserControl
         _totalStep.ValueChanged    += (_, _) => OnAnyChanged();
         _engineSpeed.ValueChanged  += (_, _) => OnAnyChanged();
         _dspRate.ValueChanged      += (_, _) => OnAnyChanged();
+        _pitch.ValueChanged        += (_, _) => { if (!_suppress) UpdateLabels(); };
         _volumeTrim.ValueChanged   += (_, _) => OnAnyChanged();
 
         Controls.Add(body);
@@ -219,6 +224,8 @@ internal sealed class TuneTab : UserControl
         _totalStepLabel.Text   = $"{_totalStep.Value}";
         _engineSpeedLabel.Text = $"{_engineSpeed.Value / 100.0:F2}x";
         _dspRateLabel.Text     = $"{_dspRate.Value / 100.0:F2}x";
+        double pitchSt         = _pitch.Value * 0.5;
+        _pitchLabel.Text       = $"{pitchSt:+0.0;-0.0;0.0} st";
         _volumeTrimLabel.Text  = $"{_volumeTrim.Value:+#;-#;0} dB";
     }
 
@@ -238,6 +245,7 @@ internal sealed class TuneTab : UserControl
             _totalStep.Value   = Math.Clamp(target.TotalStep, _totalStep.Minimum, _totalStep.Maximum);
             _engineSpeed.Value = Math.Clamp((int)Math.Round(target.EngineSpeed * 100), _engineSpeed.Minimum, _engineSpeed.Maximum);
             _dspRate.Value     = Math.Clamp((int)Math.Round(target.DspRate * 100), _dspRate.Minimum, _dspRate.Maximum);
+            _pitch.Value       = Math.Clamp((int)Math.Round((target.PitchSemitones ?? 0f) * 2f), _pitch.Minimum, _pitch.Maximum);
             _volumeTrim.Value  = Math.Clamp((int)Math.Round(target.VolumeTrimDb), _volumeTrim.Minimum, _volumeTrim.Maximum);
 
             int idx = Array.FindIndex(Voices.All, v => v.Id == target.DefaultVoice);
@@ -269,9 +277,11 @@ internal sealed class TuneTab : UserControl
         // and keys another host wrote. Built from scratch, as it was until 0.3.0,
         // a global save quietly reset the ones nobody listed.
         var snapshot = s.Clone();
+        float pitchSemitones = _pitch.Value * 0.5f;
         snapshot.TotalStep = _totalStep.Value;
         snapshot.EngineSpeed = _engineSpeed.Value / 100f;
         snapshot.DspRate = _dspRate.Value / 100f;
+        snapshot.PitchSemitones = Math.Abs(pitchSemitones) < 0.0001f ? null : pitchSemitones;
         snapshot.VolumeTrimDb = _volumeTrim.Value;
         snapshot.DefaultVoice = Voices.All[Math.Max(0, _defaultVoice.SelectedIndex)].Id;
         snapshot.Language = SupertonicLanguages.All[Math.Max(0, _language.SelectedIndex)].Code;
@@ -290,13 +300,18 @@ internal sealed class TuneTab : UserControl
             var voiceId = Voices.All[_scope.SelectedIndex - 1].Id;
             s.PerVoice.TryGetValue(voiceId, out var existing);
             var entry = VoiceOverride.FromTierA(snapshot);
+            float globalPitch = s.PitchSemitones ?? 0f;
+            entry.PitchSemitones = Math.Abs(pitchSemitones - globalPitch) < 0.0001f ? null : pitchSemitones;
             if (existing is not null)
             {
                 // Keep anything a hand edit set for this voice.
                 entry.MaxChunkChars = existing.MaxChunkChars; entry.MinChunkChars = existing.MinChunkChars;
                 entry.InterChunkSilenceMs = existing.InterChunkSilenceMs; entry.SynthesisSilenceSec = existing.SynthesisSilenceSec;
                 entry.RateClampCeiling = existing.RateClampCeiling; entry.OnnxThreads = existing.OnnxThreads;
-                entry.OnnxInterOpThreads = existing.OnnxInterOpThreads; entry.Extra = existing.Extra;
+                entry.OnnxInterOpThreads = existing.OnnxInterOpThreads;
+                entry.TrimChunkEdges = existing.TrimChunkEdges;
+                entry.TrimLeadingSilence = existing.TrimLeadingSilence;
+                entry.Extra = existing.Extra;
             }
             s.PerVoice[voiceId] = entry;
             EngineSettingsRegistry.Save(s);

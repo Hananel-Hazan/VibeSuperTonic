@@ -253,6 +253,13 @@ public sealed record Request
     /// </summary>
     public const string ClientKindUi = "ui";
 
+    /// <summary>
+    /// Sent by <c>vst-speechd</c> on <see cref="RequestVerb.Render"/> so the
+    /// daemon trims chunk 0's leading silence by default for screen-reader
+    /// utterances without altering <c>vst-ctl</c>'s command-line arguments.
+    /// </summary>
+    public const string ClientKindSpeechd = "speechd";
+
     public required RequestVerb Verb { get; init; }
     public string? Text { get; init; }
 
@@ -293,6 +300,20 @@ public sealed record Request
     /// edit <c>settings.json</c>.
     /// </summary>
     public int? Volume { get; init; }
+
+    /// <summary>
+    /// A speech-dispatcher pitch, −100…100, for this utterance only, mapped onto
+    /// ±6 semitones on top of the configured <c>PitchSemitones</c>. Null is
+    /// "as configured". <see cref="RequestVerb.Render"/> only.
+    /// </summary>
+    public int? Pitch { get; init; }
+
+    /// <summary>
+    /// <see cref="RequestVerb.Render"/> only: override <c>TrimLeadingSilence</c>
+    /// for chunk 0 of this render. Null defers to <c>settings.json</c> (default
+    /// true for <see cref="ClientKindSpeechd"/>, false for export/playback).
+    /// </summary>
+    public bool? TrimLeadingSilence { get; init; }
 
     /// <summary>
     /// <see cref="RequestVerb.Render"/> only: report SSML <c>&lt;mark&gt;</c>

@@ -88,6 +88,22 @@ public static class PitchShift
         return Resample(stretched, pitchFactor);
     }
 
+    /// <summary>
+    /// Linearly resample <paramref name="pcm"/> from <paramref name="fromRate"/> Hz
+    /// to <paramref name="toRate"/> Hz so a multi-voice utterance mixing sample
+    /// rates (e.g. 44.1 kHz Supertonic and 22.05 kHz Piper) can write to a single
+    /// audio stream without altering speed or pitch. Returns <paramref name="pcm"/>
+    /// untouched when the rates already match.
+    /// </summary>
+    public static short[] ResampleToRate(short[] pcm, int fromRate, int toRate)
+    {
+        ArgumentNullException.ThrowIfNull(pcm);
+        if (pcm.Length < 2 || fromRate <= 0 || toRate <= 0 || fromRate == toRate)
+            return pcm;
+
+        return Resample(pcm, (double)fromRate / toRate);
+    }
+
     private static short[] Resample(short[] src, double factor)
     {
         if (src.Length < 2 || Math.Abs(factor - 1.0) < UnityTolerance) return src;

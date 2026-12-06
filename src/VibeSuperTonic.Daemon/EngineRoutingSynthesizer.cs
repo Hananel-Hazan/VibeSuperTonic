@@ -47,6 +47,8 @@ public sealed class EngineRoutingSynthesizer : ISynthesizer
     private ISynthesizer _current;
     private string? _currentPiperVoice;
     private ISynthesizer? _piper;
+    private string? _auxPiperVoice;
+    private ISynthesizer? _auxPiper;
 
     /// <summary>
     /// Engines a render is holding, and how many renders hold each. Compared by
@@ -450,10 +452,20 @@ public sealed class EngineRoutingSynthesizer : ISynthesizer
 
         lock (_gate)
         {
+            bool unloaded = false;
+            if (string.Equals(_auxPiperVoice, bare, StringComparison.OrdinalIgnoreCase))
+            {
+                var prevAux = _auxPiper;
+                _auxPiper = null;
+                _auxPiperVoice = null;
+                DisposeOffGate(prevAux, $"removed auxiliary Piper voice '{bare}'");
+                unloaded = true;
+            }
+
             if (!string.Equals(_currentPiperVoice, bare, StringComparison.OrdinalIgnoreCase))
-                return false;
+                return unloaded;
             if (_sessionIdle() != SpeechStateProbe.Idle)
-                return false;
+                return unloaded;
 
             var previous = _piper;
             _current = _supertonic;
@@ -667,11 +679,69 @@ public sealed class EngineRoutingSynthesizer : ISynthesizer
         get { lock (_gate) return _current.SampleRate; }
     }
 
-    public short[] Synthesize(string text, SynthesisOptions options, CancellationToken cancellationToken = default)
+    public short[] Synthesize(string text, SynthesisOptions options, CancellationToken cancellationToken = default) =>
+        SynthesizeWithRate(text, options, out _, cancellationToken);
+
+    internal short[] SynthesizeWithRate(
+        string text,
+        SynthesisOptions options,
+        out int sampleRate,
+        CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(options);
+
+        // Supertonic is always resident and owned by the caller; route directly
+        // whenever SupertonicOptions is handed in, even if a Piper voice is active
+        // on another run of a multilingual utterance.
+        if (options is SupertonicOptions)
+        {
+            sampleRate = _supertonic.SampleRate;
+            return _supertonic.Synthesize(text, options, cancellationToken);
+        }
+
+        if (options is PiperOptions piperOpts)
+        {
+            using var pin = AcquirePiperLease(piperOpts.VoiceId);
+            sampleRate = pin.SampleRate;
+            return pin.Synthesize(text, options, cancellationToken);
+        }
+
         ISynthesizer current;
         lock (_gate) current = _current;
+        sampleRate = current.SampleRate;
         return current.Synthesize(text, options, cancellationToken);
+    }
+
+    private EngineLease AcquirePiperLease(string bareVoiceId)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            if (_piper is not null && string.Equals(_currentPiperVoice, bareVoiceId, StringComparison.OrdinalIgnoreCase))
+                return PinSpecificLocked(_piper, bareVoiceId, _piper.SampleRate);
+
+            if (_auxPiper is not null && string.Equals(_auxPiperVoice, bareVoiceId, StringComparison.OrdinalIgnoreCase))
+                return PinSpecificLocked(_auxPiper, bareVoiceId, _auxPiper.SampleRate);
+
+            if (_store.ModelPath(bareVoiceId) is not { } modelPath)
+                throw new InvalidOperationException($"Piper voice '{bareVoiceId}' is not installed.");
+
+            var built = _buildPiper(modelPath);
+            var oldAux = _auxPiper;
+            _auxPiper = built;
+            _auxPiperVoice = bareVoiceId;
+            DisposeOffGate(oldAux, "the previous auxiliary Piper voice");
+            StartCalibrationIfNeededLocked(bareVoiceId, built);
+            return PinSpecificLocked(built, bareVoiceId, built.SampleRate);
+        }
+    }
+
+    private EngineLease PinSpecificLocked(ISynthesizer engine, string? voice, int sampleRate)
+    {
+        _pins[engine] = _pins.GetValueOrDefault(engine) + 1;
+        if (voice is not null) _pinnedVoices[voice] = _pinnedVoices.GetValueOrDefault(voice) + 1;
+        return new EngineLease(this, engine, voice, sampleRate);
     }
 
     public Task PreloadAsync(CancellationToken cancellationToken = default)
@@ -700,11 +770,14 @@ public sealed class EngineRoutingSynthesizer : ISynthesizer
             // otherwise leave it for the finaliser, and the token has already
             // cancelled that render anyway.
             if (_piper is not null) release.Add(_piper);
+            if (_auxPiper is not null) release.Add(_auxPiper);
             release.AddRange(_retired);
             _retired.Clear();
             _pins.Clear();
             _pinnedVoices.Clear();
             _piper = null;
+            _auxPiper = null;
+            _auxPiperVoice = null;
             _current = _supertonic;
             _currentPiperVoice = null;
         }
@@ -746,10 +819,22 @@ public sealed class EngineRoutingSynthesizer : ISynthesizer
         /// </summary>
         public int SampleRate { get; }
 
-        public short[] Synthesize(string text, SynthesisOptions options, CancellationToken cancellationToken = default)
+        public short[] Synthesize(string text, SynthesisOptions options, CancellationToken cancellationToken = default) =>
+            Synthesize(text, options, out _, cancellationToken);
+
+        public short[] Synthesize(string text, SynthesisOptions options, out int sampleRate, CancellationToken cancellationToken = default)
         {
             var engine = Volatile.Read(ref _engine) ?? throw new ObjectDisposedException(nameof(EngineLease));
-            return engine.Synthesize(text, options, cancellationToken);
+            bool matchesPinned = (_voice is null && options is SupertonicOptions)
+                                 || (_voice is not null && options is PiperOptions po
+                                     && string.Equals(po.VoiceId, _voice, StringComparison.OrdinalIgnoreCase));
+            if (matchesPinned)
+            {
+                sampleRate = SampleRate;
+                return engine.Synthesize(text, options, cancellationToken);
+            }
+
+            return _owner.SynthesizeWithRate(text, options, out sampleRate, cancellationToken);
         }
 
         public void Dispose()

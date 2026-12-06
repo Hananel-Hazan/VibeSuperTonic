@@ -51,7 +51,25 @@ public sealed class TuneTab : UserControl
     /// asynchronous and lands after a person has already typed a rate. Revert is
     /// the button that discards on purpose, and it says so.</para>
     /// </summary>
-    private readonly ScopedFields _state = new(["Language", .. Numbers.Select(n => n.Key)]);
+    private readonly ScopedFields _state = new(["Language", "TrimChunkEdges", "TrimLeadingSilence", .. Numbers.Select(n => n.Key)]);
+    private readonly Slider _pitchSlider = new()
+    {
+        Width = 180,
+        Minimum = -6,
+        Maximum = 6,
+        TickFrequency = 0.5,
+        IsSnapToTickEnabled = true,
+        VerticalAlignment = VerticalAlignment.Center,
+    };
+    private readonly CheckBox _trimChunkEdges = new()
+    {
+        Content = "Trim silent edges on each synthesized chunk",
+    };
+    private readonly CheckBox _trimLeadingSilence = new()
+    {
+        Content = "Trim initial leading silence on first chunk (faster start)",
+    };
+    private bool _syncingPitch;
     private readonly TextBlock _benchmarkStatus = Ui.Label("");
     private readonly TextBlock _inForce = Ui.Label("");
     private readonly Button _benchmark;
@@ -147,6 +165,7 @@ public sealed class TuneTab : UserControl
         ("TotalStep", "Model steps", "8 by default. Fewer is faster and rougher."),
         ("EngineSpeed", "Engine speed", "1.05 by default. The model's own rate."),
         ("DspRate", "Playback rate", "1.0 by default. Time-stretch after synthesis, up to 2.0."),
+        ("PitchSemitones", "Pitch (semitones)", "0 by default, -6 to +6. Shifts pitch without changing speaking speed."),
         ("RateClampCeiling", "Rate clamp ceiling",
             "1.05 by default, 1.05 to 1.50. The fastest the Supertonic model itself is asked to speak; "
             + "the rest of a fast rate is done by time-stretch instead. Above about 1.1 the model loses the "
@@ -177,6 +196,9 @@ public sealed class TuneTab : UserControl
         AutomationProperties.SetName(_voiceLanguage, "Voice language");
         AutomationProperties.SetName(_speaker, "Speaker");
         AutomationProperties.SetName(_scope, "These settings apply to");
+        AutomationProperties.SetName(_pitchSlider, "Pitch slider (semitones)");
+        AutomationProperties.SetName(_trimChunkEdges, "Trim silent edges on each synthesized chunk");
+        AutomationProperties.SetName(_trimLeadingSilence, "Trim initial leading silence on first chunk");
 
         var language = new TextBox { Width = 120 };
         AutomationProperties.SetName(language, "Language");
@@ -209,6 +231,33 @@ public sealed class TuneTab : UserControl
         _clipboardFallback.IsCheckedChanged += (_, _) => { if (!_loading) _togglesTouched = true; };
         _gpuOnBattery.IsCheckedChanged += (_, _) => { if (!_loading) _togglesTouched = true; };
         _provider.SelectionChanged += (_, _) => { if (!_loading) _togglesTouched = true; };
+        _trimChunkEdges.IsCheckedChanged += (_, _) =>
+        {
+            if (!_loading)
+                _state.Typed("TrimChunkEdges", _trimChunkEdges.IsChecked == true ? "true" : "false");
+        };
+        _trimLeadingSilence.IsCheckedChanged += (_, _) =>
+        {
+            if (!_loading)
+                _state.Typed("TrimLeadingSilence", _trimLeadingSilence.IsChecked == true ? "true" : "false");
+        };
+        _pitchSlider.ValueChanged += (_, _) =>
+        {
+            if (_loading || _syncingPitch || !_fields.TryGetValue("PitchSemitones", out var pitchBox)) return;
+            _syncingPitch = true;
+            try
+            {
+                double snapped = Math.Round(_pitchSlider.Value * 2.0, MidpointRounding.AwayFromZero) / 2.0;
+                string formatted = snapped.ToString("0.#", CultureInfo.InvariantCulture);
+                pitchBox.Text = formatted;
+                if (formatted != _state["PitchSemitones"])
+                    _state.Typed("PitchSemitones", formatted);
+            }
+            finally
+            {
+                _syncingPitch = false;
+            }
+        };
         _clearScope.Click += async (_, _) => await ClearScopeAsync();
 
         var grid = new StackPanel { Spacing = 8 };
@@ -259,10 +308,39 @@ public sealed class TuneTab : UserControl
             {
                 if (!_loading && (box.Text ?? "") != _state[key])
                     _state.Typed(key, box.Text);
+
+                if (key == "PitchSemitones" && !_syncingPitch)
+                {
+                    _syncingPitch = true;
+                    try
+                    {
+                        _pitchSlider.Value = double.TryParse(
+                            box.Text,
+                            NumberStyles.Float,
+                            CultureInfo.InvariantCulture,
+                            out double parsed)
+                            ? Math.Clamp(parsed, -6.0, 6.0)
+                            : 0.0;
+                    }
+                    finally
+                    {
+                        _syncingPitch = false;
+                    }
+                }
             };
             _fields[key] = box;
-            grid.Children.Add(Row(label, box, hint));
+            var row = Row(label, box, hint);
+            if (key == "PitchSemitones" && row is DockPanel dock)
+            {
+                _pitchSlider.SetValue(DockPanel.DockProperty, Dock.Left);
+                _pitchSlider.Margin = new Thickness(0, 0, 10, 0);
+                dock.Children.Insert(2, _pitchSlider);
+            }
+            grid.Children.Add(row);
         }
+
+        grid.Children.Add(_trimChunkEdges);
+        grid.Children.Add(_trimLeadingSilence);
 
         grid.Children.Add(Row("Execution provider", _provider,
             "auto follows the benchmark. gpu means whichever optional GPU pack is installed — "
@@ -543,6 +621,7 @@ public sealed class TuneTab : UserControl
 
             // Not in `config`, so these show the built-in defaults — the same ones
             // LinuxSettings holds. Blank still means "not set in the file".
+            _fields["PitchSemitones"].Watermark = "0";
             _fields["RateClampCeiling"].Watermark = "1.05";
             _fields["SynthesisSilenceSec"].Watermark = "0.3";
             _fields["OnnxInterOpThreads"].Watermark = "1";
@@ -831,6 +910,33 @@ public sealed class TuneTab : UserControl
         try
         {
             foreach (var (key, box) in _fields) box.Text = _state[key];
+
+            _syncingPitch = true;
+            try
+            {
+                _pitchSlider.Value = double.TryParse(
+                    _state["PitchSemitones"],
+                    NumberStyles.Float,
+                    CultureInfo.InvariantCulture,
+                    out double parsed)
+                    ? Math.Clamp(parsed, -6.0, 6.0)
+                    : 0.0;
+            }
+            finally
+            {
+                _syncingPitch = false;
+            }
+
+            _trimChunkEdges.IsChecked = _state["TrimChunkEdges"] switch
+            {
+                "false" => false,
+                _ => true,
+            };
+            _trimLeadingSilence.IsChecked = _state["TrimLeadingSilence"] switch
+            {
+                "true" => true,
+                _ => false,
+            };
         }
         finally
         {
@@ -1082,6 +1188,18 @@ public sealed class TuneTab : UserControl
         }
 
         Offer("Language", Text(_fields["Language"]));
+        scoped["TrimChunkEdges"] = _state["TrimChunkEdges"] switch
+        {
+            "true" => JsonValue.Create(true),
+            "false" => JsonValue.Create(false),
+            _ => null,
+        };
+        scoped["TrimLeadingSilence"] = _state["TrimLeadingSilence"] switch
+        {
+            "true" => JsonValue.Create(true),
+            "false" => JsonValue.Create(false),
+            _ => null,
+        };
 
         foreach (var (key, label, _) in Numbers)
         {

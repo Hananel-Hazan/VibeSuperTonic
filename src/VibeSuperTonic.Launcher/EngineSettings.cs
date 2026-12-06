@@ -201,6 +201,7 @@ internal sealed class VoiceOverride : IWindowsMigratableVoiceOverride
 [JsonSourceGenerationOptions(WriteIndented = true, PropertyNameCaseInsensitive = true)]
 [JsonSerializable(typeof(EngineSettings))]
 [JsonSerializable(typeof(TextCleanupOptions))]
+[JsonSerializable(typeof(Dictionary<string, string>))]
 internal partial class EngineSettingsJsonContext : JsonSerializerContext { }
 
 /// <summary>
@@ -391,6 +392,7 @@ internal static class EngineSettingsRegistry
                     || Math.Abs(current.DspRate - snapshot.DspRate) > 0.0001f
                     || Math.Abs(current.EngineSpeed - snapshot.EngineSpeed) > 0.0001f
                     || Math.Abs(current.VolumeTrimDb - snapshot.VolumeTrimDb) > 0.0001f
+                    || Math.Abs((current.PitchSemitones ?? 0f) - (snapshot.PitchSemitones ?? 0f)) > 0.0001f
                     || current.UseDirectML != snapshot.UseDirectML
                     || current.DefaultVoice != snapshot.DefaultVoice;
 
@@ -558,6 +560,20 @@ internal static class EngineSettingsRegistry
                 case "gpuonbattery":        s.GpuOnBattery = bool.Parse(value); break;
                 case "directmldeviceid":    s.DirectMLDeviceId = int.Parse(value, CultureInfo.InvariantCulture); break;
                 case "tailsilencems":       s.TailSilenceMs = int.Parse(value, CultureInfo.InvariantCulture); break;
+                case "pitchsemitones":
+                {
+                    double ps = double.Parse(value, CultureInfo.InvariantCulture);
+                    if (KnobRanges.Check("PitchSemitones", ps) is { } rangeErr)
+                    {
+                        error = rangeErr;
+                        return false;
+                    }
+                    s.PitchSemitones = Math.Abs(ps) < 0.0001 ? null : (float)ps;
+                    break;
+                }
+                case "trimchunkedges":      s.TrimChunkEdges = bool.Parse(value); break;
+                case "trimleadingsilence":  s.TrimLeadingSilence = bool.Parse(value); break;
+                case "autodetectlanguage":  s.AutoDetectLanguage = bool.Parse(value); break;
                 default:               error = $"Unknown key: {key}"; return false;
             }
             Save(s);

@@ -1013,7 +1013,7 @@ public sealed partial class DaemonServer : IDisposable
     /// </param>
     /// <returns>The options to speak with, or null when <paramref name="refusal"/> says why not.</returns>
     private SynthesisOptions? PlanUtterance(
-        string? voice, string? language, bool interrupting,
+        string? text, string? voice, string? language, bool interrupting,
         out Response? refusal, out string? note, out SpeechSessionOptions sessionOptions)
     {
         int rateSteps;
@@ -1025,28 +1025,31 @@ public sealed partial class DaemonServer : IDisposable
         HostConfig.UtterancePlan plan;
         SpeechSessionOptions baseSessionOptions;
         string effectiveVoice;
+        string? routeNotice = null;
+        bool multiRun = false;
+
         lock (_configGate)
         {
-            plan = _config.Utterance(
-                requestedVoice,
-                requestedLanguage,
-                // The hotkey speed step, as a factor on the configured rate: the
-                // same seam the speechd rate uses (item 92). 1.0 at step 0, which
-                // keeps the unscoped fast path.
-                rateScale);
-            // Scoped to the voice about to speak, not to the file's globals: chunk
-            // sizes, volume trim and inter-chunk silence are as much "how this voice
-            // sounds" as its rate is, so they follow the same PerEngine/PerVoice
-            // rules. Identical to SessionOptions — the same object — when nothing is
-            // overridden, which is every install that has not used the scope
-            // selector.
-            // The SAME expression the plan was built from, override included: asking
-            // for one voice's plan and another's chunking is a bug that would only
-            // show as slightly wrong pacing on a --voice request.
-            baseSessionOptions = _config.SessionOptionsFor(requestedVoice);
-            effectiveVoice = requestedVoice ?? _config.ConfiguredVoice;
+            if (_config.Settings.AutoDetectLanguage
+                && requestedLanguage is null
+                && !string.IsNullOrEmpty(text))
+            {
+                var initialRuns = _config.ResolveScriptRuns(
+                    text, requestedVoice, requestedLanguage, rateScale, out routeNotice);
+                var first = initialRuns[0];
+                plan = first.Plan;
+                effectiveVoice = first.Voice;
+                baseSessionOptions = _config.SessionOptionsFor(effectiveVoice);
+                multiRun = true;
+            }
+            else
+            {
+                plan = _config.Utterance(requestedVoice, requestedLanguage, rateScale);
+                baseSessionOptions = _config.SessionOptionsFor(requestedVoice);
+                effectiveVoice = requestedVoice ?? _config.ConfiguredVoice;
+            }
         }
-        note = plan.Note;
+        note = Combine(routeNotice, plan.Note);
         refusal = null;
         sessionOptions = null!;
 
@@ -1056,10 +1059,6 @@ public sealed partial class DaemonServer : IDisposable
 
             if (selection.NeedsIdle && interrupting)
             {
-                // The same stop Restart is about to perform, brought forward so
-                // the engine can move before the new utterance is planned. Bounded
-                // the way Restart bounds it, and for the same reason: a wedged
-                // worker must not hold the client's request open forever.
                 _session.Stop();
                 try { _session.Completion.Wait(3000); } catch { /* faulted or cancelled; it is done */ }
                 selection = engines.Select(effectiveVoice);
@@ -1077,14 +1076,49 @@ public sealed partial class DaemonServer : IDisposable
                 return null;
             }
 
-            // The sink follows the model. Nothing in this product resamples, so
-            // this is what makes a 22050 Hz voice play at its own speed rather
-            // than 2x fast on a device opened for Supertonic.
             if (_sink is { } sink && sink.Retune(selection.SampleRate))
                 Log($"audio: re-tuned to {selection.SampleRate} Hz for {plan.Engine}");
         }
 
-        sessionOptions = baseSessionOptions with { StretchFactor = plan.StretchFactor };
+        Func<string, IReadOnlyList<SpeechUtteranceRun>>? planRuns = null;
+        if (multiRun)
+        {
+            bool useKnownRates = _engines is not null;
+            planRuns = activeSlice =>
+            {
+                IReadOnlyList<HostConfig.ResolvedScriptRun> resolved;
+                lock (_configGate)
+                {
+                    resolved = _config.ResolveScriptRuns(
+                        activeSlice, requestedVoice, requestedLanguage, rateScale, out _);
+                }
+
+                var list = new List<SpeechUtteranceRun>(resolved.Count);
+                foreach (var r in resolved)
+                {
+                    list.Add(new SpeechUtteranceRun(
+                        Start: r.Start,
+                        Length: r.Length,
+                        Synthesis: r.Plan.Synthesis,
+                        Language: r.Language,
+                        StretchFactor: r.Plan.StretchFactor,
+                        PitchSemitones: Math.Clamp(r.ScopedSettings.PitchSemitones, PitchShift.MinSemitones, PitchShift.MaxSemitones),
+                        VolumeScale: SpeechRate.VolumeScale(r.ScopedSettings.VolumeTrimDb),
+                        InterChunkSilenceMs: Math.Clamp(r.ScopedSettings.InterChunkSilenceMs, 0, HostConfig.MaxInterChunkSilenceMs),
+                        TrimChunkEdges: r.ScopedSettings.TrimChunkEdges,
+                        TrimLeadingSilence: r.ScopedSettings.TrimLeadingSilence ?? false,
+                        SampleRate: useKnownRates ? r.KnownSampleRate : 0));
+                }
+                return list;
+            };
+        }
+
+        sessionOptions = baseSessionOptions with
+        {
+            StretchFactor = plan.StretchFactor,
+            Language = requestedLanguage ?? baseSessionOptions.Language,
+            PlanRuns = planRuns,
+        };
         _session.Options = sessionOptions;
         return plan.Synthesis;
     }
@@ -1647,7 +1681,7 @@ public sealed partial class DaemonServer : IDisposable
 
             _switch?.ReevaluateWhenIdle();
 
-            var options = PlanUtterance(request.Voice, request.Language, interrupting: false,
+            var options = PlanUtterance(text, request.Voice, request.Language, interrupting: false,
                 out var engineRefusal, out var engineNote, out var sessionOptions);
             if (options is null) return engineRefusal!;
             if (CheckSinkReady() is { } sinkRefusal) return sinkRefusal;
@@ -1941,7 +1975,8 @@ public sealed partial class DaemonServer : IDisposable
 
         _switch?.ReevaluateWhenIdle();
 
-        var options = PlanUtterance(request.Voice, request.Language, interrupting: false,
+        string planSlice = start > 0 && start < text.Length ? text[start..] : text;
+        var options = PlanUtterance(planSlice, request.Voice, request.Language, interrupting: false,
             out var engineRefusal, out var engineNote, out var sessionOptions);
         if (options is null) return engineRefusal!;
         if (CheckSinkReady() is { } sinkRefusal) return sinkRefusal;
@@ -2135,7 +2170,7 @@ public sealed partial class DaemonServer : IDisposable
             // the highlight a second behind the audio for the first chunk.
             _switch?.ReevaluateWhenIdle();
 
-            var options = PlanUtterance(request.Voice, request.Language, interrupting: false,
+            var options = PlanUtterance(text, request.Voice, request.Language, interrupting: false,
                 out var engineRefusal, out var engineNote, out var sessionOptions);
             if (options is null) return engineRefusal!;
             if (CheckSinkReady() is { } sinkRefusal) return sinkRefusal;

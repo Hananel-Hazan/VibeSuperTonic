@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Win32;
+using VibeSuperTonic.Core.Settings;
 using VibeSuperTonic.Core.Synthesis;
 
 namespace VibeSuperTonic.Engine.Settings;
@@ -35,7 +36,7 @@ internal sealed class EngineSettings
     public float  VolumeTrimDb        { get; set; } = 0f;
     public int    MaxChunkChars       { get; set; } = 200;
     public int    MinChunkChars       { get; set; } = 100;
-    public int    InterChunkSilenceMs { get; set; } = 200;
+    public int    InterChunkSilenceMs { get; set; } = SettingsSchema.DefaultInterChunkSilenceMs;
     public float  SynthesisSilenceSec { get; set; } = 0.3f;
     public float  RateClampCeiling    { get; set; } = 1.05f;
     public int    OnnxThreads         { get; set; } = 0;
@@ -55,6 +56,15 @@ internal sealed class EngineSettings
     /// Global only. Review item 51.
     /// </summary>
     public int    TailSilenceMs       { get; set; } = -1;
+
+    // --- Schema v9 multilingual & audio parity settings ---
+    public bool   AutoDetectLanguage  { get; set; } = false;
+    public Dictionary<string, string>? LanguageVoices  { get; set; }
+    public Dictionary<string, string>? ScriptLanguages { get; set; }
+    public float  PitchSemitones      { get; set; } = 0f;
+    public bool?  TrimChunkEdges      { get; set; }
+    public bool?  TrimLeadingSilence  { get; set; }
+
     public Dictionary<string, VoiceOverride> PerVoice { get; set; } = new();
 
     /// <summary>
@@ -100,6 +110,12 @@ internal sealed class EngineSettings
             OnnxThreads         = pv.OnnxThreads ?? OnnxThreads,
             OnnxInterOpThreads  = pv.OnnxInterOpThreads is > 0 and var io ? io : OnnxInterOpThreads,
             TailSilenceMs       = TailSilenceMs,
+            AutoDetectLanguage  = AutoDetectLanguage,
+            LanguageVoices      = LanguageVoices,
+            ScriptLanguages     = ScriptLanguages,
+            PitchSemitones      = pv.PitchSemitones ?? PitchSemitones,
+            TrimChunkEdges      = pv.TrimChunkEdges ?? TrimChunkEdges,
+            TrimLeadingSilence  = pv.TrimLeadingSilence ?? TrimLeadingSilence,
         };
     }
 }
@@ -126,6 +142,9 @@ internal sealed class VoiceOverride
     public float?  RateClampCeiling    { get; set; }
     public int?    OnnxThreads         { get; set; }
     public int?    OnnxInterOpThreads  { get; set; }
+    public float?  PitchSemitones      { get; set; }
+    public bool?   TrimChunkEdges      { get; set; }
+    public bool?   TrimLeadingSilence  { get; set; }
 
     /// <summary>Carried through unchanged; see <see cref="EngineSettings.Extra"/>.</summary>
     [JsonExtensionData]
@@ -145,6 +164,7 @@ internal sealed class VoiceOverride
 
 [JsonSourceGenerationOptions(WriteIndented = true, PropertyNameCaseInsensitive = true)]
 [JsonSerializable(typeof(EngineSettings))]
+[JsonSerializable(typeof(Dictionary<string, string>))]
 internal partial class EngineSettingsJsonContext : JsonSerializerContext { }
 
 internal static class EngineSettingsCache

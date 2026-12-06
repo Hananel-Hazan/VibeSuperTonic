@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using Avalonia.Automation;
 using Avalonia;
 using Avalonia.Controls;
@@ -6,6 +7,9 @@ using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Threading;
 using VibeSuperTonic.Core.Ipc;
+using VibeSuperTonic.Core.Settings;
+using VibeSuperTonic.Core.Synthesis;
+using VibeSuperTonic.Core.Text;
 
 namespace VibeSuperTonic.Ui;
 
@@ -51,6 +55,16 @@ public sealed class VoicesTab : UserControl
         SelectedIndex = 0,
     };
 
+    private readonly CheckBox _autoDetectLanguage = new()
+    {
+        Content = "Automatically switch voice by script when text mixes languages",
+    };
+    private readonly ComboBox _cyrlLanguage = new() { Width = 210 };
+    private readonly ComboBox _haniLanguage = new() { Width = 170 };
+    private readonly ComboBox _mapLanguage = new() { Width = 210 };
+    private readonly ComboBox _mapVoice = new() { Width = 250 };
+    private readonly StackPanel _languageMappings = new() { Spacing = 4 };
+
     /// <summary>The last reply, kept so filtering does not need a round trip.</summary>
     private VoicesPayload? _payload;
 
@@ -73,6 +87,35 @@ public sealed class VoicesTab : UserControl
         AutomationProperties.SetName(_search, "Search voices");
         AutomationProperties.SetName(_language, "Filter by language");
         AutomationProperties.SetName(_quality, "Filter by quality");
+        AutomationProperties.SetName(_autoDetectLanguage, "Automatically switch voice by script");
+        AutomationProperties.SetName(_cyrlLanguage, "Cyrillic script default language");
+        AutomationProperties.SetName(_haniLanguage, "CJK Han script default language");
+        AutomationProperties.SetName(_mapLanguage, "Language for voice mapping");
+        AutomationProperties.SetName(_mapVoice, "Installed voice for language mapping");
+
+        _cyrlLanguage.ItemsSource = CyrlScriptOptions;
+        _cyrlLanguage.SelectedIndex = 0;
+        _haniLanguage.ItemsSource = HaniScriptOptions;
+        _haniLanguage.SelectedIndex = 0;
+        _mapLanguage.ItemsSource = ScriptDetector.Languages
+            .Select(l => new PickerRow(l.Code, $"{l.DisplayName} ({l.Code})"))
+            .ToList();
+        _mapLanguage.SelectedIndex = 0;
+
+        var assignVoice = new Button { Content = "Assign voice" };
+        assignVoice.Click += async (_, _) => await AssignLanguageVoiceAsync();
+        _autoDetectLanguage.IsCheckedChanged += async (_, _) =>
+        {
+            if (!_loading) await SaveLanguageRoutingControlsAsync();
+        };
+        _cyrlLanguage.SelectionChanged += async (_, _) =>
+        {
+            if (!_loading) await SaveLanguageRoutingControlsAsync();
+        };
+        _haniLanguage.SelectionChanged += async (_, _) =>
+        {
+            if (!_loading) await SaveLanguageRoutingControlsAsync();
+        };
 
         var refresh = new Button { Content = "Refresh" };
         refresh.Click += async (_, _) => await RefreshAsync(null, force: true);
@@ -93,6 +136,41 @@ public sealed class VoicesTab : UserControl
                 },
                 Heading("INSTALLED"),
                 _installed,
+                new StackPanel
+                {
+                    Spacing = 6,
+                    Margin = new Thickness(0, 12, 0, 0),
+                    Children =
+                    {
+                        Heading("LANGUAGE VOICES"),
+                        Ui.Label("Route each script in multilingual text to its own installed voice (saved to data/settings.json)."),
+                        _autoDetectLanguage,
+                        new StackPanel
+                        {
+                            Orientation = Orientation.Horizontal,
+                            Spacing = 8,
+                            Children =
+                            {
+                                new TextBlock { Text = "Cyrillic:", VerticalAlignment = VerticalAlignment.Center },
+                                _cyrlLanguage,
+                                new TextBlock { Text = "CJK Han:", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) },
+                                _haniLanguage,
+                            },
+                        },
+                        new StackPanel
+                        {
+                            Orientation = Orientation.Horizontal,
+                            Spacing = 8,
+                            Children =
+                            {
+                                _mapLanguage,
+                                _mapVoice,
+                                assignVoice,
+                            },
+                        },
+                        _languageMappings,
+                    },
+                },
                 new StackPanel
                 {
                     Orientation = Orientation.Horizontal,
@@ -149,6 +227,7 @@ public sealed class VoicesTab : UserControl
                 _activeRow = null;
                 _installed.Children.Clear();
                 _available.Children.Clear();
+                _languageMappings.Children.Clear();
                 return;
             }
 
@@ -160,6 +239,7 @@ public sealed class VoicesTab : UserControl
 
             _payload = payload;
             _settingsPath = config?.Config is { } c ? Path.Combine(c.DataDir, "settings.json") : null;
+            LoadLanguageRoutingFromSettings();
 
             var languages = payload.Available
                 .Select(v => v.Language)
@@ -432,6 +512,213 @@ public sealed class VoicesTab : UserControl
         v.Engine == "supertonic"
             ? "This is the Supertonic voice."
             : $"This is {v.Name}.";
+
+    private static readonly PickerRow[] CyrlScriptOptions =
+    [
+        new("", "Auto (Russian / Ukrainian)"),
+        new("ru", "Russian (ru)"),
+        new("uk", "Ukrainian (uk)"),
+        new("bg", "Bulgarian (bg)"),
+    ];
+
+    private static readonly PickerRow[] HaniScriptOptions =
+    [
+        new("", "Chinese (zh)"),
+        new("ja", "Japanese (ja)"),
+    ];
+
+    private void LoadLanguageRoutingFromSettings()
+    {
+        var voiceRows = new List<PickerRow>();
+        var installedBareSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (_payload is { } payload)
+        {
+            foreach (var entry in payload.Installed)
+            {
+                if (string.Equals(entry.Engine, "supertonic", StringComparison.OrdinalIgnoreCase)
+                    && entry.SpeakerNames is { Count: > 0 } styles)
+                {
+                    foreach (string style in styles)
+                    {
+                        string qualified = VoiceId.ForSupertonic(style).ToString();
+                        voiceRows.Add(new PickerRow(qualified, qualified));
+                        installedBareSet.Add(qualified);
+                    }
+                }
+                else
+                {
+                    string cleanId = VoiceId.Parse(entry.Id).WithSpeaker(null).ToString();
+                    voiceRows.Add(new PickerRow(entry.Id, entry.Id));
+                    installedBareSet.Add(cleanId);
+                    installedBareSet.Add(entry.Id);
+                }
+            }
+        }
+
+        JsonObject root = new();
+        if (_settingsPath is { } path)
+        {
+            try { root = SettingsFile.Read(path); }
+            catch { root = new JsonObject(); }
+        }
+
+        string cyrl = (root[SettingsSchema.ScriptLanguagesKey] as JsonObject)?["Cyrl"]?.ToString()?.Trim() ?? "";
+        string hani = (root[SettingsSchema.ScriptLanguagesKey] as JsonObject)?["Hani"]?.ToString()?.Trim() ?? "";
+        if (string.Equals(hani, "zh", StringComparison.OrdinalIgnoreCase)) hani = "";
+
+        _loading = true;
+        try
+        {
+            string? priorVoice = (_mapVoice.SelectedItem as PickerRow)?.Value;
+            _mapVoice.ItemsSource = voiceRows;
+            _mapVoice.SelectedItem = voiceRows.FirstOrDefault(r => r.Value == priorVoice) ?? voiceRows.FirstOrDefault();
+
+            _autoDetectLanguage.IsChecked = root.Bool(SettingsSchema.AutoDetectLanguageKey) ?? false;
+            _cyrlLanguage.SelectedItem = CyrlScriptOptions.FirstOrDefault(r =>
+                string.Equals(r.Value, cyrl, StringComparison.OrdinalIgnoreCase)) ?? CyrlScriptOptions[0];
+            _haniLanguage.SelectedItem = HaniScriptOptions.FirstOrDefault(r =>
+                string.Equals(r.Value, hani, StringComparison.OrdinalIgnoreCase)) ?? HaniScriptOptions[0];
+        }
+        finally
+        {
+            _loading = false;
+        }
+
+        _languageMappings.Children.Clear();
+        if (root[SettingsSchema.LanguageVoicesKey] is JsonObject mapObj && mapObj.Count > 0)
+        {
+            foreach (var (langKey, node) in mapObj.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase))
+            {
+                string voiceVal = node?.ToString()?.Trim() ?? "";
+                if (voiceVal.Length == 0) continue;
+
+                string checkId = VoiceId.Parse(voiceVal).WithSpeaker(null).ToString();
+                bool present = installedBareSet.Count == 0
+                               || installedBareSet.Contains(voiceVal)
+                               || installedBareSet.Contains(checkId)
+                               || (VoiceId.Parse(voiceVal).Engine == VoiceEngine.Supertonic
+                                   && installedBareSet.Any(x => x.StartsWith("supertonic:", StringComparison.OrdinalIgnoreCase)));
+
+                var clearBtn = new Button { Content = "Clear mapping" };
+                AutomationProperties.SetName(clearBtn, $"Clear mapping for {langKey}");
+                string capturedKey = langKey;
+                clearBtn.Click += async (_, _) => await ClearLanguageVoiceAsync(capturedKey);
+
+                string label = present
+                    ? $"{langKey}  →  {voiceVal}"
+                    : $"{langKey}  →  {voiceVal}  (not installed — falls back to default voice)";
+                _languageMappings.Children.Add(new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    Spacing = 8,
+                    Children =
+                    {
+                        Column(label, IdWidth + DetailsWidth, opacity: present ? 0.9 : 0.7),
+                        clearBtn,
+                    },
+                });
+            }
+        }
+    }
+
+    private async Task SaveLanguageRoutingControlsAsync()
+    {
+        if (_settingsPath is not { } path)
+        {
+            _statusSeq++;
+            _status.Text = "cannot write settings — no daemon answered `config`.";
+            return;
+        }
+
+        try
+        {
+            var root = SettingsFile.Read(path);
+            root.Set(SettingsSchema.AutoDetectLanguageKey, JsonValue.Create(_autoDetectLanguage.IsChecked == true));
+
+            var scripts = root[SettingsSchema.ScriptLanguagesKey] as JsonObject ?? new JsonObject();
+            string cyrl = (_cyrlLanguage.SelectedItem as PickerRow)?.Value ?? "";
+            string hani = (_haniLanguage.SelectedItem as PickerRow)?.Value ?? "";
+
+            if (cyrl.Length > 0) scripts["Cyrl"] = cyrl;
+            else scripts.Remove("Cyrl");
+
+            if (hani.Length > 0) scripts["Hani"] = hani;
+            else scripts.Remove("Hani");
+
+            root.Set(SettingsSchema.ScriptLanguagesKey, scripts.Count > 0 ? scripts : null);
+            SettingsFile.Write(path, root);
+        }
+        catch (Exception ex)
+        {
+            _statusSeq++;
+            _status.Text = $"could not write {path}: {ex.Message}";
+            return;
+        }
+
+        await _client.SendAsync(new Request { Verb = RequestVerb.Reload });
+        LoadLanguageRoutingFromSettings();
+    }
+
+    private async Task AssignLanguageVoiceAsync()
+    {
+        if (_settingsPath is not { } path)
+        {
+            _statusSeq++;
+            _status.Text = "cannot write settings — no daemon answered `config`.";
+            return;
+        }
+
+        string lang = (_mapLanguage.SelectedItem as PickerRow)?.Value ?? "";
+        string voice = (_mapVoice.SelectedItem as PickerRow)?.Value ?? "";
+        if (lang.Length == 0 || voice.Length == 0) return;
+
+        try
+        {
+            var root = SettingsFile.Read(path);
+            var map = root[SettingsSchema.LanguageVoicesKey] as JsonObject ?? new JsonObject();
+            map[lang] = voice;
+            root[SettingsSchema.LanguageVoicesKey] = map;
+            SettingsFile.Write(path, root);
+        }
+        catch (Exception ex)
+        {
+            _statusSeq++;
+            _status.Text = $"could not write {path}: {ex.Message}";
+            return;
+        }
+
+        await _client.SendAsync(new Request { Verb = RequestVerb.Reload });
+        LoadLanguageRoutingFromSettings();
+        _statusSeq++;
+        _status.Text = $"mapped {lang} to {voice}.";
+    }
+
+    private async Task ClearLanguageVoiceAsync(string langKey)
+    {
+        if (_settingsPath is not { } path) return;
+
+        try
+        {
+            var root = SettingsFile.Read(path);
+            if (root[SettingsSchema.LanguageVoicesKey] is JsonObject map)
+            {
+                map.Remove(langKey);
+                root.Set(SettingsSchema.LanguageVoicesKey, map.Count > 0 ? map : null);
+            }
+            SettingsFile.Write(path, root);
+        }
+        catch (Exception ex)
+        {
+            _statusSeq++;
+            _status.Text = $"could not write {path}: {ex.Message}";
+            return;
+        }
+
+        await _client.SendAsync(new Request { Verb = RequestVerb.Reload });
+        LoadLanguageRoutingFromSettings();
+        _statusSeq++;
+        _status.Text = $"cleared voice mapping for {langKey}.";
+    }
 
     // ------------------------------------------------------------------ actions
 

@@ -101,6 +101,7 @@ public sealed partial class DaemonServer
         int chunkCount;
         EngineRoutingSynthesizer.EngineLease? lease = null;
         string? refusal = null;
+        string? fallbackNotice = null;
         bool noEngines = false;
 
         lock (_utteranceGate)
@@ -117,8 +118,9 @@ public sealed partial class DaemonServer
                     _config,
                     fragments,
                     renderOptions,
-                    request with { Voice = requestedVoice, Language = requestedLanguage });
-                renderVoice = requestedVoice ?? _config.ConfiguredVoice;
+                    request with { Voice = requestedVoice, Language = requestedLanguage },
+                    out fallbackNotice);
+                renderVoice = FirstStepVoice(steps) ?? requestedVoice ?? _config.ConfiguredVoice;
             }
 
             chunkCount = steps.Count(x => x.Text is not null);
@@ -142,6 +144,8 @@ public sealed partial class DaemonServer
             }
         }
         using var engine = lease;
+        if (fallbackNotice is { Length: > 0 })
+            Log($"render: {fallbackNotice}");
 
         if (chunkCount == 0)
         {
@@ -186,10 +190,14 @@ public sealed partial class DaemonServer
             Audio = new AudioChunk(rate, 1, null, Final: false),
         });
 
-        // THE SCREEN READER'S VOLUME, beside its rate. Applied after the
-        // configured trim, in the same place, so the two compose as a product.
-        float gain = renderOptions.VolumeScale
-                     * (request.Volume is { } speechdVolume ? SpeechRate.SpeechdVolumeScale(speechdVolume) : 1f);
+        float speechdGain = request.Volume is { } speechdVolume
+            ? SpeechRate.SpeechdVolumeScale(speechdVolume)
+            : 1f;
+        double speechdPitchSemitones = request.Pitch is { } speechdPitch
+            ? SpeechRate.SpeechdPitchSemitones(speechdPitch)
+            : 0.0;
+        bool isSpeechdClient = string.Equals(
+            request.ClientKind, Request.ClientKindSpeechd, StringComparison.OrdinalIgnoreCase);
 
         bool wantMarks = request.Marks == true;
         var pendingMarks = new List<RenderMark>();
@@ -249,24 +257,42 @@ public sealed partial class DaemonServer
                 // this connection is one of a handful the daemon serves.
                 string chunk = step.Text!;
                 var plan = step.Plan;
+                int stepRate = rate;
                 short[] pcm = await Task.Run(
-                    () => engine.Synthesize(chunk, plan.Synthesis, token), token);
+                    () => engine.Synthesize(chunk, plan.Synthesis, out stepRate, token), token);
 
-                // THE REST OF THE PLAN, WHICH THIS VERB USED TO THROW AWAY.
-                // Reported 2026-09-06: `render` computed an utterance plan and
-                // then streamed the raw model output, so the DSP half of the rate
-                // and the user's volume trim reached the hotkey and never reached
-                // a screen reader. The session applies both per chunk; so does
-                // this, in the same order, because the two paths speak the same
-                // settings and must not disagree about what they mean.
-                //
-                // For Piper the stretch is 1.0 until the model saturates, so
-                // dropping it was inaudible at ordinary speeds and total past the
-                // wall — which is exactly where a screen reader user lives.
-                if (Math.Abs(plan.StretchFactor - 1.0) > 0.001)
-                    pcm = TimeStretch.Stretch(pcm, plan.StretchFactor, rate);
+                var scoped = step.ScopedSettings;
+                bool trimEdges = scoped?.TrimChunkEdges ?? renderOptions.TrimChunkEdges;
+                bool trimLead = scoped?.TrimLeadingSilence
+                                ?? request.TrimLeadingSilence
+                                ?? (isSpeechdClient ? true : renderOptions.TrimLeadingSilence);
 
-                SpeechRate.ApplyGain(pcm, gain);
+                int keepLead = step.IsFirstTextChunk
+                    ? (trimLead ? EdgeSilence.LeadKeepMs : -1)
+                    : (step.HasAdjacentPrevText && trimEdges
+                        ? (step.MidSentenceBefore ? EdgeSilence.ClauseKeepMs : EdgeSilence.SentenceKeepMs)
+                        : -1);
+                int keepTrail = step.HasAdjacentNextText && trimEdges
+                    ? (step.MidSentenceAfter ? EdgeSilence.ClauseKeepMs : EdgeSilence.SentenceKeepMs)
+                    : -1;
+                if (keepLead >= 0 || keepTrail >= 0)
+                    pcm = EdgeSilence.Trim(pcm, stepRate, keepLead, keepTrail);
+
+                double basePitchSemitones = scoped?.PitchSemitones ?? renderOptions.PitchSemitones;
+                double pitchSemitones = Math.Clamp(
+                    basePitchSemitones + speechdPitchSemitones,
+                    PitchShift.MinSemitones,
+                    PitchShift.MaxSemitones);
+                double pitchFactor = PitchShift.SemitonesToFactor(pitchSemitones);
+                pcm = PitchShift.Apply(pcm, plan.StretchFactor, pitchFactor, stepRate);
+
+                if (stepRate != rate)
+                    pcm = PitchShift.ResampleToRate(pcm, stepRate, rate);
+
+                float baseGain = scoped is not null
+                    ? SpeechRate.VolumeScale(scoped.VolumeTrimDb)
+                    : renderOptions.VolumeScale;
+                SpeechRate.ApplyGain(pcm, baseGain * speechdGain);
 
                 await WriteSamplesAsync(pcm);
             }
@@ -312,26 +338,47 @@ public sealed partial class DaemonServer
 
     /// <summary>One thing for the render loop to do: speak a chunk, pause, or note a mark.</summary>
     internal readonly record struct RenderStep(
-        string? Text, HostConfig.UtterancePlan Plan, int SilenceMs, string? Mark);
+        string? Text,
+        HostConfig.UtterancePlan Plan,
+        int SilenceMs,
+        string? Mark,
+        LinuxSettings? ScopedSettings = null,
+        string? Voice = null,
+        bool IsFirstTextChunk = false,
+        bool HasAdjacentPrevText = false,
+        bool HasAdjacentNextText = false,
+        bool MidSentenceBefore = false,
+        bool MidSentenceAfter = false);
+
+    private static string? FirstStepVoice(IReadOnlyList<RenderStep> steps)
+    {
+        foreach (var s in steps)
+        {
+            if (s.Text is not null && !string.IsNullOrWhiteSpace(s.Voice))
+                return s.Voice;
+        }
+        return null;
+    }
+
+    internal static List<RenderStep> PlanRender(
+        HostConfig config,
+        IReadOnlyList<SsmlFragment> fragments, SpeechSessionOptions options, Request request) =>
+        PlanRender(config, fragments, options, request, out _);
 
     /// <summary>
     /// Turn parsed fragments into steps, running each text fragment through
     /// <see cref="SynthTextPipeline"/> and the chunker, and resolving the plan —
-    /// language and pace — that fragment is spoken with.
-    ///
-    /// <para>Separated from <see cref="RenderAsync"/>, which is reachable only
-    /// through a socket, so that what a fragment turns into is testable.</para>
+    /// voice, language and pace — that fragment is spoken with.
     /// </summary>
     internal static List<RenderStep> PlanRender(
         HostConfig config,
-        IReadOnlyList<SsmlFragment> fragments, SpeechSessionOptions options, Request request)
+        IReadOnlyList<SsmlFragment> fragments,
+        SpeechSessionOptions options,
+        Request request,
+        out string? fallbackNotice)
     {
         var steps = new List<RenderStep>();
-
-        // The speechd rate multiplies whatever the settings ask for, and a
-        // fragment's own <prosody rate> adjusts that further — the engine's rule
-        // on Windows, where SAPI's RateAdj is added to the site rate and applied
-        // as 1.5^(n/10), reproduced here as a factor on the same scale.
+        var notices = new List<string>();
         double speechdScale = request.Rate is { } r ? SpeechRate.SpeechdRateScale(r) : 1.0;
 
         foreach (var fragment in fragments)
@@ -348,34 +395,78 @@ public sealed partial class DaemonServer
 
                 default:
                 {
-                    string spoken = SynthTextPipeline.Prepare(
-                        fragment.Text, options.Pronunciations, options.CompiledPronunciations, out _);
-                    if (string.IsNullOrWhiteSpace(spoken)) break;
+                    string? explicitLang = NonBlank(fragment.Lang) ?? NonBlank(request.Language);
+                    double fragRateScale = speechdScale * SpeechRate.RateAdjScale(fragment.RateAdj);
+                    var scriptRuns = config.ResolveScriptRuns(
+                        fragment.Text, NonBlank(request.Voice), explicitLang, fragRateScale, out string? runNotice);
+                    if (!string.IsNullOrWhiteSpace(runNotice) && !notices.Contains(runNotice))
+                        notices.Add(runNotice);
 
-                    // A fragment's language beats the request's, which beats the
-                    // configured one — null falls through each, as on Windows.
-                    var plan = config.Utterance(
-                        NonBlank(request.Voice),
-                        NonBlank(fragment.Lang) ?? NonBlank(request.Language),
-                        speechdScale * SpeechRate.RateAdjScale(fragment.RateAdj));
-
-                    // The hotkey path's lead cap, on the first chunk of the
-                    // utterance only: that render is the wait before a screen
-                    // reader's first sound (review item 83). Later fragments
-                    // follow audio already playing, so they keep full chunks.
-                    bool first = !steps.Any(s => s.Text is not null);
-                    foreach (string chunk in SentenceChunker.Chunk(
-                                 spoken, options.MaxChunkChars, options.MinChunkChars,
-                                 first ? options.LeadChunkChars : 0))
+                    foreach (var sr in scriptRuns)
                     {
-                        if (!string.IsNullOrWhiteSpace(chunk))
-                            steps.Add(new RenderStep(chunk, plan, 0, null));
+                        string slice = fragment.Text.Substring(sr.Start, sr.Length);
+                        string spoken = SynthTextPipeline.Prepare(
+                            slice, options.Pronunciations, options.CompiledPronunciations, out _, sr.Language);
+                        if (string.IsNullOrWhiteSpace(spoken)) continue;
+
+                        bool first = !steps.Any(s => s.Text is not null);
+                        foreach (string chunk in SentenceChunker.Chunk(
+                                     spoken, options.MaxChunkChars, options.MinChunkChars,
+                                     first ? options.LeadChunkChars : 0,
+                                     first && options.CutSecondAtClause))
+                        {
+                            if (!string.IsNullOrWhiteSpace(chunk))
+                            {
+                                steps.Add(new RenderStep(
+                                    chunk,
+                                    sr.Plan,
+                                    0,
+                                    null,
+                                    ScopedSettings: sr.ScopedSettings,
+                                    Voice: sr.Voice));
+                            }
+                        }
                     }
                     break;
                 }
             }
         }
 
+        // Annotate text chunk adjacency so EdgeSilence.Trim trims chunk boundaries
+        // without clipping across explicit SSML <break> pauses.
+        bool seenFirstText = false;
+        for (int i = 0; i < steps.Count; i++)
+        {
+            if (steps[i].Text is not { } curText) continue;
+
+            bool isFirst = !seenFirstText;
+            seenFirstText = true;
+
+            int prevTextIdx = -1;
+            for (int p = i - 1; p >= 0; p--)
+            {
+                if (steps[p].SilenceMs > 0) break;
+                if (steps[p].Text is not null) { prevTextIdx = p; break; }
+            }
+
+            int nextTextIdx = -1;
+            for (int n = i + 1; n < steps.Count; n++)
+            {
+                if (steps[n].SilenceMs > 0) break;
+                if (steps[n].Text is not null) { nextTextIdx = n; break; }
+            }
+
+            steps[i] = steps[i] with
+            {
+                IsFirstTextChunk = isFirst,
+                HasAdjacentPrevText = prevTextIdx >= 0,
+                HasAdjacentNextText = nextTextIdx >= 0,
+                MidSentenceBefore = prevTextIdx >= 0 && !SentenceChunker.EndsSentence(steps[prevTextIdx].Text!),
+                MidSentenceAfter = nextTextIdx >= 0 && !SentenceChunker.EndsSentence(curText),
+            };
+        }
+
+        fallbackNotice = notices.Count > 0 ? string.Join(" ", notices) : null;
         return steps;
     }
 }

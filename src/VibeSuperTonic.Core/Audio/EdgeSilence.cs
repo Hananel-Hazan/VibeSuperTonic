@@ -21,6 +21,13 @@ public static class EdgeSilence
     /// <summary>Silence kept on each side of a boundary cut mid-sentence.</summary>
     public const int ClauseKeepMs = 150;
 
+    /// <summary>
+    /// Cushion kept before speech onset on chunk 0 when <c>TrimLeadingSilence</c>
+    /// is enabled — removes Supertonic's 300–500 ms initial pause without clipping
+    /// soft voiceless consonant onsets.
+    /// </summary>
+    public const int LeadKeepMs = 25;
+
     /// <summary>A 10 ms frame under this RMS (-40 dBFS) counts as silence.</summary>
     public const double SilenceRms = 0.01;
 

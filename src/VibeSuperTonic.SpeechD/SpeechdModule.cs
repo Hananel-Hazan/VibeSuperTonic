@@ -51,9 +51,15 @@ internal sealed class SpeechdModule
 
     /// <summary>
     /// speechd's −100..100, applied as a gain by the daemon and as amplitude by
-    /// the espeak fallback. Pitch has no counterpart here — see HandleSet.
+    /// the espeak fallback.
     /// </summary>
     private int _volume;
+
+    /// <summary>
+    /// speechd's −100..100, forwarded to <c>vst-ctl render --pitch</c> (±6 semitones)
+    /// and to the espeak fallback's <c>-p</c>.
+    /// </summary>
+    private int _pitch;
 
     // ---- one utterance's bookkeeping, reset by HandleSpeak ----
 
@@ -257,6 +263,7 @@ internal sealed class SpeechdModule
             {
                 case "rate": _rate = ParseInt(value, 0); break;
                 case "volume": _volume = Math.Clamp(ParseInt(value, 0), -100, 100); break;
+                case "pitch": _pitch = Math.Clamp(ParseInt(value, 0), -100, 100); break;
                 case "language": _language = Normalise(value); break;
                 case "synthesis_voice": _synthesisVoice = Normalise(value); break;
                 case "voice": _symbolicVoice = Normalise(value); break;
@@ -273,13 +280,9 @@ internal sealed class SpeechdModule
                 // would make the module look broken to a user who is not using the
                 // feature at all. docs/SPEECHD-PLAN.md, trap 11.
                 //
-                // PITCH AND PITCH_RANGE ARE IGNORED FOR A DIFFERENT REASON, and it
-                // is measured rather than assumed: Supertonic has no pitch input
-                // (its style vector is the only voice control), and the one lever
-                // there is — resampling — moves pitch and speed together, which is
-                // trap 5's "do not fake it". The espeak fallback does have -p, but
-                // applying pitch to the voice a user is NOT listening to would make
-                // a fallback change the timbre by more than it should.
+                // pitch_range has no counterpart in either engine and stays
+                // accepted and ignored; pitch itself is forwarded above via
+                // --pitch (±6 semitones) and espeak's -p.
                 //
                 // ssml_mode is not read either, because SSML is detected from the
                 // text: trap 11 measured a plain `spd-say "hello"` arriving as
@@ -440,7 +443,7 @@ internal sealed class SpeechdModule
 
             spoke = SpeakWith(
                 () => _voices.StartNeural(
-                    text, pick?.RenderVoice, pick?.RenderLanguage, _rate, _volume, wantsMarks),
+                    text, pick?.RenderVoice, pick?.RenderLanguage, _rate, _volume, wantsMarks, _pitch),
                 "neural");
         }
         else if (!echoChosen && !string.IsNullOrWhiteSpace(_synthesisVoice))
@@ -553,14 +556,14 @@ internal sealed class SpeechdModule
         bool check = voice is not null && !_espeakSpeaks.Contains(voice);
 
         var outcome = Render(
-            () => _voices.StartEspeak(text, voice, _rate, _volume, rateAdj, echo), "espeak", check, out string? why);
+            () => _voices.StartEspeak(text, voice, _rate, _volume, rateAdj, echo, _pitch), "espeak", check, out string? why);
 
         if (outcome == RenderOutcome.LanguageMissing)
         {
             _espeakLacks.Add(voice!);
             _log($"espeak-ng cannot speak '{voice}' in this install ({why}); using its default voice for it from now on");
             outcome = Render(
-                () => _voices.StartEspeak(text, null, _rate, _volume, rateAdj, echo), "espeak", false, out _);
+                () => _voices.StartEspeak(text, null, _rate, _volume, rateAdj, echo, _pitch), "espeak", false, out _);
         }
         else if (outcome == RenderOutcome.Spoke && voice is not null)
         {

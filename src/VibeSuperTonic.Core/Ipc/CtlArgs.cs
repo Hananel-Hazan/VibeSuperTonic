@@ -59,6 +59,8 @@ public sealed class CtlArgs
     public string? Language { get; private set; }
     public int? Rate { get; private set; }
     public int? Volume { get; private set; }
+    public int? Pitch { get; private set; }
+    public bool? TrimLeadingSilence { get; private set; }
     public string OutPath { get; private set; } = "-";
     public ExportFormat? ExportFormat { get; private set; }
 
@@ -130,7 +132,9 @@ public sealed class CtlArgs
                 case "--yes" or "--accept-licence" or "--accept-license": r.AcceptLicence = true; break;
                 case "--text-stdin" or "--stdin": r.TextFromStdin = true; break;
                 case "--clipboard": r.FromClipboard = true; break;
-                case "--voice" or "--language" or "--rate" or "--volume" or "--out" or "--format" or "--sentence":
+                case "--trim-leading-silence": r.TrimLeadingSilence = true; break;
+                case "--no-trim-leading-silence": r.TrimLeadingSilence = false; break;
+                case "--voice" or "--language" or "--rate" or "--volume" or "--pitch" or "--out" or "--format" or "--sentence":
                     isFlag = false;
                     break;
                 default:
@@ -166,6 +170,10 @@ public sealed class CtlArgs
                     if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int vol))
                         return Fail("--volume needs a whole number from -100 to 100, e.g. `--volume -20`");
                     r.Volume = vol; break;
+                case "--pitch":
+                    if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int pitch))
+                        return Fail("--pitch needs a whole number from -100 to 100, e.g. `--pitch 30`");
+                    r.Pitch = pitch; break;
                 case "--out":
                     if (string.IsNullOrEmpty(value)) return Fail("--out needs a path, or - for stdout");
                     r.OutPath = value; hasOut = true; break;
@@ -213,6 +221,8 @@ public sealed class CtlArgs
         {
             if (r.Rate is not null) return Fail("--rate is for `render` (use `vst-ctl rate +1` to adjust hotkey speed)");
             if (r.Volume is not null) return Fail("--volume is for `render`");
+            if (r.Pitch is not null) return Fail("--pitch is for `render`");
+            if (r.TrimLeadingSilence is not null) return Fail("--trim-leading-silence is for `render`");
             if (r.Marks) return Fail("--marks is for `render`");
             if (hasOut) return Fail("--out is for `render`");
             if (formatText is not null) return Fail("--format is for `render`");

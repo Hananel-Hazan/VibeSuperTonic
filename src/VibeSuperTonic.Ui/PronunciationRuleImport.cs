@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using VibeSuperTonic.Core.Text;
 
 namespace VibeSuperTonic.Ui;
 
@@ -6,6 +7,14 @@ internal static class PronunciationRuleImport
 {
     public static string SafeString(JsonObject? obj, string key, string fallback = "") =>
         obj?[key] is JsonValue v && v.TryGetValue<string>(out string? s) ? s : fallback;
+
+    public static string SafeLanguage(JsonObject? obj)
+    {
+        string raw = SafeString(obj, "Language").Trim();
+        if (raw.Length == 0 || string.Equals(raw, "all", StringComparison.OrdinalIgnoreCase))
+            return "";
+        return ScriptDetector.NormalizeTag(raw);
+    }
 
     public static bool SafeBool(JsonObject? obj, string key, bool fallback = true) =>
         obj?[key] is JsonValue v && v.TryGetValue<bool>(out bool b) ? b : fallback;
@@ -19,6 +28,7 @@ internal static class PronunciationRuleImport
 
         if (!TryOptionalString(raw["Replace"], "", out string replace)) return false;
         if (!TryOptionalString(raw["Notes"], "", out string notes)) return false;
+        if (!TryOptionalString(raw["Language"], "", out string language)) return false;
         if (!TryOptionalBool(raw["Enabled"], true, out bool enabled)) return false;
         if (!TryOptionalBool(raw["WholeWord"], true, out bool wholeWord)) return false;
         if (!TryOptionalBool(raw["CaseSensitive"], true, out bool caseSensitive)) return false;
@@ -30,15 +40,28 @@ internal static class PronunciationRuleImport
         if (normalized["Enabled"] is null) normalized["Enabled"] = enabled;
         if (normalized["WholeWord"] is null) normalized["WholeWord"] = wholeWord;
         if (normalized["CaseSensitive"] is null) normalized["CaseSensitive"] = caseSensitive;
+
+        string normLang = string.IsNullOrWhiteSpace(language) || string.Equals(language.Trim(), "all", StringComparison.OrdinalIgnoreCase)
+            ? ""
+            : ScriptDetector.NormalizeTag(language);
+        if (normLang.Length == 0) normalized.Remove("Language");
+        else normalized["Language"] = normLang;
+
         return true;
     }
 
     public static (List<JsonObject> Added, int InvalidCount) Merge(
         IReadOnlyList<JsonObject> existing,
-        JsonArray incoming)
+        JsonArray incoming,
+        string? defaultLanguage = null)
     {
         var added = new List<JsonObject>();
         int invalid = 0;
+        string fallbackLang = string.IsNullOrWhiteSpace(defaultLanguage)
+                              || string.Equals(defaultLanguage.Trim(), "all", StringComparison.OrdinalIgnoreCase)
+                              || defaultLanguage == "*"
+            ? ""
+            : ScriptDetector.NormalizeTag(defaultLanguage);
 
         foreach (var node in incoming)
         {
@@ -48,10 +71,16 @@ internal static class PronunciationRuleImport
                 continue;
             }
 
+            if (SafeLanguage(normalized).Length == 0 && fallbackLang.Length > 0)
+                normalized["Language"] = fallbackLang;
+
             string match = SafeString(normalized, "Match");
             string replace = SafeString(normalized, "Replace");
+            string lang = SafeLanguage(normalized);
             bool dup = existing.Concat(added).Any(x =>
-                SafeString(x, "Match") == match && SafeString(x, "Replace") == replace);
+                SafeString(x, "Match") == match
+                && SafeString(x, "Replace") == replace
+                && string.Equals(SafeLanguage(x), lang, StringComparison.OrdinalIgnoreCase));
 
             if (!dup) added.Add(normalized);
         }

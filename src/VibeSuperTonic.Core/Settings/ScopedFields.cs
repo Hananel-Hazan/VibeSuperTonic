@@ -106,6 +106,8 @@ public sealed class ScopedFields
     {
         JsonValueKind.String => node.GetValue<string>() ?? "",
         JsonValueKind.Number => node.GetValue<double>().ToString(CultureInfo.InvariantCulture),
+        JsonValueKind.True => "true",
+        JsonValueKind.False => "false",
         _ => "",
     };
 }

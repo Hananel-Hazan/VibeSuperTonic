@@ -199,12 +199,16 @@ public static class SettingsSchema
         ArgumentNullException.ThrowIfNull(global);
 
         if (pv.Extra is { Count: > 0 }) return false;
-        if (pv.PitchSemitones is { } ps && (global.PitchSemitones is null || Math.Abs(ps - global.PitchSemitones.Value) > 0.0001f))
-            return false;
-        if (pv.PitchSemitones is null && global.PitchSemitones is not null)
-            return false;
-        if (pv.TrimChunkEdges != global.TrimChunkEdges) return false;
-        if (pv.TrimLeadingSilence != global.TrimLeadingSilence) return false;
+
+        float gPitch = global.PitchSemitones ?? 0f;
+        float pvPitch = pv.PitchSemitones ?? gPitch;
+        if (Math.Abs(pvPitch - gPitch) > 0.0001f) return false;
+
+        bool gTrimEdges = global.TrimChunkEdges ?? true;
+        if ((pv.TrimChunkEdges ?? gTrimEdges) != gTrimEdges) return false;
+
+        bool gTrimLead = global.TrimLeadingSilence ?? false;
+        if ((pv.TrimLeadingSilence ?? gTrimLead) != gTrimLead) return false;
 
         return pv.TotalStep == global.TotalStep
             && Math.Abs(pv.EngineSpeed - global.EngineSpeed) <= 0.0001f

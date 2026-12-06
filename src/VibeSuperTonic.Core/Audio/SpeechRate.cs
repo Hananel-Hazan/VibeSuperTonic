@@ -166,6 +166,21 @@ public static class SpeechRate
     }
 
     /// <summary>
+    /// speech-dispatcher's pitch, −100…100, mapped linearly onto ±6 semitones
+    /// (0 is unchanged), matching SAPI's −10…+10 pitch scale in <c>SapiEngine</c>.
+    /// </summary>
+    public static double SpeechdPitchSemitones(int pitch) =>
+        Math.Clamp(pitch, -100, 100) * 6.0 / 100.0;
+
+    /// <summary>
+    /// speech-dispatcher's pitch, −100…100, mapped onto espeak-ng's <c>-p</c>
+    /// scale (0…99, default 50) so a fallback mid-session preserves pitch shift
+    /// direction alongside rate and volume.
+    /// </summary>
+    public static int SpeechdEspeakPitch(int pitch) =>
+        Math.Clamp((int)Math.Round(50 + Math.Clamp(pitch, -100, 100) * 0.49), 0, 99);
+
+    /// <summary>
     /// <c>VolumeTrimDb</c> as a linear scale, clamped to the same −12…+6 dB the
     /// engine allows. Positive values can clip, which is why the ceiling is well
     /// under what dB arithmetic would otherwise permit.
