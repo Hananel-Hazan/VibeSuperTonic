@@ -52,10 +52,10 @@ internal static class SapiFileRender
         // a render that takes the Control Panel down with it does not strand the
         // user's global quality at the export's settings.
         using var restore = EngineSettingsRegistry.BeginTemporaryChange(log);
-        ApplyExportSettings(restore.Snapshot, req);
+        bool effectiveDml = ApplyExportSettings(restore.Snapshot, req);
 
         log?.Report($"Settings: TotalStep={req.TotalStep} DspRate={req.DspRate:F2} " +
-                    $"DML={(req.ForceDirectML ? "on" : "off")}");
+                    $"DML={(effectiveDml ? "on" : "off")}");
 
         string textToSpeak = req.Text;
         if (req.PreviewSeconds is int sec && sec > 0)
@@ -95,7 +95,7 @@ internal static class SapiFileRender
         RenderHostProcess.RunWithText(args, text, log, ct, progress);
     }
 
-    private static void ApplyExportSettings(EngineSettings saved, ExportRequest req)
+    private static bool ApplyExportSettings(EngineSettings saved, ExportRequest req)
     {
         // Keep the user's Tier B knobs (chunking, ONNX threads) but override
         // synthesis quality + GPU for this render only.
@@ -109,5 +109,6 @@ internal static class SapiFileRender
         snapshot.Preset = QualityPreset.Custom;
         snapshot.PerVoice.Remove(req.VoiceId);
         EngineSettingsRegistry.Save(snapshot);
+        return snapshot.UseDirectML;
     }
 }

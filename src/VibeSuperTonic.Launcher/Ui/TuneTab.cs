@@ -361,7 +361,9 @@ internal sealed class TuneTab : UserControl
         _testVoice.Enabled = false;
         try
         {
-            string voiceId = Voices.All[Math.Max(0, _defaultVoice.SelectedIndex)].Id;
+            string voiceId = _scope.SelectedIndex > 0
+                ? Voices.All[_scope.SelectedIndex - 1].Id
+                : Voices.All[Math.Max(0, _defaultVoice.SelectedIndex)].Id;
             await Task.Run(() => RenderHostProcess.Speak(voiceId, TestPhrase, null, CancellationToken.None));
         }
         catch (Exception ex) { MessageBox.Show(this, ex.Message, "Test failed", MessageBoxButtons.OK, MessageBoxIcon.Error); }

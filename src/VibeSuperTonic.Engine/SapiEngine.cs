@@ -634,7 +634,11 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
                         // Count what was written, not what was meant to be: an
                         // abort mid-chunk used to add the whole chunk (review item 35).
                         int hr = StreamPcm(pcm, sitePtr, getActions, write, out ulong chunkWritten);
-                        if (hr < 0) return hr;
+                        if (hr < 0)
+                        {
+                            try { speakCts.Cancel(); } catch { }
+                            return hr;
+                        }
                         totalStreamBytes += chunkWritten;
 
                         uint chunkInterSilence = (uint)Math.Max(0, chunkResolved.InterChunkSilenceMs);

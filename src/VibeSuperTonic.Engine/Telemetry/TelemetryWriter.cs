@@ -40,8 +40,8 @@ internal static class TelemetryWriter
 
     private static readonly object _gate = new();
     private static readonly int _pid = Environment.ProcessId;
-    private static readonly string _processName = SafeProcessName();
     private static readonly Process _self = Process.GetCurrentProcess();
+    private static readonly string _processName = SafeProcessName();
 
     private static bool _exitHandlerRegistered;
     private static System.Threading.Timer? _resetPoll;
@@ -91,25 +91,6 @@ internal static class TelemetryWriter
         {
             EnsureInitialized(sessionsDir, resetMarker);
 
-            // One Process for the life of the host, refreshed per tick. A fresh
-            // GetCurrentProcess() each tick allocated a Process (and a handle)
-            // per update that nothing disposed (review item 68).
-            var proc = _self;
-            proc.Refresh();
-            long nowCpuTicks = proc.TotalProcessorTime.Ticks;
-            long nowWallMs = Environment.TickCount64;
-            double cpuPct = 0;
-            if (_engineCpuStartWallMs > 0)
-            {
-                long wallDelta = nowWallMs - _engineCpuStartWallMs;
-                long cpuDelta = nowCpuTicks - _engineCpuStartTicks;
-                if (wallDelta > 0)
-                    cpuPct = TimeSpan.FromTicks(cpuDelta).TotalMilliseconds / (double)wallDelta * 100.0;
-            }
-            _engineCpuStartTicks = nowCpuTicks;
-            _engineCpuStartWallMs = nowWallMs;
-            double rssMb = proc.WorkingSet64 / (1024.0 * 1024.0);
-
             // Pick up any pending reset marker from the launcher BEFORE we publish the
             // snapshot, so the snapshot reflects post-reset state on the next tick.
             CheckResetMarker(resetMarker);
@@ -121,56 +102,77 @@ internal static class TelemetryWriter
             string errToReport = lastError ?? "";
             if (errToReport.Length == 0) errToReport = SupertonicAdapter.LastDeviceEvent;
 
-            // Latch what this utterance achieved, so MarkIdle can publish it
-            // rather than erase it. Only while active: MarkIdle calls back into
-            // here, and latching its own zeroes would defeat the whole point.
-            if (isActive)
-            {
-                if (double.IsFinite(rollingRtf) && rollingRtf > 0) _lastRollingRtf = rollingRtf;
-                if (double.IsFinite(firstByteLatencyMs) && firstByteLatencyMs > 0) _lastFirstByteMs = firstByteLatencyMs;
-                if (onnxThreads > 0) _lastOnnxThreads = onnxThreads;
-            }
-
-            var snap = new SessionSnapshot
-            {
-                SchemaVersion = SchemaVersion,
-                Pid = _pid,
-                ProcessName = _processName,
-                IsActive = isActive,
-                VoiceId = voiceId ?? "",
-                CurrentText = textSnippet ?? "",
-                LastError = errToReport,
-                TotalStep = totalStep,
-                EngineSpeed = engineSpeed,
-                DspRate = dspRate,
-                // Sanitize: NaN/±Infinity are legitimate in-flight states
-                // (rollingRtf starts NaN; cpuPct can divide oddly), but
-                // System.Text.Json throws on them by default — which was
-                // failing EVERY telemetry tick and spamming engine.log. The
-                // launcher's reader treats 0 as "not yet measured", so collapse
-                // non-finite values to 0 here rather than change the wire format.
-                FirstByteLatencyMs = Finite(firstByteLatencyMs),
-                RollingRtf = Finite(rollingRtf),
-                PipelineDepth = pipelineDepth,
-                InterChunkGapMs = Finite(interChunkGapMs),
-                EngineCpuPct = Finite(cpuPct),
-                EngineRssMb = Finite(rssMb),
-                OnnxThreads = onnxThreads,
-                UnderrunCount = underrunCount,
-                DeviceLossCount = SupertonicAdapter.DeviceLossCount,
-                DmlLatchedOff = SupertonicAdapter.DmlLatchedOff,
-                // Read off the engine rather than passed in, same as the two
-                // above: it is a property of the process, and threading it
-                // through a thirteen-parameter call at every site would be noise
-                // for a field only the benchmark reads.
-                Unpaced = SapiEngine.UnpacedActive,
-                ProfileApplied = SupertonicAdapter.ProfileApplied,
-                GpuSkippedForBattery = SupertonicAdapter.GpuSkippedForBattery,
-                SampleTimeUtc = DateTime.UtcNow,
-            };
-
+            // #118: hold _gate before _self.Refresh() and across all mutable CPU/latch
+            // state so concurrent Speak() threads never race on shared Process _self.
             lock (_gate)
             {
+                // One Process for the life of the host, refreshed per tick. A fresh
+                // GetCurrentProcess() each tick allocated a Process (and a handle)
+                // per update that nothing disposed (review item 68).
+                var proc = _self;
+                proc.Refresh();
+                long nowCpuTicks = proc.TotalProcessorTime.Ticks;
+                long nowWallMs = Environment.TickCount64;
+                double cpuPct = 0;
+                if (_engineCpuStartWallMs > 0)
+                {
+                    long wallDelta = nowWallMs - _engineCpuStartWallMs;
+                    long cpuDelta = nowCpuTicks - _engineCpuStartTicks;
+                    if (wallDelta > 0)
+                        cpuPct = TimeSpan.FromTicks(cpuDelta).TotalMilliseconds / (double)wallDelta * 100.0;
+                }
+                _engineCpuStartTicks = nowCpuTicks;
+                _engineCpuStartWallMs = nowWallMs;
+                double rssMb = proc.WorkingSet64 / (1024.0 * 1024.0);
+
+                // Latch what this utterance achieved, so MarkIdle can publish it
+                // rather than erase it. Only while active: MarkIdle calls back into
+                // here, and latching its own zeroes would defeat the whole point.
+                if (isActive)
+                {
+                    if (double.IsFinite(rollingRtf) && rollingRtf > 0) _lastRollingRtf = rollingRtf;
+                    if (double.IsFinite(firstByteLatencyMs) && firstByteLatencyMs > 0) _lastFirstByteMs = firstByteLatencyMs;
+                    if (onnxThreads > 0) _lastOnnxThreads = onnxThreads;
+                }
+
+                var snap = new SessionSnapshot
+                {
+                    SchemaVersion = SchemaVersion,
+                    Pid = _pid,
+                    ProcessName = _processName,
+                    IsActive = isActive,
+                    VoiceId = voiceId ?? "",
+                    CurrentText = textSnippet ?? "",
+                    LastError = errToReport,
+                    TotalStep = totalStep,
+                    EngineSpeed = engineSpeed,
+                    DspRate = dspRate,
+                    // Sanitize: NaN/±Infinity are legitimate in-flight states
+                    // (rollingRtf starts NaN; cpuPct can divide oddly), but
+                    // System.Text.Json throws on them by default — which was
+                    // failing EVERY telemetry tick and spamming engine.log. The
+                    // launcher's reader treats 0 as "not yet measured", so collapse
+                    // non-finite values to 0 here rather than change the wire format.
+                    FirstByteLatencyMs = Finite(firstByteLatencyMs),
+                    RollingRtf = Finite(rollingRtf),
+                    PipelineDepth = pipelineDepth,
+                    InterChunkGapMs = Finite(interChunkGapMs),
+                    EngineCpuPct = Finite(cpuPct),
+                    EngineRssMb = Finite(rssMb),
+                    OnnxThreads = onnxThreads,
+                    UnderrunCount = underrunCount,
+                    DeviceLossCount = SupertonicAdapter.DeviceLossCount,
+                    DmlLatchedOff = SupertonicAdapter.DmlLatchedOff,
+                    // Read off the engine rather than passed in, same as the two
+                    // above: it is a property of the process, and threading it
+                    // through a thirteen-parameter call at every site would be noise
+                    // for a field only the benchmark reads.
+                    Unpaced = SapiEngine.UnpacedActive,
+                    ProfileApplied = SupertonicAdapter.ProfileApplied,
+                    GpuSkippedForBattery = SupertonicAdapter.GpuSkippedForBattery,
+                    SampleTimeUtc = DateTime.UtcNow,
+                };
+
                 WriteAtomic(filePath, snap);
             }
 
@@ -205,9 +207,12 @@ internal static class TelemetryWriter
     /// </summary>
     public static void BeginUtterance()
     {
-        _lastRollingRtf = 0;
-        _lastFirstByteMs = 0;
-        _lastOnnxThreads = 0;
+        lock (_gate)
+        {
+            _lastRollingRtf = 0;
+            _lastFirstByteMs = 0;
+            _lastOnnxThreads = 0;
+        }
     }
 
     /// <summary>
@@ -236,13 +241,21 @@ internal static class TelemetryWriter
     /// </summary>
     public static void MarkIdle()
     {
+        double firstByte, rollingRtf;
+        int threads;
+        lock (_gate)
+        {
+            firstByte = _lastFirstByteMs;
+            rollingRtf = _lastRollingRtf;
+            threads = _lastOnnxThreads;
+        }
         Update(
             isActive: false, voiceId: "", textSnippet: "",
             totalStep: 0, engineSpeed: 0, dspRate: 0,
-            firstByteLatencyMs: _lastFirstByteMs,
-            rollingRtf: _lastRollingRtf > 0 ? _lastRollingRtf : double.NaN,
+            firstByteLatencyMs: firstByte,
+            rollingRtf: rollingRtf > 0 ? rollingRtf : double.NaN,
             pipelineDepth: 0, interChunkGapMs: 0,
-            onnxThreads: _lastOnnxThreads, underrunCount: 0, lastError: "");
+            onnxThreads: threads, underrunCount: 0, lastError: "");
     }
 
     private static void EnsureInitialized(string sessionsDir, string resetMarker)
@@ -386,7 +399,7 @@ internal static class TelemetryWriter
 
     private static string SafeProcessName()
     {
-        try { return Process.GetCurrentProcess().ProcessName; }
+        try { return _self.ProcessName; }
         catch { return "(unknown)"; }
     }
 }

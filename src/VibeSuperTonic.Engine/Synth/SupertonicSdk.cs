@@ -623,7 +623,7 @@ namespace Supertonic
 
             if (File.Exists(final))
             {
-                var hitOptions = newOptions();
+                using var hitOptions = newOptions();
                 hitOptions.GraphOptimizationLevel = GraphOptimizationLevel.ORT_DISABLE_ALL;
                 try
                 {
@@ -635,21 +635,29 @@ namespace Supertonic
                 {
                     // Unreadable despite its key (a disk that filled during an
                     // older release's write). Rebuild it rather than fail forever.
-                    hitOptions.Dispose();
                     TryDelete(final);
                 }
             }
 
             cacheHit = false;
+            // #141: on read-only installs (e.g. Program Files), check writability once
+            // before calling ORT_ENABLE_ALL so we don't optimize every model twice.
+            if (!IsDirWritable(cacheDir))
+            {
+                using var plainRo = newOptions();
+                plainRo.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL;
+                return new InferenceSession(sourcePath, plainRo);
+            }
+
             string temp = final + "." + Environment.ProcessId.ToString(CultureInfo.InvariantCulture)
                 + "-" + Guid.NewGuid().ToString("N") + ".tmp";
-            var options = newOptions();
-            options.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL;
-            options.OptimizedModelFilePath = temp;
 
             InferenceSession built;
             try
             {
+                using var options = newOptions();
+                options.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL;
+                options.OptimizedModelFilePath = temp;
                 built = new InferenceSession(sourcePath, options);
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
@@ -659,9 +667,8 @@ namespace Supertonic
                 // Not narrowed to OnnxRuntimeException: measured with ORT 1.22.1,
                 // a refused write carries an error code the managed binding has no
                 // name for, and it arrives as a KeyNotFoundException.
-                options.Dispose();
                 TryDelete(temp);
-                var plain = newOptions();
+                using var plain = newOptions();
                 plain.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL;
                 return new InferenceSession(sourcePath, plain);
             }
@@ -669,6 +676,24 @@ namespace Supertonic
             Publish(temp, final);
             Prune(cacheDir, stem, keep: final);
             return built;
+        }
+
+        private static bool IsDirWritable(string dir)
+        {
+            string probe = Path.Combine(dir, $".vst-write-probe-{Environment.ProcessId}-{Guid.NewGuid():N}.tmp");
+            try
+            {
+                using (new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return false;
+            }
+            finally
+            {
+                TryDelete(probe);
+            }
         }
 
         private static void Publish(string temp, string final)
@@ -769,7 +794,23 @@ namespace Supertonic
             LoadOnnxAll(string onnxDir, SessionOptions opts)
         {
             InferenceSession LoadOne(string name) => LoadOnnx(Path.Combine(onnxDir, name + ".onnx"), opts);
-            return (LoadOne(ModelNames[0]), LoadOne(ModelNames[1]), LoadOne(ModelNames[2]), LoadOne(ModelNames[3]));
+            InferenceSession? dp = null, textEnc = null, vectorEst = null, vocoder = null;
+            try
+            {
+                dp = LoadOne(ModelNames[0]);
+                textEnc = LoadOne(ModelNames[1]);
+                vectorEst = LoadOne(ModelNames[2]);
+                vocoder = LoadOne(ModelNames[3]);
+                return (dp, textEnc, vectorEst, vocoder);
+            }
+            catch
+            {
+                try { vocoder?.Dispose(); } catch { }
+                try { vectorEst?.Dispose(); } catch { }
+                try { textEnc?.Dispose(); } catch { }
+                try { dp?.Dispose(); } catch { }
+                throw;
+            }
         }
 
         private static readonly string[] ModelNames = { "duration_predictor", "text_encoder", "vector_estimator", "vocoder" };
@@ -960,75 +1001,70 @@ namespace Supertonic
             };
 
             var cfgs = LoadCfgs(onnxDir);
-            InferenceSession dpOrt, textEncOrt, vectorEstOrt, vocoderOrt;
+            InferenceSession? dpOrt = null, textEncOrt = null, vectorEstOrt = null, vocoderOrt = null;
 
-            if (useGpu)
+            try
             {
-                var opts = NewOptions();
+                if (useGpu)
+                {
+                    using var opts = NewOptions();
 #if ORT_DIRECTML
-                // AppendExecutionProvider_DML takes priority — ops it can't run fall back to CPU.
-                // Throws if the DirectML provider can't initialize (e.g. no DX12 GPU). We let
-                // that bubble up so the caller can fall back to CPU + log the failure.
-                try
-                {
-                    opts.AppendExecutionProvider_DML(directMLDevice);
-                    gpuActive = true;
-                    Diagnostic($"DirectML provider appended (device {directMLDevice})");
-                }
-                catch (Exception ex)
-                {
-                    Diagnostic($"DirectML init failed, falling back to CPU: {ex.Message}");
-                    // Continue without DML; opts has only the default CPU provider.
-                }
+                    // AppendExecutionProvider_DML takes priority — ops it can't run fall back to CPU.
+                    // If DML init fails, dispose opts and fall through cleanly to the cached CPU path
+                    // (with EnableMemoryPattern=true and EnableCpuMemArena=true) (#141).
+                    try
+                    {
+                        opts.AppendExecutionProvider_DML(directMLDevice);
+                        gpuActive = true;
+                        Diagnostic($"DirectML provider appended (device {directMLDevice})");
+                    }
+                    catch (Exception ex)
+                    {
+                        Diagnostic($"DirectML init failed, falling back to cached CPU path: {ex.Message}");
+                        useGpu = false;
+                    }
 #else
-                // Not DirectML: this build is the Linux GPU package, where the GPU is
-                // CUDA. directMLDevice carries the device ordinal for whichever provider
-                // the build has — the name is DirectML's because the Windows engine calls
-                // it by name and renaming a parameter across a shipping platform to
-                // improve a comment is not a trade worth making.
-                //
-                // DELIBERATELY NOT SWALLOWED, unlike the DML path above. A missing
-                // provider library (the 330 MB pack that does not ship), a driver too
-                // old, or no device at all all throw here, and the caller has to learn
-                // that so it can fall back to CPU *and say which of those happened*. A
-                // GPU path that dies quietly is worse than no GPU path: the symptom is a
-                // hotkey that stopped working, which is the exact shape of the
-                // audio-device loss that hid for five hours.
-                //
-                // appendGpuProvider is how the daemon says WHICH vendor's provider: a
-                // delegate rather than a name, because this file is also compiled by
-                // the spikes, which reference none of the daemon's types. Null keeps
-                // the original behaviour, CUDA. The Windows build never reaches this
-                // branch and ignores the parameter.
-                if (appendGpuProvider is not null) appendGpuProvider(opts, directMLDevice);
-                else opts.AppendExecutionProvider_CUDA(directMLDevice);
-                Diagnostic($"GPU provider appended (device {directMLDevice})");
+                    if (appendGpuProvider is not null) appendGpuProvider(opts, directMLDevice);
+                    else opts.AppendExecutionProvider_CUDA(directMLDevice);
+                    gpuActive = true;
+                    Diagnostic($"GPU provider appended (device {directMLDevice})");
 #endif
-                (dpOrt, textEncOrt, vectorEstOrt, vocoderOrt) = LoadOnnxAll(onnxDir, opts);
-            }
-            else
-            {
-                try { Directory.CreateDirectory(optimizedDir); } catch { /* best-effort; Load copes */ }
-
-                InferenceSession LoadCached(string name)
-                {
-                    var session = OptimizedGraphCache.Load(
-                        Path.Combine(onnxDir, name + ".onnx"), optimizedDir, name, NewOptions, out _);
-                    // The unkeyed graph earlier releases wrote under the plain name.
-                    try { File.Delete(Path.Combine(optimizedDir, name + ".onnx")); }
-                    catch (IOException) { }
-                    catch (UnauthorizedAccessException) { }
-                    return session;
+                    if (useGpu)
+                        (dpOrt, textEncOrt, vectorEstOrt, vocoderOrt) = LoadOnnxAll(onnxDir, opts);
                 }
 
-                (dpOrt, textEncOrt, vectorEstOrt, vocoderOrt) = (
-                    LoadCached(ModelNames[0]), LoadCached(ModelNames[1]),
-                    LoadCached(ModelNames[2]), LoadCached(ModelNames[3]));
+                if (!useGpu)
+                {
+                    try { Directory.CreateDirectory(optimizedDir); } catch { /* best-effort; Load copes */ }
+
+                    InferenceSession LoadCached(string name)
+                    {
+                        var session = OptimizedGraphCache.Load(
+                            Path.Combine(onnxDir, name + ".onnx"), optimizedDir, name, NewOptions, out _);
+                        // The unkeyed graph earlier releases wrote under the plain name.
+                        try { File.Delete(Path.Combine(optimizedDir, name + ".onnx")); }
+                        catch (IOException) { }
+                        catch (UnauthorizedAccessException) { }
+                        return session;
+                    }
+
+                    dpOrt = LoadCached(ModelNames[0]);
+                    textEncOrt = LoadCached(ModelNames[1]);
+                    vectorEstOrt = LoadCached(ModelNames[2]);
+                    vocoderOrt = LoadCached(ModelNames[3]);
+                }
+
+                var textProcessor = LoadTextProcessor(onnxDir);
+                return new TextToSpeech(cfgs, textProcessor, dpOrt!, textEncOrt!, vectorEstOrt!, vocoderOrt!);
             }
-
-            var textProcessor = LoadTextProcessor(onnxDir);
-
-            return new TextToSpeech(cfgs, textProcessor, dpOrt, textEncOrt, vectorEstOrt, vocoderOrt);
+            catch
+            {
+                try { vocoderOrt?.Dispose(); } catch { }
+                try { vectorEstOrt?.Dispose(); } catch { }
+                try { textEncOrt?.Dispose(); } catch { }
+                try { dpOrt?.Dispose(); } catch { }
+                throw;
+            }
         }
 
         // ============================================================================

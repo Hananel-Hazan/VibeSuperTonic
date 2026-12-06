@@ -23,6 +23,7 @@
     time one side gained a language.
   -->
   <ItemGroup>
+    <InternalsVisibleTo Include="VibeSuperTonic.Launcher.Tests" />
   </ItemGroup>
 
   <ItemGroup>

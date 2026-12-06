@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Assert the composed Windows tree before pack-zip.ps1 archives it.
 
@@ -98,9 +98,11 @@ if (Test-Path -LiteralPath $launcher) {
     } else {
         $proc.WaitForExit()     # lets the redirected streams finish
         $asked = $stdout.Result.Trim()
-        if (-not $asked) { $asked = "NO OUTPUT (exit $($proc.ExitCode))" }
+        if (-not $asked) {
+            $errText = $stderr.Result.Trim()
+            $asked = if ($errText) { "NO OUTPUT (exit $($proc.ExitCode)): $errText" } else { "NO OUTPUT (exit $($proc.ExitCode))" }
+        }
     }
-    $null = $stderr
     $proc.Dispose()
 }
 $versions = [ordered]@{
@@ -144,18 +146,26 @@ foreach ($arch in @(@{ Dir = 'x64'; Machine = 0x8664 }, @{ Dir = 'x86'; Machine 
     }
 }
 
-# --- 4. no models ---------------------------------------------------------------
+# --- 4. no models anywhere in the tree ------------------------------------------
 $shippedModels = @(Get-ChildItem -LiteralPath (Join-Path $Tree 'models') -Recurse -File -ErrorAction SilentlyContinue)
 if ($shippedModels.Count -gt 0) {
     Fail "models\ holds $($shippedModels.Count) file(s), first $($shippedModels[0].FullName.Substring($Tree.Length + 1)): models download behind the OpenRAIL-M acceptance and must not ship"
 } else {
     Info "models\: empty"
 }
+$strayOnnx = @(Get-ChildItem -LiteralPath $Tree -Recurse -Filter *.onnx -File -ErrorAction SilentlyContinue)
+if ($strayOnnx.Count -gt 0) {
+    Fail "tree holds $($strayOnnx.Count) .onnx file(s), first $($strayOnnx[0].FullName.Substring($Tree.Length + 1)): model weights must not ship anywhere in the ZIP"
+}
 
-# --- 5. no debug symbols where the packer strips them --------------------------
+# --- 5. no debug symbols or debug DLLs where the packer strips them -------------
 foreach ($sub in 'engine', 'render', 'tools') {
     $pdbs = @(Get-ChildItem -LiteralPath (Join-Path $Tree $sub) -Recurse -Filter *.pdb -File -ErrorAction SilentlyContinue)
     if ($pdbs.Count -gt 0) { Fail "$sub\ still holds $($pdbs.Count) .pdb file(s)" }
+}
+$debugDml = @(Get-ChildItem -LiteralPath (Join-Path $Tree 'engine') -Recurse -Filter DirectML.Debug.dll -File -ErrorAction SilentlyContinue)
+if ($debugDml.Count -gt 0) {
+    Fail "engine\ holds $($debugDml.Count) DirectML.Debug.dll file(s); debug binaries must not ship"
 }
 
 if ($failures.Count -gt 0) {

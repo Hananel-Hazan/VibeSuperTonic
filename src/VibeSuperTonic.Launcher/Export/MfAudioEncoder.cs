@@ -40,11 +40,14 @@ internal static class MfAudioEncoder
         ExportFormat fmt, int bitrateBps,
         IProgress<string>? log, CancellationToken ct)
     {
-        Check(MfApi.MFCreateSourceReaderFromURL(wavPath, IntPtr.Zero, out var reader), "MFCreateSourceReaderFromURL");
-        Check(MfApi.MFCreateSinkWriterFromURL(outputPath, IntPtr.Zero, IntPtr.Zero, out var writer), "MFCreateSinkWriterFromURL");
+        IMFSourceReader? reader = null;
+        IMFSinkWriter? writer = null;
 
         try
         {
+            Check(MfApi.MFCreateSourceReaderFromURL(wavPath, IntPtr.Zero, out reader), "MFCreateSourceReaderFromURL");
+            Check(MfApi.MFCreateSinkWriterFromURL(outputPath, IntPtr.Zero, IntPtr.Zero, out writer), "MFCreateSinkWriterFromURL");
+
             ConfigureSource(reader);
             int streamIndex = ConfigureSink(writer, fmt, bitrateBps, log);
 
@@ -96,8 +99,8 @@ internal static class MfAudioEncoder
         }
         finally
         {
-            Marshal.FinalReleaseComObject(writer);
-            Marshal.FinalReleaseComObject(reader);
+            if (writer is not null) Marshal.FinalReleaseComObject(writer);
+            if (reader is not null) Marshal.FinalReleaseComObject(reader);
         }
     }
 
@@ -134,14 +137,16 @@ internal static class MfAudioEncoder
     /// </summary>
     private static int ConfigureSink(IMFSinkWriter writer, ExportFormat fmt, int bitrateBps, IProgress<string>? log)
     {
-        // AAC accepts a hand-built output type; MP3 only accepts one of the
-        // encoder's advertised types (else MF_E_INVALIDMEDIATYPE).
-        IMFMediaType outType = fmt == ExportFormat.Aac
-            ? BuildAacOutputType(bitrateBps, log)
-            : GetMp3OutputType(bitrateBps, log);
-        Check(MfApi.MFCreateMediaType(out var inType), "MFCreateMediaType(input PCM)");
+        IMFMediaType? outType = null;
+        IMFMediaType? inType = null;
         try
         {
+            // AAC accepts a hand-built output type; MP3 only accepts one of the
+            // encoder's advertised types (else MF_E_INVALIDMEDIATYPE).
+            outType = fmt == ExportFormat.Aac
+                ? BuildAacOutputType(bitrateBps, log)
+                : GetMp3OutputType(bitrateBps, log);
+            Check(MfApi.MFCreateMediaType(out inType), "MFCreateMediaType(input PCM)");
             Check(writer.AddStream(outType, out uint streamIdx), "SinkWriter.AddStream");
 
             SetMajor(inType, MfApi.MFMediaType_Audio);
@@ -157,8 +162,8 @@ internal static class MfAudioEncoder
         }
         finally
         {
-            Marshal.FinalReleaseComObject(outType);
-            Marshal.FinalReleaseComObject(inType);
+            if (outType is not null) Marshal.FinalReleaseComObject(outType);
+            if (inType is not null) Marshal.FinalReleaseComObject(inType);
         }
     }
 

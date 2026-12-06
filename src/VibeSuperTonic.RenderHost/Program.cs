@@ -80,6 +80,8 @@ internal static class Program
 
         if (string.IsNullOrWhiteSpace(voiceId) || string.IsNullOrWhiteSpace(outPath) || string.IsNullOrWhiteSpace(textPath))
             return Usage("render needs --voice, --out and --text");
+        if (format is not ("wav" or "mp3" or "aac"))
+            return Usage($"unknown --format '{format}' (expected wav, mp3, or aac)");
         if (!TryReadText(textPath!, out string text, out int code)) return code;
 
         // For wav we render straight to the final path; otherwise to a temp WAV
@@ -91,7 +93,13 @@ internal static class Program
 
         try
         {
-            Synthesize(voiceId!, text, wavPath, controlPath);
+            var timing = Synthesize(voiceId!, text, wavPath, controlPath);
+            if (timing.Stopped)
+            {
+                if (!encode) { try { File.Delete(outPath!); } catch { } }
+                Console.Error.WriteLine("RenderHost: render stopped by control signal.");
+                return 1;
+            }
 
             if (encode)
             {
@@ -233,7 +241,7 @@ internal static class Program
                 var t = Synthesize(voiceId!, text, wavPath, GetArg(args, "--control"),
                     reportProgress: runs == 1, probe: probe);
 
-                var proc = Process.GetCurrentProcess();
+                using var proc = Process.GetCurrentProcess();
                 proc.Refresh();
 
                 Emit("synthSeconds", t.SpeakSeconds);
@@ -290,7 +298,10 @@ internal static class Program
     private readonly record struct SpeakTiming(
         double StartupSeconds,
         double SpeakSeconds,
-        double CpuSecondsDuringSpeak);
+        double CpuSecondsDuringSpeak,
+        bool Stopped = false);
+
+    private const int SpeechRunStateDone = 1; // SRSEDone
 
     /// <summary>
     /// Binds the voice token and speaks. <paramref name="wavPath"/> null means
@@ -326,7 +337,7 @@ internal static class Program
             BindVoice(voice, voiceId);
 
             long t1 = Stopwatch.GetTimestamp();
-            var proc = Process.GetCurrentProcess();
+            using var proc = Process.GetCurrentProcess();
             proc.Refresh();
             TimeSpan cpuAtStart = proc.TotalProcessorTime;
 
@@ -338,6 +349,7 @@ internal static class Program
             int total = Math.Max(1, text.Length);
             int lastPct = -1;
             bool paused = false;
+            bool stopped = false;
             while (true)
             {
                 if (controlPath is not null)
@@ -345,7 +357,15 @@ internal static class Program
                     string cmd = ReadControl(controlPath);
                     if (cmd == "pause" && !paused) { try { voice.Pause(); paused = true; Console.Out.WriteLine("RenderHost: paused."); } catch { } }
                     else if (cmd == "resume" && paused) { try { voice.Resume(); paused = false; Console.Out.WriteLine("RenderHost: resumed."); } catch { } }
-                    else if (cmd == "stop") { try { voice.Speak("", SVSFPurgeBeforeSpeak); } catch { } Console.Out.WriteLine("RenderHost: stopped."); break; }
+                    else if (cmd == "stop")
+                    {
+                        if (paused) { try { voice.Resume(); paused = false; } catch { } }
+                        try { voice.Speak("", SVSFPurgeBeforeSpeak); } catch { }
+                        try { voice.WaitUntilDone(2000); } catch { }
+                        stopped = true;
+                        Console.Out.WriteLine("RenderHost: stopped.");
+                        break;
+                    }
                 }
 
                 if (reportProgress)
@@ -369,7 +389,20 @@ internal static class Program
                 bool done;
                 try { done = (bool)voice.WaitUntilDone(200); }
                 catch { done = true; }
-                if (done && !paused) break; // while paused, WaitUntilDone times out — keep polling for resume
+                if (done)
+                {
+                    if (!paused) break;
+                    // Guard against pause arriving after Speak already finished (#140):
+                    // if SAPI reports SRSEDone, resume and exit instead of spinning forever.
+                    bool alreadyFinished = false;
+                    try { alreadyFinished = (int)voice.Status.RunningState == SpeechRunStateDone; }
+                    catch { alreadyFinished = true; }
+                    if (alreadyFinished)
+                    {
+                        try { voice.Resume(); } catch { }
+                        break;
+                    }
+                }
             }
 
             // One more, AFTER the loop — and it is the reading that matters.
@@ -392,8 +425,8 @@ internal static class Program
             long t2 = Stopwatch.GetTimestamp();
             proc.Refresh();
             double cpuSeconds = (proc.TotalProcessorTime - cpuAtStart).TotalSeconds;
-            Console.Out.WriteLine("RenderHost: Speak finished.");
-            return new SpeakTiming(Seconds(t0, t1), Seconds(t1, t2), cpuSeconds);
+            Console.Out.WriteLine(stopped ? "RenderHost: Speak aborted." : "RenderHost: Speak finished.");
+            return new SpeakTiming(Seconds(t0, t1), Seconds(t1, t2), cpuSeconds, stopped);
         }
         finally
         {
@@ -657,7 +690,11 @@ internal static class Program
         catch { return 0; }
     }
 
-    private static string ReadFourCc(BinaryReader br) => new(br.ReadChars(4));
+    private static string ReadFourCc(BinaryReader br)
+    {
+        byte[] b = br.ReadBytes(4);
+        return b.Length == 4 ? Encoding.ASCII.GetString(b) : string.Empty;
+    }
 
     private static bool TryReadText(string path, out string text, out int exitCode)
     {

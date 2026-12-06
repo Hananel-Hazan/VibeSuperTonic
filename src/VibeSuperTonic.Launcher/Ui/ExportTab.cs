@@ -361,29 +361,37 @@ internal sealed class ExportTab : UserControl
         // and preview length is short enough that file size is irrelevant.
         await RunWithButtonsDisabled(async ct =>
         {
-            await Task.Run(() =>
-            {
-                var log = new Progress<string>(LogLine);
-                SapiFileRender.RenderToWav(req, tempWav, log, ct, _renderProgress, _controlFile);
-            }, ct);
-
-            if (ct.IsCancellationRequested || !File.Exists(tempWav)) return;
-            // A valid WAV header is 44 bytes; anything at/near that means SAPI
-            // wrote a header but the engine produced no audio samples (which is
-            // exactly what an engine-side Synthesize failure looks like from
-            // here — SAPI swallows the engine's E_FAIL and returns "success").
-            long wavBytes = new FileInfo(tempWav).Length;
-            LogLine($"Preview WAV size: {wavBytes:N0} bytes ({(wavBytes <= 64 ? "EMPTY — engine produced no audio; see engine.log" : "has audio data")}).");
-            _status.Text = "Playing preview…";
             try
             {
-                using var player = new SoundPlayer(tempWav);
-                player.PlaySync();
+                await Task.Run(() =>
+                {
+                    var log = new Progress<string>(LogLine);
+                    SapiFileRender.RenderToWav(req, tempWav, log, ct, _renderProgress, _controlFile);
+                }, ct);
+
+                if (ct.IsCancellationRequested || !File.Exists(tempWav)) return;
+                // A valid WAV header is 44 bytes; anything at/near that means SAPI
+                // wrote a header but the engine produced no audio samples (which is
+                // exactly what an engine-side Synthesize failure looks like from
+                // here — SAPI swallows the engine's E_FAIL and returns "success").
+                long wavBytes = new FileInfo(tempWav).Length;
+                LogLine($"Preview WAV size: {wavBytes:N0} bytes ({(wavBytes <= 64 ? "EMPTY — engine produced no audio; see engine.log" : "has audio data")}).");
+                _status.Text = "Playing preview…";
+                try
+                {
+                    await Task.Run(() =>
+                    {
+                        using var player = new SoundPlayer(tempWav);
+                        using var reg = ct.Register(() => { try { player.Stop(); } catch { } });
+                        player.PlaySync();
+                    }, ct);
+                }
+                catch (OperationCanceledException) { throw; }
+                catch (Exception ex) { LogLine($"Preview playback failed: {ex.Message}"); }
             }
-            catch (Exception ex) { LogLine($"Preview playback failed: {ex.Message}"); }
             finally
             {
-                try { File.Delete(tempWav); } catch { }
+                try { if (File.Exists(tempWav)) File.Delete(tempWav); } catch { }
             }
         }, "Preview rendering…");
     }

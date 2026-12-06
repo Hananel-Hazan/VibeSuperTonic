@@ -205,18 +205,30 @@ internal static class EngineSettingsCache
         lock (_gate)
         {
             if (_everLoaded && _cachedMtimeTicks == mtimeTicks) return _cached;
-            var loaded = TryLoadFile(path);
-            if (loaded is null && _everLoaded && _loadedFromFile)
+            var loaded = TryLoadFile(path, out bool transientIoError);
+            if (loaded is null)
             {
-                // A file this process read successfully is now missing or
-                // unreadable: half-written, hand-edited into invalid JSON, or
-                // briefly absent while a writer replaces it. Keep the settings in
-                // force rather than dropping every voice to the built-in defaults
-                // mid-session (review item 66). The mtime is remembered so the
-                // broken file is not re-parsed on every Speak; the next write
-                // moves it and is read normally.
-                _cachedMtimeTicks = mtimeTicks;
-                return _cached;
+                if (transientIoError)
+                {
+                    // Transient I/O lock (e.g. anti-virus scan or concurrent replace):
+                    // keep current settings AND do NOT advance _cachedMtimeTicks so the
+                    // next Speak retries once the lock clears (#144).
+                    if (!_everLoaded)
+                    {
+                        _cached = ReadFromLegacyRegistry();
+                        _loadedFromFile = false;
+                    }
+                    return _cached;
+                }
+                if (_everLoaded && _loadedFromFile)
+                {
+                    // A file this process read successfully is now missing or
+                    // malformed JSON. Keep the settings in force rather than dropping
+                    // every voice to built-in defaults mid-session (review item 66).
+                    // Remember the mtime so the broken file is not re-parsed on every Speak.
+                    _cachedMtimeTicks = mtimeTicks;
+                    return _cached;
+                }
             }
             _cached = loaded ?? ReadFromLegacyRegistry();
             _loadedFromFile = loaded is not null;
@@ -230,8 +242,9 @@ internal static class EngineSettingsCache
     private static bool _loadedFromFile;
 
     /// <summary>The parsed file, or null when it is absent or does not parse.</summary>
-    private static EngineSettings? TryLoadFile(string path)
+    private static EngineSettings? TryLoadFile(string path, out bool transientIoError)
     {
+        transientIoError = false;
         if (!File.Exists(path)) return null;
         try
         {
@@ -240,7 +253,9 @@ internal static class EngineSettingsCache
             var parsed = JsonSerializer.Deserialize(fs, EngineSettingsJsonContext.Default.EngineSettings);
             if (parsed is not null) return parsed;
         }
-        catch { /* treated as absent */ }
+        catch (IOException) { transientIoError = true; }
+        catch (UnauthorizedAccessException) { transientIoError = true; }
+        catch { /* malformed JSON — treated as broken */ }
         return null;
     }
 

@@ -59,11 +59,17 @@ jobs:
       - name: Test platform-neutral code
         run: dotnet test src/VibeSuperTonic.Core.Tests/VibeSuperTonic.Core.Tests.csproj -c Release --nologo
 
-      - name: Restore + build engine (x64)
-        run: dotnet publish src/VibeSuperTonic.Engine/VibeSuperTonic.Engine.csproj -c Release -r win-x64 --no-self-contained --nologo
+      - name: Test Windows launcher logic
+        run: dotnet test src/VibeSuperTonic.Launcher.Tests/VibeSuperTonic.Launcher.Tests.csproj -c Release --nologo
 
-      - name: Restore + build engine (x86)
-        run: dotnet publish src/VibeSuperTonic.Engine/VibeSuperTonic.Engine.csproj -c Release -r win-x86 --no-self-contained --nologo
+      # pack-zip.ps1 publishes Engine (x64 + x86), Launcher, RenderHost, and
+      # TestHarness once and runs check-zip-tree.ps1 on the composed tree (#149).
+      - name: Compose release ZIP
+        # No -Version: the ZIP is named after <VstVersion>, which is what the
+        # binaries report and what check-zip-tree.ps1 requires. The commit id
+        # stays in the artifact name below.
+        run: ./build/pack-zip.ps1
+        shell: pwsh
 
       # The ORT 1.22.1 pin in VibeSuperTonic.Engine.csproj is load-bearing: 1.23.0
       # dropped the win-x86 native from the package, and the failure is silent —
@@ -82,16 +88,6 @@ jobs:
             throw "win-x86 publish contains no onnxruntime.dll. ORT was probably bumped past 1.22.1 — read the pin comment in src/VibeSuperTonic.Engine/VibeSuperTonic.Engine.csproj before changing that version."
           }
           Write-Host "OK: $($dll[0].FullName) ($([math]::Round($dll[0].Length/1MB,1)) MB)"
-
-      - name: Restore + build launcher (x64 single-file)
-        run: dotnet publish src/VibeSuperTonic.Launcher/VibeSuperTonic.Launcher.csproj -c Release -r win-x64 --nologo
-
-      - name: Compose release ZIP
-        # No -Version: the ZIP is named after <VstVersion>, which is what the
-        # binaries report and what check-zip-tree.ps1 requires. The commit id
-        # stays in the artifact name below.
-        run: ./build/pack-zip.ps1
-        shell: pwsh
 
       - name: Upload ZIP artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2

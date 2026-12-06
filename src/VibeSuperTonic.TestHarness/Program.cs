@@ -1490,7 +1490,6 @@ internal static partial class Program
             synth.SetOutputToDefaultAudioDevice();
 
             int wordEvents = 0;
-            int sentenceEvents = 0;
             var bookmarks = new List<string>();
             var firstWord = ""; var lastWord = "";
             synth.SpeakProgress += (s, e) =>

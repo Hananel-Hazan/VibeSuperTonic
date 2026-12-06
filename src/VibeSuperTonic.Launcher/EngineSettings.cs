@@ -223,6 +223,45 @@ internal static class EngineSettingsRegistry
         return TryLoadFile(DataPaths.SettingsFilePath) ?? ReadFromLegacyRegistry();
     }
 
+    /// <summary>
+    /// Loads settings strictly: returns <c>false</c> with a diagnostic message when
+    /// <c>settings.json</c> exists on disk but fails to read or parse (#144).
+    /// When the file is absent, succeeds with legacy registry values or defaults.
+    /// </summary>
+    public static bool TryLoadStrict(out EngineSettings? settings, out string? error) =>
+        TryLoadStrictFromPath(DataPaths.SettingsFilePath, out settings, out error);
+
+    internal static bool TryLoadStrictFromPath(string path, out EngineSettings? settings, out string? error)
+    {
+        if (!File.Exists(path))
+        {
+            settings = ReadFromLegacyRegistry();
+            error = null;
+            return true;
+        }
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
+            var parsed = JsonSerializer.Deserialize(fs, EngineSettingsJsonContext.Default.EngineSettings);
+            if (parsed is null)
+            {
+                settings = null;
+                error = $"settings.json deserialized to null: {path}";
+                return false;
+            }
+            settings = parsed;
+            error = null;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            settings = null;
+            error = ex.Message;
+            return false;
+        }
+    }
+
     /// <summary>The parsed file, or null when it is absent or does not parse.</summary>
     private static EngineSettings? TryLoadFile(string path)
     {
@@ -241,7 +280,7 @@ internal static class EngineSettingsRegistry
     /// JSON, or truncated. <see cref="Load"/> answers defaults for it, so anything
     /// that saves what it loaded would replace the user's file with defaults.
     /// </summary>
-    private static bool FileExistsButBroken(string path) => File.Exists(path) && TryLoadFile(path) is null;
+    internal static bool FileExistsButBroken(string path) => File.Exists(path) && TryLoadFile(path) is null;
 
     /// <summary>
     /// Before a save replaces a file that does not parse, keep a copy beside it
@@ -294,7 +333,7 @@ internal static class EngineSettingsRegistry
     /// <see cref="File.Replace(string, string, string?)"/>, and if both fail it
     /// throws with the old file still in place.</para>
     /// </summary>
-    private static void WriteReplacing(string path, byte[] bytes)
+    internal static void WriteReplacing(string path, byte[] bytes)
     {
         string tmp = path + ".tmp";
         lock (_writeGate)
@@ -341,13 +380,26 @@ internal static class EngineSettingsRegistry
     /// <summary>
     /// Begins a temporary settings change. Dispose restores the snapshot taken
     /// here and clears the on-disk safety net. Always use with <c>using</c>.
+    /// Refuses when <c>settings.json</c> exists on disk but fails to parse so a
+    /// temporary run cannot silently replace a broken user file with defaults (#144).
     /// </summary>
     public static SettingsRestoreScope BeginTemporaryChange(IProgress<string>? log = null)
     {
+        EnsureSettingsFileValidForTemporaryChange(DataPaths.SettingsFilePath);
         var snapshot = Load();
         try { ArmRestore(snapshot); }
         catch (Exception ex) { log?.Report($"WARNING: could not arm settings recovery: {ex.Message}"); }
         return new SettingsRestoreScope(snapshot, log);
+    }
+
+    internal static void EnsureSettingsFileValidForTemporaryChange(string path)
+    {
+        if (FileExistsButBroken(path))
+        {
+            throw new InvalidDataException(
+                $"settings.json does not parse, so temporary settings cannot be applied safely: {path}. " +
+                "Fix the file by hand, or delete it to start from the defaults, then retry.");
+        }
     }
 
     private static void ArmRestore(EngineSettings snapshot)
@@ -520,19 +572,72 @@ internal static class EngineSettingsRegistry
             return false;
         }
         var s = Load();
+        if (!TryApplySetting(s, key, value, out error)) return false;
         try
         {
+            Save(s);
+            return true;
+        }
+        catch (Exception ex) { error = ex.Message; return false; }
+    }
+
+    internal static bool TryApplySetting(EngineSettings s, string key, string value, out string? error)
+    {
+        error = null;
+        try
+        {
+            static bool CheckIntRange(string name, int v, int min, int max, out string? err)
+            {
+                if (v < min || v > max) { err = $"{name} must be between {min} and {max} (got {v})"; return false; }
+                err = null; return true;
+            }
+
+            static bool CheckFloatRange(string name, float v, float min, float max, out string? err)
+            {
+                if (float.IsNaN(v) || float.IsInfinity(v)) { err = $"{name}: that is not a number"; return false; }
+                if (v < min || v > max) { err = $"{name} must be between {min.ToString("0.##", CultureInfo.InvariantCulture)} and {max.ToString("0.##", CultureInfo.InvariantCulture)} (got {v.ToString("0.###", CultureInfo.InvariantCulture)})"; return false; }
+                err = null; return true;
+            }
+
             switch (key.ToLowerInvariant())
             {
                 case "preset":
-                    if (!Enum.TryParse<QualityPreset>(value, ignoreCase: true, out var p))
+                    if (!Enum.TryParse<QualityPreset>(value, ignoreCase: true, out var p) || !Enum.IsDefined(p))
                     { error = $"Unknown preset: {value}"; return false; }
                     s.ApplyPreset(p);
                     break;
-                case "totalstep":      s.TotalStep = int.Parse(value, CultureInfo.InvariantCulture); s.Preset = QualityPreset.Custom; break;
-                case "enginespeed":    s.EngineSpeed = float.Parse(value, CultureInfo.InvariantCulture); s.Preset = QualityPreset.Custom; break;
-                case "dsprate":        s.DspRate = float.Parse(value, CultureInfo.InvariantCulture); break;
-                case "defaultvoice":   s.DefaultVoice = value; break;
+                case "totalstep":
+                {
+                    int v = int.Parse(value, NumberStyles.Integer, CultureInfo.InvariantCulture);
+                    if (!CheckIntRange("TotalStep", v, 2, 24, out error)) return false;
+                    s.TotalStep = v; s.Preset = QualityPreset.Custom;
+                    break;
+                }
+                case "enginespeed":
+                {
+                    float v = float.Parse(value, NumberStyles.Float, CultureInfo.InvariantCulture);
+                    if (!CheckFloatRange("EngineSpeed", v, 0.5f, 2.0f, out error)) return false;
+                    s.EngineSpeed = v; s.Preset = QualityPreset.Custom;
+                    break;
+                }
+                case "dsprate":
+                {
+                    float v = float.Parse(value, NumberStyles.Float, CultureInfo.InvariantCulture);
+                    if (!CheckFloatRange("DspRate", v, 0.5f, 2.0f, out error)) return false;
+                    s.DspRate = v;
+                    break;
+                }
+                case "defaultvoice":
+                {
+                    var match = Voices.All.FirstOrDefault(v => v.Id.Equals(value.Trim(), StringComparison.OrdinalIgnoreCase));
+                    if (match is null)
+                    {
+                        error = $"Unknown voice: {value}. Supported: {string.Join(", ", Voices.All.Select(v => v.Id))}";
+                        return false;
+                    }
+                    s.DefaultVoice = match.Id;
+                    break;
+                }
                 case "language":
                 {
                     // Reject rather than silently coerce: a CLI --set is an explicit
@@ -548,21 +653,84 @@ internal static class EngineSettingsRegistry
                     s.Language = want;
                     break;
                 }
-                case "volumetrimdb":   s.VolumeTrimDb = float.Parse(value, CultureInfo.InvariantCulture); break;
-                case "maxchunkchars":  s.MaxChunkChars = int.Parse(value, CultureInfo.InvariantCulture); break;
-                case "minchunkchars":  s.MinChunkChars = int.Parse(value, CultureInfo.InvariantCulture); break;
-                case "interchunksilencems": s.InterChunkSilenceMs = int.Parse(value, CultureInfo.InvariantCulture); break;
-                case "synthesissilencesec": s.SynthesisSilenceSec = float.Parse(value, CultureInfo.InvariantCulture); break;
-                case "rateclampceiling":    s.RateClampCeiling = float.Parse(value, CultureInfo.InvariantCulture); break;
-                case "onnxthreads":         s.OnnxThreads = int.Parse(value, CultureInfo.InvariantCulture); break;
-                case "onnxinteropthreads":  s.OnnxInterOpThreads = int.Parse(value, CultureInfo.InvariantCulture); break;
+                case "volumetrimdb":
+                {
+                    float v = float.Parse(value, NumberStyles.Float, CultureInfo.InvariantCulture);
+                    if (!CheckFloatRange("VolumeTrimDb", v, -24f, 12f, out error)) return false;
+                    s.VolumeTrimDb = v;
+                    break;
+                }
+                case "maxchunkchars":
+                {
+                    int v = int.Parse(value, NumberStyles.Integer, CultureInfo.InvariantCulture);
+                    if (!CheckIntRange("MaxChunkChars", v, 40, 2000, out error)) return false;
+                    s.MaxChunkChars = v;
+                    break;
+                }
+                case "minchunkchars":
+                {
+                    int v = int.Parse(value, NumberStyles.Integer, CultureInfo.InvariantCulture);
+                    if (!CheckIntRange("MinChunkChars", v, 0, 2000, out error)) return false;
+                    s.MinChunkChars = v;
+                    break;
+                }
+                case "interchunksilencems":
+                {
+                    int v = int.Parse(value, NumberStyles.Integer, CultureInfo.InvariantCulture);
+                    if (!CheckIntRange("InterChunkSilenceMs", v, 0, 5000, out error)) return false;
+                    s.InterChunkSilenceMs = v;
+                    break;
+                }
+                case "synthesissilencesec":
+                {
+                    double v = double.Parse(value, NumberStyles.Float, CultureInfo.InvariantCulture);
+                    if (KnobRanges.Check("SynthesisSilenceSec", v) is { } rangeErr)
+                    { error = $"SynthesisSilenceSec {rangeErr}"; return false; }
+                    s.SynthesisSilenceSec = (float)v;
+                    break;
+                }
+                case "rateclampceiling":
+                {
+                    double v = double.Parse(value, NumberStyles.Float, CultureInfo.InvariantCulture);
+                    if (KnobRanges.Check("RateClampCeiling", v) is { } rangeErr)
+                    { error = $"RateClampCeiling {rangeErr}"; return false; }
+                    s.RateClampCeiling = (float)v;
+                    break;
+                }
+                case "onnxthreads":
+                {
+                    int v = int.Parse(value, NumberStyles.Integer, CultureInfo.InvariantCulture);
+                    if (!CheckIntRange("OnnxThreads", v, 0, 256, out error)) return false;
+                    s.OnnxThreads = v;
+                    break;
+                }
+                case "onnxinteropthreads":
+                {
+                    int v = int.Parse(value, NumberStyles.Integer, CultureInfo.InvariantCulture);
+                    if (KnobRanges.Check("OnnxInterOpThreads", v) is { } rangeErr)
+                    { error = $"OnnxInterOpThreads {rangeErr}"; return false; }
+                    s.OnnxInterOpThreads = v;
+                    break;
+                }
                 case "usedirectml":         s.UseDirectML = bool.Parse(value); break;
                 case "gpuonbattery":        s.GpuOnBattery = bool.Parse(value); break;
-                case "directmldeviceid":    s.DirectMLDeviceId = int.Parse(value, CultureInfo.InvariantCulture); break;
-                case "tailsilencems":       s.TailSilenceMs = int.Parse(value, CultureInfo.InvariantCulture); break;
+                case "directmldeviceid":
+                {
+                    int v = int.Parse(value, NumberStyles.Integer, CultureInfo.InvariantCulture);
+                    if (!CheckIntRange("DirectMLDeviceId", v, 0, 64, out error)) return false;
+                    s.DirectMLDeviceId = v;
+                    break;
+                }
+                case "tailsilencems":
+                {
+                    int v = int.Parse(value, NumberStyles.Integer, CultureInfo.InvariantCulture);
+                    if (!CheckIntRange("TailSilenceMs", v, -1, 5000, out error)) return false;
+                    s.TailSilenceMs = v;
+                    break;
+                }
                 case "pitchsemitones":
                 {
-                    double ps = double.Parse(value, CultureInfo.InvariantCulture);
+                    double ps = double.Parse(value, NumberStyles.Float, CultureInfo.InvariantCulture);
                     if (KnobRanges.Check("PitchSemitones", ps) is { } rangeErr)
                     {
                         error = rangeErr;
@@ -576,7 +744,6 @@ internal static class EngineSettingsRegistry
                 case "autodetectlanguage":  s.AutoDetectLanguage = bool.Parse(value); break;
                 default:               error = $"Unknown key: {key}"; return false;
             }
-            Save(s);
             return true;
         }
         catch (Exception ex) { error = ex.Message; return false; }

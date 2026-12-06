@@ -75,15 +75,11 @@ internal sealed class InferenceReport
     {
         var configured = new List<InferenceFact>();
 
-        EngineSettings? settings = null;
-        try { settings = EngineSettingsRegistry.Load(); }
-        catch (Exception ex)
+        if (!EngineSettingsRegistry.TryLoadStrict(out var settings, out var settingsError) || settings is null)
         {
-            configured.Add(new("Settings", $"unreadable — {ex.Message}"));
-        }
-
-        if (settings is null)
+            configured.Add(new("Settings", $"unreadable — {settingsError ?? "failed to parse settings.json"}"));
             return new InferenceReport(configured, ReadLive(), "unknown (settings unreadable)");
+        }
 
         // ---- Mirror of the engine's decision, in the engine's order.
         //
