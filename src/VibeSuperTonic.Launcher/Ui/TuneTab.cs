@@ -1,5 +1,6 @@
 using System.Windows.Forms;
 using VibeSuperTonic.Core.Audio;
+using VibeSuperTonic.Core.Settings;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Launcher.Host;
 
@@ -21,6 +22,7 @@ internal sealed class TuneTab : UserControl
     private readonly Label _volumeTrimLabel;
     private readonly ComboBox _defaultVoice;
     private readonly ComboBox _language;
+    private readonly CheckBox _textCleanupEnabled;
     private readonly Button _save, _testVoice, _clearOverrides;
     private readonly Label _bannerLabel;
     private bool _suppress;
@@ -128,6 +130,15 @@ internal sealed class TuneTab : UserControl
         languageTip.SetToolTip(_language, "Applies to the scope selected above — globally, or to one voice.");
         _language.SelectedIndexChanged += (_, _) => OnAnyChanged();
         body.Controls.Add(_language, 1, 7);
+
+        body.Controls.Add(new Label { Text = "Text cleanup", AutoSize = true, Margin = new Padding(0, 8, 12, 0) }, 0, 8);
+        _textCleanupEnabled = new CheckBox
+        {
+            Text = "Clean noisy formatting before speaking (URLs, Markdown, code blocks, emojis)",
+            AutoSize = true,
+            Margin = new Padding(0, 6, 0, 0),
+        };
+        body.Controls.Add(_textCleanupEnabled, 1, 8);
 
         // Buttons
         var buttons = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 40, Padding = new Padding(8) };
@@ -264,6 +275,8 @@ internal sealed class TuneTab : UserControl
                 default:                     _rCustom.Checked   = true; break;
             }
             UpdateLabels();
+            _textCleanupEnabled.Checked = s.TextCleanup?.Enabled ?? true;
+            _textCleanupEnabled.Enabled = _scope.SelectedIndex == 0;
             _clearOverrides.Visible = s.PerVoice.Count > 0;
         }
         finally { _suppress = false; }
@@ -290,6 +303,8 @@ internal sealed class TuneTab : UserControl
         if (_scope.SelectedIndex == 0)
         {
             // Global write — per-voice overrides come along in the clone.
+            snapshot.TextCleanup ??= new TextCleanupOptions();
+            snapshot.TextCleanup.Enabled = _textCleanupEnabled.Checked;
             EngineSettingsRegistry.Save(snapshot);
         }
         else

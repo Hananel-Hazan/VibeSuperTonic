@@ -74,6 +74,7 @@ public sealed class PronunciationsTab : UserControl
     private readonly PendingEdits _edits = new();
     private JsonObject _root = new();
     private string? _path;
+    private TextCleanupOptions? _textCleanup;
     private int _selectedIndex = -1;
     private int _refreshSeq;
     private int _pendingForceSeq;
@@ -301,6 +302,7 @@ public sealed class PronunciationsTab : UserControl
         }
 
         _path = path;
+        _textCleanup = LoadTextCleanupFromSiblingSettings(path);
         if (force) _edits.Discard(() => { });
 
         // ONLY WHEN THERE IS NOTHING TO LOSE. This runs on every visit to the
@@ -883,7 +885,10 @@ public sealed class PronunciationsTab : UserControl
             var compiled = config.Rules.Select(PronunciationsConfig.Compile).ToList();
             string before = _sample.Text ?? "";
             string? previewLang = (_previewLanguage.SelectedItem as PickerRow)?.Value is { Length: > 0 } pl ? pl : null;
-            string after = config.Apply(before, compiled, previewLang, out _);
+            string cleaned = _textCleanup is { Enabled: true }
+                ? SpeechTextCleaner.Clean(before, _textCleanup, out _)
+                : before;
+            string after = config.Apply(cleaned, compiled, previewLang, out _);
 
             _preview.Text = before == after ? "no rule changes this text." : after;
         }
@@ -892,6 +897,42 @@ public sealed class PronunciationsTab : UserControl
             // A half-typed regular expression is the ordinary state of this
             // control, not an error worth a dialog.
             _preview.Text = $"cannot apply yet: {ex.Message}";
+        }
+    }
+
+    private static TextCleanupOptions? LoadTextCleanupFromSiblingSettings(string pronunciationsPath)
+    {
+        try
+        {
+            string? dir = Path.GetDirectoryName(pronunciationsPath);
+            if (string.IsNullOrEmpty(dir)) return null;
+            string settingsPath = Path.Combine(dir, "settings.json");
+            if (!File.Exists(settingsPath)) return null;
+            var root = SettingsFile.Read(settingsPath);
+            if (root[SettingsSchema.TextCleanupKey] is not JsonObject tc) return null;
+            return new TextCleanupOptions
+            {
+                Enabled = tc.Bool("Enabled") ?? true,
+                CodeBlocks = tc.String("CodeBlocks") ?? "label",
+                CodeBlockLabel = tc.String("CodeBlockLabel") ?? "code block",
+                TimestampsAndQuotes = tc.Bool("TimestampsAndQuotes") ?? false,
+                Markdown = tc.Bool("Markdown") ?? true,
+                Urls = tc.String("Urls") ?? "label",
+                UrlLabel = tc.String("UrlLabel") ?? "URL link",
+                Emails = tc.String("Emails") ?? "label",
+                EmailLabel = tc.String("EmailLabel") ?? "email address",
+                Dividers = tc.Bool("Dividers") ?? true,
+                HashesAndPaths = tc.String("HashesAndPaths") ?? "short",
+                UuidLabel = tc.String("UuidLabel") ?? "ID",
+                HashLabel = tc.String("HashLabel") ?? "hash",
+                Citations = tc.Bool("Citations") ?? false,
+                EmojisAndLigatures = tc.Bool("EmojisAndLigatures") ?? true,
+                SplitIdentifiers = tc.Bool("SplitIdentifiers") ?? false,
+            };
+        }
+        catch
+        {
+            return null;
         }
     }
 

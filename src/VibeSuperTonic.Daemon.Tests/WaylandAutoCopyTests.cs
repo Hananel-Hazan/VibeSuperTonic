@@ -235,6 +235,69 @@ public sealed class WaylandAutoCopyTests
         Assert.True(opened[0].Disposed);
     }
 
+    [Fact]
+    public void AutoCopy_restores_prior_clipboard_when_unchanged_and_skips_when_user_changed_it()
+    {
+        var d = new Desktop
+        {
+            Primary = "Old.",
+            Clipboard = "User important clipboard",
+            Highlighted = "AutoCopied highlight",
+        };
+        string? restored = null;
+        var restorer = new RecordingRestorer(t => { restored = t; d.Clipboard = t; });
+        var source = new WaylandSelectionSource(
+            false,
+            isPrimary => new WaylandNative.WaylandCapture(true, true, true, isPrimary ? d.Primary : d.Clipboard, null),
+            d,
+            copyWaitMs: 60,
+            clipboardRestorer: restorer);
+
+        var res = source.Capture();
+        Assert.True(res.Ok);
+        Assert.Equal("AutoCopied highlight", res.Text);
+        Assert.Equal("User important clipboard", restored);
+        Assert.Equal("User important clipboard", d.Clipboard);
+
+        // If user changed the clipboard concurrently before restore check, never clobber it.
+        restored = null;
+        int clipReads = 0;
+        var d2 = new Desktop
+        {
+            Primary = "Old.",
+            Clipboard = "Initial",
+            Highlighted = "AutoCopied",
+        };
+        var source2 = new WaylandSelectionSource(
+            false,
+            isPrimary =>
+            {
+                if (isPrimary) return new(true, true, true, d2.Primary, null);
+                clipReads++;
+                // Read 1 = before ("Initial"), Read 2 = poll ("AutoCopied"), Read 3 = restore check (user copied "NewUserCopy").
+                string val = clipReads switch
+                {
+                    1 => "Initial",
+                    2 => "AutoCopied",
+                    _ => "NewUserCopy",
+                };
+                return new(true, true, true, val, null);
+            },
+            d2,
+            copyWaitMs: 60,
+            clipboardRestorer: new RecordingRestorer(t => restored = t));
+
+        var res2 = source2.Capture();
+        Assert.True(res2.Ok);
+        Assert.Equal("AutoCopied", res2.Text);
+        Assert.Null(restored);
+    }
+
+    private sealed class RecordingRestorer(Action<string> onRestore) : IClipboardRestorer
+    {
+        public void Restore(string text) => onRestore(text);
+    }
+
     private sealed class CountingReader(Desktop d) : WaylandSelectionSource.ISelectionReader
     {
         public int Reads;

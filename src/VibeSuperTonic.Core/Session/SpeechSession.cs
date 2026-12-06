@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Text.RegularExpressions;
 using VibeSuperTonic.Core.Audio;
+using VibeSuperTonic.Core.Settings;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Text;
 
@@ -94,7 +95,8 @@ public sealed record SpeechSessionOptions(
     bool TrimLeadingSilence = false,
     double PitchSemitones = 0.0,
     string? Language = null,
-    Func<string, IReadOnlyList<SpeechUtteranceRun>>? PlanRuns = null);
+    Func<string, IReadOnlyList<SpeechUtteranceRun>>? PlanRuns = null,
+    TextCleanupOptions? TextCleanup = null);
 
 /// <summary>
 /// One utterance at a time, from text to speakers, with a running answer to
@@ -634,7 +636,7 @@ public sealed class SpeechSession : IDisposable
                 string slice = activeText.Substring(runStart, runLen);
                 string? activeLang = run.Language ?? (run.Synthesis as SupertonicOptions)?.Language;
                 string spoken = SynthTextPipeline.Prepare(
-                    slice, options.Pronunciations, options.CompiledPronunciations, out var pipelineMap, activeLang);
+                    slice, options.Pronunciations, options.CompiledPronunciations, out var pipelineMap, activeLang, options.TextCleanup);
 
                 bool firstRunWithChunks = chunks.Count == 0;
                 foreach (var c in SentenceChunker.ChunkWithOffsets(

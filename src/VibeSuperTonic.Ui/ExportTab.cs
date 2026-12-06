@@ -65,6 +65,7 @@ public sealed class ExportTab : UserControl
     private readonly Button _load = new() { Content = "Load text file…" };
     private readonly Button _useReader = new() { Content = "Use the last text read" };
     private readonly Button _read = new() { Content = "Read" };
+    private readonly CheckBox _splitChapters = new() { Content = "Split chapters (# headings / ---) into numbered files" };
 
     private const string DefaultVoiceLabel = "Default voice (from Tune)";
     private List<VoiceEntry> _voices = [];
@@ -118,6 +119,7 @@ public sealed class ExportTab : UserControl
         AutomationProperties.SetName(_load, "Load text file");
         AutomationProperties.SetName(_useReader, "Use the last text read");
         AutomationProperties.SetName(_read, "Read text aloud");
+        AutomationProperties.SetName(_splitChapters, "Split chapters into numbered files");
 
         _load.Click += async (_, _) => await LoadFileAsync();
 
@@ -159,6 +161,7 @@ public sealed class ExportTab : UserControl
                     Children = { Ui.Label("Voice"), _voice, Ui.Label("Format"), _format, _bitrateLabel, _bitrate },
                 },
                 _formatNote,
+                _splitChapters,
                 new StackPanel
                 {
                     Orientation = Orientation.Horizontal,
@@ -494,54 +497,86 @@ public sealed class ExportTab : UserControl
                 return;
             }
 
-            var session = _client.OpenRender(new Request
-            {
-                Verb = RequestVerb.Render,
-                Voice = voice,
-                Text = text,
-            });
-            if (session is null)
-            {
-                _statusSeq++;
-                _status.Text = "No daemon is running. Press the hotkey once, or start it from the banner.";
-                return;
-            }
+            // Split long text (>2 MB) automatically or whenever the chapter toggle is checked,
+            // except in Document Portal paths where only the single chosen filename is writable.
+            bool split = !ExportRunner.InDocumentPortal(path)
+                         && (_splitChapters.IsChecked == true || ChapterSplitter.ShouldAutoSplit(text));
+            IReadOnlyList<ExportChapter> chapters = split
+                ? ChapterSplitter.Split(text, forceSplitOnHeadings: _splitChapters.IsChecked == true)
+                : [new ExportChapter(1, null, text)];
 
-            _session = session;
             _cancelRequested = false;
             SetBusy(true);
             busySet = true;
             int renderStatusSeq = ++_statusSeq;
-            _status.Text = "Rendering…";
-
             var ffmpeg = _ffmpeg;
             int rate = (_voices.FirstOrDefault(v => v.Id == voice) ?? _voices.FirstOrDefault(v => v.IsDefault))
                 ?.SampleRate ?? 22050;
-            ExportOutcome outcome = await Task.Run(() =>
+
+            ExportOutcome outcome = new(ExportStatus.Done, "");
+            var writtenPaths = new List<string>(chapters.Count);
+
+            for (int ci = 0; ci < chapters.Count; ci++)
             {
-                try
+                if (_cancelRequested)
                 {
-                    return ExportRunner.Run(
-                        session.ReadLine, format, path, ffmpeg,
-                        () => _cancelRequested,
-                        samples => Dispatcher.UIThread.Post(() =>
-                        {
-                            if (_session == session && !_cancelRequested && _statusSeq == renderStatusSeq)
-                                _status.Text = $"Rendering… {samples / (double)rate:F0} s of audio so far";
-                        }),
-                        bitrateKbps: bitrate);
+                    outcome = new ExportOutcome(ExportStatus.Cancelled, "cancelled");
+                    break;
                 }
-                finally
+
+                var chapter = chapters[ci];
+                string chapterPath = ChapterSplitter.BuildChapterPath(path, chapter.Index, chapters.Count);
+                string chapterPrefix = chapters.Count > 1
+                    ? $"Rendering chapter {chapter.Index}/{chapters.Count}… "
+                    : "Rendering… ";
+                _status.Text = chapterPrefix.TrimEnd();
+
+                var session = _client.OpenRender(new Request
                 {
-                    session.Dispose();
+                    Verb = RequestVerb.Render,
+                    Voice = voice,
+                    Text = chapter.Text,
+                });
+                if (session is null)
+                {
+                    _statusSeq++;
+                    _status.Text = "No daemon is running. Press the hotkey once, or start it from the banner.";
+                    return;
                 }
-            });
+
+                _session = session;
+                outcome = await Task.Run(() =>
+                {
+                    try
+                    {
+                        return ExportRunner.Run(
+                            session.ReadLine, format, chapterPath, ffmpeg,
+                            () => _cancelRequested,
+                            samples => Dispatcher.UIThread.Post(() =>
+                            {
+                                if (_session == session && !_cancelRequested && _statusSeq == renderStatusSeq)
+                                    _status.Text = $"{chapterPrefix}{samples / (double)rate:F0} s of audio so far";
+                            }),
+                            bitrateKbps: bitrate);
+                    }
+                    finally
+                    {
+                        session.Dispose();
+                    }
+                });
+
+                if (outcome.Status != ExportStatus.Done) break;
+                writtenPaths.Add(chapterPath);
+            }
 
             _statusSeq++;
             _status.Text = outcome.Status switch
             {
+                ExportStatus.Done when writtenPaths.Count > 1 => $"Saved {writtenPaths.Count} chapters ({writtenPaths[0]} … {writtenPaths[^1]})",
                 ExportStatus.Done => $"Saved {path}",
-                ExportStatus.Cancelled => "Cancelled. No file was written.",
+                ExportStatus.Cancelled => writtenPaths.Count > 0
+                    ? $"Cancelled after {writtenPaths.Count} chapter(s)."
+                    : "Cancelled. No file was written.",
                 // A reading that started after the check: same message, same wait.
                 _ => _busy.FromRefusal(outcome.Message) ?? $"Export failed: {outcome.Message}",
             };
@@ -587,6 +622,7 @@ public sealed class ExportTab : UserControl
         _voice.IsEnabled = !busy;
         _format.IsEnabled = !busy;
         _bitrate.IsEnabled = !busy;
+        _splitChapters.IsEnabled = !busy;
         _progress.IsVisible = busy;
     }
 }

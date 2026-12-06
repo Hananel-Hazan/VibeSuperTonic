@@ -421,18 +421,22 @@ bool useWayland = forced switch
     "x11" => false,
     _ => WaylandNative.CanConnect(),
 };
-// AutoCopy presses Ctrl+C through the desktop's portal, so it exists on Wayland
-// only. Read once, like ClipboardFallback.
+// AutoCopy presses Ctrl+C through the desktop's RemoteDesktop portal (supported
+// unsandboxed as well as inside Snap and Flatpak). Read once, like ClipboardFallback.
 ICopyKey? copyKey = useWayland && config.Settings.AutoCopy
     ? new PortalCopyKey(config.DataDir, DaemonLog.Write)
     : null;
 using IDisposable? copyKeyDisposable = copyKey as IDisposable;
+IClipboardRestorer? clipboardRestorer = copyKey is not null
+    ? new WlCopyClipboardRestorer(DaemonLog.Write)
+    : null;
 DaemonServer? serverRef = null;
 ISelectionSource selectionSource = useWayland
     ? new WaylandSelectionSource(
         config.Settings.ClipboardFallback,
         copyKey,
-        () => serverRef?.UiFocused ?? false)
+        () => serverRef?.UiFocused ?? false,
+        clipboardRestorer)
     : new X11SelectionSource(
         config.Settings.ClipboardFallback,
         pid => serverRef?.IsOwnUiPid(pid) ?? false);
@@ -444,6 +448,27 @@ using var server = serverRef = new DaemonServer(
     options, config, engines, session,
     selectionSource, sink,
     synthesizerFor, switcher, engines, installCheck, diagnostics);
+
+var earconGate = new SemaphoreSlim(1, 1);
+server.EarconPlayer = kind => _ = Task.Run(() =>
+{
+    if (!earconGate.Wait(0)) return;
+    try
+    {
+        short[] pcm = Earcons.Generate(kind, 22050);
+        using var cueSink = new PulseAudioSink(22050, "VibeSuperTonic Cue");
+        cueSink.Write(pcm);
+        cueSink.Drain();
+    }
+    catch
+    {
+        // Audio cues are purely optional; never surface cue errors.
+    }
+    finally
+    {
+        earconGate.Release();
+    }
+});
 
 // BEFORE the tray and before --preload. A daemon that has lost the race for the
 // socket must not register a tray icon on its way out, and a preloading daemon
@@ -527,6 +552,32 @@ session.Emitted += tray.OnSessionEvent;
 server.UiAttachedChanged += tray.OnUiAttachedChanged;
 await tray.StartAsync();
 
+// MPRIS2 media-player controls for headphones and desktop media widgets.
+// Active-only bus-name lifecycle: claims org.mpris.MediaPlayer2.vibesupertonic
+// (or .io.github.hananel_hazan.VibeSuperTonic in Flatpak) only while speaking/paused.
+using var mpris = new MprisController(
+    server.Invoke,
+    tray.OpenWindow,
+    () => config.Settings.MprisEnabled,
+    () => config.Settings.MprisShowTextSnippet,
+    () => server.CurrentRateScale,
+    DaemonLog.Write);
+session.Emitted += mpris.OnSessionEvent;
+server.ConfigReloaded += mpris.OnConfigChanged;
+await mpris.StartAsync();
+
+// GlobalShortcuts portal (v1/v2) + background autostart (Background portal / XDG .desktop).
+var background = new PortalBackground(DaemonLog.Write);
+using var shortcuts = new PortalShortcuts(
+    server.Invoke,
+    () => config.Settings.ShortcutsMode,
+    background,
+    DaemonLog.Write);
+server.ShortcutsStatus = shortcuts.Snapshot;
+server.ShortcutsConfigureHandler = shortcuts.ConfigureAsync;
+server.ConfigReloaded += shortcuts.OnConfigChanged;
+await shortcuts.StartAsync();
+
 if (preload)
 {
     await startupSelection;
@@ -548,7 +599,12 @@ try { await session.Completion.WaitAsync(TimeSpan.FromSeconds(5)); } catch { /* 
 // A Piper build still running must not outlive the router it is building into.
 try { await startupSelection.WaitAsync(TimeSpan.FromSeconds(5)); } catch { /* going away */ }
 
-// Unsubscribe before TrayIcon's using-scope disposes ahead of DaemonServer (#164).
+// Unsubscribe before TrayIcon/MprisController/PortalShortcuts using-scopes dispose ahead of DaemonServer (#164).
+server.ConfigReloaded -= shortcuts.OnConfigChanged;
+server.ShortcutsStatus = null;
+server.ShortcutsConfigureHandler = null;
+server.ConfigReloaded -= mpris.OnConfigChanged;
+session.Emitted -= mpris.OnSessionEvent;
 server.UpdatePending -= tray.OnUpdatePending;
 session.Emitted -= tray.OnSessionEvent;
 server.UiAttachedChanged -= tray.OnUiAttachedChanged;

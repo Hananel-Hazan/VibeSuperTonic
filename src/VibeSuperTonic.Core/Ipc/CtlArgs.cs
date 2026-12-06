@@ -54,6 +54,12 @@ public sealed class CtlArgs
     public bool TextFromStdin { get; private set; }
     /// <summary><c>read --clipboard</c>: the clipboard instead of the selection (item 95).</summary>
     public bool FromClipboard { get; private set; }
+    /// <summary><c>render --split-chapters</c>: split long text into numbered chapter files (#100).</summary>
+    public bool SplitChapters { get; private set; }
+    /// <summary><c>diagnostics --bundle</c>: write a text-redacted diagnostics ZIP bundle.</summary>
+    public bool DiagnosticsBundle { get; private set; }
+    /// <summary>Optional output path for <c>diagnostics --bundle=PATH</c>.</summary>
+    public string? BundleOutPath { get; private set; }
 
     public string? Voice { get; private set; }
     public string? Language { get; private set; }
@@ -61,6 +67,7 @@ public sealed class CtlArgs
     public int? Volume { get; private set; }
     public int? Pitch { get; private set; }
     public bool? TrimLeadingSilence { get; private set; }
+    public int? Bitrate { get; private set; }
     public string OutPath { get; private set; } = "-";
     public ExportFormat? ExportFormat { get; private set; }
 
@@ -134,7 +141,15 @@ public sealed class CtlArgs
                 case "--clipboard": r.FromClipboard = true; break;
                 case "--trim-leading-silence": r.TrimLeadingSilence = true; break;
                 case "--no-trim-leading-silence": r.TrimLeadingSilence = false; break;
-                case "--voice" or "--language" or "--rate" or "--volume" or "--pitch" or "--out" or "--format" or "--sentence":
+                case "--split-chapters": r.SplitChapters = true; break;
+                case "--bundle":
+                    r.DiagnosticsBundle = true;
+                    if (inline is { Length: > 0 }) r.BundleOutPath = inline;
+                    else if (i + 1 < optionCount && !args[i + 1].StartsWith("--", StringComparison.Ordinal)
+                             && args[i + 1].EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                        r.BundleOutPath = args[++i];
+                    continue;
+                case "--voice" or "--language" or "--rate" or "--volume" or "--pitch" or "--bitrate" or "--out" or "--format" or "--sentence":
                     isFlag = false;
                     break;
                 default:
@@ -174,6 +189,11 @@ public sealed class CtlArgs
                     if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int pitch))
                         return Fail("--pitch needs a whole number from -100 to 100, e.g. `--pitch 30`");
                     r.Pitch = pitch; break;
+                case "--bitrate":
+                    if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int bitrate)
+                        || !ExportFormats.Bitrates.Contains(bitrate))
+                        return Fail($"--bitrate needs one of: {string.Join(", ", ExportFormats.Bitrates)} (kbit/s)");
+                    r.Bitrate = bitrate; break;
                 case "--out":
                     if (string.IsNullOrEmpty(value)) return Fail("--out needs a path, or - for stdout");
                     r.OutPath = value; hasOut = true; break;
@@ -223,10 +243,18 @@ public sealed class CtlArgs
             if (r.Volume is not null) return Fail("--volume is for `render`");
             if (r.Pitch is not null) return Fail("--pitch is for `render`");
             if (r.TrimLeadingSilence is not null) return Fail("--trim-leading-silence is for `render`");
+            if (r.Bitrate is not null) return Fail("--bitrate is for `render`");
+            if (r.SplitChapters) return Fail("--split-chapters is for `render`");
             if (r.Marks) return Fail("--marks is for `render`");
             if (hasOut) return Fail("--out is for `render`");
             if (formatText is not null) return Fail("--format is for `render`");
         }
+
+        if (r.SplitChapters && r.OutPath == "-")
+            return Fail("--split-chapters needs --out FILE");
+
+        if (r.DiagnosticsBundle && verb != RequestVerb.Diagnostics)
+            return Fail("--bundle is for `diagnostics`");
 
         if (r.OutPath != "-" && r.OutPath.EndsWith(".aac", StringComparison.OrdinalIgnoreCase))
             return Fail("--out *.aac is not written: AAC is exported in an MP4 container, name it .m4a");

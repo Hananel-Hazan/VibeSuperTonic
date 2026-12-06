@@ -64,6 +64,7 @@ internal sealed class EngineSettings
     public float  PitchSemitones      { get; set; } = 0f;
     public bool?  TrimChunkEdges      { get; set; }
     public bool?  TrimLeadingSilence  { get; set; }
+    public TextCleanupOptions? TextCleanup { get; set; }
 
     public Dictionary<string, VoiceOverride> PerVoice { get; set; } = new();
 
@@ -116,6 +117,7 @@ internal sealed class EngineSettings
             PitchSemitones      = pv.PitchSemitones ?? PitchSemitones,
             TrimChunkEdges      = pv.TrimChunkEdges ?? TrimChunkEdges,
             TrimLeadingSilence  = pv.TrimLeadingSilence ?? TrimLeadingSilence,
+            TextCleanup         = TextCleanup,
         };
     }
 }

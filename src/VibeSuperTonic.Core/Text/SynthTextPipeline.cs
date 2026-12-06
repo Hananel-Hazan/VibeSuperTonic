@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using VibeSuperTonic.Core.Settings;
 
 namespace VibeSuperTonic.Core.Text;
 
@@ -26,12 +27,14 @@ public static class SynthTextPipeline
     /// <param name="compiled">Cached regexes matching <c>pron.Rules</c> by index, or null to compile on demand.</param>
     /// <param name="map">Maps an index in the returned string back to an index in <paramref name="text"/>.</param>
     /// <param name="language">Active language for per-language pronunciation rules, or null for universal rules only.</param>
+    /// <param name="textCleanup">Optional smart speech text cleanup rules run right after dehyphenation and before pronunciation rules.</param>
     public static string Prepare(
         string text,
         PronunciationsConfig? pron,
         IReadOnlyList<Regex?>? compiled,
         out TextOffsetMap map,
-        string? language = null)
+        string? language = null,
+        TextCleanupOptions? textCleanup = null)
     {
         if (string.IsNullOrEmpty(text))
         {
@@ -41,23 +44,37 @@ public static class SynthTextPipeline
 
         string joined = Dehyphenator.Join(text, out var joinMap);
 
+        string cleaned;
+        TextOffsetMap cleanMap;
+        if (textCleanup is { Enabled: true })
+        {
+            cleaned = SpeechTextCleaner.Clean(joined, textCleanup, out cleanMap);
+        }
+        else
+        {
+            cleaned = joined;
+            cleanMap = TextOffsetMap.Identity(joined.Length);
+        }
+
         string rewritten;
         TextOffsetMap pronMap;
         if (pron is null)
         {
-            rewritten = joined;
-            pronMap = TextOffsetMap.Identity(joined.Length);
+            rewritten = cleaned;
+            pronMap = TextOffsetMap.Identity(cleaned.Length);
         }
         else
         {
-            rewritten = pron.Apply(joined, compiled, language, out pronMap);
+            rewritten = pron.Apply(cleaned, compiled, language, out pronMap);
         }
 
         string spoken = TextSanitizer.SanitizeForSynth(rewritten, out var sanitizerMap);
 
-        // sanitizerMap: spoken -> rewritten. pronMap: rewritten -> joined.
-        // joinMap: joined -> source.
-        map = TextOffsetMap.Chain(TextOffsetMap.Chain(sanitizerMap, pronMap), joinMap);
+        // sanitizerMap: spoken -> rewritten. pronMap: rewritten -> cleaned.
+        // cleanMap: cleaned -> joined. joinMap: joined -> source.
+        map = TextOffsetMap.Chain(
+            TextOffsetMap.Chain(TextOffsetMap.Chain(sanitizerMap, pronMap), cleanMap),
+            joinMap);
         return spoken;
     }
 }

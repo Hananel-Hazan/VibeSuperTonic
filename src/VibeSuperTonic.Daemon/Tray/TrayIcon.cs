@@ -56,6 +56,7 @@ internal sealed class TrayIcon : IDisposable
     private string? _watcherOwner;
 
     private TrayState _state = TrayState.Idle;
+    private bool _paused;
     private string _notice = "";
     private int _sentences;
 
@@ -195,12 +196,13 @@ internal sealed class TrayIcon : IDisposable
     /// </summary>
     public void OnSessionEvent(SessionEvent evt)
     {
-        var before = (_state, _notice, _sentences);
+        var before = (_state, _paused, _notice, _sentences);
 
         switch (evt.Kind)
         {
             case SessionEventKind.StateChanged when evt.State == SpeechState.Preparing:
                 _state = TrayState.Preparing;
+                _paused = false;
 
                 // Text and Notice ride on the Preparing transition and only
                 // there — which is exactly why the tooltip can say how much
@@ -222,7 +224,19 @@ internal sealed class TrayIcon : IDisposable
                 // the utterance, so clearing it on Idle meant the hotkey user,
                 // who has only this tooltip, never saw either. It lasts until the
                 // next press, whose Preparing replaces it.
-                if (_state == TrayState.Idle) _sentences = 0;
+                if (_state == TrayState.Idle)
+                {
+                    _sentences = 0;
+                    _paused = false;
+                }
+                break;
+
+            case SessionEventKind.Paused:
+                _paused = true;
+                break;
+
+            case SessionEventKind.Resumed:
+                _paused = false;
                 break;
 
             case SessionEventKind.Error:
@@ -235,7 +249,7 @@ internal sealed class TrayIcon : IDisposable
                 break;
         }
 
-        if (before != (_state, _notice, _sentences)) Refresh();
+        if (before != (_state, _paused, _notice, _sentences)) Refresh();
     }
 
     /// <summary>Called when a window attaches or detaches: the icon carries that too.</summary>
@@ -257,6 +271,8 @@ internal sealed class TrayIcon : IDisposable
     {
         string head = _state switch
         {
+            TrayState.Speaking or TrayState.Preparing when _paused && _sentences > 1 => $"paused ({_sentences} sentences)",
+            TrayState.Speaking or TrayState.Preparing when _paused => "paused",
             TrayState.Speaking or TrayState.Preparing when _sentences > 1 => $"speaking {_sentences} sentences",
             TrayState.Speaking => "speaking",
             TrayState.Preparing => "preparing…",
@@ -300,11 +316,9 @@ internal sealed class TrayIcon : IDisposable
             () => _state == TrayState.Idle ? "Read the selection" : "Stop reading",
             () => Invoke(RequestVerb.Toggle)),
 
-        // Item 92. Only while something is being read: idle, there is nothing
-        // to pause. One label for both directions, because the session does not
-        // announce a pause and the daemon decides which one the click means.
+        // Item 92 + Batch 0 Paused/Resumed events: show exact next action.
         new MenuRow(6,
-            () => "Pause or resume reading",
+            () => _paused ? "Resume reading" : "Pause reading",
             () => Invoke(RequestVerb.PauseToggle))
         { Visible = () => _state != TrayState.Idle },
 
@@ -396,7 +410,7 @@ internal sealed class TrayIcon : IDisposable
     /// </summary>
     private readonly WindowLaunchGate _launchGate = new();
 
-    private void OpenWindow()
+    internal void OpenWindow()
     {
         // Raising an already-open window would need the UI to be listening for
         // it. Launching a second one instead would be worse than doing nothing,

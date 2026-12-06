@@ -406,7 +406,7 @@ public sealed partial class DaemonServer
                     {
                         string slice = fragment.Text.Substring(sr.Start, sr.Length);
                         string spoken = SynthTextPipeline.Prepare(
-                            slice, options.Pronunciations, options.CompiledPronunciations, out _, sr.Language);
+                            slice, options.Pronunciations, options.CompiledPronunciations, out _, sr.Language, options.TextCleanup);
                         if (string.IsNullOrWhiteSpace(spoken)) continue;
 
                         bool first = !steps.Any(s => s.Text is not null);

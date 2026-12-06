@@ -7,6 +7,7 @@ using VibeSuperTonic.Engine.Synth;
 using VibeSuperTonic.Engine.Telemetry;
 using VibeSuperTonic.Core.Audio;
 using VibeSuperTonic.Core.Diagnostics;
+using VibeSuperTonic.Core.Settings;
 using VibeSuperTonic.Core.Synthesis;
 
 namespace VibeSuperTonic.Engine;
@@ -1336,7 +1337,8 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
                                                  ?? SupertonicLanguages.Normalize(globalSettings.ResolveFor(runVoice).Language);
 
                                 string runSpoken = SynthTextPipeline.Prepare(
-                                    slice, pron, pronCompiled, out var runOffsets, detectedLang);
+                                    slice, pron, pronCompiled, out var runOffsets, detectedLang,
+                                    speakPunctuation ? null : (globalSettings.TextCleanup ?? new TextCleanupOptions()));
                                 if (string.IsNullOrEmpty(runSpoken)) continue;
 
                                 if (speakPunctuation)
@@ -1361,7 +1363,8 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
                                 spelled ? null : pron,
                                 spelled ? null : pronCompiled,
                                 out var offsets,
-                                fragLang);
+                                fragLang,
+                                (spelled || speakPunctuation) ? null : (globalSettings.TextCleanup ?? new TextCleanupOptions()));
                             if (!string.IsNullOrEmpty(spoken))
                             {
                                 if (spelled)

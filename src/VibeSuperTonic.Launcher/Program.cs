@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Windows.Forms;
+using VibeSuperTonic.Core.Diagnostics;
 using VibeSuperTonic.Launcher.Bench;
 using VibeSuperTonic.Launcher.Integrity;
 using VibeSuperTonic.Launcher.Ui;
@@ -127,6 +128,11 @@ internal static class Program
                 return 0;
             }
 
+            if (HasFlag(args, "--diag"))
+            {
+                return RunDiagnosticsBundle(args);
+            }
+
             if (TryGetSet(args, out var key, out var value))
             {
                 if (!EngineSettingsRegistry.TrySetSingle(key!, value!, out var err))
@@ -158,11 +164,11 @@ internal static class Program
     {
         "--register", "--unregister", "--elevated", "--repair", "--all-users", "--this-user",
         "--bench", "--sweep", "--no-gpu", "--force",
-        "--config", "--version", "--help", "-h", "-?",
+        "--config", "--diag", "--version", "--help", "-h", "-?",
     };
 
     /// <summary>Flags that consume the token after them.</summary>
-    private static readonly string[] ValueFlags = { "--set", "--words", "--voice", "--text" };
+    private static readonly string[] ValueFlags = { "--set", "--words", "--voice", "--text", "--out" };
 
     /// <summary>
     /// The first argument this build does not understand, if there is one.
@@ -207,6 +213,7 @@ internal static class Program
         ("--elevated", new[] { "--register", "--unregister" }),
         ("--all-users", new[] { "--register" }),
         ("--this-user", new[] { "--register" }),
+        ("--out",       new[] { "--diag" }),
     };
 
     /// <summary>
@@ -435,6 +442,25 @@ internal static class Program
             if (args[i].Equals(name, StringComparison.OrdinalIgnoreCase))
                 return args[i + 1];
         return fallback;
+    }
+
+    private static int RunDiagnosticsBundle(string[] args)
+    {
+        string outPath = TryGetStringArg(args, "--out", null)
+            ?? Path.Combine(Environment.CurrentDirectory, $"vibesupertonic-diag-{DateTime.UtcNow:yyyyMMdd-HHmmss}.zip");
+
+        string summary;
+        try { summary = InferenceReport.Build().ToPlainText(); }
+        catch (Exception ex) { summary = $"InferenceReport failed: {ex.Message}\n"; }
+
+        var entries = DiagBundle.Create(outPath, new DiagBundleInput(
+            AppVersion: VersionInfo.Own(),
+            DataDir: DataPaths.DataDir,
+            ExtraSummaryText: summary));
+
+        Console.WriteLine(Path.GetFullPath(outPath));
+        Console.Error.WriteLine($"wrote {entries.Count} redacted diagnostic entries to {Path.GetFullPath(outPath)}");
+        return 0;
     }
 
     private static string LoadSampleText()

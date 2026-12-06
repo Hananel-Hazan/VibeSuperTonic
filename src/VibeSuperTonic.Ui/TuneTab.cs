@@ -75,6 +75,25 @@ public sealed class TuneTab : UserControl
     private readonly Button _benchmark;
     private readonly CheckBox _autoCopy = new() { Content = "Press Ctrl+C for me when the selection has not changed" };
     private readonly CheckBox _clipboardFallback = new() { Content = "Read the clipboard when I copy after selecting, or when nothing is selected" };
+    private readonly CheckBox _mprisEnabled = new() { Content = "Media controls (headphones & desktop media widget, MPRIS2)" };
+    private readonly CheckBox _mprisShowTextSnippet = new() { Content = "Show a short text snippet in the media widget (privacy: off by default)" };
+    private readonly CheckBox _earconsEnabled = new() { Content = "Play subtle audio cues for pause/resume, speed changes, and empty selection" };
+
+    // --- Smart speech text cleanup (settings.json → TextCleanup) ---
+    private readonly CheckBox _cleanupEnabled = new() { Content = "Clean noisy formatting before speaking (URLs, Markdown, code blocks, emojis)" };
+    private readonly ComboBox _cleanupCodeBlocks = new() { Width = 120, ItemsSource = new[] { "label", "skip", "literal" } };
+    private readonly ComboBox _cleanupUrls = new() { Width = 120, ItemsSource = new[] { "label", "domain", "skip", "literal" } };
+    private readonly ComboBox _cleanupEmails = new() { Width = 120, ItemsSource = new[] { "label", "domain", "skip", "literal" } };
+    private readonly ComboBox _cleanupHashes = new() { Width = 120, ItemsSource = new[] { "short", "skip", "literal" } };
+    private readonly CheckBox _cleanupMarkdown = new() { Content = "Strip Markdown formatting and keep link labels" };
+    private readonly CheckBox _cleanupDividers = new() { Content = "Skip decorative dividers (====, ----) and table borders" };
+    private readonly CheckBox _cleanupEmojis = new() { Content = "Strip emojis and expand PDF ligatures (fi/fl)" };
+    private readonly CheckBox _cleanupTimestamps = new() { Content = "Skip chat/log timestamps and quoted email threads" };
+    private readonly CheckBox _cleanupCitations = new() { Content = "Skip Wikipedia/academic citations ([1], (Smith et al., 2021))" };
+    private readonly CheckBox _cleanupIdentifiers = new() { Content = "Split camelCase and snake_case code identifiers" };
+    private readonly TextBox _cleanupUrlLabel = new() { Width = 160 };
+    private readonly TextBox _cleanupEmailLabel = new() { Width = 160 };
+    private readonly TextBox _cleanupCodeLabel = new() { Width = 160 };
 
     /// <summary>
     /// auto / cpu / gpu. Not a text box, because there are exactly three answers
@@ -199,6 +218,17 @@ public sealed class TuneTab : UserControl
         AutomationProperties.SetName(_pitchSlider, "Pitch slider (semitones)");
         AutomationProperties.SetName(_trimChunkEdges, "Trim silent edges on each synthesized chunk");
         AutomationProperties.SetName(_trimLeadingSilence, "Trim initial leading silence on first chunk");
+        AutomationProperties.SetName(_mprisEnabled, "Media controls (MPRIS2)");
+        AutomationProperties.SetName(_mprisShowTextSnippet, "Show short text snippet in media widget");
+        AutomationProperties.SetName(_earconsEnabled, "Play subtle audio cues");
+        AutomationProperties.SetName(_cleanupEnabled, "Smart speech text cleanup");
+        AutomationProperties.SetName(_cleanupCodeBlocks, "Fenced code blocks cleanup mode");
+        AutomationProperties.SetName(_cleanupUrls, "URLs cleanup mode");
+        AutomationProperties.SetName(_cleanupEmails, "Emails cleanup mode");
+        AutomationProperties.SetName(_cleanupHashes, "Hashes and paths cleanup mode");
+        AutomationProperties.SetName(_cleanupUrlLabel, "Spoken URL label");
+        AutomationProperties.SetName(_cleanupEmailLabel, "Spoken email label");
+        AutomationProperties.SetName(_cleanupCodeLabel, "Spoken code block label");
 
         var language = new TextBox { Width = 120 };
         AutomationProperties.SetName(language, "Language");
@@ -229,6 +259,40 @@ public sealed class TuneTab : UserControl
         // refresh on every tab attach used to overwrite from the file (item 24).
         _autoCopy.IsCheckedChanged += (_, _) => { if (!_loading) _togglesTouched = true; };
         _clipboardFallback.IsCheckedChanged += (_, _) => { if (!_loading) _togglesTouched = true; };
+        _mprisEnabled.IsCheckedChanged += (_, _) =>
+        {
+            _mprisShowTextSnippet.IsEnabled = _mprisEnabled.IsChecked == true;
+            if (!_loading) _togglesTouched = true;
+        };
+        _mprisShowTextSnippet.IsCheckedChanged += (_, _) => { if (!_loading) _togglesTouched = true; };
+        _earconsEnabled.IsCheckedChanged += (_, _) => { if (!_loading) _togglesTouched = true; };
+        _cleanupEnabled.IsCheckedChanged += (_, _) =>
+        {
+            UpdateCleanupControlsEnabled();
+            if (!_loading) _cleanupTouched = true;
+        };
+        _cleanupCodeBlocks.SelectionChanged += (_, _) => { if (!_loading) _cleanupTouched = true; };
+        _cleanupUrls.SelectionChanged += (_, _) => { if (!_loading) _cleanupTouched = true; };
+        _cleanupEmails.SelectionChanged += (_, _) => { if (!_loading) _cleanupTouched = true; };
+        _cleanupHashes.SelectionChanged += (_, _) => { if (!_loading) _cleanupTouched = true; };
+        _cleanupMarkdown.IsCheckedChanged += (_, _) => { if (!_loading) _cleanupTouched = true; };
+        _cleanupDividers.IsCheckedChanged += (_, _) => { if (!_loading) _cleanupTouched = true; };
+        _cleanupEmojis.IsCheckedChanged += (_, _) => { if (!_loading) _cleanupTouched = true; };
+        _cleanupTimestamps.IsCheckedChanged += (_, _) => { if (!_loading) _cleanupTouched = true; };
+        _cleanupCitations.IsCheckedChanged += (_, _) => { if (!_loading) _cleanupTouched = true; };
+        _cleanupIdentifiers.IsCheckedChanged += (_, _) => { if (!_loading) _cleanupTouched = true; };
+        _cleanupUrlLabel.TextChanged += (_, _) =>
+        {
+            if (!_loading && (_cleanupUrlLabel.Text ?? "") != _loadedUrlLabel) _cleanupTouched = true;
+        };
+        _cleanupEmailLabel.TextChanged += (_, _) =>
+        {
+            if (!_loading && (_cleanupEmailLabel.Text ?? "") != _loadedEmailLabel) _cleanupTouched = true;
+        };
+        _cleanupCodeLabel.TextChanged += (_, _) =>
+        {
+            if (!_loading && (_cleanupCodeLabel.Text ?? "") != _loadedCodeLabel) _cleanupTouched = true;
+        };
         _gpuOnBattery.IsCheckedChanged += (_, _) => { if (!_loading) _togglesTouched = true; };
         _provider.SelectionChanged += (_, _) => { if (!_loading) _togglesTouched = true; };
         _trimChunkEdges.IsCheckedChanged += (_, _) =>
@@ -348,6 +412,8 @@ public sealed class TuneTab : UserControl
             + "(install-webgpu.sh). Without one, auto and gpu "
             + "both mean CPU, and the line below says so."));
         grid.Children.Add(WrongTextGroup());
+        grid.Children.Add(MprisGroup());
+        grid.Children.Add(TextCleanupGroup());
         grid.Children.Add(_gpuOnBattery);
 
         _resetConfirm.Children.Add(_resetQuestion);
@@ -446,6 +512,63 @@ public sealed class TuneTab : UserControl
                + "pressed for you and no permission is needed."),
         },
     };
+
+    private Control MprisGroup() => new StackPanel
+    {
+        Spacing = 4,
+        Children =
+        {
+            new TextBlock { Text = "Media controls (MPRIS2)", FontWeight = FontWeight.SemiBold },
+            _mprisEnabled,
+            Note("Lets Bluetooth headphones and desktop media widgets pause, stop, skip sentences, and "
+               + "adjust speed while reading. Released automatically when idle so music/video players keep control."),
+            _mprisShowTextSnippet,
+            Note("By default the media widget only shows \"Reading aloud\" to keep private text off the lock screen."),
+            _earconsEnabled,
+            Note("Short synthesized tone cues when pausing, resuming, stepping speed, or pressing the hotkey with nothing selected."),
+        },
+    };
+
+    private Control TextCleanupGroup() => new StackPanel
+    {
+        Spacing = 4,
+        Children =
+        {
+            new TextBlock { Text = "Text cleanup", FontWeight = FontWeight.SemiBold },
+            _cleanupEnabled,
+            Row("Fenced code blocks", _cleanupCodeBlocks, "label (\"code block\"), skip, or literal."),
+            Row("URLs", _cleanupUrls, "label (\"URL link\"), domain (\"link to github.com\"), skip, or literal."),
+            Row("Email addresses", _cleanupEmails, "label (\"email address\"), domain (\"email at host\"), skip, or literal."),
+            Row("Hashes, UUIDs & paths", _cleanupHashes, "short (ID / hash / filename only), skip, or literal."),
+            Row("URL spoken label", _cleanupUrlLabel, "Customizable for any language (default \"URL link\")."),
+            Row("Email spoken label", _cleanupEmailLabel, "Customizable for any language (default \"email address\")."),
+            Row("Code block label", _cleanupCodeLabel, "Customizable for any language (default \"code block\")."),
+            _cleanupMarkdown,
+            _cleanupDividers,
+            _cleanupEmojis,
+            _cleanupTimestamps,
+            _cleanupCitations,
+            _cleanupIdentifiers,
+        },
+    };
+
+    private void UpdateCleanupControlsEnabled()
+    {
+        bool on = _cleanupEnabled.IsChecked == true;
+        _cleanupCodeBlocks.IsEnabled = on;
+        _cleanupUrls.IsEnabled = on;
+        _cleanupEmails.IsEnabled = on;
+        _cleanupHashes.IsEnabled = on;
+        _cleanupMarkdown.IsEnabled = on;
+        _cleanupDividers.IsEnabled = on;
+        _cleanupEmojis.IsEnabled = on;
+        _cleanupTimestamps.IsEnabled = on;
+        _cleanupCitations.IsEnabled = on;
+        _cleanupIdentifiers.IsEnabled = on;
+        _cleanupUrlLabel.IsEnabled = on;
+        _cleanupEmailLabel.IsEnabled = on;
+        _cleanupCodeLabel.IsEnabled = on;
+    }
 
     /// <summary>Dim explanatory text, indented under its checkbox unless it introduces the group.</summary>
     private static TextBlock Note(string text, bool underCheckbox = true) => new()
@@ -551,6 +674,7 @@ public sealed class TuneTab : UserControl
             {
                 _state.Discard();
                 _togglesTouched = false;
+                _cleanupTouched = false;
                 _voiceTouched = false;
             }
 
@@ -564,11 +688,50 @@ public sealed class TuneTab : UserControl
                 {
                     _clipboardFallback.IsChecked = root.Bool("ClipboardFallback") ?? false;
                     _autoCopy.IsChecked = root.Bool("AutoCopy") ?? false;
+                    _mprisEnabled.IsChecked = root.Bool(SettingsSchema.MprisEnabledKey) ?? true;
+                    _mprisShowTextSnippet.IsChecked = root.Bool(SettingsSchema.MprisShowTextSnippetKey) ?? false;
+                    _mprisShowTextSnippet.IsEnabled = _mprisEnabled.IsChecked == true;
+                    _earconsEnabled.IsChecked = root.Bool("EarconsEnabled") ?? false;
                     _gpuOnBattery.IsChecked = root.Bool("GpuOnBattery") ?? false;
                     _provider.SelectedItem = root.String("Provider") is { Length: > 0 } p
                                              && new[] { "auto", "cpu", "gpu" }.Contains(p)
                         ? p
                         : "auto";
+                }
+                finally
+                {
+                    _loading = false;
+                }
+            }
+
+            if (!_cleanupTouched)
+            {
+                _loading = true;
+                try
+                {
+                    var tc = root[SettingsSchema.TextCleanupKey] as JsonObject;
+                    _cleanupEnabled.IsChecked = tc?.Bool("Enabled") ?? true;
+                    _cleanupCodeBlocks.SelectedItem = tc?.String("CodeBlocks") is { Length: > 0 } cb
+                        && new[] { "label", "skip", "literal" }.Contains(cb) ? cb : "label";
+                    _cleanupUrls.SelectedItem = tc?.String("Urls") is { Length: > 0 } u
+                        && new[] { "label", "domain", "skip", "literal" }.Contains(u) ? u : "label";
+                    _cleanupEmails.SelectedItem = tc?.String("Emails") is { Length: > 0 } em
+                        && new[] { "label", "domain", "skip", "literal" }.Contains(em) ? em : "label";
+                    _cleanupHashes.SelectedItem = tc?.String("HashesAndPaths") is { Length: > 0 } hp
+                        && new[] { "short", "skip", "literal" }.Contains(hp) ? hp : "short";
+                    _cleanupMarkdown.IsChecked = tc?.Bool("Markdown") ?? true;
+                    _cleanupDividers.IsChecked = tc?.Bool("Dividers") ?? true;
+                    _cleanupEmojis.IsChecked = tc?.Bool("EmojisAndLigatures") ?? true;
+                    _cleanupTimestamps.IsChecked = tc?.Bool("TimestampsAndQuotes") ?? false;
+                    _cleanupCitations.IsChecked = tc?.Bool("Citations") ?? false;
+                    _cleanupIdentifiers.IsChecked = tc?.Bool("SplitIdentifiers") ?? false;
+                    _loadedUrlLabel = tc?.String("UrlLabel") ?? "URL link";
+                    _loadedEmailLabel = tc?.String("EmailLabel") ?? "email address";
+                    _loadedCodeLabel = tc?.String("CodeBlockLabel") ?? "code block";
+                    _cleanupUrlLabel.Text = _loadedUrlLabel;
+                    _cleanupEmailLabel.Text = _loadedEmailLabel;
+                    _cleanupCodeLabel.Text = _loadedCodeLabel;
+                    UpdateCleanupControlsEnabled();
                 }
                 finally
                 {
@@ -723,6 +886,10 @@ public sealed class TuneTab : UserControl
     /// saved. A refresh keeps them, like the text boxes and the voice.
     /// </summary>
     private bool _togglesTouched;
+    private bool _cleanupTouched;
+    private string _loadedUrlLabel = "URL link";
+    private string _loadedEmailLabel = "email address";
+    private string _loadedCodeLabel = "code block";
 
     /// <summary>
     /// The settings file as last read. Held so the scope selector can show what
@@ -1010,7 +1177,11 @@ public sealed class TuneTab : UserControl
         catch (Exception ex) { _status.Text = $"could not write {_settingsPath}: {ex.Message}"; return; }
 
         _state.Discard();
-        if (kind == SettingsScopeKind.All) _togglesTouched = false;
+        if (kind == SettingsScopeKind.All)
+        {
+            _togglesTouched = false;
+            _cleanupTouched = false;
+        }
         _pendingForceSeq = seq;
         try
         {
@@ -1234,6 +1405,9 @@ public sealed class TuneTab : UserControl
         {
             root.Set("ClipboardFallback", JsonValue.Create(_clipboardFallback.IsChecked == true));
             root.Set("AutoCopy", JsonValue.Create(_autoCopy.IsChecked == true));
+            root.Set(SettingsSchema.MprisEnabledKey, JsonValue.Create(_mprisEnabled.IsChecked == true));
+            root.Set(SettingsSchema.MprisShowTextSnippetKey, JsonValue.Create(_mprisShowTextSnippet.IsChecked == true));
+            root.Set("EarconsEnabled", JsonValue.Create(_earconsEnabled.IsChecked == true));
             root.Set("GpuOnBattery", JsonValue.Create(_gpuOnBattery.IsChecked == true));
 
             // Written even when it is "auto", which is the default: it is a setting a
@@ -1242,11 +1416,35 @@ public sealed class TuneTab : UserControl
             root.Set("Provider", JsonValue.Create((string)(_provider.SelectedItem ?? "auto")));
         }
 
+        if (_cleanupTouched)
+        {
+            var tcObj = root[SettingsSchema.TextCleanupKey] as JsonObject ?? new JsonObject();
+            tcObj["Enabled"] = JsonValue.Create(_cleanupEnabled.IsChecked == true);
+            tcObj["CodeBlocks"] = JsonValue.Create((string)(_cleanupCodeBlocks.SelectedItem ?? "label"));
+            tcObj["Urls"] = JsonValue.Create((string)(_cleanupUrls.SelectedItem ?? "label"));
+            tcObj["Emails"] = JsonValue.Create((string)(_cleanupEmails.SelectedItem ?? "label"));
+            tcObj["HashesAndPaths"] = JsonValue.Create((string)(_cleanupHashes.SelectedItem ?? "short"));
+            tcObj["Markdown"] = JsonValue.Create(_cleanupMarkdown.IsChecked == true);
+            tcObj["Dividers"] = JsonValue.Create(_cleanupDividers.IsChecked == true);
+            tcObj["EmojisAndLigatures"] = JsonValue.Create(_cleanupEmojis.IsChecked == true);
+            tcObj["TimestampsAndQuotes"] = JsonValue.Create(_cleanupTimestamps.IsChecked == true);
+            tcObj["Citations"] = JsonValue.Create(_cleanupCitations.IsChecked == true);
+            tcObj["SplitIdentifiers"] = JsonValue.Create(_cleanupIdentifiers.IsChecked == true);
+            string urlLbl = _cleanupUrlLabel.Text?.Trim() ?? "";
+            string emailLbl = _cleanupEmailLabel.Text?.Trim() ?? "";
+            string codeLbl = _cleanupCodeLabel.Text?.Trim() ?? "";
+            tcObj["UrlLabel"] = JsonValue.Create(urlLbl.Length > 0 ? urlLbl : "URL link");
+            tcObj["EmailLabel"] = JsonValue.Create(emailLbl.Length > 0 ? emailLbl : "email address");
+            tcObj["CodeBlockLabel"] = JsonValue.Create(codeLbl.Length > 0 ? codeLbl : "code block");
+            root[SettingsSchema.TextCleanupKey] = tcObj;
+        }
+
         try { SettingsFile.Write(_settingsPath, root); }
         catch (Exception ex) { _status.Text = $"could not write {_settingsPath}: {ex.Message}"; return false; }
 
         _state.Committed();
         _togglesTouched = false;
+        _cleanupTouched = false;
         _voiceTouched = false;
         _status.Text = "saved — waiting for the daemon to pick it up…";
 

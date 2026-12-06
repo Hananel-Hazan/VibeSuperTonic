@@ -229,13 +229,18 @@ public sealed class LinuxSettings
     /// </summary>
     public bool GpuOnBattery { get; set; }
 
-    // --- Schema v9 multilingual & audio parity settings ---
+    // --- Schema v9 multilingual, audio parity, controls & text cleanup settings ---
     public bool AutoDetectLanguage { get; set; }
     public Dictionary<string, string>? LanguageVoices { get; set; }
     public Dictionary<string, string>? ScriptLanguages { get; set; }
     public float PitchSemitones { get; set; }
     public bool TrimChunkEdges { get; set; } = true;
     public bool? TrimLeadingSilence { get; set; }
+    public string ShortcutsMode { get; set; } = "auto";
+    public bool MprisEnabled { get; set; } = true;
+    public bool MprisShowTextSnippet { get; set; }
+    public bool EarconsEnabled { get; set; }
+    public TextCleanupOptions? TextCleanup { get; set; }
 
     /// <summary>
     /// Every key this type does not declare, carried through unchanged.
@@ -266,6 +271,7 @@ public sealed class LinuxSettings
 [JsonSerializable(typeof(LinuxSettings))]
 [JsonSerializable(typeof(PronunciationsConfig))]
 [JsonSerializable(typeof(Dictionary<string, string>))]
+[JsonSerializable(typeof(TextCleanupOptions))]
 internal partial class HostConfigJsonContext : JsonSerializerContext { }
 
 /// <summary>
@@ -428,7 +434,8 @@ public sealed class HostConfig
                 TrimChunkEdges: settings.TrimChunkEdges,
                 TrimLeadingSilence: settings.TrimLeadingSilence ?? false,
                 PitchSemitones: Math.Clamp(settings.PitchSemitones, PitchShift.MinSemitones, PitchShift.MaxSemitones),
-                Language: SupertonicLanguages.Normalize(settings.Language));
+                Language: SupertonicLanguages.Normalize(settings.Language),
+                TextCleanup: settings.TextCleanup ?? new TextCleanupOptions());
 
             _state = new ConfigState(
                 Settings: settings,

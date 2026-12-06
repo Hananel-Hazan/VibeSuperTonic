@@ -4,6 +4,7 @@ using System.Text;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
+using Avalonia.Input.Platform;
 using Avalonia.Interactivity;
 using Avalonia.Controls.Primitives;
 using Avalonia.Layout;
@@ -12,6 +13,7 @@ using Avalonia.Media.TextFormatting;
 using Avalonia.Platform.Storage;
 using VibeSuperTonic.Core.Ipc;
 using VibeSuperTonic.Core.Session;
+using VibeSuperTonic.Core.Text;
 
 namespace VibeSuperTonic.Ui;
 
@@ -69,7 +71,10 @@ public sealed class ReaderTab : UserControl
 
     private readonly ScrollViewer _scroller;
     private readonly TextBlock _notice = new() { Foreground = Brushes.Goldenrod, Margin = new Thickness(0, 0, 0, 6), TextWrapping = TextWrapping.Wrap };
-    private readonly TextBlock _state = new() { FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap };
+    private readonly TextBlock _state = new() { FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center };
+    private readonly TextBlock _progress = new() { Opacity = 0.75, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center };
+    private readonly Button _pasteAndRead = new() { Content = "Paste & read" };
+    private readonly Button _readClipboard = new() { Content = "Read clipboard" };
     private readonly ListBox _history = new() { Height = 120 };
 
     /// <summary>The full text of each "Recently read" row, same order as the rows.</summary>
@@ -78,8 +83,17 @@ public sealed class ReaderTab : UserControl
     /// <summary>The text of the last utterance, for the Export tab to offer.</summary>
     public string Document => _document;
 
+    /// <summary>Live sentence &amp; ETA progress text (empty when no document is loaded).</summary>
+    public string ProgressText => _progress.Text ?? "";
+
+    /// <summary>Test seam for clipboard reads in headless tests.</summary>
+    internal Func<Task<string?>>? ReadClipboardTextAsync { get; set; }
+
     /// <summary>The whole utterance, in the coordinates every event uses.</summary>
     private string _document = "";
+    private List<int> _sentenceStarts = [];
+    private SpeechState _currentState = SpeechState.Idle;
+    private bool _paused;
     private int _sliceStart;
     private int _offset;
     private int _length;
@@ -126,6 +140,11 @@ public sealed class ReaderTab : UserControl
         AutomationProperties.SetName(_text, "Text being read");
         AutomationProperties.SetName(_history, "Recently read. Press Enter to read the selected one again");
         AutomationProperties.SetName(_scroller, "Text being read, scrollable");
+        AutomationProperties.SetName(_pasteAndRead, "Paste from clipboard and read aloud");
+        AutomationProperties.SetName(_readClipboard, "Ask daemon to read system clipboard");
+        AutomationProperties.SetName(_progress, "Reading progress");
+        _pasteAndRead.Click += async (_, _) => await PasteAndReadAsync();
+        _readClipboard.Click += async (_, _) => await ReadClipboardViaDaemonAsync();
         _text.KeyDown += OnTextKeyDown;
         _history.DoubleTapped += async (_, _) => await ReadHistoryAsync();
         _history.KeyDown += async (_, e) =>
@@ -134,6 +153,22 @@ public sealed class ReaderTab : UserControl
             e.Handled = true;
             await ReadHistoryAsync();
         };
+
+        var headerBar = new DockPanel { LastChildFill = true };
+        var clipButtons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 6,
+            Children = { _pasteAndRead, _readClipboard },
+        };
+        clipButtons.SetValue(DockPanel.DockProperty, Dock.Right);
+        headerBar.Children.Add(clipButtons);
+        headerBar.Children.Add(new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 12,
+            Children = { _state, _progress },
+        });
 
         Content = new DockPanel
         {
@@ -145,7 +180,7 @@ public sealed class ReaderTab : UserControl
                 {
                     [DockPanel.DockProperty] = Dock.Top,
                     Spacing = 4,
-                    Children = { _state, _notice },
+                    Children = { headerBar, _notice },
                 },
                 new StackPanel
                 {
@@ -183,6 +218,7 @@ public sealed class ReaderTab : UserControl
         if (status.SourceOffset is { } offset)
             MoveTo(offset, status.SourceLength ?? 0);
 
+        _paused = status.Paused && status.State is SpeechState.Speaking or SpeechState.Preparing;
         Show(status.State);
     }
 
@@ -192,6 +228,7 @@ public sealed class ReaderTab : UserControl
         {
             case SessionEventKind.StateChanged when evt.State == SpeechState.Preparing:
                 _preparingAtTicks = Stopwatch.GetTimestamp();
+                _paused = false;
 
                 // Text and Notice ride on this transition and only this one —
                 // it is the earliest moment (28 ms, not the ~750 ms first audio)
@@ -202,7 +239,18 @@ public sealed class ReaderTab : UserControl
                 break;
 
             case SessionEventKind.StateChanged when evt.State is { } state:
+                if (state == SpeechState.Idle) _paused = false;
                 Show(state);
+                break;
+
+            case SessionEventKind.Paused:
+                _paused = true;
+                Show(_currentState);
+                break;
+
+            case SessionEventKind.Resumed:
+                _paused = false;
+                Show(_currentState);
                 break;
 
             case SessionEventKind.WordBoundary or SessionEventKind.SentenceBoundary:
@@ -265,6 +313,7 @@ public sealed class ReaderTab : UserControl
     private void SetDocument(string text, string? notice, bool remember)
     {
         _document = text;
+        _sentenceStarts = ComputeSentenceStarts(text);
         ShowNotice(notice);
         _sliceStart = -1;                       // force a cut on the next move
         _caretAnchor = 0;
@@ -316,6 +365,7 @@ public sealed class ReaderTab : UserControl
         _programmaticSelection = (_text.SelectionStart, _text.SelectionEnd);
 
         BringIntoView(start);
+        UpdateProgress();
     }
 
     /// <summary>
@@ -354,15 +404,137 @@ public sealed class ReaderTab : UserControl
 
     private void Show(SpeechState state)
     {
+        _currentState = state;
         _state.Text = state switch
         {
             SpeechState.Idle => "idle",
+            SpeechState.Preparing when _paused => "paused",
+            SpeechState.Speaking when _paused => "paused",
             SpeechState.Preparing => "preparing…",
             SpeechState.Speaking => "speaking",
             SpeechState.Stopping => "stopping…",
             _ => state.ToString().ToLowerInvariant(),
         };
+        UpdateProgress();
         StateChanged?.Invoke(state);
+    }
+
+    private void UpdateProgress()
+    {
+        _progress.Text = FormatProgress(_document, _sentenceStarts, _offset, _currentState, _paused);
+        _progress.IsVisible = !string.IsNullOrEmpty(_progress.Text);
+    }
+
+    private static List<int> ComputeSentenceStarts(string text)
+    {
+        var starts = new List<int>();
+        if (string.IsNullOrWhiteSpace(text)) return starts;
+        int cursor = 0;
+        foreach (string sentence in SentenceChunker.SplitSentences(text, maxLength: 1))
+        {
+            int start = -1;
+            foreach (char ch in sentence)
+            {
+                if (char.IsWhiteSpace(ch)) continue;
+                while (cursor < text.Length && char.IsWhiteSpace(text[cursor])) cursor++;
+                if (cursor >= text.Length || text[cursor] != ch) return starts;
+                if (start < 0) start = cursor;
+                cursor++;
+            }
+            if (start >= 0) starts.Add(start);
+        }
+        return starts;
+    }
+
+    /// <summary>
+    /// Format live reading progress such as <c>Sentence 3/14 · ~1m 20s left</c>.
+    /// </summary>
+    internal static string FormatProgress(
+        string document,
+        IReadOnlyList<int> sentenceStarts,
+        int offset,
+        SpeechState state,
+        bool paused,
+        double wordsPerMinute = 165.0)
+    {
+        if (string.IsNullOrWhiteSpace(document) || sentenceStarts.Count == 0)
+            return "";
+
+        int clamped = Math.Clamp(offset, 0, document.Length);
+        int current = 1;
+        for (int i = 0; i < sentenceStarts.Count; i++)
+        {
+            if (clamped >= sentenceStarts[i]) current = i + 1;
+            else break;
+        }
+
+        int wordsLeft = CountWords(document.AsSpan(clamped));
+        int secondsLeft = wordsLeft == 0
+            ? 0
+            : Math.Max(1, (int)Math.Round(wordsLeft / (wordsPerMinute / 60.0)));
+
+        string eta = secondsLeft >= 60
+            ? $"~{secondsLeft / 60}m {secondsLeft % 60:00}s left"
+            : $"~{secondsLeft}s left";
+
+        string suffix = state == SpeechState.Idle
+            ? $" ({sentenceStarts.Count} {(sentenceStarts.Count == 1 ? "sentence" : "sentences")})"
+            : paused
+                ? $" · {eta} · paused"
+                : $" · {eta}";
+
+        return $"Sentence {current}/{sentenceStarts.Count}{suffix}";
+    }
+
+    private static int CountWords(ReadOnlySpan<char> span)
+    {
+        int count = 0;
+        bool inWord = false;
+        foreach (char c in span)
+        {
+            if (char.IsLetterOrDigit(c))
+            {
+                if (!inWord) { count++; inWord = true; }
+            }
+            else if (char.IsWhiteSpace(c))
+            {
+                inWord = false;
+            }
+        }
+        return count;
+    }
+
+    internal async Task PasteAndReadAsync()
+    {
+        string? text = null;
+        if (ReadClipboardTextAsync is { } custom)
+        {
+            text = await custom();
+        }
+        else if (TopLevel.GetTopLevel(this)?.Clipboard is { } clipboard)
+        {
+            text = await clipboard.TryGetTextAsync();
+        }
+
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            ShowNotice("The clipboard holds no text to paste.");
+            return;
+        }
+
+        string? err = await SpeakTextAsync(text);
+        ShowNotice(err);
+    }
+
+    private async Task ReadClipboardViaDaemonAsync()
+    {
+        int seq = ++_seekSeq;
+        int noticeSeq = _noticeSeq;
+        var reply = await _client.SendAsync(new Request { Verb = RequestVerb.Read, Clipboard = true });
+        if (seq != _seekSeq || noticeSeq != _noticeSeq) return;
+        ShowNotice(reply is null ? "No daemon is running."
+            : reply.Ok ? reply.Notice
+            : reply.Error ?? "Could not read the clipboard.");
     }
 
     private static string Summarize(string text)

@@ -269,6 +269,15 @@ public sealed partial class DaemonServer : IDisposable
     /// <summary>Raised when that answer changes, so the tray icon can redraw.</summary>
     public event Action? UiAttachedChanged;
 
+    /// <summary>Raised after <c>settings.json</c> or <c>pronunciations.json</c> is reloaded.</summary>
+    public event Action? ConfigReloaded;
+
+    /// <summary>Current in-memory hotkey speed factor (1.0 when at step 0).</summary>
+    internal double CurrentRateScale
+    {
+        get { lock (_gateLock) return Protocol.RateScale(_rateSteps); }
+    }
+
     /// <summary>
     /// What the tray is doing, for <c>status</c>. A function rather than a value
     /// because the tray is built after this server — it needs a way to invoke
@@ -279,6 +288,24 @@ public sealed partial class DaemonServer : IDisposable
     /// silently never appears, with nothing anywhere saying why.</para>
     /// </summary>
     public Func<string>? TrayStatus { get; set; }
+
+    /// <summary>Snapshot of GlobalShortcuts portal / desktop bindings and autostart state.</summary>
+    public Func<ShortcutsPayload>? ShortcutsStatus { get; set; }
+
+    /// <summary>Async handler for <see cref="RequestVerb.ShortcutsConfigure"/>.</summary>
+    public Func<string?, Task<Response>>? ShortcutsConfigureHandler { get; set; }
+
+    /// <summary>Optional audio earcon player invoked when <c>EarconsEnabled</c> is true (#42).</summary>
+    public Action<EarconKind>? EarconPlayer { get; set; }
+
+    private void PlayEarcon(EarconKind kind)
+    {
+        bool enabled;
+        lock (_configGate) enabled = _config.Settings.EarconsEnabled;
+        if (!enabled) return;
+        try { EarconPlayer?.Invoke(kind); }
+        catch { /* best effort cue */ }
+    }
 
     /// <summary>
     /// Run a verb as though it had arrived on the socket. The tray's only way in
@@ -703,6 +730,15 @@ public sealed partial class DaemonServer : IDisposable
                     break;
                 }
 
+                if (request.Verb == RequestVerb.ShortcutsConfigure)
+                {
+                    var reply = ShortcutsConfigureHandler is { } handler
+                        ? await handler(request.Text)
+                        : Response.Fail("global shortcuts integration is not active on this daemon");
+                    await WriteAsync(writer, reply);
+                    continue;
+                }
+
                 await WriteAsync(writer, Handle(request));
             }
         }
@@ -883,10 +919,12 @@ public sealed partial class DaemonServer : IDisposable
 
             case RequestVerb.Pause:
                 _session.Pause();
+                PlayEarcon(EarconKind.Pause);
                 return Response.Success();
 
             case RequestVerb.Resume:
                 _session.Resume();
+                PlayEarcon(EarconKind.Resume);
                 return Response.Success();
 
             case RequestVerb.PauseToggle:
@@ -916,6 +954,16 @@ public sealed partial class DaemonServer : IDisposable
                     Diagnostics = DiagnosticsSnapshot(
                         includeSnippet: request.Text == Protocol.DiagnosticsSnippet),
                 };
+
+            case RequestVerb.Shortcuts:
+                if (ShortcutsStatus is { } shortcutsStatus)
+                    return new Response { Ok = true, Shortcuts = shortcutsStatus() };
+                return Response.Fail("global shortcuts integration is not active on this daemon");
+
+            case RequestVerb.ShortcutsConfigure:
+                return ShortcutsConfigureHandler is { } configureHandler
+                    ? configureHandler(request.Text).GetAwaiter().GetResult()
+                    : Response.Fail("global shortcuts integration is not active on this daemon");
 
             case RequestVerb.Voices:
                 return Voices();
@@ -1130,6 +1178,8 @@ public sealed partial class DaemonServer : IDisposable
     /// </summary>
     private string? RefreshConfig(bool force)
     {
+        bool reloaded = false;
+        string? note;
         lock (_utteranceGate)
         {
             SpeechSessionOptions? updated = null;
@@ -1137,13 +1187,19 @@ public sealed partial class DaemonServer : IDisposable
             lock (_configGate)
             {
                 if (_config.Reload(force))
+                {
                     updated = _config.SessionOptions;
+                    reloaded = true;
+                }
                 notes = _config.Notes;
             }
             if (updated is not null)
                 _session.Options = updated;
-            return notes.Count > 0 ? string.Join(" ", notes) : null;
+            note = notes.Count > 0 ? string.Join(" ", notes) : null;
         }
+        if (reloaded)
+            ConfigReloaded?.Invoke();
+        return note;
     }
 
     private ConfigPayload ConfigSnapshot()
@@ -1632,7 +1688,11 @@ public sealed partial class DaemonServer : IDisposable
             // after would silence it and then fail, so a mis-press would cost
             // the user their place with nothing to show for it.
             var selection = CaptureSelection(request);
-            if (!selection.Ok) return Refuse(selection.Reason!);
+            if (!selection.Ok)
+            {
+                PlayEarcon(EarconKind.Notice);
+                return Refuse(selection.Reason!);
+            }
             text = selection.Text;
             notice = selection.Notice;
 
@@ -1892,10 +1952,12 @@ public sealed partial class DaemonServer : IDisposable
         if (_session.IsPaused)
         {
             _session.Resume();
+            PlayEarcon(EarconKind.Resume);
             return new Response { Ok = true, Notice = "resumed" };
         }
 
         _session.Pause();
+        PlayEarcon(EarconKind.Pause);
         return new Response { Ok = true, Notice = "paused" };
     }
 
@@ -1924,6 +1986,8 @@ public sealed partial class DaemonServer : IDisposable
         if (Math.Abs(steps) > 0 && Math.Abs(now) == Protocol.MaxRateSteps && request.RateAbsolute != true)
             notice += ", the limit";
         Log($"rate: {notice}");
+        if (steps != 0)
+            PlayEarcon(steps > 0 ? EarconKind.RateUp : EarconKind.RateDown);
 
         lock (_utteranceGate)
         {

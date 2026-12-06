@@ -234,6 +234,21 @@ public enum RequestVerb
     /// the current word at the new speed.
     /// </summary>
     Rate,
+
+    /// <summary>
+    /// Report global shortcut status: configured <c>ShortcutsMode</c>, active
+    /// backend (<c>portal</c>/<c>desktop</c>/<c>off</c>/<c>unavailable</c>),
+    /// XDG GlobalShortcuts portal version (<c>0</c>/<c>1</c>/<c>2</c>), sandbox
+    /// kind, autostart state, and all 8 actions with their active triggers.
+    /// </summary>
+    Shortcuts,
+
+    /// <summary>
+    /// Trigger live shortcut configuration (XDG GlobalShortcuts portal v2
+    /// <c>ConfigureShortcuts</c> / v1 <c>BindShortcuts</c>, Cinnamon
+    /// <c>keybindings.sh --set</c>) or toggle background autostart.
+    /// </summary>
+    ShortcutsConfigure,
 }
 
 /// <summary>
@@ -518,6 +533,9 @@ public sealed record Response
 
     /// <summary>Present on <see cref="RequestVerb.Diagnostics"/>.</summary>
     public VibeSuperTonic.Core.Telemetry.SessionSnapshot? Diagnostics { get; init; }
+
+    /// <summary>Present on <see cref="RequestVerb.Shortcuts"/> and <see cref="RequestVerb.ShortcutsConfigure"/>.</summary>
+    public ShortcutsPayload? Shortcuts { get; init; }
 
     public static Response Success()=> new() { Ok = true };
 
@@ -838,6 +856,30 @@ public sealed record VoiceActionPayload(
     string? Message = null,
     bool Calibrating = false);
 
+/// <summary>One global shortcut action and its active trigger for <see cref="ShortcutsPayload"/>.</summary>
+public sealed record ShortcutBindingEntry(
+    string Id,
+    string Label,
+    string Trigger,
+    string DefaultTrigger,
+    string CtlCommandArgs);
+
+/// <summary>
+/// Answer to <see cref="RequestVerb.Shortcuts"/> and <see cref="RequestVerb.ShortcutsConfigure"/>.
+/// </summary>
+public sealed record ShortcutsPayload(
+    string Mode,
+    string ActiveBackend,
+    int PortalVersion,
+    string Desktop,
+    string? SandboxKind,
+    bool HasDesktopBindings,
+    bool AutostartEnabled,
+    string AutostartBackend,
+    string? SetupCommand,
+    string StatusNote,
+    IReadOnlyList<ShortcutBindingEntry> Bindings);
+
 /// <summary>
 /// JSON, one object per line, both directions.
 ///
@@ -1020,6 +1062,8 @@ public static class Protocol
 // The diagnostics reply. Response nests it, so the generator would find it anyway —
 // listed so the type is pinned by name and a test can ask for its TypeInfo.
 [JsonSerializable(typeof(VibeSuperTonic.Core.Telemetry.SessionSnapshot))]
+[JsonSerializable(typeof(ShortcutsPayload))]
+[JsonSerializable(typeof(ShortcutBindingEntry))]
 public sealed partial class ProtocolJson : JsonSerializerContext
 {
 }
