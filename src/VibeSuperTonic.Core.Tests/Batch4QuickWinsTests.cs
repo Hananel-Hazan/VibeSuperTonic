@@ -95,6 +95,45 @@ public sealed class Batch4QuickWinsTests
         }
     }
 
+    /// <summary>
+    /// The Windows engine logs what it speaks as <c>spoken="..."</c>, and a
+    /// multi-line utterance keeps its line breaks inside the quotes. Found on
+    /// the 2026-12-18 Windows VM pass: both reached the bundle.
+    /// </summary>
+    [Fact]
+    public void DiagBundle_redacts_the_windows_engine_spoken_lines_including_their_continuations()
+    {
+        string work = Path.Combine(Path.GetTempPath(), $"vst-diag-test-{Guid.NewGuid():N}");
+        string logsDir = Path.Combine(work, "data", "logs");
+        string zipPath = Path.Combine(work, "bundle.zip");
+        Directory.CreateDirectory(logsDir);
+        const string first = "PURPLE_ELEPHANT_4417";
+        const string second = "SECOND_LINE_PARCEL_9";
+        try
+        {
+            File.WriteAllText(Path.Combine(logsDir, "engine.log"),
+                "[09:07:24.360] Speak: start\n" +
+                $"[09:07:24.363] BuildSpeakPlan: frag action=SPVA_Speak volume=100 pitch=0 emph=0 spoken=\"{first} counted apples.\n" +
+                $"{second} weighs 9 kilograms.\"\n" +
+                "[09:07:25.001] Speak: done in 637 ms\n");
+
+            DiagBundle.Create(zipPath, new DiagBundleInput(AppVersion: "0.3.2", DataDir: Path.Combine(work, "data")));
+
+            using var zip = ZipFile.OpenRead(zipPath);
+            using var sr = new StreamReader(zip.GetEntry("logs/engine.log")!.Open());
+            string body = sr.ReadToEnd();
+            Assert.DoesNotContain(first, body);
+            Assert.DoesNotContain(second, body);
+            // The lines around it survive: the log is still useful.
+            Assert.Contains("Speak: done in 637 ms", body);
+            Assert.Contains("frag action=SPVA_Speak", body);
+        }
+        finally
+        {
+            try { Directory.Delete(work, recursive: true); } catch { }
+        }
+    }
+
     [Fact]
     public void ChapterSplitter_splits_deterministically_on_headings_dividers_and_paragraphs()
     {
@@ -110,9 +149,14 @@ public sealed class Batch4QuickWinsTests
         Assert.Equal(chapters, again);
 
         // Numbered paths preserve directory & extension with zero-padded width.
-        Assert.Equal("/tmp/book-01.mp3", ChapterSplitter.BuildChapterPath("/tmp/book.mp3", 1, 3));
-        Assert.Equal("/tmp/book-009.mp3", ChapterSplitter.BuildChapterPath("/tmp/book.mp3", 9, 120));
-        Assert.Equal("/tmp/book.mp3", ChapterSplitter.BuildChapterPath("/tmp/book.mp3", 1, 1));
+        // Built with Path.Combine: the splitter rebuilds the path with the
+        // platform's separator, so a literal "/tmp/..." failed on Windows
+        // (2026-12-18 VM pass) while the splitter itself was right.
+        string dir = Path.Combine(Path.GetTempPath(), "vst-books");
+        string book = Path.Combine(dir, "book.mp3");
+        Assert.Equal(Path.Combine(dir, "book-01.mp3"), ChapterSplitter.BuildChapterPath(book, 1, 3));
+        Assert.Equal(Path.Combine(dir, "book-009.mp3"), ChapterSplitter.BuildChapterPath(book, 9, 120));
+        Assert.Equal(book, ChapterSplitter.BuildChapterPath(book, 1, 1));
     }
 
     [Fact]

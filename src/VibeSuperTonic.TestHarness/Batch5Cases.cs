@@ -779,10 +779,17 @@ internal static partial class Program
 
     private static (bool, string) B5_SynthesisSilence(B5 c)
     {
-        // Two sentences, 340 characters together: one engine chunk, which the
-        // model's own splitter (300 characters) cuts in two — the only place
-        // SynthesisSilenceSec is inserted.
+        // Two long sentences, 315 characters together, after a short opening:
+        // since 0.3.2 the engine cuts an utterance's first chunk short so speech
+        // starts sooner (#84), which on its own split these two sentences into
+        // 170 + 144 and left nothing for the model's splitter (2026-12-18 VM
+        // pass: 0.1 s and 1.0 s gave the same length). The opening line takes
+        // that cut, and the two long sentences arrive as one 315-character
+        // chunk, which the model's own splitter (300 characters) cuts in two —
+        // the only place SynthesisSilenceSec is inserted. Chunking checked with
+        // SentenceChunker.ChunkWithOffsets(text, 400, 300, 64, true): 55 + 315.
         const string text =
+            "A short opening line. A second short line follows here. " +
             "This is the first of two sentences, and it goes on for a while so that the two of them together run past the three hundred characters at which the model splits its input. " +
             "This is the second sentence, and it is about as long again, so that the split falls between the two of them and the silence lands exactly there.";
         string a = c.Wav("sil-a.wav"), b = c.Wav("sil-b.wav");

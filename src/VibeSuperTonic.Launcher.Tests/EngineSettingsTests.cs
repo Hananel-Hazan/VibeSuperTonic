@@ -41,6 +41,17 @@ public sealed class EngineSettingsTests
     }
 
     [Fact]
+    public void ValidateAll_refuses_the_whole_list_when_any_value_is_bad()
+    {
+        Assert.True(EngineSettingsRegistry.ValidateAll(new[] { ("totalstep", "8"), ("onnxthreads", "2") }, out var none));
+        Assert.Null(none);
+        // A good pair before a bad one: refused as a whole, so --set writes nothing
+        // and exits 2 (2026-12-18 Windows VM pass: totalstep=0 exited 1).
+        Assert.False(EngineSettingsRegistry.ValidateAll(new[] { ("onnxthreads", "2"), ("totalstep", "0") }, out var err));
+        Assert.False(string.IsNullOrWhiteSpace(err));
+    }
+
+    [Fact]
     public void TryApplySetting_AcceptsValidBoundaryValues()
     {
         var s = new EngineSettings();

@@ -581,6 +581,23 @@ internal static class EngineSettingsRegistry
         catch (Exception ex) { error = ex.Message; return false; }
     }
 
+    /// <summary>
+    /// Checks every <c>--set</c> pair against a scratch copy of the defaults, so
+    /// nothing is written unless all of them are valid. Measured on Windows
+    /// 2026-12-18: <c>--set totalstep=0</c> was refused but exited 1, the code
+    /// for a broken file, rather than 2.
+    /// </summary>
+    internal static bool ValidateAll(IEnumerable<(string Key, string Value)> sets, out string? error)
+    {
+        var scratch = new EngineSettings();
+        foreach (var (key, value) in sets)
+        {
+            if (!TryApplySetting(scratch, key, value, out error)) return false;
+        }
+        error = null;
+        return true;
+    }
+
     internal static bool TryApplySetting(EngineSettings s, string key, string value, out string? error)
     {
         error = null;

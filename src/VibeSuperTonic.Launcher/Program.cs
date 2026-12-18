@@ -110,6 +110,15 @@ internal static class Program
                     return RunDiagnosticsBundle(cli);
 
                 case LauncherCommand.Set:
+                    // Every value is checked before anything is written: a bad
+                    // value is a usage error (exit 2, like a bad flag), and a
+                    // later bad pair must not leave earlier ones applied (#117).
+                    // Exit 1 stays for a file that cannot be read or saved.
+                    if (!EngineSettingsRegistry.ValidateAll(cli.Sets, out var badValue))
+                    {
+                        Console.Error.WriteLine($"--set refused, nothing was changed: {badValue}");
+                        return 2;
+                    }
                     foreach (var (key, value) in cli.Sets)
                     {
                         if (!EngineSettingsRegistry.TrySetSingle(key, value, out var err))

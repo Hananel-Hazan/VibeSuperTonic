@@ -33,7 +33,7 @@ public static class DiagBundle
     public const string RedactedMarker = "[REDACTED]";
 
     private static readonly Regex LogSnippetPattern = new(
-        @"(?i)(\b(?:text|snippet|speaking|utterance)\s*[:=]\s*)(.+)$",
+        @"(?i)(\b(?:text|snippet|speaking|spoken|utterance)\s*[:=]\s*)(.+)$",
         RegexOptions.Compiled);
 
     /// <summary>Return a copy of <paramref name="status"/> with spoken text removed.</summary>
@@ -208,15 +208,34 @@ public static class DiagBundle
 
     private static string RedactLogContent(string text)
     {
+        // A logged value can span lines: the Windows engine writes
+        // spoken="<text>" and the text keeps its own line breaks, so the lines
+        // after a redacted one, up to the next line that starts with a
+        // timestamp or a date, are part of the same value and go too.
+        // Measured on Windows 2026-12-18: the second line of a two-line
+        // utterance reached the bundle.
         var sb = new StringBuilder(text.Length);
         using var reader = new StringReader(text);
         string? line;
+        bool continuing = false;
         while ((line = reader.ReadLine()) is not null)
         {
-            sb.AppendLine(RedactLogLine(line));
+            if (continuing && !StartsNewEntry(line))
+            {
+                sb.AppendLine(RedactedMarker);
+                continue;
+            }
+            string redacted = RedactLogLine(line);
+            continuing = redacted != line;
+            sb.AppendLine(redacted);
         }
         return sb.ToString();
     }
+
+    private static readonly Regex NewEntryPattern = new(
+        @"^\s*(\[\d{2}:\d{2}|\d{4}-\d{2}-\d{2}|\d{2}:\d{2}:\d{2})", RegexOptions.Compiled);
+
+    private static bool StartsNewEntry(string line) => NewEntryPattern.IsMatch(line);
 
     private static string ReadTailText(string path, int maxBytes)
     {
