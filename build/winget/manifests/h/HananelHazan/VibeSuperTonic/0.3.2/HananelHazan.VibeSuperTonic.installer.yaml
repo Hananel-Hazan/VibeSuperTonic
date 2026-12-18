@@ -18,7 +18,7 @@ Dependencies:
   PackageDependencies:
   - PackageIdentifier: Microsoft.DotNet.Runtime.10
   - PackageIdentifier: Microsoft.VCRedist.2015+.x64
-ReleaseDate: 2026-12-XX  # set on the day it is published
+ReleaseDate: 2026-12-18
 Installers:
 - Architecture: x64
   InstallerUrl: https://github.com/Hananel-Hazan/VibeSuperTonic/releases/download/v0.3.2/VibeSuperTonic-0.3.2-win.zip
