@@ -34,11 +34,11 @@ source=("VibeSuperTonic-${pkgver}-x86_64.AppImage::${url}/releases/download/v${p
         "vibesupertonic-${pkgver}.png::${_raw}/build/vibesupertonic.png"
         "LICENSE-${pkgver}::${_raw}/LICENSE")
 noextract=("VibeSuperTonic-${pkgver}-x86_64.AppImage")
-# Deterministic repo-file SHA-256 sums are pinned below; update the first
-# entry (GitHub Release AppImage) with `updpkgsums` and regenerate .SRCINFO
-# (`makepkg --printsrcinfo > .SRCINFO`) once the GitHub Release AppImage is
-# published (see docs/RELEASING.md).
-sha256sums=('SKIP'
+# SHA-256 sums pinned for v${pkgver}: the first is the release AppImage
+# (dist/VibeSuperTonic-0.3.2-x86_64.AppImage, the file uploaded to the GitHub
+# release), the rest the repository files at the tag. Each release: update all
+# five and regenerate .SRCINFO (`makepkg --printsrcinfo > .SRCINFO`).
+sha256sums=('15f898c24808462c69e3522631470dd00fa51573e41f93fd1bbf2271a593387c'
             '27e355f8a9ccf010e3ef32e312bb62618253063e5dd4251b7f1500eae92c474d'
             '046d684d362060793f51d9f0556e111413264d6fee935ae4623fbec9e9f6bbd7'
             '871cadfe48d6d62e8deeb1b49017db5e04e380e35617362608cd3dfd872e7959'
