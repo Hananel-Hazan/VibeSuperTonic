@@ -22,6 +22,6 @@ ReleaseDate: 2026-12-XX  # set on the day it is published
 Installers:
 - Architecture: x64
   InstallerUrl: https://github.com/Hananel-Hazan/VibeSuperTonic/releases/download/v0.3.2/VibeSuperTonic-0.3.2-win.zip
-  InstallerSha256: TO-FILL-SHA256-OF-THE-UPLOADED-ZIP  # fails validation until filled, on purpose
+  InstallerSha256: 34709E115FDFDA834FBD82FECA0D019924DC30C86C0E25A934661E57849B82B9
 ManifestType: installer
 ManifestVersion: 1.10.0
