@@ -1,3 +1,110 @@
+# VibeSuperTonic v0.3.2
+
+*Mixed-language reading, cleaner text, headphone controls and shortcuts you can change
+from the app, plus the Windows fixes that 0.3.1 left out.*
+
+```
+VibeSuperTonic-0.3.2-linux-x64.tar.gz
+VibeSuperTonic-0.3.2-amd64.snap           (built by CI)
+VibeSuperTonic-0.3.2-x86_64.flatpak       (built by CI)
+VibeSuperTonic-0.3.2-x86_64.AppImage
+VibeSuperTonic-0.3.2-win.zip
+```
+
+## Reading mixed languages
+
+- **One paragraph, several languages.** Turn on *Detect language* and map each
+  writing system (Hebrew, Arabic, Cyrillic, Greek, Korean, Japanese, Chinese,
+  Devanagari, Latin) to an installed voice; each run of text is read by its own
+  voice. Off by default. A mapped voice that is not installed falls back to the
+  normal voice with a notice instead of going silent (`#97`).
+- **Pronunciation rules can belong to one language.** A rule with a language set
+  fires only on text in that language; rules without one fire everywhere, as
+  before. Existing `pronunciations.json` files load unchanged (`#99`).
+
+## Cleaner text before it is spoken
+
+- **Smart text cleanup, on by default.** Links read as "URL link" instead of
+  letter by letter, `[label](url)` reads its label, Markdown formatting marks,
+  decorative dividers and emojis are dropped, PDF ligatures (ﬁ, ﬂ) are expanded,
+  fenced code blocks read as "code block", and long hashes, IDs and deep file
+  paths are shortened. Citations like `[1]`, chat timestamps, quoted email and
+  splitting `camelCase` names are available but off. Every rule and spoken label
+  is in the Tune tab, and the Pronunciations tab's test box shows the result.
+  Highlighting and seeking still line up with the original text.
+
+## Sound
+
+- **Pitch.** A pitch slider (−6 to +6 semitones) that keeps the speaking speed,
+  in the Tune tab, in `vst-ctl render --pitch`, and from screen readers through
+  Speech Dispatcher's pitch setting.
+- **Less dead air.** Edge trimming between chunks now also applies to exports and
+  to Speech Dispatcher, and an optional setting trims the half second of silence
+  the Supertonic voices start with (always on for screen readers) (`#84`).
+- **Optional sound cues** for pause, resume, rate change and notices such as
+  "nothing selected".
+  Off by default (`#42`).
+
+## Controls
+
+- **Headphone and media keys (Linux).** Play/pause, stop, next and previous
+  sentence work from headphone buttons and the desktop's media widget while
+  something is being read. VibeSuperTonic shows up as a player only while it
+  reads, so it never takes the media keys from your music player when idle. The
+  widget says "Reading aloud" unless you opt in to showing the text.
+- **Shortcuts tab (Linux).** Lists all eight actions and their keys. On Plasma 6
+  and GNOME 48 or newer it opens the desktop's own shortcut dialog, so changes
+  apply at once without logging out.
+- **Re-binding keeps your keys.** Running `bind` again no longer resets
+  shortcuts you changed; `--reset-bindings` does that on purpose.
+- **Reader tab:** *Paste & read* and *Read clipboard* buttons, and a progress line
+  (sentence and time left).
+
+## Diagnostics and export
+
+- **`vst-ctl diagnostics --bundle`** (Linux) and **`VibeSuperTonic.exe --diag`**
+  (Windows) write a ZIP for bug reports with versions, settings, logs and status.
+  The text you had read aloud is left out.
+- **Very long exports split into chapters.** Inputs over about 2 million characters
+  are cut at headings, `---` or blank lines into numbered files (`#100`).
+  `vst-ctl render` gains `--bitrate`.
+
+## Windows
+
+- **Settings made on Linux no longer reset on Windows.** A `settings.json` without
+  a schema version is now read as the version it is, so engine speed, DirectML
+  and per-voice settings survive (`#145`).
+- **Stopping and errors:** stopping speech cancels the model run cleanly, a failed
+  DirectML load falls back to the CPU, and a read-only install folder no longer
+  optimises the model twice (`#113`, `#118`, `#141`, `#146`).
+- **Installed for all users:** a second, standard account now sees the shared
+  install as working, and *Repair* asks for each fix once (`#142`, `#143`).
+- **Command line:** conflicting commands and out-of-range `--set` values are
+  refused instead of half-applied (`#117`). A broken `settings.json` is reported
+  in Status and never overwritten (`#144`).
+- **Export tab:** the preview no longer freezes the window and leaves no temporary
+  files behind (`#163`).
+- **The ZIP** no longer carries `DirectML.Debug.dll`.
+
+## Fixes (Linux)
+
+- The last open items of the 2026-11-30 code review: native model sessions are
+  disposed only once a render has finished (`#156`); a corrupt resumed download
+  restarts from the beginning (`#164`); render honours the daemon's `--voice`
+  (`#159`); removing a voice cancels its calibration (`#160`); the portal copy key,
+  tray and Wayland clipboard clean up after themselves (`#132`, `#137`, `#109`);
+  Reader tab keyboard movement on wrapped lines and emoji (`#161`); and the
+  sandboxed file dialogs in the snap (`#157`).
+- `vst-ctl` refuses `render --format aac --out x.aac` and render options on verbs
+  that do not take them, and every verb has `--help` (`#136`).
+
+## Settings format
+
+`settings.json` moves to schema 9. New keys are additive and unknown keys are
+kept, so an older version reading the file loses nothing.
+
+---
+
 # VibeSuperTonic v0.3.1
 
 *Batch 1 (Linux safety, 0.3.0 regressions, packaging & docs). Windows fixes follow separately in Batch 2.*
