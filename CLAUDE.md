@@ -477,7 +477,7 @@ rule below working rather than a coincidence.
 | `0.3` | ~~Piper as a second engine~~ — P0–P5 **shipped inside 0.2.11**, so this number is now free for whatever the next feature release turns out to be | superseded: `0.3.0` below is the next release, chosen 2026-11-09 |
 | `0.3.0` | One release covering the six batches of [docs/FIX-PLAN-2026-11-09.md](docs/FIX-PLAN-2026-11-09.md) (the code review's 103 items), item 84's second-chunk cut and edge trimming, and a 1.05 default speed ceiling. Chosen by the user | **shipped 2026-11-30**, tagged `v0.3.0` (`3ce1201`), on GitHub Releases with the tarball, AppImage, Flatpak, Windows ZIP and snap; snap revision 23 (stable grade) on `edge`, not yet promoted |
 | `0.3.1` | Batch 1 of [docs/CODE-REVIEW-2026-11-30.md](docs/CODE-REVIEW-2026-11-30.md) (Tracks 1A–1D: Linux safety, 0.3.0 regressions, `VibeSuperTonic.Ui.Tests`, packaging, CI, zero Linux warnings & docs) plus pre-push hotfixes (`#154`, `#155`, `#158`, `#162` CI TRX). Chosen by the user | **packed and tagged 2026-12-01**, `v0.3.1` (`4fcb631`), tag not yet pushed; snap, Flatpak and Windows ZIP from CI |
-| `0.3.2` | Batches 0 to 5 of [docs/0.4.0-PLAN.md](docs/0.4.0-PLAN.md) (Schema v9 foundation, remaining Linux review & bug-hunt fixes, Windows catch-up, multilingual routing, pitch & silence parity, MPRIS2, in-app shortcuts, and `SpeechTextCleaner`). Chosen by the user as `0.3.2` (2026-12-04) | **ready for Windows 10 VM pass on `Dev`** (Batches 0, 1, 3, 4 done; Batch 2 drafted & Linux compile-checked; Batch 5 Linux builds, 2,637 tests, tarball/AppImage packs, and sabotage/parity gates all green 2026-12-06) |
+| `0.3.2` | Batches 0 to 5 of [docs/0.4.0-PLAN.md](docs/0.4.0-PLAN.md) (Schema v9 foundation, remaining Linux review & bug-hunt fixes, Windows catch-up, multilingual routing, pitch & silence parity, MPRIS2, in-app shortcuts, and `SpeechTextCleaner`). Chosen by the user as `0.3.2` (2026-12-04) | **packed and tagged 2026-12-18**, `v0.3.2` (`f69e40d`), tag not yet pushed. Windows ZIP built and fully verified on a Windows 10 LTSC VM from `c594c84` (same code), SHA-256 in `build/winget/`; Linux tarball and AppImage packed locally; snap and Flatpak from CI |
 
 **A first `0.2.11` was packed and then withdrawn the same day**, and the
 reasoning on both sides is worth keeping. (The number was later reclaimed by the
@@ -506,7 +506,7 @@ collides with nothing. What it does mean: **`dist/` may still hold a
 `0.2.13` tarball from before the renumber, and it is not a release.** Delete it
 rather than reasoning about it.
 
-`0.3.0` **shipped 2026-11-30** (`3ce1201`), `0.3.1` (`4fcb631`) was packed and tagged locally on 2026-12-01, and `<VstVersion>` is `0.3.2` on `Dev` (chosen by the user on 2026-12-04 for the [docs/0.4.0-PLAN.md](docs/0.4.0-PLAN.md) batches). **Everything after it is a decision to ask about**: propose a bump from what changed, and ask the user.
+`0.3.0` **shipped 2026-11-30** (`3ce1201`), `0.3.1` (`4fcb631`) was packed and tagged locally on 2026-12-01, `<VstVersion>` is `0.3.2` on `Dev` (chosen by the user on 2026-12-04 for the [docs/0.4.0-PLAN.md](docs/0.4.0-PLAN.md) batches), packed and tagged `v0.3.2` (`f69e40d`) on 2026-12-18. **Everything after it is a decision to ask about**: propose a bump from what changed, and ask the user.
 
 **`<VstVersion>` names the version being built, not the last one shipped**, and
 that rule changed on 2026-08-27 when CI started packing. It was "the version just
