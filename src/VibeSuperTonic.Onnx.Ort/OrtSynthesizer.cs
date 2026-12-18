@@ -38,6 +38,7 @@ public sealed class OrtSynthesizer : ISynthesizer
     private readonly object _gate = new();
     private readonly Dictionary<string, Style> _styles = new(StringComparer.OrdinalIgnoreCase);
     private TextToSpeech? _tts;
+    private int? _sampleRate;
     private bool _disposed;
 
     // Renders currently inside TextToSpeech.Call, and an event that is set while
@@ -51,7 +52,11 @@ public sealed class OrtSynthesizer : ISynthesizer
     /// should) drains in milliseconds. Bounded rather than infinite so a wedged
     /// native call cannot hang process shutdown forever.
     /// </summary>
-    private static readonly TimeSpan DisposeDrainTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan DefaultDrainTimeout = TimeSpan.FromSeconds(30);
+    internal TimeSpan DrainTimeout { get; set; } = DefaultDrainTimeout;
+    internal Action? BeforeCallForTest { get; set; }
+    internal int NativeDisposals => Volatile.Read(ref _nativeDisposals);
+    private int _nativeDisposals;
 
     /// <param name="modelsRoot">Directory containing <c>onnx/</c> and <c>voice_styles/</c>.</param>
     /// <param name="provider">
@@ -116,7 +121,24 @@ public sealed class OrtSynthesizer : ISynthesizer
     /// </summary>
     public static string? ProbeGpu(string provider) => OrtProviders.Probe(provider);
 
-    public int SampleRate => EnsureLoaded().SampleRate;
+    public int SampleRate
+    {
+        get
+        {
+            lock (_gate)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                if (_tts is not null) return _tts.SampleRate;
+                if (_sampleRate is int cached) return cached;
+                if (!Directory.Exists(_onnxDir))
+                    throw new DirectoryNotFoundException(
+                        $"ONNX model directory not found: {_onnxDir}. Models download on first run.");
+                int rate = Helper.LoadCfgs(_onnxDir).AE.SampleRate;
+                _sampleRate = rate;
+                return rate;
+            }
+        }
+    }
 
     public short[] Synthesize(string text, SynthesisOptions options, CancellationToken cancellationToken = default)
     {
@@ -154,6 +176,7 @@ public sealed class OrtSynthesizer : ISynthesizer
 
         try
         {
+            BeforeCallForTest?.Invoke();
             var (wav, _) = tts.Call(
                 text, opts.Language, style,
                 opts.TotalStep, opts.Speed, opts.SilenceSeconds,
@@ -272,18 +295,27 @@ public sealed class OrtSynthesizer : ISynthesizer
         }
 
         // Outside the lock: an in-flight render needs _gate to decrement.
-        bool drained = _drained.Wait(DisposeDrainTimeout);
+        bool drained = _drained.Wait(DrainTimeout);
 
+        TextToSpeech? tts;
         lock (_gate)
         {
-            _tts?.Dispose();
+            tts = _tts;
             _tts = null;
-            _styles.Clear();
+            if (drained) _styles.Clear();
         }
 
-        // Only safe to release once nothing can still call Set() on it. On the
-        // timeout path a straggler may yet touch it, so it is deliberately
-        // leaked — one event object beats a use-after-free.
-        if (drained) _drained.Dispose();
+        // Only safe to release once nothing can still run native inference or call
+        // Set() on _drained. On the timeout path a straggler may yet touch both,
+        // so they are deliberately leaked — leaking beats a native use-after-free.
+        if (drained)
+        {
+            if (tts is not null)
+            {
+                tts.Dispose();
+                Interlocked.Increment(ref _nativeDisposals);
+            }
+            _drained.Dispose();
+        }
     }
 }

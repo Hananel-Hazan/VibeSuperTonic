@@ -45,18 +45,10 @@ internal static class PronunciationsRegistry
     public static void Save(PronunciationsConfig c)
     {
         DataPaths.EnsureExists();
-        string path = Path;
-        string tmp = path + ".tmp";
         var bytes = JsonSerializer.SerializeToUtf8Bytes(c, PronunciationsJsonContext.Default.PronunciationsConfig);
         lock (_writeGate)
         {
-            File.WriteAllBytes(tmp, bytes);
-            try { File.Move(tmp, path, overwrite: true); }
-            catch
-            {
-                try { if (File.Exists(path)) File.Delete(path); } catch { }
-                File.Move(tmp, path);
-            }
+            EngineSettingsRegistry.WriteReplacing(Path, bytes);
         }
     }
 }

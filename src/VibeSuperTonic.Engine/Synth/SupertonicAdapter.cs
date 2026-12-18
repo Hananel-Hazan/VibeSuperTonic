@@ -390,7 +390,7 @@ internal sealed class SupertonicAdapter
     /// clean it up. (Without the warning the only symptom would be slowly
     /// growing native memory, which the launcher's monitor doesn't show.)
     /// </summary>
-    private static void DisposeSharedTtsLocked()
+    private static void DisposeSharedTtsLocked(Task? waitBeforeDispose = null, RunOptions? runOptionsToDispose = null)
     {
         var dead = _sharedTts;
         _sharedTts = null;
@@ -400,7 +400,7 @@ internal sealed class SupertonicAdapter
         // (or the Status tab) about a configuration that no longer exists.
         EffectiveIntraOpThreads = -1;
         EffectiveProvider = "";
-        if (dead is null) return;
+        if (dead is null && runOptionsToDispose is null) return;
 
         // Backpressure: if multiple disposes are already pending, the DML
         // driver is stuck in cleanup. Queuing yet another Task that will
@@ -419,16 +419,30 @@ internal sealed class SupertonicAdapter
         int id = Interlocked.Increment(ref _disposeTaskSeq);
         Interlocked.Increment(ref _pendingDisposeCount);
         _disposeStartTicksMs[id] = Environment.TickCount64;
-        Task.Run(() =>
+
+        void PerformDispose()
         {
-            try { dead.Dispose(); }
+            try { runOptionsToDispose?.Dispose(); } catch { /* best-effort */ }
+            try { dead?.Dispose(); }
             catch { /* best-effort */ }
             finally
             {
                 _disposeStartTicksMs.TryRemove(id, out _);
                 Interlocked.Decrement(ref _pendingDisposeCount);
             }
-        });
+        }
+
+        // #113: when an in-flight callTask timed out on the watchdog, NEVER free
+        // RunOptions or InferenceSessions underneath native Run(). Defer cleanup
+        // until callTask actually unwinds (leaking cleanly if the driver wedges forever).
+        if (waitBeforeDispose is not null && !waitBeforeDispose.IsCompleted)
+        {
+            _ = waitBeforeDispose.ContinueWith(_ => PerformDispose(), TaskScheduler.Default);
+        }
+        else
+        {
+            Task.Run(PerformDispose);
+        }
     }
 
     /// <summary>
@@ -547,6 +561,9 @@ internal sealed class SupertonicAdapter
                 // could already have been freed and reused, turning the next
                 // Run into an AV that takes down the SAPI host.
                 var tts = GetSharedTtsLocked(out _, forceCpu: attempt > 0);
+                Task? orphanedCall = null;
+                RunOptions? runOptions = null;
+                bool runOptionsTransferred = false;
                 try
                 {
                     // Test-only injection: simulate a device-loss on this call.
@@ -560,11 +577,17 @@ internal sealed class SupertonicAdapter
 
                     bool injectHang = Interlocked.Exchange(ref _testInjectHangOnNextCall, 0) > 0;
 
-                    // RunOptions lets the watchdog call Terminate() on a wedged
-                    // Run from another thread. The Run() the wedged thread is
-                    // inside observes the termination flag at its next internal
-                    // boundary and unwinds. Plumbed through tts.Call → _Infer.
-                    using var runOptions = new RunOptions();
+                    // RunOptions lets both SPVES_ABORT cancellation and the watchdog
+                    // call Terminate on an in-flight ORT Run (#113). Owned explicitly
+                    // (not `using var`) so a watchdog timeout can defer disposal into
+                    // callTask.ContinueWith instead of freeing native memory underneath Run().
+                    runOptions = new RunOptions();
+                    var runOptionsLocal = runOptions;
+
+                    using var cancelReg = cancellationToken.Register(() =>
+                    {
+                        try { runOptionsLocal.Terminate = true; } catch { /* best-effort */ }
+                    });
 
                     var ct = cancellationToken;
                     var styleLocal = _style!;
@@ -585,7 +608,7 @@ internal sealed class SupertonicAdapter
                             _testHangRelease.Wait(TimeSpan.FromMinutes(5), ct);
                         }
                         return ttsLocal.Call(textLocal, langLocal, styleLocal, totalStepLocal, speedLocal,
-                            silenceDuration: silenceLocal, cancellationToken: ct, runOptions: runOptions);
+                            silenceDuration: silenceLocal, cancellationToken: ct, runOptions: runOptionsLocal);
                     }, cancellationToken);
 
                     if (!callTask.Wait(SynthCallWatchdogMs))
@@ -594,10 +617,12 @@ internal sealed class SupertonicAdapter
                         // so the orphan unwinds quickly (no-op if the wedge
                         // is below ORT's level — that's the driver's problem).
                         try { runOptions.Terminate = true; } catch { /* best-effort */ }
+                        orphanedCall = callTask;
 
                         // Throw a synthetic device-loss-shaped exception. The
-                        // catch handler below disposes the session and the outer
-                        // attempt loop falls through to attempt 1 (forceCpu=true).
+                        // catch handler below transfers runOptions + dead session
+                        // disposal into callTask.ContinueWith and falls through to
+                        // attempt 1 (forceCpu=true).
                         throw new InvalidOperationException(
                             $"[ErrorCode:Fail] VIBESUPERTONIC_TEST_DEVICE_LOSS — synth watchdog timeout after {SynthCallWatchdogMs} ms (treating as device-loss for recovery)");
                     }
@@ -621,10 +646,17 @@ internal sealed class SupertonicAdapter
                     if (latchNow) _useDmlLatchedOff = true;
 
                     // We hold the gate, so _sharedTts is still the session we
-                    // just used (no other thread can have swapped it). Drop it.
-                    // The dispose is fire-and-forget — see DisposeSharedTtsLocked
-                    // for why we don't wait on native cleanup.
-                    DisposeSharedTtsLocked();
+                    // just used (no other thread can have swapped it). Drop it,
+                    // deferring disposal until orphanedCall finishes if it timed out (#113).
+                    if (orphanedCall is not null)
+                    {
+                        runOptionsTransferred = true;
+                        DisposeSharedTtsLocked(waitBeforeDispose: orphanedCall, runOptionsToDispose: runOptions);
+                    }
+                    else
+                    {
+                        DisposeSharedTtsLocked();
+                    }
 
                     string shortMsg = ex.Message ?? "";
                     if (shortMsg.Length > 160) shortMsg = shortMsg.Substring(0, 157) + "…";
@@ -640,6 +672,21 @@ internal sealed class SupertonicAdapter
                     // we re-acquire and rebuild. forceCpu=true on the retry
                     // iteration forces CPU even when the persistent latch is off,
                     // so a transient one-off loss doesn't stall the host.
+                }
+                finally
+                {
+                    if (runOptions is not null && !runOptionsTransferred)
+                    {
+                        if (orphanedCall is not null && !orphanedCall.IsCompleted)
+                        {
+                            var ro = runOptions;
+                            _ = orphanedCall.ContinueWith(_ => { try { ro.Dispose(); } catch { } }, TaskScheduler.Default);
+                        }
+                        else
+                        {
+                            try { runOptions.Dispose(); } catch { }
+                        }
+                    }
                 }
             }
         }

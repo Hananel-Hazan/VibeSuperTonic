@@ -153,6 +153,24 @@ public sealed class DaemonStartupTests : IDisposable
         Assert.Equal("supertonic", router.Engine);
     }
 
+    [Fact]
+    public void Startup_selection_of_supertonic_M1_does_not_log_not_installed()
+    {
+        var log = new List<string>();
+        using var router = new EngineRoutingSynthesizer(new LoadOnAsk(), new PiperVoiceStore(Models),
+            _ => throw new Xunit.Sdk.XunitException("must not build Piper"),
+            () => SpeechStateProbe.Idle, log.Add);
+
+        var ok = router.SelectAtStartup("M1");
+        Assert.Null(ok.Error);
+        Assert.DoesNotContain(log, m => m.Contains("not installed", StringComparison.OrdinalIgnoreCase));
+
+        log.Clear();
+        var missingPiper = router.SelectAtStartup("piper:en_US-missing-medium");
+        Assert.Null(missingPiper.Error);
+        Assert.Contains(log, m => m.Contains("is not installed", StringComparison.OrdinalIgnoreCase));
+    }
+
     /// <summary>
     /// The same, for a Piper voice that cannot be built at startup: the refusal
     /// is logged, and getting there must not load the other engine either.

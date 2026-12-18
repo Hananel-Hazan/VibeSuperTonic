@@ -47,6 +47,8 @@ public sealed class EngineRoutingSynthesizer : ISynthesizer
     private ISynthesizer _current;
     private string? _currentPiperVoice;
     private ISynthesizer? _piper;
+    private string? _auxPiperVoice;
+    private ISynthesizer? _auxPiper;
 
     /// <summary>
     /// Engines a render is holding, and how many renders hold each. Compared by
@@ -62,6 +64,8 @@ public sealed class EngineRoutingSynthesizer : ISynthesizer
 
     /// <summary>Voices whose calibration has been attempted, so a failure is not retried per press.</summary>
     private readonly HashSet<string> _calibrationAttempted = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, CancellationTokenSource> _calibrationTokens = new(StringComparer.OrdinalIgnoreCase);
+    private bool _disposed;
     private Task _calibration = Task.CompletedTask;
 
     /// <param name="supertonic">
@@ -201,7 +205,7 @@ public sealed class EngineRoutingSynthesizer : ISynthesizer
             {
                 if (_currentPiperVoice is null)
                 {
-                    _log(requested is { MayBePiper: true }
+                    _log(requested is { Engine: VoiceEngine.Piper }
                         ? $"engine: '{voiceId}' is not installed; supertonic instead, loaded on first use"
                         : $"engine: supertonic for '{voiceId ?? "(default)"}', loaded on first use");
                     return new Selection(false, 0, null);
@@ -345,35 +349,47 @@ public sealed class EngineRoutingSynthesizer : ISynthesizer
     public bool StartCalibration(string voiceId, Action<string>? progress = null)
     {
         if (string.IsNullOrWhiteSpace(voiceId)) return false;
-        if (_store.ModelPath(voiceId) is null) return false;
+        if (_store.ModelPath(voiceId) is not { } modelPath) return false;
         if (_store.Calibration(voiceId) is not null) return false;
 
+        CancellationTokenSource cts;
         lock (_gate)
         {
+            if (_disposed) return false;
             if (!_calibrationAttempted.Add(voiceId)) return false;
+            if (_calibrationTokens.Remove(voiceId, out var prev))
+                try { prev.Cancel(); } catch { }
+            cts = new CancellationTokenSource();
+            _calibrationTokens[voiceId] = cts;
         }
 
         string path = _store.CalibrationPath(voiceId);
-        if (_store.ModelPath(voiceId) is not { } modelPath) return false;
 
         _calibration = Task.Run(() =>
         {
             ISynthesizer? built = null;
             try
             {
+                cts.Token.ThrowIfCancellationRequested();
                 progress?.Invoke($"calibrating {voiceId} — measuring its rate curve");
                 built = _buildPiper(modelPath);
-                if (built is not Onnx.Ort.PiperSynthesizer piper)
+                var voice = (built as Onnx.Ort.PiperSynthesizer)?.Voice ?? _store.Config(voiceId);
+                if (voice is null)
                 {
-                    _log($"calibrate: '{voiceId}' built something that is not a Piper session");
+                    _log($"calibrate: '{voiceId}' has no readable voice config");
                     return;
                 }
 
-                var voice = piper.Voice;
                 var curve = PiperCalibrator.Measure(
-                    scale => AverageSeconds(piper, voiceId, voice, scale),
+                    scale => AverageSeconds(built, voiceId, voice, scale, cts.Token),
                     DateTimeOffset.UtcNow,
                     voice.LengthScale);
+
+                if (!MaySaveCalibration(voiceId, modelPath, cts))
+                {
+                    _log($"calibrate: '{voiceId}' cancelled before save — voice was removed");
+                    return;
+                }
 
                 if (curve.TrySave(path, out string? error))
                 {
@@ -387,6 +403,10 @@ public sealed class EngineRoutingSynthesizer : ISynthesizer
                     progress?.Invoke($"measured {voiceId} but could not save the curve: {error}");
                 }
             }
+            catch (OperationCanceledException)
+            {
+                _log($"calibrate: '{voiceId}' cancelled");
+            }
             catch (Exception ex)
             {
                 _log($"calibrate: could not measure '{voiceId}': {ex.GetType().Name}: " +
@@ -395,6 +415,7 @@ public sealed class EngineRoutingSynthesizer : ISynthesizer
             finally
             {
                 (built as IDisposable)?.Dispose();
+                ReleaseCalibrationToken(voiceId, cts);
             }
         });
 
@@ -402,18 +423,58 @@ public sealed class EngineRoutingSynthesizer : ISynthesizer
     }
 
     /// <summary>
-    /// Forget that a voice was ever calibrated by this process.
-    ///
-    /// <para>Called when a voice is removed. Without it, installing a voice,
-    /// removing it and installing it again within one daemon lifetime leaves the
-    /// second install permanently uncalibrated: the once-per-process guard has
-    /// no idea the directory it recorded a decision about has been deleted and
-    /// recreated.</para>
+    /// Forget that a voice was ever calibrated by this process, and cancel any
+    /// in-flight background calibration so it cannot resurrect a deleted directory.
     /// </summary>
     public void ForgetCalibration(string voiceId)
     {
         if (string.IsNullOrWhiteSpace(voiceId)) return;
-        lock (_gate) _calibrationAttempted.Remove(voiceId);
+        CancellationTokenSource? cts;
+        lock (_gate)
+        {
+            _calibrationAttempted.Remove(voiceId);
+            _calibrationTokens.Remove(voiceId, out cts);
+        }
+        if (cts is not null)
+            try { cts.Cancel(); } catch { }
+    }
+
+    /// <summary>
+    /// Release the loaded Piper session for <paramref name="voiceId"/> if it is
+    /// currently active, switching back to Supertonic so a removed (or
+    /// reinstalled) voice cannot be served from the deleted session.
+    /// </summary>
+    public bool UnloadPiperVoice(string voiceId)
+    {
+        if (!VoiceId.TryParse(voiceId, out var parsed) || !parsed.MayBePiper)
+            return false;
+        string bare = parsed.Bare;
+
+        lock (_gate)
+        {
+            bool unloaded = false;
+            if (string.Equals(_auxPiperVoice, bare, StringComparison.OrdinalIgnoreCase))
+            {
+                var prevAux = _auxPiper;
+                _auxPiper = null;
+                _auxPiperVoice = null;
+                DisposeOffGate(prevAux, $"removed auxiliary Piper voice '{bare}'");
+                unloaded = true;
+            }
+
+            if (!string.Equals(_currentPiperVoice, bare, StringComparison.OrdinalIgnoreCase))
+                return unloaded;
+            if (_sessionIdle() != SpeechStateProbe.Idle)
+                return unloaded;
+
+            var previous = _piper;
+            _current = _supertonic;
+            _currentPiperVoice = null;
+            _piper = null;
+            DisposeOffGate(previous, $"removed Piper voice '{bare}'");
+            _log($"engine: unloaded Piper voice '{bare}' -> supertonic");
+            return true;
+        }
     }
 
     /// <summary>
@@ -434,25 +495,39 @@ public sealed class EngineRoutingSynthesizer : ISynthesizer
     /// </summary>
     private void StartCalibrationIfNeededLocked(string voiceId, ISynthesizer synth)
     {
+        if (_disposed) return;
         if (!_calibrationAttempted.Add(voiceId)) return;
         if (_store.Calibration(voiceId) is not null) return;
-        if (synth is not Onnx.Ort.PiperSynthesizer piper) return;
+        if (_store.ModelPath(voiceId) is not { } modelPath) return;
+        var voice = (synth as Onnx.Ort.PiperSynthesizer)?.Voice ?? _store.Config(voiceId);
+        if (voice is null) return;
+
+        if (_calibrationTokens.Remove(voiceId, out var prev))
+            try { prev.Cancel(); } catch { }
+        var cts = new CancellationTokenSource();
+        _calibrationTokens[voiceId] = cts;
 
         string path = _store.CalibrationPath(voiceId);
         _calibration = Task.Run(() =>
         {
             try
             {
+                cts.Token.ThrowIfCancellationRequested();
                 _log($"calibrate: measuring '{voiceId}' — until it finishes, a requested rate " +
                      "is served by the uncalibrated reciprocal and can be up to 20% out");
 
-                var voice = piper.Voice;
                 var curve = PiperCalibrator.Measure(
-                    scale => AverageSeconds(piper, voiceId, voice, scale),
+                    scale => AverageSeconds(synth, voiceId, voice, scale, cts.Token),
                     DateTimeOffset.UtcNow,
                     // 1.0x means THIS VOICE's own speed, not length_scale 1.0.
                     // en_GB-vctk-medium ships 1.4 and the difference is 16%.
                     voice.LengthScale);
+
+                if (!MaySaveCalibration(voiceId, modelPath, cts))
+                {
+                    _log($"calibrate: '{voiceId}' cancelled before save — voice was removed");
+                    return;
+                }
 
                 if (curve.TrySave(path, out string? error))
                     _log($"calibrate: '{voiceId}' delivers up to {curve.MaxRate:F2}x, " +
@@ -460,6 +535,10 @@ public sealed class EngineRoutingSynthesizer : ISynthesizer
                 else
                     _log($"calibrate: measured '{voiceId}' but could not save it to {path}: {error}. " +
                          "It will be measured again on the next daemon start.");
+            }
+            catch (OperationCanceledException)
+            {
+                _log($"calibrate: '{voiceId}' cancelled");
             }
             catch (ObjectDisposedException)
             {
@@ -473,7 +552,33 @@ public sealed class EngineRoutingSynthesizer : ISynthesizer
                 _log($"calibrate: could not measure '{voiceId}': {ex.GetType().Name}: " +
                      $"{ex.Message.Split('\n')[0].Trim()}");
             }
+            finally
+            {
+                ReleaseCalibrationToken(voiceId, cts);
+            }
         });
+    }
+
+    private bool MaySaveCalibration(string voiceId, string modelPath, CancellationTokenSource cts)
+    {
+        if (cts.IsCancellationRequested || !File.Exists(modelPath)) return false;
+        lock (_gate)
+        {
+            return !_disposed
+                   && _calibrationTokens.TryGetValue(voiceId, out var active)
+                   && ReferenceEquals(active, cts)
+                   && File.Exists(modelPath);
+        }
+    }
+
+    private void ReleaseCalibrationToken(string voiceId, CancellationTokenSource cts)
+    {
+        lock (_gate)
+        {
+            if (_calibrationTokens.TryGetValue(voiceId, out var active) && ReferenceEquals(active, cts))
+                _calibrationTokens.Remove(voiceId);
+        }
+        try { cts.Dispose(); } catch { }
     }
 
     /// <summary>
@@ -482,17 +587,19 @@ public sealed class EngineRoutingSynthesizer : ISynthesizer
     /// those were measured decisions — see <see cref="PiperCalibrator.Repeats"/>.
     /// </summary>
     private static double AverageSeconds(
-        Onnx.Ort.PiperSynthesizer piper, string voiceId, PiperVoiceConfig voice, float lengthScale)
+        ISynthesizer piper, string voiceId, PiperVoiceConfig voice, float lengthScale,
+        CancellationToken cancellationToken)
     {
         double total = 0;
         for (int i = 0; i < PiperCalibrator.Repeats; i++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var options = new PiperOptions(voiceId,
                 LengthScale: lengthScale,
                 NoiseScale: voice.NoiseScale,
                 NoiseW: voice.NoiseW,
                 SilenceSeconds: 0f);
-            total += piper.Synthesize(PiperCalibrator.ProbeText, options).Length / (double)piper.SampleRate;
+            total += piper.Synthesize(PiperCalibrator.ProbeText, options, cancellationToken).Length / (double)piper.SampleRate;
         }
         return total / PiperCalibrator.Repeats;
     }
@@ -572,11 +679,69 @@ public sealed class EngineRoutingSynthesizer : ISynthesizer
         get { lock (_gate) return _current.SampleRate; }
     }
 
-    public short[] Synthesize(string text, SynthesisOptions options, CancellationToken cancellationToken = default)
+    public short[] Synthesize(string text, SynthesisOptions options, CancellationToken cancellationToken = default) =>
+        SynthesizeWithRate(text, options, out _, cancellationToken);
+
+    internal short[] SynthesizeWithRate(
+        string text,
+        SynthesisOptions options,
+        out int sampleRate,
+        CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(options);
+
+        // Supertonic is always resident and owned by the caller; route directly
+        // whenever SupertonicOptions is handed in, even if a Piper voice is active
+        // on another run of a multilingual utterance.
+        if (options is SupertonicOptions)
+        {
+            sampleRate = _supertonic.SampleRate;
+            return _supertonic.Synthesize(text, options, cancellationToken);
+        }
+
+        if (options is PiperOptions piperOpts)
+        {
+            using var pin = AcquirePiperLease(piperOpts.VoiceId);
+            sampleRate = pin.SampleRate;
+            return pin.Synthesize(text, options, cancellationToken);
+        }
+
         ISynthesizer current;
         lock (_gate) current = _current;
+        sampleRate = current.SampleRate;
         return current.Synthesize(text, options, cancellationToken);
+    }
+
+    private EngineLease AcquirePiperLease(string bareVoiceId)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            if (_piper is not null && string.Equals(_currentPiperVoice, bareVoiceId, StringComparison.OrdinalIgnoreCase))
+                return PinSpecificLocked(_piper, bareVoiceId, _piper.SampleRate);
+
+            if (_auxPiper is not null && string.Equals(_auxPiperVoice, bareVoiceId, StringComparison.OrdinalIgnoreCase))
+                return PinSpecificLocked(_auxPiper, bareVoiceId, _auxPiper.SampleRate);
+
+            if (_store.ModelPath(bareVoiceId) is not { } modelPath)
+                throw new InvalidOperationException($"Piper voice '{bareVoiceId}' is not installed.");
+
+            var built = _buildPiper(modelPath);
+            var oldAux = _auxPiper;
+            _auxPiper = built;
+            _auxPiperVoice = bareVoiceId;
+            DisposeOffGate(oldAux, "the previous auxiliary Piper voice");
+            StartCalibrationIfNeededLocked(bareVoiceId, built);
+            return PinSpecificLocked(built, bareVoiceId, built.SampleRate);
+        }
+    }
+
+    private EngineLease PinSpecificLocked(ISynthesizer engine, string? voice, int sampleRate)
+    {
+        _pins[engine] = _pins.GetValueOrDefault(engine) + 1;
+        if (voice is not null) _pinnedVoices[voice] = _pinnedVoices.GetValueOrDefault(voice) + 1;
+        return new EngineLease(this, engine, voice, sampleRate);
     }
 
     public Task PreloadAsync(CancellationToken cancellationToken = default)
@@ -594,19 +759,32 @@ public sealed class EngineRoutingSynthesizer : ISynthesizer
     public void Dispose()
     {
         List<ISynthesizer> release = [];
+        CancellationTokenSource[] calibrations;
         lock (_gate)
         {
+            _disposed = true;
+            calibrations = _calibrationTokens.Values.ToArray();
+            _calibrationTokens.Clear();
+
             // The retired ones too: a render still holding one at shutdown would
             // otherwise leave it for the finaliser, and the token has already
             // cancelled that render anyway.
             if (_piper is not null) release.Add(_piper);
+            if (_auxPiper is not null) release.Add(_auxPiper);
             release.AddRange(_retired);
             _retired.Clear();
             _pins.Clear();
             _pinnedVoices.Clear();
             _piper = null;
+            _auxPiper = null;
+            _auxPiperVoice = null;
             _current = _supertonic;
             _currentPiperVoice = null;
+        }
+
+        foreach (var cts in calibrations)
+        {
+            try { cts.Cancel(); } catch { }
         }
 
         foreach (var piper in release)
@@ -641,10 +819,22 @@ public sealed class EngineRoutingSynthesizer : ISynthesizer
         /// </summary>
         public int SampleRate { get; }
 
-        public short[] Synthesize(string text, SynthesisOptions options, CancellationToken cancellationToken = default)
+        public short[] Synthesize(string text, SynthesisOptions options, CancellationToken cancellationToken = default) =>
+            Synthesize(text, options, out _, cancellationToken);
+
+        public short[] Synthesize(string text, SynthesisOptions options, out int sampleRate, CancellationToken cancellationToken = default)
         {
             var engine = Volatile.Read(ref _engine) ?? throw new ObjectDisposedException(nameof(EngineLease));
-            return engine.Synthesize(text, options, cancellationToken);
+            bool matchesPinned = (_voice is null && options is SupertonicOptions)
+                                 || (_voice is not null && options is PiperOptions po
+                                     && string.Equals(po.VoiceId, _voice, StringComparison.OrdinalIgnoreCase));
+            if (matchesPinned)
+            {
+                sampleRate = SampleRate;
+                return engine.Synthesize(text, options, cancellationToken);
+            }
+
+            return _owner.SynthesizeWithRate(text, options, out sampleRate, cancellationToken);
         }
 
         public void Dispose()

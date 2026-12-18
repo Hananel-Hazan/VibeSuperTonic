@@ -29,7 +29,35 @@ internal sealed record CheckResult(
     /// benchmark row can sit with the inference facts it is the repair for
     /// without the tab having to recognise it by title.</para>
     /// </summary>
-    string Group = Checks.InstallGroup);
+    string Group = Checks.InstallGroup,
+
+    /// <summary>
+    /// Shared identity for repairs that execute the same underlying action
+    /// (for example <c>"register"</c> across token, CLSID, BaseDir, and scope checks,
+    /// or <c>"vcpp-x86"</c> across VC++ and 32-bit SAPI checks). Batch repair
+    /// runs each non-null key at most once (#143).
+    /// </summary>
+    string? RepairKey = null);
+
+internal static class RepairPlanner
+{
+    /// <summary>
+    /// Filters failing checks with a repair action, keeping at most one entry per
+    /// non-null <see cref="CheckResult.RepairKey"/> while preserving order (#143).
+    /// </summary>
+    public static IReadOnlyList<CheckResult> Deduplicate(IEnumerable<CheckResult> checks)
+    {
+        var result = new List<CheckResult>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var c in checks)
+        {
+            if (c.Ok || c.Repair is null) continue;
+            if (c.RepairKey is not null && !seen.Add(c.RepairKey)) continue;
+            result.Add(c);
+        }
+        return result;
+    }
+}
 
 internal static class Checks
 {
@@ -55,7 +83,7 @@ internal static class Checks
         results.Add(HkcuClsidX86Check(state));
         results.Add(Sapi32BitCheck(state));
         results.Add(BaseDirRecordedCheck(state));
-        results.Add(ScopeCheck());
+        results.Add(ScopeCheck(state));
         results.Add(ModelsCheck(state));
         results.Add(VoiceStylesCheck(state));
         results.Add(EngineDllWritableCheck(state));
@@ -85,11 +113,12 @@ internal static class Checks
     {
         const string title = "Machine benchmark";
 
-        EngineSettings settings;
-        try { settings = EngineSettingsRegistry.Load(); }
-        catch (Exception ex)
+        if (!EngineSettingsRegistry.TryLoadStrict(out var settings, out var settingsError) || settings is null)
         {
-            return new(title, CheckSeverity.Info, true, $"settings unreadable ({ex.Message})", null, null,
+            return new(title, CheckSeverity.Warning, false,
+                $"settings.json unreadable ({settingsError ?? "invalid JSON"})",
+                $"Fix or remove {DataPaths.SettingsFilePath} before running Repair or Benchmark.",
+                null,
                 Group: InferenceGroup);
         }
 
@@ -111,7 +140,7 @@ internal static class Checks
               + "which measured as the worst configuration on the machine that motivated this feature",
                 "Double-click to measure this machine (about a minute and a half). "
               + "Best done while the machine is otherwise idle.",
-                Repair: MeasureThisMachineAsync, Group: InferenceGroup);
+                Repair: MeasureThisMachineAsync, Group: InferenceGroup, RepairKey: "benchmark");
 
         IReadOnlyList<string> stale;
         try
@@ -136,7 +165,7 @@ internal static class Checks
               + $"does not apply here — {string.Join("; ", stale)}",
                 "Double-click to measure this machine again. A profile is never scaled to fit: "
               + "the cost curve is not monotonic, so another machine's thread count cannot be converted into this one's.",
-                Repair: MeasureThisMachineAsync, Group: InferenceGroup);
+                Repair: MeasureThisMachineAsync, Group: InferenceGroup, RepairKey: "benchmark");
 
         return new(title, CheckSeverity.Info, true,
             $"{stored.Provider.ToUpperInvariant()}, {pick}, measured {measured}",
@@ -209,7 +238,8 @@ internal static class Checks
                : $"{DotNetRuntime.Describe(DotNetRuntime.Arch.X64)} — 64-bit SAPI clients cannot load the engine",
             $"Double-click this row to install it, or run: {DotNetRuntime.WingetCommand(DotNetRuntime.Arch.X64)}",
             Repair: (log, ct) => RuntimeInstaller.InstallAsync(DotNetRuntime.Arch.X64, log, ct),
-            NeedsConsent: true);
+            NeedsConsent: true,
+            RepairKey: "dotnet-x64");
     }
 
     private static CheckResult DotNetX86Check(Registration.State s)
@@ -231,7 +261,8 @@ internal static class Checks
                : $"{DotNetRuntime.Describe(DotNetRuntime.Arch.X86)} — 32-bit clients (Balabolka, Lingoes, NVDA) see NO voices",
             $"Double-click this row to install it, or run: {DotNetRuntime.WingetCommand(DotNetRuntime.Arch.X86)}",
             Repair: (log, ct) => RuntimeInstaller.InstallAsync(DotNetRuntime.Arch.X86, log, ct),
-            NeedsConsent: true);
+            NeedsConsent: true,
+            RepairKey: "dotnet-x86");
     }
 
     /// <summary>
@@ -264,7 +295,8 @@ internal static class Checks
                : $"{VcRuntime.Describe(arch)} — ONNX Runtime cannot load, so {(x86 ? "32" : "64")}-bit clients get no audio",
             $"Double-click this row to install it, or run: {VcRuntime.WingetCommand(arch)}",
             Repair: (log, ct) => RuntimeInstaller.InstallVcRuntimeAsync(arch, log, ct),
-            NeedsConsent: true);
+            NeedsConsent: true,
+            RepairKey: x86 ? "vcpp-x86" : "vcpp-x64");
     }
 
     /// <summary>
@@ -297,7 +329,8 @@ internal static class Checks
                 Detail: "voices are listed but produce NO audio — Visual C++ runtime (x86) is missing",
                 FixHint: $"Install it, then restart your reader:  {VcRuntime.WingetCommand(DotNetRuntime.Arch.X86)}",
                 Repair: (log, ct) => RuntimeInstaller.InstallVcRuntimeAsync(DotNetRuntime.Arch.X86, log, ct),
-                NeedsConsent: true);
+                NeedsConsent: true,
+                RepairKey: "vcpp-x86");
 
         if (s.Sapi32BitWorks)
             return new("32-bit SAPI clients", CheckSeverity.Error, true,
@@ -322,7 +355,8 @@ internal static class Checks
                 // No Repair while the runtime is absent: registering would make the
                 // voices appear and then fail on first Speak, which sends the user
                 // hunting an engine bug instead of a missing download.
-                : null);
+                : null,
+            RepairKey: s.X86RuntimeInstalled ? "register" : null);
     }
 
     private static CheckResult X64ComHostFileCheck(Registration.State s) => new(
@@ -364,22 +398,24 @@ internal static class Checks
         {
             int rc = Registration.Register(msg => log?.Report(msg));
             return rc == 0;
-        }, ct));
+        }, ct),
+        RepairKey: "register");
 
     private static CheckResult HkcuClsidX64Check(Registration.State s) => new(
-        "HKCU CLSID InprocServer32 (x64)",
+        "COM CLSID InprocServer32 (x64)",
         CheckSeverity.Error,
         s.ClsidX64Correct,
         s.ClsidX64Correct ? s.X64ComHostPath : "missing or pointing to wrong path",
-        "Repair will rewrite this from BaseDir (no UAC).",
+        "Repair will rewrite this from BaseDir.",
         Repair: async (log, ct) => await Task.Run(() =>
         {
             int rc = Registration.Register(msg => log?.Report(msg));
             return rc == 0;
-        }, ct));
+        }, ct),
+        RepairKey: "register");
 
     private static CheckResult HkcuClsidX86Check(Registration.State s) => new(
-        "HKCU CLSID InprocServer32 (x86)",
+        "COM CLSID InprocServer32 (x86)",
         s.X86Available ? CheckSeverity.Warning : CheckSeverity.Info,
         Ok: s.ClsidX86Correct,
         // "(skipped)" used to render as a pass. It is a pass for *this* row — we
@@ -396,16 +432,33 @@ internal static class Checks
         {
             int rc = Registration.Register(msg => log?.Report(msg));
             return rc == 0;
-        }, ct));
+        }, ct),
+        RepairKey: "register");
 
     /// <summary>
     /// Says who can use the voices, because the answer is invisible otherwise:
     /// with a this-user registration, another account lists the voices (the
     /// tokens are machine-wide) and gets silence (review item 11).
+    /// Also checks whether an all-users HKLM registration is stale (#142).
     /// </summary>
-    private static CheckResult ScopeCheck()
+    private static CheckResult ScopeCheck(Registration.State s)
     {
         var scope = Registration.RegisteredScope();
+        if (scope == RegistrationScope.AllUsers && Registration.HklmRegistrationIssue(s) is { } issue)
+        {
+            return new(
+                "Registered for",
+                CheckSeverity.Warning,
+                Ok: false,
+                Detail: $"all users — stale: {issue}",
+                FixHint: "Run Repair (UAC required) to update the HKLM all-users registration to this folder.",
+                Repair: async (log, ct) => await Task.Run(() =>
+                {
+                    int rc = Registration.Register(msg => log?.Report(msg), scope: RegistrationScope.AllUsers);
+                    return rc == 0;
+                }, ct),
+                RepairKey: "register");
+        }
         return new(
             "Registered for",
             CheckSeverity.Info,
@@ -421,7 +474,7 @@ internal static class Checks
     }
 
     private static CheckResult BaseDirRecordedCheck(Registration.State s) => new(
-        "HKCU BaseDir tracking",
+        "BaseDir tracking",
         CheckSeverity.Warning,
         s.BaseDirRecorded,
         s.BaseDirRecorded ? s.BaseDir : "out of sync with current location",
@@ -430,7 +483,8 @@ internal static class Checks
         {
             int rc = Registration.Register(msg => log?.Report(msg));
             return rc == 0;
-        }, ct));
+        }, ct),
+        RepairKey: "register");
 
     private static CheckResult ModelsCheck(Registration.State s)
     {
@@ -461,7 +515,8 @@ internal static class Checks
                 // Windows-only machinery stays Windows-side).
                 var dl = new ModelDownloader(s.BaseDir, manifest, DescribeLockHolders);
                 return await dl.EnsureAllAsync(log, ct);
-            });
+            },
+            RepairKey: "models");
     }
 
     private static CheckResult VoiceStylesCheck(Registration.State s)

@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Build a portable VibeSuperTonic release ZIP.
 
@@ -111,8 +111,9 @@ Copy-Item "$root\src\VibeSuperTonic.Engine\bin\Release\net10.0-windows\win-x86\p
 # Out-of-process render helper (Export tab spawns render\VibeSuperTonic.RenderHost.exe)
 Copy-Item "$root\src\VibeSuperTonic.RenderHost\bin\Release\net10.0-windows\win-x64\publish\*" `
     "$staging\render\" -Recurse
-# strip .pdb to keep ZIP small
+# strip .pdb and DirectML.Debug.dll to keep ZIP small and release-only (#149)
 Get-ChildItem "$staging\engine" -Filter *.pdb -Recurse | Remove-Item -Force
+Get-ChildItem "$staging\engine" -Filter DirectML.Debug.dll -Recurse | Remove-Item -Force
 Get-ChildItem "$staging\render" -Filter *.pdb -Recurse | Remove-Item -Force
 
 # Verification harness. Run it AFTER the voices are registered and the models

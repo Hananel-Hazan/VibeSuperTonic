@@ -20,6 +20,7 @@ internal sealed class PronunciationsTab : UserControl
     private readonly DataGridView _grid;
     private readonly Button _save, _removeRow, _testRun;
     private readonly TextBox _testIn, _testOut;
+    private readonly ComboBox _testLanguage;
     private readonly Label _pathLabel;
 
     public PronunciationsTab()
@@ -111,6 +112,18 @@ internal sealed class PronunciationsTab : UserControl
         testGrid.Controls.Add(new Label { Text = "Output:", AutoSize = true, Margin = new Padding(0, 6, 8, 0) }, 0, 1);
         _testOut = new TextBox { Dock = DockStyle.Fill, ReadOnly = true, BackColor = SystemColors.Control };
         testGrid.Controls.Add(_testOut, 1, 1);
+        _testLanguage = new ComboBox
+        {
+            DropDownStyle = ComboBoxStyle.DropDownList,
+            Width = 140,
+            Margin = new Padding(8, 3, 0, 2),
+        };
+        _testLanguage.Items.Add("All languages");
+        foreach (var lang in ScriptDetector.Languages)
+            _testLanguage.Items.Add($"{lang.DisplayName} ({lang.Code})");
+        _testLanguage.SelectedIndex = 0;
+        _testLanguage.SelectedIndexChanged += (_, _) => RunTest();
+        testGrid.Controls.Add(_testLanguage, 2, 1);
         testBox.Controls.Add(testGrid);
 
         // The grid itself — set up columns by hand so we control widths,
@@ -169,6 +182,14 @@ internal sealed class PronunciationsTab : UserControl
         });
         _grid.Columns.Add(new DataGridViewTextBoxColumn
         {
+            Name = "Language",
+            HeaderText = "Lang",
+            Width = 65,
+            AutoSizeMode = DataGridViewAutoSizeColumnMode.None,
+            ToolTipText = "Empty = all languages. Enter a language code (e.g. en, de, ru, he) to apply only for that language.",
+        });
+        _grid.Columns.Add(new DataGridViewTextBoxColumn
+        {
             Name = "Notes",
             HeaderText = "Notes (optional)",
             AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill,
@@ -199,7 +220,7 @@ internal sealed class PronunciationsTab : UserControl
         _grid.Rows.Clear();
         foreach (var r in cfg.Rules)
         {
-            int idx = _grid.Rows.Add(r.Enabled, r.Match, r.Replace, r.WholeWord, r.CaseSensitive, r.Notes);
+            int idx = _grid.Rows.Add(r.Enabled, r.Match, r.Replace, r.WholeWord, r.CaseSensitive, r.Language ?? "", r.Notes);
             _grid.Rows[idx].Tag = r;
         }
         _pathLabel.Text = $"File: {PronunciationsRegistry.Path}";
@@ -224,6 +245,11 @@ internal sealed class PronunciationsTab : UserControl
             // on save — saves the user from leaving a half-typed rule behind.
             string match = (row.Cells["Match"].Value as string ?? "").Trim();
             if (match.Length == 0) continue;
+            string rawLang = (row.Cells["Language"].Value as string ?? "").Trim();
+            string? lang = rawLang.Length == 0 || string.Equals(rawLang, "all", StringComparison.OrdinalIgnoreCase)
+                ? null
+                : ScriptDetector.NormalizeTag(rawLang);
+            var prior = row.Tag as PronunciationRule;
             cfg.Rules.Add(new PronunciationRule
             {
                 Enabled       = AsBool(row.Cells["Enabled"].Value,       true),
@@ -231,7 +257,9 @@ internal sealed class PronunciationsTab : UserControl
                 Replace       = row.Cells["Replace"].Value as string ?? "",
                 WholeWord     = AsBool(row.Cells["WholeWord"].Value,     true),
                 CaseSensitive = AsBool(row.Cells["CaseSensitive"].Value, true),
+                Language      = string.IsNullOrEmpty(lang) ? null : lang,
                 Notes         = row.Cells["Notes"].Value as string ?? "",
+                Extra         = prior?.Extra is null ? null : new System.Collections.Generic.Dictionary<string, System.Text.Json.JsonElement>(prior.Extra),
             });
         }
         return cfg;
@@ -260,6 +288,10 @@ internal sealed class PronunciationsTab : UserControl
         // has typed, not just what they've tabbed away from.
         _grid.EndEdit();
         var cfg = SnapshotGrid();
-        _testOut.Text = cfg.Apply(_testIn.Text ?? "");
+        string? lang = _testLanguage.SelectedIndex <= 0
+            ? null
+            : ScriptDetector.Languages[_testLanguage.SelectedIndex - 1].Code;
+        var compiled = cfg.Rules.Select(PronunciationsConfig.Compile).ToList();
+        _testOut.Text = cfg.Apply(_testIn.Text ?? "", compiled, lang, out _);
     }
 }

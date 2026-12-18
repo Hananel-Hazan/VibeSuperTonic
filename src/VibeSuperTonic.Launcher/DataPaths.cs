@@ -17,19 +17,32 @@ internal static class DataPaths
     public const string DefaultFolderName = "data";
     private const string RegRoot = @"SOFTWARE\VibeSuperTonic";
 
-    public static string BaseDir
+    public static string BaseDir => RegisteredBaseDir() ?? AppContext.BaseDirectory.TrimEnd('\\');
+
+    /// <summary>
+    /// Mirrors <c>VibeSuperTonic.Engine.Settings.DataPaths.RegisteredBaseDir</c>:
+    /// checks HKCU first, then HKLM (64-bit and 32-bit views) so an all-users
+    /// install works consistently across every account (#142).
+    /// </summary>
+    public static string? RegisteredBaseDir()
     {
-        get
+        foreach (var (hive, view) in new[]
+        {
+            (RegistryHive.CurrentUser, RegistryView.Default),
+            (RegistryHive.LocalMachine, RegistryView.Registry64),
+            (RegistryHive.LocalMachine, RegistryView.Registry32),
+        })
         {
             try
             {
-                using var k = Registry.CurrentUser.OpenSubKey(RegRoot);
+                using var baseKey = RegistryKey.OpenBaseKey(hive, view);
+                using var k = baseKey.OpenSubKey(RegRoot);
                 if (k?.GetValue("BaseDir") is string s && !string.IsNullOrWhiteSpace(s) && Directory.Exists(s))
                     return s.TrimEnd('\\');
             }
             catch { }
-            return AppContext.BaseDirectory.TrimEnd('\\');
         }
+        return null;
     }
 
     public static string DataDir => ResolveDataDir(ReadDataDirRegistryValue(), BaseDir);

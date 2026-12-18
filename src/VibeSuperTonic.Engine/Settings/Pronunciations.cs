@@ -29,6 +29,7 @@ internal static class PronunciationsCache
     private static PronunciationsConfig _cached = new();
     private static Regex?[] _compiled = Array.Empty<Regex?>();
     private static bool _everLoaded;
+    private static bool _loadedFromFile;
 
     public static (PronunciationsConfig config, Regex?[] compiled) Resolve()
     {
@@ -42,7 +43,30 @@ internal static class PronunciationsCache
         lock (_gate)
         {
             if (_everLoaded && _cachedMtimeTicks == mtimeTicks) return (_cached, _compiled);
-            _cached = LoadFromFile(path);
+            var loaded = TryLoadFromFile(path, out bool transientIoError);
+            if (loaded is null)
+            {
+                if (transientIoError)
+                {
+                    // Transient I/O error: keep last-known-good rules and do not
+                    // advance mtime so the next Speak retries (#144).
+                    return (_cached, _compiled);
+                }
+                if (_everLoaded && _loadedFromFile && File.Exists(path))
+                {
+                    // File exists but failed to parse: keep last-known-good rules
+                    // until the file is edited again (#144).
+                    _cachedMtimeTicks = mtimeTicks;
+                    return (_cached, _compiled);
+                }
+                loaded = new PronunciationsConfig();
+                _loadedFromFile = false;
+            }
+            else
+            {
+                _loadedFromFile = true;
+            }
+            _cached = loaded;
             _compiled = new Regex?[_cached.Rules.Count];
             for (int i = 0; i < _cached.Rules.Count; i++)
                 _compiled[i] = PronunciationsConfig.Compile(_cached.Rules[i]);
@@ -55,16 +79,18 @@ internal static class PronunciationsCache
     public static string PronunciationsPath =>
         Path.Combine(DataPaths.DataDir, "pronunciations.json");
 
-    private static PronunciationsConfig LoadFromFile(string path)
+    private static PronunciationsConfig? TryLoadFromFile(string path, out bool transientIoError)
     {
-        if (!File.Exists(path)) return new PronunciationsConfig();
+        transientIoError = false;
+        if (!File.Exists(path)) return null;
         try
         {
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read,
                 FileShare.ReadWrite | FileShare.Delete);
-            return JsonSerializer.Deserialize(fs, PronunciationsJsonContext.Default.PronunciationsConfig)
-                   ?? new PronunciationsConfig();
+            return JsonSerializer.Deserialize(fs, PronunciationsJsonContext.Default.PronunciationsConfig);
         }
-        catch { return new PronunciationsConfig(); }
+        catch (IOException) { transientIoError = true; return null; }
+        catch (UnauthorizedAccessException) { transientIoError = true; return null; }
+        catch { return null; }
     }
 }

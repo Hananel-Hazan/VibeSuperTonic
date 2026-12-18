@@ -299,30 +299,41 @@ internal static partial class Program
 
     private static (bool, string) B5_DefaultLanguage(B5 c)
     {
-        c.Settings(s => s["Language"] = "de");
-        long mark = c.Mark();
-        SystemSpeechToFile(c.Wav("lang.wav"), s => s.Speak(German));
-        string? line = LastLine(c.Since(mark), "BuildSpeakPlan: frag LangID=");
-        if (line is null) return (false, "engine logged no language line");
-        string shown = line[(line.IndexOf("frag ", StringComparison.Ordinal) + 5)..];
-        return (line.Contains("lang=de", StringComparison.Ordinal), shown);
+        try
+        {
+            c.Settings(s => s["Language"] = "de");
+            long mark = c.Mark();
+            SystemSpeechToFile(c.Wav("lang.wav"), s => s.Speak(German));
+            string? line = LastLine(c.Since(mark), "BuildSpeakPlan: frag LangID=");
+            if (line is null) return (false, "engine logged no language line");
+            string shown = line[(line.IndexOf("frag ", StringComparison.Ordinal) + 5)..];
+            return (line.Contains("lang=de", StringComparison.Ordinal), shown);
+        }
+        finally { c.Restore(); }
     }
 
     /// <summary>
-    /// Runs straight after <see cref="B5_DefaultLanguage"/>, whose German
-    /// settings the engine in this process has just read. A file that then
-    /// fails to parse must leave them in force, not drop to the defaults.
+    /// Self-contained: primes the engine cache with German settings first so it
+    /// also works when run standalone via <c>--batch5 "item 66"</c>, then corrupts
+    /// <c>settings.json</c> and verifies the engine keeps German rather than
+    /// dropping to built-in defaults (#69).
     /// </summary>
     private static (bool, string) B5_BrokenSettings(B5 c)
     {
-        c.Write("{ \"Language\": \"de\", this is not json ::: ");
-        long mark = c.Mark();
-        SystemSpeechToFile(c.Wav("broken.wav"), s => s.Speak(German));
-        string? line = LastLine(c.Since(mark), "BuildSpeakPlan: frag LangID=");
-        c.Restore();
-        if (line is null) return (false, "engine logged no language line");
-        string shown = line[(line.IndexOf("frag ", StringComparison.Ordinal) + 5)..];
-        return (line.Contains("lang=de", StringComparison.Ordinal), $"after a corrupt file: {shown}");
+        try
+        {
+            c.Settings(s => s["Language"] = "de");
+            SystemSpeechToFile(c.Wav("broken-prime.wav"), s => s.Speak("Guten Tag."));
+
+            c.Write("{ \"Language\": \"de\", this is not json ::: ");
+            long mark = c.Mark();
+            SystemSpeechToFile(c.Wav("broken.wav"), s => s.Speak(German));
+            string? line = LastLine(c.Since(mark), "BuildSpeakPlan: frag LangID=");
+            if (line is null) return (false, "engine logged no language line");
+            string shown = line[(line.IndexOf("frag ", StringComparison.Ordinal) + 5)..];
+            return (line.Contains("lang=de", StringComparison.Ordinal), $"after a corrupt file: {shown}");
+        }
+        finally { c.Restore(); }
     }
 
     private static (bool, string) B5_SpeakPunctuation(B5 c)
@@ -474,12 +485,16 @@ internal static partial class Program
     /// </summary>
     private static (bool, string) B5_AudioOffsets(B5 c)
     {
-        ShortChunks(c);
         string wav = c.Wav("offsets.wav");
-        long mark = c.Mark();
-        SystemSpeechToFile(wav, s => s.Speak(Passage));
-        string log = c.Since(mark);
-        c.Restore();
+        string log;
+        try
+        {
+            ShortChunks(c);
+            long mark = c.Mark();
+            SystemSpeechToFile(wav, s => s.Speak(Passage));
+            log = c.Since(mark);
+        }
+        finally { c.Restore(); }
 
         int chunks = Lines(log, "Speak: chunk ").Count();
         var offsets = Lines(log, "Speak: AddEvents(word x")
@@ -507,18 +522,21 @@ internal static partial class Program
 
     private static (bool, string) B5_RateChange(B5 c)
     {
-        ShortChunks(c);
         string a = c.Wav("rate-a.wav"), b = c.Wav("rate-b.wav");
-        SapiToFile(Passage, 0, a);
-
-        long mark = c.Mark();
         bool sawFirstChunk = false;
-        SapiToFile(Passage, 0, b, whileSpeaking: voice =>
+        try
         {
-            sawFirstChunk = WaitFor(() => c.Since(mark).Contains("Speak: chunk 1:", StringComparison.Ordinal), 30_000);
-            voice.Rate = 10;
-        });
-        c.Restore();
+            ShortChunks(c);
+            SapiToFile(Passage, 0, a);
+
+            long mark = c.Mark();
+            SapiToFile(Passage, 0, b, whileSpeaking: voice =>
+            {
+                sawFirstChunk = WaitFor(() => c.Since(mark).Contains("Speak: chunk 1:", StringComparison.Ordinal), 30_000);
+                voice.Rate = 10;
+            });
+        }
+        finally { c.Restore(); }
 
         double da = ReadWav(a).Seconds, db = ReadWav(b).Seconds;
         double ratio = da > 0 ? db / da : 0;
@@ -528,22 +546,25 @@ internal static partial class Program
 
     private static (bool, string) B5_AbortByteTotal(B5 c)
     {
-        ShortChunks(c);
-        long mark = c.Mark();
-        using (var synth = new SpeechSynthesizer())
+        string log;
+        try
         {
-            synth.SelectVoice(TargetVoice);
-            synth.SetOutputToDefaultAudioDevice();
-            synth.SpeakAsync(Passage);
-            WaitFor(() => c.Since(mark).Contains("Speak: chunk 1:", StringComparison.Ordinal), 30_000);
-            Thread.Sleep(800); // into the first chunk's audio
-            synth.SpeakAsyncCancelAll();
-            WaitFor(() => synth.State == SynthesizerState.Ready, 10_000);
+            ShortChunks(c);
+            long mark = c.Mark();
+            using (var synth = new SpeechSynthesizer())
+            {
+                synth.SelectVoice(TargetVoice);
+                synth.SetOutputToDefaultAudioDevice();
+                synth.SpeakAsync(Passage);
+                WaitFor(() => c.Since(mark).Contains("Speak: chunk 1:", StringComparison.Ordinal), 30_000);
+                Thread.Sleep(800); // into the first chunk's audio
+                synth.SpeakAsyncCancelAll();
+                WaitFor(() => synth.State == SynthesizerState.Ready, 10_000);
+            }
+            WaitFor(() => c.Since(mark).Contains("Speak: complete:", StringComparison.Ordinal), 10_000);
+            log = c.Since(mark);
         }
-        WaitFor(() => c.Since(mark).Contains("Speak: complete:", StringComparison.Ordinal), 10_000);
-        c.Restore();
-
-        string log = c.Since(mark);
+        finally { c.Restore(); }
         long written = Lines(log, "Speak: wrote ")
             .Sum(l => long.Parse(Regex.Match(l, @"wrote (\d+) of").Groups[1].Value));
         string? done = LastLine(log, "Speak: complete:");
@@ -758,18 +779,28 @@ internal static partial class Program
 
     private static (bool, string) B5_SynthesisSilence(B5 c)
     {
-        // Two sentences, 340 characters together: one engine chunk, which the
-        // model's own splitter (300 characters) cuts in two — the only place
-        // SynthesisSilenceSec is inserted.
+        // Two long sentences, 315 characters together, after a short opening:
+        // since 0.3.2 the engine cuts an utterance's first chunk short so speech
+        // starts sooner (#84), which on its own split these two sentences into
+        // 170 + 144 and left nothing for the model's splitter (2026-12-18 VM
+        // pass: 0.1 s and 1.0 s gave the same length). The opening line takes
+        // that cut, and the two long sentences arrive as one 315-character
+        // chunk, which the model's own splitter (300 characters) cuts in two —
+        // the only place SynthesisSilenceSec is inserted. Chunking checked with
+        // SentenceChunker.ChunkWithOffsets(text, 400, 300, 64, true): 55 + 315.
         const string text =
+            "A short opening line. A second short line follows here. " +
             "This is the first of two sentences, and it goes on for a while so that the two of them together run past the three hundred characters at which the model splits its input. " +
             "This is the second sentence, and it is about as long again, so that the split falls between the two of them and the silence lands exactly there.";
         string a = c.Wav("sil-a.wav"), b = c.Wav("sil-b.wav");
-        c.Settings(s => { s["MaxChunkChars"] = 400; s["MinChunkChars"] = 300; s["SynthesisSilenceSec"] = 0.1; });
-        SystemSpeechToFile(a, s => s.Speak(text));
-        c.Settings(s => { s["MaxChunkChars"] = 400; s["MinChunkChars"] = 300; s["SynthesisSilenceSec"] = 1.0; });
-        SystemSpeechToFile(b, s => s.Speak(text));
-        c.Restore();
+        try
+        {
+            c.Settings(s => { s["MaxChunkChars"] = 400; s["MinChunkChars"] = 300; s["SynthesisSilenceSec"] = 0.1; });
+            SystemSpeechToFile(a, s => s.Speak(text));
+            c.Settings(s => { s["MaxChunkChars"] = 400; s["MinChunkChars"] = 300; s["SynthesisSilenceSec"] = 1.0; });
+            SystemSpeechToFile(b, s => s.Speak(text));
+        }
+        finally { c.Restore(); }
         double da = ReadWav(a).Seconds, db = ReadWav(b).Seconds;
         return (db - da >= 0.6, $"0.1 s → {da:F2}s, 1.0 s → {db:F2}s (difference {db - da:F2}s, want ≥ 0.6)");
     }
@@ -781,21 +812,25 @@ internal static partial class Program
     /// </summary>
     private static (bool, string) B5_TierBPerVoice(B5 c)
     {
-        c.Settings(s =>
+        int items;
+        try
         {
-            s["MaxChunkChars"] = 80;
-            s["MinChunkChars"] = 40;
-            s["PerVoice"] = new JsonObject
+            c.Settings(s =>
             {
-                ["M1"] = new JsonObject
+                s["MaxChunkChars"] = 80;
+                s["MinChunkChars"] = 40;
+                s["PerVoice"] = new JsonObject
                 {
-                    ["Preset"] = 0, ["TotalStep"] = 4, ["EngineSpeed"] = 1.0, ["DspRate"] = 1.0,
-                    ["DefaultVoice"] = "M1", ["Language"] = "en", ["VolumeTrimDb"] = 0,
-                },
-            };
-        });
-        int items = ExecItems(c);
-        c.Restore();
+                    ["M1"] = new JsonObject
+                    {
+                        ["Preset"] = 0, ["TotalStep"] = 4, ["EngineSpeed"] = 1.0, ["DspRate"] = 1.0,
+                        ["DefaultVoice"] = "M1", ["Language"] = "en", ["VolumeTrimDb"] = 0,
+                    },
+                };
+            });
+            items = ExecItems(c);
+        }
+        finally { c.Restore(); }
         return (items >= 4, $"{items} chunks for {Passage.Length} characters (want ≥ 4 at 80; 200 gives 2)");
     }
 
@@ -807,48 +842,53 @@ internal static partial class Program
     /// </summary>
     private static (bool, string) B5_TierBMigration(B5 c)
     {
-        c.Settings(s =>
+        try
         {
-            s["SchemaVersion"] = 6;
-            s["MaxChunkChars"] = 80;
-            s["MinChunkChars"] = 40;
-            s["PerVoice"] = new JsonObject
+            c.Settings(s =>
             {
-                ["M1"] = new JsonObject
+                s["SchemaVersion"] = 6;
+                s["MaxChunkChars"] = 80;
+                s["MinChunkChars"] = 40;
+                s["PerVoice"] = new JsonObject
                 {
-                    ["Preset"] = 0, ["TotalStep"] = 4, ["EngineSpeed"] = 1.0, ["DspRate"] = 1.0,
-                    ["DefaultVoice"] = "M1", ["Language"] = "en", ["VolumeTrimDb"] = 0,
-                    ["MaxChunkChars"] = 200, ["MinChunkChars"] = 100, ["InterChunkSilenceMs"] = 200,
-                    ["SynthesisSilenceSec"] = 0.3, ["RateClampCeiling"] = 1.3, ["OnnxThreads"] = 0,
-                    ["OnnxInterOpThreads"] = 1, ["UseDirectML"] = true, ["DirectMLDeviceId"] = 0,
-                },
+                    ["M1"] = new JsonObject
+                    {
+                        ["Preset"] = 0, ["TotalStep"] = 4, ["EngineSpeed"] = 1.0, ["DspRate"] = 1.0,
+                        ["DefaultVoice"] = "M1", ["Language"] = "en", ["VolumeTrimDb"] = 0,
+                        ["MaxChunkChars"] = 200, ["MinChunkChars"] = 100, ["InterChunkSilenceMs"] = 200,
+                        ["SynthesisSilenceSec"] = 0.3, ["RateClampCeiling"] = 1.3, ["OnnxThreads"] = 0,
+                        ["OnnxInterOpThreads"] = 1, ["UseDirectML"] = true, ["DirectMLDeviceId"] = 0,
+                    },
+                };
+            });
+
+            string launcher = Path.Combine(GetBaseDirFromRegistry(), "VibeSuperTonic.exe");
+            var psi = new ProcessStartInfo(launcher, "--config")
+            {
+                UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true,
             };
-        });
+            using (var p = Process.Start(psi)!)
+            {
+                var o = p.StandardOutput.ReadToEndAsync();
+                var e = p.StandardError.ReadToEndAsync();
+                if (!p.WaitForExit(60_000)) { try { p.Kill(); } catch { } }
+                Task.WaitAll(o, e);
+            }
+            Thread.Sleep(200);
 
-        string launcher = Path.Combine(GetBaseDirFromRegistry(), "VibeSuperTonic.exe");
-        var psi = new ProcessStartInfo(launcher, "--config")
-        {
-            UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true,
-        };
-        using (var p = Process.Start(psi)!)
-        {
-            p.StandardOutput.ReadToEnd();
-            p.WaitForExit(60_000);
+            var after = JsonNode.Parse(File.ReadAllText(c.SettingsPath))!.AsObject();
+            var m1 = after["PerVoice"]?["M1"]?.AsObject();
+            string[] tierB = { "MaxChunkChars", "MinChunkChars", "InterChunkSilenceMs", "SynthesisSilenceSec",
+                               "RateClampCeiling", "OnnxThreads", "OnnxInterOpThreads" };
+            var left = m1 is null ? Array.Empty<string>() : tierB.Where(k => m1[k] is not null).ToArray();
+            int schema = after["SchemaVersion"]?.GetValue<int>() ?? -1;
+
+            int items = ExecItems(c);
+            return (m1 is not null && left.Length == 0 && items >= 4,
+                $"schema {schema}; M1 entry {(m1 is null ? "gone" : "kept")}, Tier B left in it: " +
+                $"{(left.Length == 0 ? "none" : string.Join(", ", left))}; {items} chunks (want ≥ 4)");
         }
-        Thread.Sleep(200);
-
-        var after = JsonNode.Parse(File.ReadAllText(c.SettingsPath))!.AsObject();
-        var m1 = after["PerVoice"]?["M1"]?.AsObject();
-        string[] tierB = { "MaxChunkChars", "MinChunkChars", "InterChunkSilenceMs", "SynthesisSilenceSec",
-                           "RateClampCeiling", "OnnxThreads", "OnnxInterOpThreads" };
-        var left = m1 is null ? Array.Empty<string>() : tierB.Where(k => m1[k] is not null).ToArray();
-        int schema = after["SchemaVersion"]?.GetValue<int>() ?? -1;
-
-        int items = ExecItems(c);
-        c.Restore();
-        return (m1 is not null && left.Length == 0 && items >= 4,
-            $"schema {schema}; M1 entry {(m1 is null ? "gone" : "kept")}, Tier B left in it: " +
-            $"{(left.Length == 0 ? "none" : string.Join(", ", left))}; {items} chunks (want ≥ 4)");
+        finally { c.Restore(); }
     }
 
     /// <summary>
@@ -868,18 +908,23 @@ internal static partial class Program
             };
             using (var p = Process.Start(psi)!)
             {
-                p.StandardOutput.ReadToEnd();
-                p.WaitForExit(60_000);
+                var o = p.StandardOutput.ReadToEndAsync();
+                var e = p.StandardError.ReadToEndAsync();
+                if (!p.WaitForExit(60_000)) { try { p.Kill(); } catch { } }
+                Task.WaitAll(o, e);
             }
             Thread.Sleep(200);
             var after = JsonNode.Parse(File.ReadAllText(c.SettingsPath))!.AsObject();
             return after["RateClampCeiling"]?.GetValue<float>() ?? -1f;
         }
 
-        float old = After(1.3), chosen = After(1.2);
-        c.Restore();
-        bool ok = Math.Abs(old - 1.05f) < 0.001f && Math.Abs(chosen - 1.2f) < 0.001f;
-        return (ok, $"stored 1.3 -> {old:0.###} (want 1.05); stored 1.2 -> {chosen:0.###} (want 1.2)");
+        try
+        {
+            float old = After(1.3), chosen = After(1.2);
+            bool ok = Math.Abs(old - 1.05f) < 0.001f && Math.Abs(chosen - 1.2f) < 0.001f;
+            return (ok, $"stored 1.3 -> {old:0.###} (want 1.05); stored 1.2 -> {chosen:0.###} (want 1.2)");
+        }
+        finally { c.Restore(); }
     }
 
     /// <summary>How many chunks the engine planned for <see cref="Passage"/>.</summary>

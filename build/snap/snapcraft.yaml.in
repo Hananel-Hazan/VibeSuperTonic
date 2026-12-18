@@ -102,6 +102,11 @@ apps:
       - x11
       - wayland
       - opengl
+    # MPRIS2 media-player controls for headphones and desktop media widgets.
+    # Anchored and applied to all four daemon-starting apps for decision 2:
+    # the daemon inherits the confinement of whichever app launched it.
+    slots: &daemon-slots
+      - mpris
 
   # NO refresh-mode HERE, although the daemon and the module hold back every
   # refresh while they run ("has running apps", Kubuntu 2026-09-25). The Store
@@ -119,16 +124,19 @@ apps:
     command: vibesupertonicd
     desktop: usr/share/applications/vibesupertonic-daemon.desktop
     plugs: *daemon-plugs
+    slots: *daemon-slots
 
   ctl:
     command: vst-ctl
     desktop: usr/share/applications/vibesupertonic-ctl.desktop
     plugs: *daemon-plugs
+    slots: *daemon-slots
 
   speechd:
     command: vst-speechd
     desktop: usr/share/applications/vibesupertonic-speechd.desktop
     plugs: *daemon-plugs
+    slots: *daemon-slots
 
   setup:
     command: sandbox-setup.sh

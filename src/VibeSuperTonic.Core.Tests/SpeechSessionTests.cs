@@ -693,4 +693,262 @@ public class SpeechSessionTests
         Assert.True(sink.WriteCount > 0, "the utterance after the stop produced no audio");
         Assert.Contains(log.OfKind(SessionEventKind.WordBoundary), _ => true);
     }
+
+    [Fact]
+    public void Resume_after_dispose_does_not_throw()
+    {
+        var (session, synth, sink, _) = Build();
+        synth.FramesPerChunk = 44100 * 2;
+        sink.WriteDelayMs = 2;
+
+        Assert.True(session.Speak("One two three four five six seven eight.", Voice));
+        Assert.True(SpinUntil(() => session.State == SpeechState.Speaking));
+        session.Pause();
+        Thread.Sleep(50);
+
+        session.Dispose();
+
+        var ex = Record.Exception(() => session.Resume());
+        Assert.Null(ex);
+    }
+
+    [Fact]
+    public async Task Speak_snapshots_explicit_session_options()
+    {
+        var (session, synth, sink, _) = Build();
+        using var _s = session;
+        synth.FramesPerChunk = 44100;
+
+        var explicitOpts = new SpeechSessionOptions(PrimeMs: 10, StretchFactor: 2.0);
+        session.Options = new SpeechSessionOptions(PrimeMs: 10, StretchFactor: 1.0);
+
+        Assert.True(session.Speak("One two three four.", Voice, sessionOptions: explicitOpts));
+        await session.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // 2.0x stretch halves 44100 frames to ~22050 frames.
+        Assert.InRange(sink.WrittenFrames, 18000, 25000);
+    }
+
+    [Fact]
+    public async Task Speak_and_Restart_with_startPaused_hold_first_write()
+    {
+        var (session, synth, sink, log) = Build();
+        using var _s = session;
+        synth.FramesPerChunk = 44100;
+
+        const string text = "First sentence. Second sentence.";
+        int offset = text.IndexOf("Second", StringComparison.Ordinal);
+
+        Assert.True(session.Speak(text, Voice, startOffset: offset, startPaused: true));
+        Assert.Equal(offset, session.CurrentStartOffset);
+        Assert.True(session.IsPaused);
+
+        await Task.Delay(200);
+        Assert.Equal(0, sink.WriteCount);
+
+        session.Resume();
+        await session.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(0, session.CurrentStartOffset);
+        Assert.True(sink.WriteCount > 0);
+        Assert.Single(log.OfKind(SessionEventKind.Finished));
+
+        sink.WriteCount = 0;
+        Assert.True(session.Restart(text, Voice, startOffset: offset, startPaused: true));
+        Assert.Equal(offset, session.CurrentStartOffset);
+        Assert.True(session.IsPaused);
+
+        await Task.Delay(200);
+        Assert.Equal(0, sink.WriteCount);
+
+        session.Resume();
+        await session.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(0, session.CurrentStartOffset);
+        Assert.True(sink.WriteCount > 0);
+    }
+
+    [Fact]
+    public async Task Dispose_timeout_while_Stop_is_in_flight_does_not_dispose_unpaused_under_WriteFrames()
+    {
+        var synth = new GatedSynth { IgnoreCancellation = true };
+        var sink = new FakeSink();
+        var session = new SpeechSession(synth, sink, Options());
+        session.RendererStopTimeout = TimeSpan.FromSeconds(30);
+        session.DisposeTimeout = TimeSpan.FromMilliseconds(50);
+        var log = new Recorder();
+        session.Emitted += log.Add;
+
+        Assert.True(session.Speak("One two three.", Voice, startPaused: true));
+        Assert.True(synth.Entered.Wait(TimeSpan.FromSeconds(5)));
+
+        // Dispose will time out waiting for _worker because synth ignores cancellation.
+        session.Dispose();
+
+        // While _worker is still running, _unpaused must NOT have been disposed.
+        var unpaused = (ManualResetEventSlim)typeof(SpeechSession)
+            .GetField("_unpaused", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .GetValue(session)!;
+        var ex = Record.Exception(() => unpaused.Wait(0));
+        try
+        {
+            Assert.Null(ex);
+        }
+        finally
+        {
+            synth.Release.Set();
+            await session.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        Assert.Equal(SpeechState.Idle, session.State);
+    }
+
+    [Fact]
+    public async Task Pause_and_Resume_emit_Paused_and_Resumed_events_idempotently()
+    {
+        var (session, synth, sink, log) = Build();
+        using var _s = session;
+        synth.FramesPerChunk = 44100 * 2;
+        sink.WriteDelayMs = 3;
+
+        // Idle Pause/Resume are no-ops and emit nothing.
+        session.Pause();
+        session.Resume();
+        Assert.Empty(log.Events);
+
+        Assert.True(session.Speak("One two three four five six seven eight.", Voice));
+        Assert.True(SpinUntil(() => session.State == SpeechState.Speaking));
+
+        session.Pause();
+        session.Pause(); // duplicate Pause must not emit twice
+        Assert.Single(log.OfKind(SessionEventKind.Paused));
+
+        session.Resume();
+        session.Resume(); // duplicate Resume must not emit twice
+        Assert.Single(log.OfKind(SessionEventKind.Resumed));
+
+        await session.Completion.WaitAsync(TimeSpan.FromSeconds(15));
+        Assert.Single(log.OfKind(SessionEventKind.Finished));
+
+        var kinds = log.Events.Select(e => e.Kind).ToList();
+        int idxPaused = kinds.IndexOf(SessionEventKind.Paused);
+        int idxResumed = kinds.IndexOf(SessionEventKind.Resumed);
+        int idxFinished = kinds.IndexOf(SessionEventKind.Finished);
+        Assert.True(idxPaused >= 0 && idxPaused < idxResumed && idxResumed < idxFinished);
+    }
+
+    [Fact]
+    public async Task StartPaused_emits_Paused_after_Preparing_and_Stop_while_paused_never_emits_Resumed()
+    {
+        var (session, synth, sink, log) = Build();
+        using var _s = session;
+        synth.FramesPerChunk = 44100;
+
+        Assert.True(session.Speak("First sentence. Second sentence.", Voice, startPaused: true));
+        await Task.Delay(100);
+        Assert.Equal(0, sink.WriteCount);
+
+        var initialKinds = log.Events.Select(e => e.Kind).ToList();
+        Assert.Equal(SessionEventKind.StateChanged, initialKinds[0]);
+        Assert.Equal(SpeechState.Preparing, log.Events[0].State);
+        Assert.Equal(SessionEventKind.Paused, initialKinds[1]);
+
+        session.Resume();
+        await session.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Single(log.OfKind(SessionEventKind.Paused));
+        Assert.Single(log.OfKind(SessionEventKind.Resumed));
+        Assert.Single(log.OfKind(SessionEventKind.Finished));
+
+        // Restarting with startPaused and then calling Stop() must emit Paused -> Stopped
+        // without ever emitting Resumed.
+        var freshLog = new Recorder();
+        session.Emitted += freshLog.Add;
+        Assert.True(session.Restart("Stopped while paused.", Voice, startPaused: true));
+        await Task.Delay(80);
+        session.Stop();
+        await session.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Single(freshLog.OfKind(SessionEventKind.Paused));
+        Assert.Empty(freshLog.OfKind(SessionEventKind.Resumed));
+        Assert.Single(freshLog.OfKind(SessionEventKind.Stopped));
+    }
+
+    [Fact]
+    public async Task StartOffset_landing_on_low_surrogate_steps_back_to_high_surrogate()
+    {
+        // U+1D407 MATHEMATICAL BOLD CAPITAL H is encoded as \uD835\uDC07 (indices 0 and 1).
+        // Seeking directly to index 1 must step back to 0 so neither Preparing.SourceOffset
+        // nor the sliced fragment splits the surrogate pair (#15).
+        const string Text = "\U0001D407ello world.";
+        Assert.True(char.IsHighSurrogate(Text[0]));
+        Assert.True(char.IsLowSurrogate(Text[1]));
+
+        var (session, synth, _, log) = Build();
+        using var _s = session;
+
+        Assert.True(session.Speak(Text, Voice, startOffset: 1));
+        await session.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+
+        var preparing = Assert.Single(log.Events,
+            e => e.Kind == SessionEventKind.StateChanged && e.State == SpeechState.Preparing);
+        Assert.Equal(0, preparing.SourceOffset);
+        Assert.NotEmpty(synth.Rendered);
+        Assert.StartsWith("\U0001D407ello", synth.Rendered[0]);
+    }
+
+    private sealed class CancelHookSynthesizer : ISynthesizer
+    {
+        public ManualResetEventSlim Entered { get; } = new(false);
+
+        public int SampleRate => 44100;
+
+        public short[] Synthesize(string text, SynthesisOptions options, CancellationToken cancellationToken = default)
+        {
+            Entered.Set();
+            cancellationToken.WaitHandle.WaitOne(TimeSpan.FromSeconds(5));
+            cancellationToken.ThrowIfCancellationRequested();
+            return new short[441];
+        }
+
+        public Task PreloadAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public void Dispose() { }
+    }
+
+    [Fact]
+    public async Task Stop_racing_with_Dispose_does_not_throw_ObjectDisposedException_on_unpaused_Set()
+    {
+        // Reproduces #164: Thread A enters Stop(), passes the _cts check, and invokes
+        // cts.Cancel(). Meanwhile the worker exits and Thread B's Dispose() completes
+        // worker.Wait() and disposes _unpaused before Thread A reaches _unpaused.Set().
+        using var pausedAfterCancel = new ManualResetEventSlim(false);
+        using var releaseStop = new ManualResetEventSlim(false);
+        var synth = new CancelHookSynthesizer();
+        var session = new SpeechSession(synth, new FakeSink(), new SpeechSessionOptions(PrimeMs: 10))
+        {
+            AfterStopCancel = () =>
+            {
+                pausedAfterCancel.Set();
+                releaseStop.Wait(TimeSpan.FromSeconds(5));
+            },
+        };
+
+        Assert.True(session.Speak("Hello world.", Voice));
+        Assert.True(synth.Entered.Wait(TimeSpan.FromSeconds(5)));
+        _ = session; // allocate WaitHandle path and verify next startPaused utterance is protected
+
+        var stopTask = Task.Run(() => session.Stop());
+        Assert.True(pausedAfterCancel.Wait(TimeSpan.FromSeconds(5)));
+
+        // Utterance 1 finishes while Thread A is paused after cts.Cancel(); starting a new
+        // paused utterance before Thread A resumes must NOT have its _unpaused state clobbered!
+        await session.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+        var secondSynth = new FakeSynthesizer { FramesPerChunk = 44100 };
+        session.AfterStopCancel = null;
+        Assert.True(session.Speak("Second paused utterance.", Voice, startPaused: true));
+        Assert.True(session.IsPaused);
+
+        releaseStop.Set();
+        await stopTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(session.IsPaused);
+
+        session.Dispose();
+    }
 }

@@ -57,6 +57,7 @@ public class SsmlFragmentsTests
     [InlineData("<speak>a < b</speak>")]
     [InlineData("<speak>  spaced \n\n out  <say-as interpret-as=\"digits\">123</say-as></speak>")]
     [InlineData("<speak><!-- a note -->visible</speak>")]
+    [InlineData("\uFEFF<speak><!-- first <!-- second -->visible</speak>")]
     [InlineData("<speak>&#72;i &#x1F600;</speak>")]
     public void The_spoken_words_equal_what_the_strip_would_have_said(string ssml)
     {
@@ -388,6 +389,7 @@ public class SsmlFragmentsTests
     [InlineData("<speak>one</speak> trailing words")]
     [InlineData("<speak>one</speak><speak>two</speak>")]
     [InlineData("<speak><!-- never ends")]
+    [InlineData("<speak>Hello <!-- first <!-- second </speak>")]
     [InlineData("<speak><![CDATA[never ends")]
     [InlineData("<speak><br>line</speak>")]
     [InlineData("<speak><s></p><p></s></speak>")]
@@ -550,5 +552,22 @@ public class SsmlFragmentsTests
     {
         Assert.True(SsmlDocument.TryParse("<?xml version=\"1.0\"?><speak>Hello</speak>", out var fragments));
         Assert.NotEmpty(fragments);
+    }
+
+    [Fact]
+    public void Bom_and_comment_with_apostrophe_parse_and_match_Strip()
+    {
+        const string ssml = "\uFEFF<speak><!-- don't speak -->Hello</speak>";
+        var f = Assert.Single(Parse(ssml));
+        Assert.Equal("Hello", f.Text);
+        Assert.Equal(Ssml.Strip(ssml), SsmlDocument.SpokenText([f]));
+    }
+
+    [Fact]
+    public void Multiple_unclosed_comments_fall_back_to_Strip_preserving_text()
+    {
+        const string ssml = "<speak>Hello <!-- first <!-- second </speak>";
+        Assert.False(SsmlDocument.TryParse(ssml, out _));
+        Assert.Equal("Hello <!-- first <!-- second", Ssml.Strip(ssml));
     }
 }

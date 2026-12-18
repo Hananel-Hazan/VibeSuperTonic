@@ -40,7 +40,11 @@ public sealed class MainWindow : Window
     private readonly EngineOfflineBar _offline = new(DaemonClient.StartDaemon);
     private readonly ScreenReaderBar _screenReader = new();
     private readonly TabControl _tabs;
-    private readonly TextBlock _connection = new() { VerticalAlignment = VerticalAlignment.Center, Opacity = 0.75 };
+    private readonly TextBlock _connection = new() { VerticalAlignment = VerticalAlignment.Center, Opacity = 0.75, TextWrapping = TextWrapping.Wrap };
+    private readonly TextBlock _verbNotice = new() { TextWrapping = TextWrapping.Wrap, Foreground = Brushes.Goldenrod, IsVisible = false, Margin = new Thickness(0, 4, 0, 0) };
+    private string? _daemonVersion;
+    private int _verbSeq;
+    private bool _connected;
 
     /// <summary>The window's normal content, set aside while the first-run screen is up.</summary>
     private readonly Control _shell;
@@ -137,6 +141,7 @@ public sealed class MainWindow : Window
                 new TabItem { Header = "Tune", Content = _tune },
                 new TabItem { Header = "Pronunciations", Content = new PronunciationsTab(client) },
                 new TabItem { Header = "Export", Content = new ExportTab(client, _reader) },
+                new TabItem { Header = "Shortcuts", Content = new ShortcutsTab(client) },
                 new TabItem { Header = "Status", Content = _status },
                 new TabItem { Header = "About", Content = new AboutTab() },
             },
@@ -160,6 +165,21 @@ public sealed class MainWindow : Window
             await RefreshBannerAsync();
         };
 
+        var verbButtons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 8,
+            Margin = new Thickness(0, 0, 8, 0),
+            Children =
+            {
+                Verb("Read selection", RequestVerb.Read),
+                Verb("Stop", RequestVerb.Stop),
+                Verb("Pause", RequestVerb.Pause),
+                Verb("Resume", RequestVerb.Resume),
+            },
+        };
+        verbButtons.SetValue(DockPanel.DockProperty, Dock.Left);
+
         _shell = new DockPanel
         {
             Children =
@@ -170,15 +190,13 @@ public sealed class MainWindow : Window
                     Padding = new Thickness(12, 8),
                     Child = new StackPanel
                     {
-                        Orientation = Orientation.Horizontal,
-                        Spacing = 8,
                         Children =
                         {
-                            Verb("Read selection", RequestVerb.Read),
-                            Verb("Stop", RequestVerb.Stop),
-                            Verb("Pause", RequestVerb.Pause),
-                            Verb("Resume", RequestVerb.Resume),
-                            _connection,
+                            new DockPanel
+                            {
+                                Children = { verbButtons, _connection },
+                            },
+                            _verbNotice,
                         },
                     },
                 },
@@ -204,16 +222,24 @@ public sealed class MainWindow : Window
         // Deliberately after the window exists: a fresh install has no models,
         // and the screen that fixes that is the first thing it should show.
         AttachedToVisualTree += async (_, _) => await ShowFirstRunIfNeededAsync();
+        Activated += (_, _) => _client.SetWindowFocused(true);
+        Deactivated += (_, _) => _client.SetWindowFocused(false);
+        Closed += (_, _) => _client.SetWindowFocused(false);
 
         client.Snapshotted += status => Dispatcher.UIThread.Post(async () =>
         {
+            _verbSeq++;
+            _connected = true;
+            _daemonVersion = status.Version;
             _connection.Text = $"connected — daemon {status.Version}";
+            _verbNotice.Text = "";
+            _verbNotice.IsVisible = false;
             _offline.Show(false);
+            _reader.ApplySnapshot(status);
             // On every connect, unlike the install banner: after an update the
             // window reconnects to the new daemon, which is the one that knows.
             var config = await _client.SendAsync(new Request { Verb = RequestVerb.Config });
             if (config?.Config is { } c) _screenReader.Show(c.ScreenReaderSteppedAside);
-            _reader.ApplySnapshot(status);
 
             // The check also runs on connect, because the window opens before
             // the daemon it just started is answering — and a fresh install is
@@ -246,11 +272,19 @@ public sealed class MainWindow : Window
                 return;
             }
 
+            if (evt.Kind == SessionEventKind.StateChanged && evt.State == SpeechState.Preparing)
+            {
+                _verbNotice.Text = "";
+                _verbNotice.IsVisible = false;
+            }
+
             _reader.Apply(evt);
         });
 
         client.ConnectedChanged += connected => Dispatcher.UIThread.Post(() =>
         {
+            _verbSeq++;
+            _connected = connected;
             if (connected) return;
             _connection.Text = "not connected";
             _reader.ShowDisconnected();
@@ -328,12 +362,31 @@ public sealed class MainWindow : Window
         // Read carries the client's $DISPLAY for the same reason vst-ctl does:
         // the daemon may have been started without one, and its environment is
         // fixed for life.
-        button.Click += async (_, _) => await _client.SendAsync(new Request
+        button.Click += async (_, _) =>
         {
-            Verb = verb,
-            Display = verb == RequestVerb.Read ? Environment.GetEnvironmentVariable("DISPLAY") : null,
-            XAuthority = verb == RequestVerb.Read ? Environment.GetEnvironmentVariable("XAUTHORITY") : null,
-        });
+            int seq = ++_verbSeq;
+            var reply = await _client.SendAsync(new Request
+            {
+                Verb = verb,
+                Display = verb == RequestVerb.Read ? Environment.GetEnvironmentVariable("DISPLAY") : null,
+                XAuthority = verb == RequestVerb.Read ? Environment.GetEnvironmentVariable("XAUTHORITY") : null,
+            });
+            if (seq != _verbSeq) return;
+            string? msg = reply is null ? "No daemon is running."
+                : !reply.Ok ? (reply.Error ?? $"{label} failed.")
+                : reply.Notice;
+            _verbNotice.Text = msg ?? "";
+            _verbNotice.IsVisible = !string.IsNullOrEmpty(msg);
+            if (reply is null || !reply.Ok)
+            {
+                _connection.Text = msg ?? "";
+                _reader.ShowNotice(msg);
+            }
+            else if (_connected && _daemonVersion is not null)
+            {
+                _connection.Text = $"connected — daemon {_daemonVersion}";
+            }
+        };
 
         return button;
     }

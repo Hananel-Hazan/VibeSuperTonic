@@ -43,6 +43,11 @@ public sealed class AdvancedKnobsTests
     [InlineData("OnnxInterOpThreads", 0, false)]
     [InlineData("OnnxInterOpThreads", 17, false)]
     [InlineData("OnnxInterOpThreads", 2.5, false)]
+    [InlineData("PitchSemitones", -6.0, true)]
+    [InlineData("PitchSemitones", 0.0, true)]
+    [InlineData("PitchSemitones", 6.0, true)]
+    [InlineData("PitchSemitones", -6.1, false)]
+    [InlineData("PitchSemitones", 6.1, false)]
     [InlineData("TotalStep", 9999, true)]              // no range here: someone else's key
     public void Each_knob_accepts_exactly_the_windows_range(string key, double value, bool ok) =>
         Assert.Equal(ok, KnobRanges.Check(key, value) is null);
@@ -116,11 +121,17 @@ public sealed class AdvancedKnobsTests
 
     private const string Everything = """
         {
+          "SchemaVersion": 9,
           "VoiceId": "piper:en_US-lessac-medium", "DefaultVoice": "M1",
+          "LanguageVoices": { "de": "piper:de_DE-thorsten-high" },
+          "ScriptLanguages": { "Cyrl": "uk" },
           "Language": "de", "TotalStep": 12, "EngineSpeed": 1.2, "DspRate": 1.1, "VolumeTrimDb": -2,
           "RateClampCeiling": 1.4, "SynthesisSilenceSec": 0.5, "MaxChunkChars": 150, "MinChunkChars": 50,
-          "InterChunkSilenceMs": 100, "MaxCpuPercent": 50, "OnnxInterOpThreads": 3,
+          "InterChunkSilenceMs": 100, "PitchSemitones": 2, "TrimChunkEdges": false, "TrimLeadingSilence": true,
+          "MaxCpuPercent": 50, "OnnxInterOpThreads": 3,
           "Provider": "cpu", "ClipboardFallback": true, "AutoCopy": true, "GpuOnBattery": true,
+          "AutoDetectLanguage": true, "ShortcutsMode": "portal", "MprisEnabled": false, "MprisShowTextSnippet": true,
+          "TextCleanup": { "Enabled": false },
           "UseDirectML": true, "OnnxThreads": 6,
           "PerEngine": { "piper": { "EngineSpeed": 1.5 }, "supertonic": { "TotalStep": 4 } },
           "PerVoice": { "M1": { "VolumeTrimDb": 3 }, "M2": { "DspRate": 0.9 } }
@@ -138,10 +149,13 @@ public sealed class AdvancedKnobsTests
             Assert.False(root.ContainsKey(key), key);
         Assert.Equal(SettingsScope.Keys.Length + SettingsReset.MachineKeys.Length, removed.Count);
 
-        // The voice choice, the Windows-only keys this build does not own, and the
-        // overrides on an engine or a voice all survive.
+        // The voice choices, schema version, Windows-only keys this build does not
+        // own, and the overrides on an engine or a voice all survive.
+        Assert.Equal(9, (int)root["SchemaVersion"]!);
         Assert.Equal("piper:en_US-lessac-medium", (string)root["VoiceId"]!);
         Assert.Equal("M1", (string)root["DefaultVoice"]!);
+        Assert.NotNull(root["LanguageVoices"]);
+        Assert.NotNull(root["ScriptLanguages"]);
         Assert.True((bool)root["UseDirectML"]!);
         Assert.Equal(6, (int)root["OnnxThreads"]!);
         Assert.NotNull(root["PerEngine"]);
@@ -204,6 +218,7 @@ public sealed class AdvancedKnobsTests
         string all = SettingsReset.Describe(SettingsScopeKind.All, "Piper", "x");
         Assert.Contains("overrides on an engine or a single voice", all);
         Assert.Contains("voice choice is kept", all);
+        Assert.Contains("three checkboxes", all);
 
         string voice = SettingsReset.Describe(SettingsScopeKind.Voice, "Piper", "cori-high");
         Assert.Contains("cori-high", voice);

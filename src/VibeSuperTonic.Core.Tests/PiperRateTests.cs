@@ -201,4 +201,59 @@ public class PiperRateTests
             File.Delete(path);
         }
     }
+
+    // --------------------------------------------------- #126 clamping & infinity
+
+    [Fact]
+    public void Plan_clamps_stretch_factor_and_handles_infinity()
+    {
+        var cal = Lessac();
+
+        var tooSlow = cal.Plan(0.0001);
+        Assert.Equal(Audio.SpeechRate.MinStretch, tooSlow.StretchFactor);
+
+        var tooFast = cal.Plan(100.0);
+        Assert.Equal(Audio.SpeechRate.MaxStretch, tooFast.StretchFactor);
+
+        var posInf = cal.Plan(double.PositiveInfinity);
+        Assert.Equal(1.0f, posInf.LengthScale, 3);
+        Assert.Equal(1.0, posInf.StretchFactor);
+
+        var negInf = cal.Plan(double.NegativeInfinity);
+        Assert.Equal(1.0f, negInf.LengthScale, 3);
+        Assert.Equal(1.0, negInf.StretchFactor);
+    }
+
+    [Theory]
+    [InlineData(double.NaN)]
+    [InlineData(double.PositiveInfinity)]
+    [InlineData(double.NegativeInfinity)]
+    [InlineData(0.0)]
+    [InlineData(-5.0)]
+    public void Reciprocal_handles_non_finite_and_non_positive_rates(double rate)
+    {
+        var dflt = PiperRateCalibration.Reciprocal(rate);
+        Assert.True(float.IsFinite(dflt.LengthScale));
+        Assert.Equal(1.0f, dflt.LengthScale, 3);
+        Assert.Equal(1.0, dflt.StretchFactor);
+
+        var anchored = PiperRateCalibration.Reciprocal(rate, 1.4f);
+        Assert.True(float.IsFinite(anchored.LengthScale));
+        Assert.Equal(1.4f, anchored.LengthScale, 3);
+        Assert.Equal(1.0, anchored.StretchFactor);
+    }
+
+    [Theory]
+    [InlineData(float.NaN)]
+    [InlineData(float.PositiveInfinity)]
+    [InlineData(float.NegativeInfinity)]
+    [InlineData(0.0f)]
+    [InlineData(-1.5f)]
+    public void Reciprocal_handles_non_finite_and_non_positive_default_length_scale(float defaultLengthScale)
+    {
+        var plan = PiperRateCalibration.Reciprocal(1.6, defaultLengthScale);
+        Assert.True(float.IsFinite(plan.LengthScale));
+        Assert.Equal(0.625f, plan.LengthScale, 3);
+        Assert.Equal(1.0, plan.StretchFactor);
+    }
 }

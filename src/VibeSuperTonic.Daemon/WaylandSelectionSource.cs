@@ -26,17 +26,60 @@ namespace VibeSuperTonic.Daemon;
 /// outside the session cannot use it anyway — see the note on the failure
 /// message below.</para>
 /// </summary>
+internal interface IClipboardRestorer
+{
+    void Restore(string text);
+}
+
+internal sealed class WlCopyClipboardRestorer(Action<string> log) : IClipboardRestorer
+{
+    public void Restore(string text)
+    {
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var psi = new System.Diagnostics.ProcessStartInfo("wl-copy")
+                {
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                };
+                psi.ArgumentList.Add("--type");
+                psi.ArgumentList.Add("text/plain;charset=utf-8");
+                using var proc = System.Diagnostics.Process.Start(psi);
+                if (proc is null) return;
+                proc.StandardInput.Write(text);
+                proc.StandardInput.Close();
+                proc.WaitForExit(1500);
+            }
+            catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or IOException or InvalidOperationException)
+            {
+                // wl-copy is optional (absent inside strict sandboxes or minimal installs).
+                log($"auto-copy: could not restore prior clipboard ({ex.Message})");
+            }
+        });
+    }
+}
+
 public sealed class WaylandSelectionSource : ISelectionSource, IClipboardCapture
 {
     private readonly bool _clipboardFallback;
     private readonly Func<ISelectionReader> _open;
     private readonly ICopyKey? _copyKey;
+    private readonly Func<bool>? _uiFocused;
+    private readonly IClipboardRestorer? _clipboardRestorer;
 
     public WaylandSelectionSource(bool clipboardFallback = false)
         : this(clipboardFallback, (ICopyKey?)null) { }
 
-    internal WaylandSelectionSource(bool clipboardFallback, ICopyKey? copyKey)
-        : this(clipboardFallback, () => new SessionReader(), copyKey) { }
+    internal WaylandSelectionSource(
+        bool clipboardFallback,
+        ICopyKey? copyKey,
+        Func<bool>? uiFocused = null,
+        IClipboardRestorer? clipboardRestorer = null)
+        : this(clipboardFallback, () => new SessionReader(), copyKey, CopyWaitMs, uiFocused, clipboardRestorer) { }
 
     /// <summary>
     /// The seam the tests use. The real capture needs a compositor, a seat and an
@@ -46,8 +89,9 @@ public sealed class WaylandSelectionSource : ISelectionSource, IClipboardCapture
     /// </summary>
     internal WaylandSelectionSource(
         bool clipboardFallback, Func<bool, WaylandNative.WaylandCapture> capture,
-        ICopyKey? copyKey = null, int copyWaitMs = CopyWaitMs)
-        : this(clipboardFallback, () => new FuncReader(capture), copyKey, copyWaitMs) { }
+        ICopyKey? copyKey = null, int copyWaitMs = CopyWaitMs, Func<bool>? uiFocused = null,
+        IClipboardRestorer? clipboardRestorer = null)
+        : this(clipboardFallback, () => new FuncReader(capture), copyKey, copyWaitMs, uiFocused, clipboardRestorer) { }
 
     /// <summary>
     /// The same seam one level down: what opens the connection a press reads
@@ -55,12 +99,15 @@ public sealed class WaylandSelectionSource : ISelectionSource, IClipboardCapture
     /// </summary>
     internal WaylandSelectionSource(
         bool clipboardFallback, Func<ISelectionReader> open,
-        ICopyKey? copyKey = null, int copyWaitMs = CopyWaitMs)
+        ICopyKey? copyKey = null, int copyWaitMs = CopyWaitMs, Func<bool>? uiFocused = null,
+        IClipboardRestorer? clipboardRestorer = null)
     {
         _clipboardFallback = clipboardFallback;
         _open = open;
         _copyKey = copyKey;
         _copyWaitMs = copyWaitMs;
+        _uiFocused = uiFocused;
+        _clipboardRestorer = clipboardRestorer;
     }
 
     /// <summary>
@@ -195,16 +242,16 @@ public sealed class WaylandSelectionSource : ISelectionSource, IClipboardCapture
         // path there is no "you selected the same thing again" ambiguity here.
         if (!got.HadOffer && got.Error is null)
         {
-            if (TryAutoCopy(reader, null) is { } autoCopied) return autoCopied;
+            if (TryAutoCopy(reader, null, out string? emptyAutoCopyNote) is { } autoCopied) return autoCopied;
 
             if (!_clipboardFallback)
-                return SelectionResult.None("nothing is selected.");
+                return SelectionResult.None(CombineNote("nothing is selected.", emptyAutoCopyNote)!);
 
             var clip = reader.Read(false);
             if (!clip.HadOffer || string.IsNullOrEmpty(clip.Text))
-                return SelectionResult.None("nothing is selected, and the clipboard is empty.");
+                return SelectionResult.None(CombineNote("nothing is selected, and the clipboard is empty.", emptyAutoCopyNote)!);
 
-            return Cap(clip.Text!, "read from the clipboard, because nothing was selected");
+            return Cap(clip.Text!, CombineNote("read from the clipboard, because nothing was selected", emptyAutoCopyNote));
         }
 
         if (got.Error is { } why)
@@ -244,15 +291,16 @@ public sealed class WaylandSelectionSource : ISelectionSource, IClipboardCapture
                 $"the application stopped sending part way through, so only the first " +
                 $"{got.Text!.Length} characters were read");
 
+        string? autoCopyNote = null;
         if (IsBeingRead(got.Text!, reading())) RememberPrimary(got.Text!);
-        else if (TryAutoCopy(reader, got.Text!) is { } autoCopy) return autoCopy;
+        else if (TryAutoCopy(reader, got.Text!, out autoCopyNote) is { } autoCopy) return autoCopy;
 
         if (_clipboardFallback && CopiedSinceSelected(reader, got.Text!) is { } copied)
             return Cap(copied,
-                "read from the clipboard, because the selection has not changed since " +
-                "the last read and something was copied since");
+                CombineNote("read from the clipboard, because the selection has not changed since " +
+                            "the last read and something was copied since", autoCopyNote));
 
-        return Cap(got.Text!, null);
+        return Cap(got.Text!, autoCopyNote);
     }
 
     /// <summary>
@@ -308,9 +356,24 @@ public sealed class WaylandSelectionSource : ISelectionSource, IClipboardCapture
         }
     }
 
-    private SelectionResult? TryAutoCopy(ISelectionReader reader, string? primary)
+    private static string? CombineNote(string? a, string? b) =>
+        string.IsNullOrWhiteSpace(a) ? (string.IsNullOrWhiteSpace(b) ? null : b)
+        : string.IsNullOrWhiteSpace(b) ? a
+        : $"{a} ({b})";
+
+    private SelectionResult? TryAutoCopy(ISelectionReader reader, string? primary, out string? fallbackNotice)
     {
+        fallbackNotice = null;
         if (_copyKey is null) return null;
+
+        // #44/#110: never press Ctrl+C when VibeSuperTonic's own window holds keyboard
+        // focus — Avalonia never claims PRIMARY on Wayland, so sending Ctrl+C would
+        // copy from our own Reader/Export tab instead of reading the external selection.
+        if (_uiFocused?.Invoke() == true)
+        {
+            if (primary is not null) RememberPrimary(primary);
+            return null;
+        }
 
         lock (_autoLock)
         {
@@ -324,9 +387,11 @@ public sealed class WaylandSelectionSource : ISelectionSource, IClipboardCapture
         var sent = _copyKey.Send();
         if (!sent.Sent)
         {
-            // Waiting on a dialog: say so and stop. Any other failure falls through
-            // to the ordinary read, with the reason in the daemon log.
-            return sent.Pending ? SelectionResult.None(sent.Why!) : null;
+            // Waiting on a dialog: say so and stop. A previous failure/denial (#132)
+            // falls through to the ordinary read while surfacing sent.Why on Notice.
+            if (sent.Pending) return SelectionResult.None(sent.Why!);
+            fallbackNotice = sent.Why;
+            return null;
         }
 
         string? text = null;
@@ -339,6 +404,7 @@ public sealed class WaylandSelectionSource : ISelectionSource, IClipboardCapture
             Thread.Sleep(CopyPollMs);
         }
 
+        bool copiedNew = text is not null;
         lock (_autoLock)
         {
             if (text is null && before is not null
@@ -346,6 +412,16 @@ public sealed class WaylandSelectionSource : ISelectionSource, IClipboardCapture
                 text = before;                       // the same highlight copied again
             if (text is null) return null;
             _autoLastCopied = text;
+        }
+
+        // Save & restore user clipboard after AutoCopy, ONLY when the clipboard
+        // still holds what AutoCopy just wrote (never clobbering a concurrent user copy).
+        if (copiedNew && before is not null && !string.Equals(before, text, StringComparison.Ordinal)
+            && _clipboardRestorer is not null)
+        {
+            string? currentNow = ClipboardText(reader);
+            if (string.Equals(currentNow, text, StringComparison.Ordinal))
+                _clipboardRestorer.Restore(before);
         }
 
         return Cap(text, "read by pressing Ctrl+C for you, because the selection had not changed");

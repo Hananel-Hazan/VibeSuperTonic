@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using VibeSuperTonic.Core.Settings;
 
 namespace VibeSuperTonic.Ui;
 
@@ -24,12 +25,12 @@ namespace VibeSuperTonic.Ui;
 /// </summary>
 internal static class SettingsFile
 {
-    private static readonly JsonSerializerOptions Pretty = new()
+    internal static readonly JsonSerializerOptions Pretty = new()
     {
         WriteIndented = true,
     };
 
-    private static readonly JsonDocumentOptions Lenient = new()
+    internal static readonly JsonDocumentOptions Lenient = new()
     {
         CommentHandling = JsonCommentHandling.Skip,
         AllowTrailingCommas = true,
@@ -51,16 +52,29 @@ internal static class SettingsFile
                ?? throw new InvalidDataException($"{path} is not a JSON object.");
     }
 
-    public static void Write(string path, JsonObject root)
+    public static void Write(string path, JsonObject root, bool stampSchema = true)
     {
-        string directory = Path.GetDirectoryName(path)!;
-        Directory.CreateDirectory(directory);
+        if (stampSchema)
+            SettingsSchema.StampSchemaVersion(root);
+
+        string directory = Path.GetDirectoryName(path) ?? "";
+        if (directory.Length > 0) Directory.CreateDirectory(directory);
 
         // Same directory, so the rename cannot cross a filesystem boundary and
-        // degrade into a copy.
-        string temporary = Path.Combine(directory, $".{Path.GetFileName(path)}.new");
-        File.WriteAllText(temporary, root.ToJsonString(Pretty) + "\n");
-        File.Move(temporary, path, overwrite: true);
+        // degrade into a copy. Unique name avoids collisions across concurrent writers.
+        string temporary = Path.Combine(
+            directory,
+            $".{Path.GetFileName(path)}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp");
+        try
+        {
+            File.WriteAllText(temporary, root.ToJsonString(Pretty) + "\n");
+            File.Move(temporary, path, overwrite: true);
+        }
+        catch
+        {
+            try { File.Delete(temporary); } catch { }
+            throw;
+        }
     }
 
     /// <summary>
@@ -102,8 +116,14 @@ internal static class SettingsFile
             root.Set("DefaultVoice", voice.Bare);
     }
 
-    public static string? String(this JsonObject root, string key) =>
-        root[key]?.GetValue<string>();
+    public static string? String(this JsonObject root, string key)
+    {
+        var node = root[key];
+        if (node is null) return null;
+
+        try { return node.GetValue<string>(); }
+        catch (InvalidOperationException) { return null; }
+    }
 
     public static double? Number(this JsonObject root, string key)
     {

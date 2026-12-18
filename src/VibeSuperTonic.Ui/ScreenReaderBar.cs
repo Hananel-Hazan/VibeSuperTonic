@@ -40,7 +40,7 @@ internal sealed class ScreenReaderBar : Border
                     Children =
                     {
                         new TextBlock { Text = SnapUpdateMarker.SteppedAsideNotice, TextWrapping = TextWrapping.Wrap },
-                        new SelectableTextBlock { Text = SnapUpdateMarker.RestoreCommand, FontFamily = new FontFamily("monospace") },
+                        new SelectableTextBlock { Text = SnapUpdateMarker.RestoreCommand, FontFamily = new FontFamily("monospace"), TextWrapping = TextWrapping.Wrap },
                     },
                 },
             },

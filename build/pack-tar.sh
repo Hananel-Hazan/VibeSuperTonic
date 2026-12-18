@@ -18,10 +18,10 @@
 # failure it catches is SILENT — a green build, a plausible archive, and a defect
 # that surfaces on someone else's machine.
 #
-#  1. ALL THREE BINARIES REPORT THE SAME VERSION.
+#  1. ALL FOUR BINARIES REPORT THE SAME VERSION.
 #     Publishing writes into per-project bin/ trees that nothing clears between
 #     runs, so a binary that failed to rebuild survives from the previous run and
-#     ships beside two that did. The failure is silent and the symptom is a UI
+#     ships beside three that did. The failure is silent and the symptom is a UI
 #     disagreeing with its daemon about a protocol. We publish into freshly
 #     emptied directories AND then ask each SHIPPED file its version, because the
 #     first guard is about this run and the second is about what is in the box.
@@ -118,6 +118,7 @@ pub_ui="$root/dist/build-linux/ui"
 pub_ctl="$root/dist/build-linux/ctl"
 pub_speechd="$root/dist/build-linux/speechd"
 rm -rf "$root/dist/build-linux" "$staging"
+trap 'rm -rf "$root/dist/build-linux"' EXIT
 mkdir -p "$pub_daemon" "$pub_ui" "$pub_ctl" "$pub_speechd"
 
 step "Publishing vibesupertonicd (linux-x64, self-contained)…"
@@ -167,6 +168,7 @@ cp -a "$pub_daemon/." "$staging/"
 cp -a "$pub_ui/."     "$staging/"
 cp -a "$pub_ctl/vst-ctl" "$staging/vst-ctl"
 cp -a "$pub_speechd/vst-speechd" "$staging/vst-speechd"
+rm -rf "$root/dist/build-linux"
 
 # Debug symbols are large and nobody diagnoses a field report from them.
 find "$staging" -name '*.pdb' -delete
@@ -570,16 +572,22 @@ _assert_espeak() {
     # WAV usually fits the pipe buffer — so it passed for every release from P5
     # until 2026-08-30, when four packs in a row under load lost that race
     # twice. An intermittent, silent packer death is worse than a wrong answer.
+    local probe_dir prev_trap
+    probe_dir="$(mktemp -d)"
+    _espeak_probe_dir="$probe_dir"
+    prev_trap="$(trap -p EXIT || true)"
+    trap 'rm -rf "${_espeak_probe_dir:-}"' EXIT
+
     local bare
     env -i "$bin" --path="$dir" -v en --stdout "test" \
-        >"$staging/.espeak-bare.wav" 2>"$staging/.espeak-bare.err" || true
-    bare="$(head -c 4 "$staging/.espeak-bare.wav")"
+        >"$probe_dir/.espeak-bare.wav" 2>"$probe_dir/.espeak-bare.err" || true
+    bare="$(head -c 4 "$probe_dir/.espeak-bare.wav")"
     [[ "$bare" == "RIFF" ]] || die "the shipped espeak-ng cannot render with an empty environment.
        It returned $(printf %q "$bare") rather than a WAV. This is what a user's
        machine looks like, and this binary is the voice that is supposed to be
        unable to fail — docs/SPEECHD-PLAN.md trap 16.
-       $(cat "$staging/.espeak-bare.err" 2>/dev/null)"
-    rm -f "$staging/.espeak-bare.err"
+       $(cat "$probe_dir/.espeak-bare.err" 2>/dev/null)"
+    rm -f "$probe_dir/.espeak-bare.err"
 
     local probe="1 2 3, this is a test."
     local voices bad=0
@@ -603,7 +611,7 @@ print("\n".join(v))
        this check is not an option: it is the only thing that proves the shipped
        dictionaries match the voices the catalog offers."
 
-    local v out err rc errfile="$staging/.espeak-probe.err"
+    local v out err rc errfile="$probe_dir/.espeak-probe.err"
     for v in "${voices[@]}"; do
         # rc captured on the same line: `$?` inside the `then` of `if !` is the
         # status of the negation (always 0), which made this message say "exited 0".
@@ -625,14 +633,16 @@ print("\n".join(v))
     # that phonemises 32 voices and renders no audio would pass every check above.
     # A file, not a pipe — see the bare-environment probe above.
     local wav
-    "$bin" --path="$dir" -v en --stdout "test" >"$staging/.espeak-audio.wav" 2>"$errfile" || true
-    wav="$(head -c 4 "$staging/.espeak-audio.wav")"
+    "$bin" --path="$dir" -v en --stdout "test" >"$probe_dir/.espeak-audio.wav" 2>"$errfile" || true
+    wav="$(head -c 4 "$probe_dir/.espeak-audio.wav")"
     [[ "$wav" == "RIFF" ]] || die "the shipped espeak-ng produced no audio.
        It phonemises, so the data is fine — but --stdout returned $(printf %q "$wav")
        rather than a WAV, and that is the path the short-utterance voice renders on.
        $(cat "$errfile")"
 
-    rm -f "$errfile"
+    rm -rf "$probe_dir"
+    _espeak_probe_dir=""
+    if [[ -n "$prev_trap" ]]; then eval "$prev_trap"; else trap - EXIT; fi
     (( bad == 0 )) || die "one or more espeak voices the catalog offers cannot be phonemised by the
        shipped data. Every one of them is a voice a user can download, accept a
        licence for, install and select, which then produces silence."
@@ -890,14 +900,18 @@ No runtime to install. All four binaries carry what they need.
                       and the tray icon. Long-lived, started on the first
                       hotkey press. Nothing autostarts it
                       unless you ask: ./install.sh --autostart.
-  vibesupertonic-ui   the window: Reader, Voices, Tune, Pronunciations, Status.
-                      It is where a voice is CHOSEN and where settings are
-                      written — one writer, so two places cannot disagree about
-                      what you picked.
-  vst-ctl             the command-line client: speak, stop, render to a WAV,
-                      install and remove voices, measure this machine, read the
-                      daemon's state. It does not choose the default voice or
-                      edit settings.json; the window does that.
+  vibesupertonic-ui   the window: Reader, Voices, Tune, Pronunciations, Export,
+                      Status, About. It is where a voice is CHOSEN and where
+                      settings are written — one writer, so two places cannot
+                      disagree about what you picked.
+  vst-ctl             the command-line client: speak, stop, pause/resume, rate,
+                      seek, render to WAV/MP3/M4A/FLAC, install and remove
+                      voices, measure this machine, read the daemon's state. It
+                      does not choose the default voice or edit settings.json;
+                      the window does that.
+  vst-speechd         the Speech Dispatcher output module: lets Orca and other
+                      screen readers speak with these voices. Registered with
+                      ./speechd-install.sh; not run directly by hand.
   espeak/             the phonemiser the Piper voices need. Not something you
                       install — it is here, and nothing needs configuring.
 
@@ -954,16 +968,25 @@ Install
 1. Extract anywhere you like. Everything lives in this folder — models, settings,
    logs — so "installing" is putting the folder where you want it.
 
-2. Run the installer. It stops any running daemon, then registers the two global
-   shortcuts with your desktop:
+2. Run the installer. It stops any running daemon, then registers the eight
+   global shortcuts with your desktop:
 
        ./install.sh
 
    Supported automatically: Cinnamon/GNOME (gsettings) and KDE Plasma. On other
    desktops it prints exactly what to bind by hand.
 
-       Ctrl+`      speak the selected text, interrupting anything playing
-       Ctrl+~      stop
+       Ctrl+`          speak the selected text, interrupting anything playing
+       Ctrl+~          stop
+       Ctrl+Alt+`      pause or resume
+       Ctrl+Alt+=      10% faster
+       Ctrl+Alt+-      10% slower
+       Ctrl+Alt+PgDn   next sentence
+       Ctrl+Alt+PgUp   previous sentence
+       Ctrl+Alt+~      read the clipboard
+
+   (On KDE with a Hebrew layout, Ctrl+; and Ctrl+Alt+; are bound alongside
+   Ctrl+` and Ctrl+Alt+`.)
 
    On KDE the shortcuts load at your NEXT LOGIN. Plasma keeps its shortcut
    service inside the compositor and there is no way to make it re-read its
@@ -993,19 +1016,20 @@ If a hotkey does nothing, the daemon's log is the place to look:
 
 Other voices, other languages
 -----------------------------
-The ten Supertonic voices are English. For anything else there are @PIPER_VOICES@ Piper
-voices across @PIPER_LANGS@ languages, 60 to 115 MB each, downloaded on request.
+The ten Supertonic voices speak 31 languages (each voice speaks all 31). For
+anything else there are @PIPER_VOICES@ Piper voices across @PIPER_LANGS@
+languages/locales, 60 to 115 MB each, downloaded on request.
 
-    ./vst-ctl voices                what is installed, and what is offered
-    ./vst-ctl voice install <id>    download one and calibrate it
-    ./vst-ctl voice remove <id>     delete one
+    ./vst-ctl voices                                 what is installed, and what is offered
+    ./vst-ctl voice install <id> --accept-licence    download one and calibrate it
+    ./vst-ctl voice remove <id>                      delete one
 
 Or use the Voices tab in the window, which is those same verbs with the licence
 in front of them — and which is where you CHOOSE the voice to speak with, since
 the window is the only thing that writes that setting.
 
 Each Piper voice states its own terms — most are CC0, some require attribution,
-three are NonCommercial — and you accept them before any bytes arrive. They are
+ten are NonCommercial — and you accept them before any bytes arrive. They are
 not the same terms as the Supertonic models and not the same as this program's.
 
 The phonemiser they need is already in this folder (espeak/). Nothing to install,
@@ -1038,6 +1062,13 @@ written. --remove puts the backup back.
 It never needs root, never opens a window, and prints what it wrote.
 
 In Orca: Preferences > Voice > Speech system > vibesupertonic.
+
+Accessibility note: the desktop window (vibesupertonic-ui) has no Linux AT-SPI
+accessibility tree (Avalonia 11 limitation), so Orca cannot read or navigate its
+controls; vst-ctl (CLI) and vst-speechd (Speech Dispatcher) are the accessible
+Linux surfaces. Default model speed ceiling is SpeechRate.DefaultCeiling = 1.05f
+(~2.1x max speed, clamping Orca SET RATE 100); raise RateClampCeiling in
+data/settings.json if you need faster speech.
 
 
 Optional: use an NVIDIA GPU
@@ -1168,7 +1199,7 @@ EOF
 piper_counts="$(python3 -c '
 import json, sys
 v = json.load(open(sys.argv[1]))["voices"]
-print(len(v), len({e["language"]["code"].split("_")[0] for e in v}))
+print(len(v), len({e["language"]["code"] for e in v}))
 ' "$staging/piper-voices.json")"
 read -r piper_n piper_langs <<<"$piper_counts"
 [[ "$piper_n" =~ ^[0-9]+$ && "$piper_langs" =~ ^[0-9]+$ ]] \
@@ -1190,7 +1221,7 @@ cat > "$staging/install.sh" <<'INSTALLER'
 #
 # The product is portable: this folder IS the installation. Nothing is copied
 # anywhere. What this script does is stop a daemon that may still be running from
-# a previous version of these files, then register the two hotkeys.
+# a previous version of these files, then register the eight hotkeys.
 
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -1277,12 +1308,12 @@ if [[ -f "${XDG_CONFIG_HOME:-$HOME/.config}/speech-dispatcher/speechd.conf" ]] &
     fi
 fi
 
-chmod 755 "$here/vibesupertonicd" "$here/vibesupertonic-ui" "$here/vst-ctl" 2>/dev/null || true
+chmod 755 "$here/vibesupertonicd" "$here/vibesupertonic-ui" "$here/vst-ctl" "$here/vst-speechd" 2>/dev/null || true
 
 # --- the hotkeys, and the application-menu entry ----------------------------
 #
 # On KDE these are the SAME artefact: Plasma binds a key to a command through a
-# .desktop file, so vst_bind writes a normal visible launcher carrying the two
+# .desktop file, so vst_bind writes a normal visible launcher carrying the eight
 # shortcuts as Desktop Actions. Writing a second entry here would put two
 # identical "VibeSuperTonic" items in the menu.
 apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"

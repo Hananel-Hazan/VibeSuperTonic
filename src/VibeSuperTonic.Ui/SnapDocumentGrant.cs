@@ -29,14 +29,18 @@ internal static class SnapDocumentGrant
     /// Null when the path's folder is usable (or this is not a snap, or not a
     /// portal path). Otherwise why it could not be made usable, for the status line.
     /// </summary>
-    public static async Task<string?> EnsureWritableAsync(string path)
+    public static Task<string?> EnsureWritableAsync(string path) =>
+        EnsureAccessibleAsync(path, write: true);
+
+    public static async Task<string?> EnsureAccessibleAsync(string? path, bool write)
     {
+        if (string.IsNullOrEmpty(path)) return null;
         string? instance = Environment.GetEnvironmentVariable("SNAP_INSTANCE_NAME");
         if (string.IsNullOrEmpty(instance)) return null;
         if (ExportRunner.DocumentId(path) is not { } id) return null;
 
-        string dir = Path.GetDirectoryName(path)!;
-        if (Directory.Exists(dir)) return null;
+        string? dir = Path.GetDirectoryName(path);
+        if (string.IsNullOrEmpty(dir) || Directory.Exists(dir)) return null;
 
         string? address = Environment.GetEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS");
         if (string.IsNullOrEmpty(address)) return "the folder for that file is not visible, and there is no session bus to fix it";
@@ -45,20 +49,24 @@ internal static class SnapDocumentGrant
         {
             using var connection = new Connection(address);
             await connection.ConnectAsync();
-            await connection.CallMethodAsync(Build(connection, id, $"snap.{instance}"));
+            await connection.CallMethodAsync(Build(connection, id, $"snap.{instance}", write));
         }
         catch (DBusException ex)
         {
             return $"the folder for that file is not visible, and granting it failed: {ex.ErrorName}";
         }
+        catch (Exception ex)
+        {
+            return $"the folder for that file is not visible, and granting it failed: {ex.Message}";
+        }
 
         return Directory.Exists(dir)
             ? null
-            : "the folder for that file is still not visible after granting it. Open the window from the application menu and export from there";
+            : "the folder for that file is still not visible after granting it. Open the window from the application menu and try from there";
     }
 
     // MessageWriter is a ref struct: built in its own method, awaited outside it.
-    private static MessageBuffer Build(Connection connection, string id, string appId)
+    private static MessageBuffer Build(Connection connection, string id, string appId, bool write)
     {
         using var writer = connection.GetMessageWriter();
         writer.WriteMethodCallHeader(
@@ -69,7 +77,7 @@ internal static class SnapDocumentGrant
             signature: "ssas");
         writer.WriteString(id);
         writer.WriteString(appId);
-        writer.WriteArray(new[] { "read", "write" });
+        writer.WriteArray(write ? new[] { "read", "write" } : new[] { "read" });
         return writer.CreateMessage();
     }
 }

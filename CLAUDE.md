@@ -17,7 +17,7 @@ obvious; the project ships two products from one repository.
 
 **Linux ships two artifacts, and the tarball is the canonical one.** Decided
 2026-08-24. The AppImage is built *from the tree pack-tar.sh composed* — it
-publishes nothing itself — so all six of the tarball's assertions are inherited
+publishes nothing itself — so all twelve of the tarball's assertions are inherited
 rather than copied. A run that produces both is:
 
 ```bash
@@ -164,7 +164,7 @@ artifacts, on either platform. The Windows script is canonical because it:
 
 ### The Linux packer — what it asserts, and why
 
-Written 2026-08-22. `bash build/pack-tar.sh [-v X.Y.Z]`. It publishes all three
+Written 2026-08-22. `bash build/pack-tar.sh [-v X.Y.Z]`. It publishes all four
 binaries into freshly emptied directories, composes the portable layout
 (binaries at the root, `models/` and `data/` beside them — no `engine/` split,
 because Linux has no COM bitness problem), writes `install.sh`, `uninstall.sh`,
@@ -175,7 +175,7 @@ because Linux has no COM bitness problem), writes `install.sh`, `uninstall.sh`,
 against the finished tarball as well — and each exists because the failure it
 catches is silent:
 
-- **All three binaries report the same version**, asked of the shipped files via
+- **All four binaries report the same version**, asked of the shipped files via
   `--version`. Guards a stale binary surviving in an output folder and a UI
   shipping that disagrees with its daemon.
 - **The shipped `vst-ctl` is native, not a managed apphost.** `file` reports
@@ -438,7 +438,7 @@ truthfully reporting the old version.
 ### Before you run it: settle the version
 
 The script defaults to `<VstVersion>` in
-[Directory.Build.props](Directory.Build.props) — the last shipped version,
+[Directory.Build.props](Directory.Build.props) — the version being built,
 shared with the Linux packer so one number produces both artifacts. Before
 invoking it, **ask the user** whether to bump the version, and propose a bump
 based on what changed:
@@ -455,7 +455,7 @@ has not shipped this round of changes before, the last `dist/` filename is the
 correct baseline; if they have, infer from the most recent ZIP.
 
 **The three-release sequence settled on 2026-08-24 is spent.** `<VstVersion>` is
-`0.3.0`, **packed and tagged 2026-11-30** (work began 2026-11-09), chosen by the user as one release
+`0.3.0`, **shipped 2026-11-30** (work began 2026-11-09); the next version is a decision to ask about, chosen by the user as one release
 covering the six batches of [docs/FIX-PLAN-2026-11-09.md](docs/FIX-PLAN-2026-11-09.md).
 The 0.2.12 to 0.2.16 artifacts were deleted from `dist/` on 2026-11-09. (This paragraph
 has gone stale before; the table below does not list every version.) `0.2.11` shipped on
@@ -475,7 +475,9 @@ rule below working rather than a coincidence.
 | `0.2.18` | The fixes the first desktop test of the store packages found: the snap's tray-window export, the Flatpak's window on Wayland and its tray icon. Chosen by the user as a patch release | **shipped 2026-10-16**, tagged `v0.2.18` (`1e85f40`), on GitHub Releases; snap revision 18 (stable grade) on `edge` |
 | `0.2.19` | The read key stops a reading of the same selection; for programs that publish no highlight, the clipboard switch's Wayland ordering and opt-in AutoCopy (Ctrl+C through the RemoteDesktop portal); the AppImage binding fix. Chosen by the user as a patch release | **shipped 2026-11-08**, tagged `v0.2.19` (`d4e090b`), on GitHub Releases with the Windows ZIP, snap and Flatpak; snap revision 21 (stable grade) on `stable` |
 | `0.3` | ~~Piper as a second engine~~ — P0–P5 **shipped inside 0.2.11**, so this number is now free for whatever the next feature release turns out to be | superseded: `0.3.0` below is the next release, chosen 2026-11-09 |
-| `0.3.0` | One release covering the six batches of [docs/FIX-PLAN-2026-11-09.md](docs/FIX-PLAN-2026-11-09.md) (the code review's 103 items), item 84's second-chunk cut and edge trimming, and a 1.05 default speed ceiling. Chosen by the user | **packed and tagged 2026-11-30**, `v0.3.0` (`3ce1201`), tag not yet pushed; snap, Flatpak and Windows ZIP from CI |
+| `0.3.0` | One release covering the six batches of [docs/FIX-PLAN-2026-11-09.md](docs/FIX-PLAN-2026-11-09.md) (the code review's 103 items), item 84's second-chunk cut and edge trimming, and a 1.05 default speed ceiling. Chosen by the user | **shipped 2026-11-30**, tagged `v0.3.0` (`3ce1201`), on GitHub Releases with the tarball, AppImage, Flatpak, Windows ZIP and snap; snap revision 23 (stable grade) on `edge`, not yet promoted |
+| `0.3.1` | Batch 1 of [docs/CODE-REVIEW-2026-11-30.md](docs/CODE-REVIEW-2026-11-30.md) (Tracks 1A–1D: Linux safety, 0.3.0 regressions, `VibeSuperTonic.Ui.Tests`, packaging, CI, zero Linux warnings & docs) plus pre-push hotfixes (`#154`, `#155`, `#158`, `#162` CI TRX). Chosen by the user | **packed and tagged 2026-12-01**, `v0.3.1` (`4fcb631`), tag not yet pushed; snap, Flatpak and Windows ZIP from CI |
+| `0.3.2` | Batches 0 to 5 of [docs/0.4.0-PLAN.md](docs/0.4.0-PLAN.md) (Schema v9 foundation, remaining Linux review & bug-hunt fixes, Windows catch-up, multilingual routing, pitch & silence parity, MPRIS2, in-app shortcuts, and `SpeechTextCleaner`). Chosen by the user as `0.3.2` (2026-12-04) | **packed and tagged 2026-12-18**, `v0.3.2` (`f69e40d`), tag not yet pushed. Windows ZIP built and fully verified on a Windows 10 LTSC VM from `c594c84` (same code), SHA-256 in `build/winget/`; Linux tarball and AppImage packed locally; snap and Flatpak from CI |
 
 **A first `0.2.11` was packed and then withdrawn the same day**, and the
 reasoning on both sides is worth keeping. (The number was later reclaimed by the
@@ -504,9 +506,7 @@ collides with nothing. What it does mean: **`dist/` may still hold a
 `0.2.13` tarball from before the renumber, and it is not a release.** Delete it
 rather than reasoning about it.
 
-`0.2.19`, the read-key fixes, was chosen on 2026-11-08. **Everything after it is a decision to ask
-about** — propose a bump from what changed, and use
-`AskUserQuestion`.
+`0.3.0` **shipped 2026-11-30** (`3ce1201`), `0.3.1` (`4fcb631`) was packed and tagged locally on 2026-12-01, `<VstVersion>` is `0.3.2` on `Dev` (chosen by the user on 2026-12-04 for the [docs/0.4.0-PLAN.md](docs/0.4.0-PLAN.md) batches), packed and tagged `v0.3.2` (`f69e40d`) on 2026-12-18. **Everything after it is a decision to ask about**: propose a bump from what changed, and ask the user.
 
 **`<VstVersion>` names the version being built, not the last one shipped**, and
 that rule changed on 2026-08-27 when CI started packing. It was "the version just
@@ -551,7 +551,7 @@ both at the end; relay them verbatim.
 artifacts were packed from, with that version's release notes as the message:
 
 ```bash
-git tag -a v<X.Y.Z> -m "$(sed -n '/^# VibeSuperTonic v<X.Y.Z>$/,/^---$/p' RELEASE_NOTES.md)"
+git tag -a --cleanup=verbatim v<X.Y.Z> -m "$(sed -n '/^# VibeSuperTonic v<X.Y.Z>$/,/^---$/p' RELEASE_NOTES.md)"
 # push it when the user asks — tags are theirs to publish
 ```
 

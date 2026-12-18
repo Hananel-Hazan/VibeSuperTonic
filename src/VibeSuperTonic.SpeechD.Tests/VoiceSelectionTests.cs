@@ -401,4 +401,47 @@ public class VoiceSelectionTests
 
         Assert.Empty(Argv(root));
     }
+
+    // ------------------------------------------------------------------ #139
+
+    [Fact]
+    public void Named_voice_language_reaches_espeak_for_fallback_and_key_echo()
+    {
+        string root = Install(new[] { "F3" }, new[] { "de_DE-thorsten-low" });
+        Script(Path.Combine(root, "vst-ctl"),
+            "printf '%s\\n' \"$@\" > '" + Path.Combine(root, "ctl-argv.txt") + "'\n" +
+            "exit 1\n");
+
+        string wav = Path.Combine(root, "probe.wav");
+        Script(Path.Combine(root, "espeak", "espeak-ng"),
+            "args=''\nfor a in \"$@\"; do args=\"$args$a\u0007\"; done\n" +
+            "printf '%s\\n' \"$args\" >> '" + Path.Combine(root, "espeak-calls.txt") + "'\n" +
+            $"cat '{wav}'\n");
+
+        Run(root,
+            "SET", "language=en-us", "synthesis_voice=supertonic-F3-de", ".",
+            "CHAR", "a", ".",
+            "KEY", "Return", ".",
+            "SPEAK", "hallo", ".",
+            "SET", "language=en-us", "synthesis_voice=de_DE-thorsten-low", ".",
+            "CHAR", "b", ".",
+            "SPEAK", "welt", ".");
+
+        var calls = File.ReadAllLines(Path.Combine(root, "espeak-calls.txt"))
+            .Select(l => l.Split('\u0007', StringSplitOptions.RemoveEmptyEntries))
+            .ToArray();
+
+        Assert.Equal(5, calls.Length);
+        Assert.Equal("de", ValueOf(calls[0], "-v"));
+        Assert.Equal("de", ValueOf(calls[1], "-v"));
+        Assert.Equal("de", ValueOf(calls[2], "-v"));
+        Assert.Equal("de-de", ValueOf(calls[3], "-v"));
+        Assert.Equal("de-de", ValueOf(calls[4], "-v"));
+
+        // Verify Item 28 guard: synthesis_voice=NULL + language=en-us still sends no --language to vst-ctl.
+        File.Delete(Path.Combine(root, "ctl-argv.txt"));
+        Speak(root, "language=en-us", "synthesis_voice=NULL");
+        var argv = Argv(root);
+        Assert.Null(ValueOf(argv, "--language"));
+    }
 }

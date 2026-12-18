@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using Avalonia.Automation;
 using Avalonia;
 using Avalonia.Controls;
@@ -6,6 +7,9 @@ using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Threading;
 using VibeSuperTonic.Core.Ipc;
+using VibeSuperTonic.Core.Settings;
+using VibeSuperTonic.Core.Synthesis;
+using VibeSuperTonic.Core.Text;
 
 namespace VibeSuperTonic.Ui;
 
@@ -51,14 +55,31 @@ public sealed class VoicesTab : UserControl
         SelectedIndex = 0,
     };
 
+    private readonly CheckBox _autoDetectLanguage = new()
+    {
+        Content = "Automatically switch voice by script when text mixes languages",
+    };
+    private readonly ComboBox _cyrlLanguage = new() { Width = 210 };
+    private readonly ComboBox _haniLanguage = new() { Width = 170 };
+    private readonly ComboBox _mapLanguage = new() { Width = 210 };
+    private readonly ComboBox _mapVoice = new() { Width = 250 };
+    private readonly StackPanel _languageMappings = new() { Spacing = 4 };
+
     /// <summary>The last reply, kept so filtering does not need a round trip.</summary>
     private VoicesPayload? _payload;
 
     /// <summary>Where settings.json is, learned from <c>config</c>. Null until the first refresh.</summary>
     private string? _settingsPath;
 
-    /// <summary>One install at a time here as well as in the daemon, so the buttons can say so.</summary>
-    private bool _busy;
+    /// <summary>One install at a time here as well as in the daemon, surviving row rebuilds.</summary>
+    private readonly VoiceDownloadTracker _tracker = new();
+    private (string VoiceId, Button Install, ProgressBar Bar, TextBlock Text)? _activeRow;
+    private int _refreshSeq;
+    private int _pendingForceSeq;
+    private int _statusSeq;
+    private int _installSeq;
+    private bool _loading;
+    internal Func<VoiceEntry, Task<bool>>? ConfirmLicenceForTest { get; set; }
 
     public VoicesTab(DaemonClient client)
     {
@@ -66,25 +87,90 @@ public sealed class VoicesTab : UserControl
         AutomationProperties.SetName(_search, "Search voices");
         AutomationProperties.SetName(_language, "Filter by language");
         AutomationProperties.SetName(_quality, "Filter by quality");
+        AutomationProperties.SetName(_autoDetectLanguage, "Automatically switch voice by script");
+        AutomationProperties.SetName(_cyrlLanguage, "Cyrillic script default language");
+        AutomationProperties.SetName(_haniLanguage, "CJK Han script default language");
+        AutomationProperties.SetName(_mapLanguage, "Language for voice mapping");
+        AutomationProperties.SetName(_mapVoice, "Installed voice for language mapping");
+
+        _cyrlLanguage.ItemsSource = CyrlScriptOptions;
+        _cyrlLanguage.SelectedIndex = 0;
+        _haniLanguage.ItemsSource = HaniScriptOptions;
+        _haniLanguage.SelectedIndex = 0;
+        _mapLanguage.ItemsSource = ScriptDetector.Languages
+            .Select(l => new PickerRow(l.Code, $"{l.DisplayName} ({l.Code})"))
+            .ToList();
+        _mapLanguage.SelectedIndex = 0;
+
+        var assignVoice = new Button { Content = "Assign voice" };
+        assignVoice.Click += async (_, _) => await AssignLanguageVoiceAsync();
+        _autoDetectLanguage.IsCheckedChanged += async (_, _) =>
+        {
+            if (!_loading) await SaveLanguageRoutingControlsAsync();
+        };
+        _cyrlLanguage.SelectionChanged += async (_, _) =>
+        {
+            if (!_loading) await SaveLanguageRoutingControlsAsync();
+        };
+        _haniLanguage.SelectionChanged += async (_, _) =>
+        {
+            if (!_loading) await SaveLanguageRoutingControlsAsync();
+        };
 
         var refresh = new Button { Content = "Refresh" };
-        refresh.Click += async (_, _) => await RefreshAsync();
+        refresh.Click += async (_, _) => await RefreshAsync(null, force: true);
 
         _search.TextChanged += (_, _) => Render();
-        _language.SelectionChanged += (_, _) => Render();
+        _language.SelectionChanged += (_, _) => { if (!_loading) Render(); };
         _quality.SelectionChanged += (_, _) => Render();
+
+        refresh.SetValue(DockPanel.DockProperty, Dock.Left);
+        refresh.Margin = new Thickness(0, 0, 8, 0);
 
         Content = new ScrollViewer
         {
             Content = Ui.Page(
-                new StackPanel
+                new DockPanel
                 {
-                    Orientation = Orientation.Horizontal,
-                    Spacing = 8,
                     Children = { refresh, _status },
                 },
                 Heading("INSTALLED"),
                 _installed,
+                new StackPanel
+                {
+                    Spacing = 6,
+                    Margin = new Thickness(0, 12, 0, 0),
+                    Children =
+                    {
+                        Heading("LANGUAGE VOICES"),
+                        Ui.Label("Route each script in multilingual text to its own installed voice (saved to data/settings.json)."),
+                        _autoDetectLanguage,
+                        new StackPanel
+                        {
+                            Orientation = Orientation.Horizontal,
+                            Spacing = 8,
+                            Children =
+                            {
+                                new TextBlock { Text = "Cyrillic:", VerticalAlignment = VerticalAlignment.Center },
+                                _cyrlLanguage,
+                                new TextBlock { Text = "CJK Han:", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) },
+                                _haniLanguage,
+                            },
+                        },
+                        new StackPanel
+                        {
+                            Orientation = Orientation.Horizontal,
+                            Spacing = 8,
+                            Children =
+                            {
+                                _mapLanguage,
+                                _mapVoice,
+                                assignVoice,
+                            },
+                        },
+                        _languageMappings,
+                    },
+                },
                 new StackPanel
                 {
                     Orientation = Orientation.Horizontal,
@@ -114,47 +200,88 @@ public sealed class VoicesTab : UserControl
 
     // ------------------------------------------------------------------ refresh
 
-    private async Task RefreshAsync()
+    public Task RefreshAsync() => RefreshAsync(null, force: false);
+
+    private async Task RefreshAsync(string? statusOverride = null, bool force = false)
     {
-        var reply = await _client.SendAsync(new Request { Verb = RequestVerb.Voices });
-        if (reply?.Voices is not { } payload)
+        bool protect = force || statusOverride is not null;
+        if (!protect && _pendingForceSeq != 0) return;
+
+        int seq = ++_refreshSeq;
+        int statusSeq = ++_statusSeq;
+        if (protect) _pendingForceSeq = seq;
+
+        try
         {
-            _status.Text = "no daemon is running — the next hotkey press starts one.";
-            _installed.Children.Clear();
-            _available.Children.Clear();
-            return;
+            var reply = await _client.SendAsync(new Request { Verb = RequestVerb.Voices });
+            if (seq != _refreshSeq) return;
+
+            if (reply?.Voices is not { } payload)
+            {
+                if (statusOverride is not null || statusSeq == _statusSeq)
+                {
+                    _statusSeq++;
+                    _status.Text = statusOverride ?? "no daemon is running — the next hotkey press starts one.";
+                }
+                _payload = null;
+                _activeRow = null;
+                _installed.Children.Clear();
+                _available.Children.Clear();
+                _languageMappings.Children.Clear();
+                return;
+            }
+
+            // Where to write a choice. Asked once per refresh rather than cached for
+            // the life of the window: an AppImage's data directory is decided at
+            // start and a user can move the store between runs.
+            var config = await _client.SendAsync(new Request { Verb = RequestVerb.Config });
+            if (seq != _refreshSeq) return;
+
+            _payload = payload;
+            _settingsPath = config?.Config is { } c ? Path.Combine(c.DataDir, "settings.json") : null;
+            LoadLanguageRoutingFromSettings();
+
+            var languages = payload.Available
+                .Select(v => v.Language)
+                .Where(l => !string.IsNullOrWhiteSpace(l))
+                .Distinct()
+                .OrderBy(l => l, StringComparer.CurrentCulture)
+                .ToList();
+            languages.Insert(0, "all languages");
+
+            _loading = true;
+            try
+            {
+                string? chosen = _language.SelectedItem as string;
+                _language.ItemsSource = languages;
+                _language.SelectedItem = chosen is not null && languages.Contains(chosen) ? chosen : languages[0];
+            }
+            finally
+            {
+                _loading = false;
+            }
+
+            if (statusOverride is not null || statusSeq == _statusSeq)
+            {
+                _statusSeq++;
+                _status.Text = statusOverride
+                               ?? $"{payload.Installed.Count} installed, {payload.Available.Count} available" +
+                                  (payload.CatalogRevision is { } rev ? $" (catalog pinned to {rev})" : "");
+            }
+
+            Render();
         }
-
-        _payload = payload;
-
-        // Where to write a choice. Asked once per refresh rather than cached for
-        // the life of the window: an AppImage's data directory is decided at
-        // start and a user can move the store between runs.
-        var config = await _client.SendAsync(new Request { Verb = RequestVerb.Config });
-        _settingsPath = config?.Config is { } c ? Path.Combine(c.DataDir, "settings.json") : null;
-
-        var languages = payload.Available
-            .Select(v => v.Language)
-            .Where(l => !string.IsNullOrWhiteSpace(l))
-            .Distinct()
-            .OrderBy(l => l, StringComparer.CurrentCulture)
-            .ToList();
-        languages.Insert(0, "all languages");
-
-        string? chosen = _language.SelectedItem as string;
-        _language.ItemsSource = languages;
-        _language.SelectedItem = chosen is not null && languages.Contains(chosen) ? chosen : languages[0];
-
-        _status.Text = $"{payload.Installed.Count} installed, {payload.Available.Count} available" +
-                       (payload.CatalogRevision is { } rev ? $" (catalog pinned to {rev})" : "");
-
-        Render();
+        finally
+        {
+            if (protect && _pendingForceSeq == seq) _pendingForceSeq = 0;
+        }
     }
 
     private void Render()
     {
         _installed.Children.Clear();
         _available.Children.Clear();
+        _activeRow = null;
 
         if (_payload is not { } payload) return;
 
@@ -268,12 +395,20 @@ public sealed class VoicesTab : UserControl
 
         var sample = new Button { Content = "Sample" };
         AutomationProperties.SetName(sample, $"Sample {v.Id}");
-        sample.Click += async (_, _) => await _client.SendAsync(new Request
+        sample.Click += async (_, _) =>
         {
-            Verb = RequestVerb.Speak,
-            Voice = Chosen(),
-            Text = SampleText(v),
-        });
+            int statusSeq = ++_statusSeq;
+            var reply = await _client.SendAsync(new Request
+            {
+                Verb = RequestVerb.Seek,
+                Offset = 0,
+                Voice = Chosen(),
+                Text = SampleText(v),
+            });
+            if (statusSeq != _statusSeq) return;
+            if (reply is null) { _statusSeq++; _status.Text = "no daemon is running — the next hotkey press starts one."; }
+            else if (!reply.Ok) { _statusSeq++; _status.Text = reply.Error ?? "the daemon refused to speak."; }
+        };
         buttons.Children.Add(sample);
 
         // Supertonic has no Remove: it is the product's default engine and one
@@ -300,10 +435,10 @@ public sealed class VoicesTab : UserControl
             Text = v.LicenceClass == "nc" ? "NON-COMMERCIAL use only" : v.Licence ?? "",
             VerticalAlignment = VerticalAlignment.Center,
             Opacity = 0.7,
-            // The one licence fact that constrains what the USER may do rather
-            // than what we may do, so it is the one that gets a colour.
-            Foreground = v.LicenceClass == "nc" ? Brushes.OrangeRed : null,
         };
+        // Only assign Foreground for non-commercial warnings; setting null in Avalonia 11
+        // sets a LocalValue(null) that overrides theme inheritance and renders blank text.
+        if (v.LicenceClass == "nc") licence.Foreground = Brushes.OrangeRed;
         if (!string.IsNullOrEmpty(v.Licence)) ToolTip.SetTip(licence, v.Licence);
 
         var progress = new ProgressBar { Width = 160, Minimum = 0, Maximum = 1, IsVisible = false };
@@ -312,7 +447,17 @@ public sealed class VoicesTab : UserControl
 
         var install = new Button { Content = "Download" };
         AutomationProperties.SetName(install, $"Download {v.Id}");
-        install.Click += async (_, _) => await InstallAsync(v, install, progress, progressText);
+        install.Click += async (_, _) => await InstallAsync(v);
+
+        if (_tracker.IsDownloading(v.Id))
+        {
+            install.IsEnabled = false;
+            install.Content = "Downloading…";
+            progress.IsVisible = true;
+            progress.Value = _tracker.ProgressFraction;
+            progressText.Text = _tracker.StatusText;
+            _activeRow = (v.Id, install, progress, progressText);
+        }
 
         // FIXED COLUMNS, and the button before the licence. The licence text runs
         // from nothing to a full Creative Commons URL, so with it in front every
@@ -368,12 +513,220 @@ public sealed class VoicesTab : UserControl
             ? "This is the Supertonic voice."
             : $"This is {v.Name}.";
 
+    private static readonly PickerRow[] CyrlScriptOptions =
+    [
+        new("", "Auto (Russian / Ukrainian)"),
+        new("ru", "Russian (ru)"),
+        new("uk", "Ukrainian (uk)"),
+        new("bg", "Bulgarian (bg)"),
+    ];
+
+    private static readonly PickerRow[] HaniScriptOptions =
+    [
+        new("", "Chinese (zh)"),
+        new("ja", "Japanese (ja)"),
+    ];
+
+    private void LoadLanguageRoutingFromSettings()
+    {
+        var voiceRows = new List<PickerRow>();
+        var installedBareSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (_payload is { } payload)
+        {
+            foreach (var entry in payload.Installed)
+            {
+                if (string.Equals(entry.Engine, "supertonic", StringComparison.OrdinalIgnoreCase)
+                    && entry.SpeakerNames is { Count: > 0 } styles)
+                {
+                    foreach (string style in styles)
+                    {
+                        string qualified = VoiceId.ForSupertonic(style).ToString();
+                        voiceRows.Add(new PickerRow(qualified, qualified));
+                        installedBareSet.Add(qualified);
+                    }
+                }
+                else
+                {
+                    string cleanId = VoiceId.Parse(entry.Id).WithSpeaker(null).ToString();
+                    voiceRows.Add(new PickerRow(entry.Id, entry.Id));
+                    installedBareSet.Add(cleanId);
+                    installedBareSet.Add(entry.Id);
+                }
+            }
+        }
+
+        JsonObject root = new();
+        if (_settingsPath is { } path)
+        {
+            try { root = SettingsFile.Read(path); }
+            catch { root = new JsonObject(); }
+        }
+
+        string cyrl = (root[SettingsSchema.ScriptLanguagesKey] as JsonObject)?["Cyrl"]?.ToString()?.Trim() ?? "";
+        string hani = (root[SettingsSchema.ScriptLanguagesKey] as JsonObject)?["Hani"]?.ToString()?.Trim() ?? "";
+        if (string.Equals(hani, "zh", StringComparison.OrdinalIgnoreCase)) hani = "";
+
+        _loading = true;
+        try
+        {
+            string? priorVoice = (_mapVoice.SelectedItem as PickerRow)?.Value;
+            _mapVoice.ItemsSource = voiceRows;
+            _mapVoice.SelectedItem = voiceRows.FirstOrDefault(r => r.Value == priorVoice) ?? voiceRows.FirstOrDefault();
+
+            _autoDetectLanguage.IsChecked = root.Bool(SettingsSchema.AutoDetectLanguageKey) ?? false;
+            _cyrlLanguage.SelectedItem = CyrlScriptOptions.FirstOrDefault(r =>
+                string.Equals(r.Value, cyrl, StringComparison.OrdinalIgnoreCase)) ?? CyrlScriptOptions[0];
+            _haniLanguage.SelectedItem = HaniScriptOptions.FirstOrDefault(r =>
+                string.Equals(r.Value, hani, StringComparison.OrdinalIgnoreCase)) ?? HaniScriptOptions[0];
+        }
+        finally
+        {
+            _loading = false;
+        }
+
+        _languageMappings.Children.Clear();
+        if (root[SettingsSchema.LanguageVoicesKey] is JsonObject mapObj && mapObj.Count > 0)
+        {
+            foreach (var (langKey, node) in mapObj.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase))
+            {
+                string voiceVal = node?.ToString()?.Trim() ?? "";
+                if (voiceVal.Length == 0) continue;
+
+                string checkId = VoiceId.Parse(voiceVal).WithSpeaker(null).ToString();
+                bool present = installedBareSet.Count == 0
+                               || installedBareSet.Contains(voiceVal)
+                               || installedBareSet.Contains(checkId)
+                               || (VoiceId.Parse(voiceVal).Engine == VoiceEngine.Supertonic
+                                   && installedBareSet.Any(x => x.StartsWith("supertonic:", StringComparison.OrdinalIgnoreCase)));
+
+                var clearBtn = new Button { Content = "Clear mapping" };
+                AutomationProperties.SetName(clearBtn, $"Clear mapping for {langKey}");
+                string capturedKey = langKey;
+                clearBtn.Click += async (_, _) => await ClearLanguageVoiceAsync(capturedKey);
+
+                string label = present
+                    ? $"{langKey}  →  {voiceVal}"
+                    : $"{langKey}  →  {voiceVal}  (not installed — falls back to default voice)";
+                _languageMappings.Children.Add(new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    Spacing = 8,
+                    Children =
+                    {
+                        Column(label, IdWidth + DetailsWidth, opacity: present ? 0.9 : 0.7),
+                        clearBtn,
+                    },
+                });
+            }
+        }
+    }
+
+    private async Task SaveLanguageRoutingControlsAsync()
+    {
+        if (_settingsPath is not { } path)
+        {
+            _statusSeq++;
+            _status.Text = "cannot write settings — no daemon answered `config`.";
+            return;
+        }
+
+        try
+        {
+            var root = SettingsFile.Read(path);
+            root.Set(SettingsSchema.AutoDetectLanguageKey, JsonValue.Create(_autoDetectLanguage.IsChecked == true));
+
+            var scripts = root[SettingsSchema.ScriptLanguagesKey] as JsonObject ?? new JsonObject();
+            string cyrl = (_cyrlLanguage.SelectedItem as PickerRow)?.Value ?? "";
+            string hani = (_haniLanguage.SelectedItem as PickerRow)?.Value ?? "";
+
+            if (cyrl.Length > 0) scripts["Cyrl"] = cyrl;
+            else scripts.Remove("Cyrl");
+
+            if (hani.Length > 0) scripts["Hani"] = hani;
+            else scripts.Remove("Hani");
+
+            root.Set(SettingsSchema.ScriptLanguagesKey, scripts.Count > 0 ? scripts : null);
+            SettingsFile.Write(path, root);
+        }
+        catch (Exception ex)
+        {
+            _statusSeq++;
+            _status.Text = $"could not write {path}: {ex.Message}";
+            return;
+        }
+
+        await _client.SendAsync(new Request { Verb = RequestVerb.Reload });
+        LoadLanguageRoutingFromSettings();
+    }
+
+    private async Task AssignLanguageVoiceAsync()
+    {
+        if (_settingsPath is not { } path)
+        {
+            _statusSeq++;
+            _status.Text = "cannot write settings — no daemon answered `config`.";
+            return;
+        }
+
+        string lang = (_mapLanguage.SelectedItem as PickerRow)?.Value ?? "";
+        string voice = (_mapVoice.SelectedItem as PickerRow)?.Value ?? "";
+        if (lang.Length == 0 || voice.Length == 0) return;
+
+        try
+        {
+            var root = SettingsFile.Read(path);
+            var map = root[SettingsSchema.LanguageVoicesKey] as JsonObject ?? new JsonObject();
+            map[lang] = voice;
+            root[SettingsSchema.LanguageVoicesKey] = map;
+            SettingsFile.Write(path, root);
+        }
+        catch (Exception ex)
+        {
+            _statusSeq++;
+            _status.Text = $"could not write {path}: {ex.Message}";
+            return;
+        }
+
+        await _client.SendAsync(new Request { Verb = RequestVerb.Reload });
+        LoadLanguageRoutingFromSettings();
+        _statusSeq++;
+        _status.Text = $"mapped {lang} to {voice}.";
+    }
+
+    private async Task ClearLanguageVoiceAsync(string langKey)
+    {
+        if (_settingsPath is not { } path) return;
+
+        try
+        {
+            var root = SettingsFile.Read(path);
+            if (root[SettingsSchema.LanguageVoicesKey] is JsonObject map)
+            {
+                map.Remove(langKey);
+                root.Set(SettingsSchema.LanguageVoicesKey, map.Count > 0 ? map : null);
+            }
+            SettingsFile.Write(path, root);
+        }
+        catch (Exception ex)
+        {
+            _statusSeq++;
+            _status.Text = $"could not write {path}: {ex.Message}";
+            return;
+        }
+
+        await _client.SendAsync(new Request { Verb = RequestVerb.Reload });
+        LoadLanguageRoutingFromSettings();
+        _statusSeq++;
+        _status.Text = $"cleared voice mapping for {langKey}.";
+    }
+
     // ------------------------------------------------------------------ actions
 
     private async Task UseAsync(string qualifiedId)
     {
         if (_settingsPath is not { } path)
         {
+            _statusSeq++;
             _status.Text = "cannot write settings — no daemon answered `config`.";
             return;
         }
@@ -391,14 +744,14 @@ public sealed class VoicesTab : UserControl
         }
         catch (Exception ex)
         {
+            _statusSeq++;
             _status.Text = $"could not write {path}: {ex.Message}";
             return;
         }
 
         // No verb needed: the daemon notices the mtime and re-reads. The refresh
         // is so the dot moves now rather than at the next press.
-        _status.Text = $"{qualifiedId} will be used from the next utterance.";
-        await RefreshAsync();
+        await RefreshAsync($"{qualifiedId} will be used from the next utterance.", force: true);
     }
 
     private async Task RemoveAsync(VoiceEntry v)
@@ -412,24 +765,34 @@ public sealed class VoicesTab : UserControl
         // The daemon refuses to remove the configured default, and that refusal
         // is the useful one — it is shown rather than swallowed, and the fix is
         // to click Use on another row first.
-        _status.Text = reply?.Voice?.Message ?? reply?.Error ?? "no daemon answered.";
-        await RefreshAsync();
+        string status = reply?.Voice?.Message ?? reply?.Error ?? "no daemon answered.";
+        await RefreshAsync(status, force: true);
     }
 
-    private async Task InstallAsync(VoiceEntry v, Button install, ProgressBar bar, TextBlock text)
+    private async Task InstallAsync(VoiceEntry v)
     {
-        if (_busy)
+        if (_tracker.IsActive)
         {
+            _statusSeq++;
             _status.Text = "one download at a time.";
             return;
         }
 
-        if (!await ConfirmLicenceAsync(v)) return;
+        bool accepted = ConfirmLicenceForTest is { } testConfirm
+            ? await testConfirm(v)
+            : await ConfirmLicenceAsync(v);
+        if (!accepted) return;
 
-        _busy = true;
-        install.IsEnabled = false;
-        install.Content = "Downloading…";
-        bar.IsVisible = true;
+        if (!_tracker.TryBegin(v.Id))
+        {
+            _statusSeq++;
+            _status.Text = "one download at a time.";
+            return;
+        }
+
+        int installSeq = ++_installSeq;
+        Render();
+        string? status = null;
 
         try
         {
@@ -442,35 +805,40 @@ public sealed class VoicesTab : UserControl
                 },
                 reply => Dispatcher.UIThread.Post(() =>
                 {
+                    if (installSeq != _installSeq) return;
                     if (reply.VoiceProgress is not { } p) return;
 
-                    if (p.Message is { } message) { text.Text = message; return; }
-                    if (p.BytesTotal <= 0) return;
-
-                    bar.Value = (double)p.BytesReceived / p.BytesTotal;
-                    text.Text = $"{p.BytesReceived / (1024 * 1024)}/{p.BytesTotal / (1024 * 1024)} MB";
+                    _tracker.Update(p);
+                    if (_activeRow is { } row && _tracker.IsDownloading(row.VoiceId))
+                    {
+                        row.Bar.Value = _tracker.ProgressFraction;
+                        row.Text.Text = _tracker.StatusText;
+                    }
                 }));
 
             if (final is null)
             {
-                _status.Text = "the daemon closed the connection mid-download.";
+                status = "the daemon closed the connection mid-download.";
                 return;
             }
 
-            _status.Text = final.Voice?.Message ?? final.Error ?? "install finished.";
+            status = final.Voice?.Message ?? final.Error ?? "install finished.";
 
             // Calibration continues in the background after the reply, so the row
             // is refreshed and the notice kept: the voice works now, and its rate
             // is approximate for the next few seconds.
-            if (final.Notice is { } notice) _status.Text += "  " + notice;
+            if (final.Notice is { } notice) status += "  " + notice;
+        }
+        catch (Exception ex)
+        {
+            status = $"install failed: {ex.Message}";
         }
         finally
         {
-            _busy = false;
-            install.IsEnabled = true;
-            install.Content = "Download";
-            bar.IsVisible = false;
-            await RefreshAsync();
+            ++_installSeq;
+            _tracker.Complete();
+            _activeRow = null;
+            await RefreshAsync(status, force: true);
         }
     }
 
@@ -501,6 +869,16 @@ public sealed class VoicesTab : UserControl
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
         };
 
+        var licenceNote = new TextBlock
+        {
+            Text = v.LicenceClass == "nc"
+                ? "This voice is licensed for NON-COMMERCIAL use only. That is a term on "
+                  + "what you may do with the audio it produces, not on this program."
+                : "The voice's terms are its own, and separate from this program's licence.",
+            TextWrapping = TextWrapping.Wrap,
+        };
+        if (v.LicenceClass == "nc") licenceNote.Foreground = Brushes.OrangeRed;
+
         var body = new StackPanel
         {
             Margin = new Thickness(16),
@@ -525,15 +903,7 @@ public sealed class VoicesTab : UserControl
                     TextWrapping = TextWrapping.Wrap,
                     Opacity = 0.7,
                 },
-                new TextBlock
-                {
-                    Text = v.LicenceClass == "nc"
-                        ? "This voice is licensed for NON-COMMERCIAL use only. That is a term on "
-                          + "what you may do with the audio it produces, not on this program."
-                        : "The voice's terms are its own, and separate from this program's licence.",
-                    TextWrapping = TextWrapping.Wrap,
-                    Foreground = v.LicenceClass == "nc" ? Brushes.OrangeRed : null,
-                },
+                licenceNote,
                 agree,
                 new StackPanel
                 {

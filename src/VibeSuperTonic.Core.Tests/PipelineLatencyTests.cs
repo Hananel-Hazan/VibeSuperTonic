@@ -200,7 +200,7 @@ public class PipelineLatencyTests
     /// pool shows up in the baseline too; a slow session does not.</para>
     /// </summary>
     [Fact]
-    public void An_utterance_does_not_cost_anything_to_start()
+    public async Task An_utterance_does_not_cost_anything_to_start()
     {
         SpeakTimed("A short sentence.");
 
@@ -212,7 +212,7 @@ public class PipelineLatencyTests
         if (total > CeilingMs)
         {
             var hop = Stopwatch.StartNew();
-            for (int i = 0; i < 20; i++) Task.Run(() => { }).Wait();
+            for (int i = 0; i < 20; i++) await Task.Run(() => { });
             double hopMs = hop.Elapsed.TotalMilliseconds;
 
             static string Summary(IEnumerable<double> values)
@@ -226,7 +226,7 @@ public class PipelineLatencyTests
                 $"Speak() returning: {Summary(phases.Select(p => p.StartMs))}; " +
                 $"waiting for Completion: {Summary(phases.Select(p => p.FinishMs))}; " +
                 $"Dispose: {Summary(phases.Select(p => p.DisposeMs))}. " +
-                $"Twenty bare Task.Run(...).Wait() round trips on this machine: {hopMs:F1} ms. " +
+                $"Twenty bare await Task.Run(...) round trips on this machine: {hopMs:F1} ms. " +
                 $"Per utterance: {string.Join(" ", phases.Select(p => (p.StartMs + p.FinishMs + p.DisposeMs).ToString("F1")))}");
         }
     }

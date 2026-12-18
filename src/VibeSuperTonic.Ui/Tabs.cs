@@ -17,6 +17,7 @@ internal static class Ui
     {
         Text = text,
         Opacity = 0.7,
+        TextWrapping = TextWrapping.Wrap,
         VerticalAlignment = VerticalAlignment.Center,
     };
 
@@ -46,6 +47,7 @@ public sealed class StatusTab : UserControl
     private readonly DaemonClient _client;
     private readonly ReaderTab _reader;
     private readonly TextBlock _body = Ui.Body();
+    private int _refreshSeq;
 
     public StatusTab(DaemonClient client, ReaderTab reader)
     {
@@ -62,9 +64,13 @@ public sealed class StatusTab : UserControl
 
     private async Task RefreshAsync()
     {
+        int seq = ++_refreshSeq;
         var status = await _client.SendAsync(new Request { Verb = RequestVerb.Status });
+        if (seq != _refreshSeq) return;
         var config = await _client.SendAsync(new Request { Verb = RequestVerb.Config });
+        if (seq != _refreshSeq) return;
         var voices = await _client.SendAsync(new Request { Verb = RequestVerb.Voices });
+        if (seq != _refreshSeq) return;
 
         if (status?.Status is not { } s || config?.Config is not { } c)
         {
@@ -87,7 +93,7 @@ public sealed class StatusTab : UserControl
             voice       {s.Voice}{EngineSuffix(s)}
             output      {Rate(voices, s)}
 
-            inference   {c.Provider}, {c.IntraOpThreads} threads ({c.ThreadsReason})
+            inference   {c.Provider}, {StatusFormat.FormatThreads(c.IntraOpThreads)} ({c.ThreadsReason})
             benchmark   {benchmark}
 
             base dir    {c.BaseDir}
@@ -179,7 +185,8 @@ public sealed class AboutTab : UserControl
                     window      {version}
 
                     Select text anywhere and press the hotkey. The engine loads itself on the
-                    first press and stays resident afterwards; nothing starts at login.
+                    first press and stays resident afterwards; nothing starts at login unless
+                    you ran ./install.sh --autostart.
 
                     This window is a client. Everything it does, `vst-ctl` does too — and
                     the tray icon belongs to the engine, so it is there whether this window

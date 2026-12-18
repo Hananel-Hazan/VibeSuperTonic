@@ -21,6 +21,13 @@ public static class EdgeSilence
     /// <summary>Silence kept on each side of a boundary cut mid-sentence.</summary>
     public const int ClauseKeepMs = 150;
 
+    /// <summary>
+    /// Cushion kept before speech onset on chunk 0 when <c>TrimLeadingSilence</c>
+    /// is enabled — removes Supertonic's 300–500 ms initial pause without clipping
+    /// soft voiceless consonant onsets.
+    /// </summary>
+    public const int LeadKeepMs = 25;
+
     /// <summary>A 10 ms frame under this RMS (-40 dBFS) counts as silence.</summary>
     public const double SilenceRms = 0.01;
 
@@ -46,8 +53,10 @@ public static class EdgeSilence
         int speechStart = lo * frame;
         int speechEnd = hi == frames ? pcm.Length : hi * frame;
 
-        int start = keepLeadMs < 0 ? 0 : Math.Max(0, speechStart - (int)((long)sampleRate * keepLeadMs / 1000));
-        int end = keepTrailMs < 0 ? pcm.Length : Math.Min(pcm.Length, speechEnd + (int)((long)sampleRate * keepTrailMs / 1000));
+        long keepLeadSamples = keepLeadMs < 0 ? 0 : (long)sampleRate * keepLeadMs / 1000;
+        long keepTrailSamples = keepTrailMs < 0 ? 0 : (long)sampleRate * keepTrailMs / 1000;
+        int start = keepLeadMs < 0 ? 0 : (int)Math.Clamp((long)speechStart - keepLeadSamples, 0L, pcm.Length);
+        int end = keepTrailMs < 0 ? pcm.Length : (int)Math.Clamp((long)speechEnd + keepTrailSamples, 0L, pcm.Length);
         return start == 0 && end == pcm.Length ? pcm : pcm[start..end];
     }
 

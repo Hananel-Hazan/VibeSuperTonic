@@ -1,3 +1,152 @@
+# VibeSuperTonic v0.3.2
+
+*Mixed-language reading, cleaner text, headphone controls and shortcuts you can change
+from the app, plus the Windows fixes that 0.3.1 left out.*
+
+```
+VibeSuperTonic-0.3.2-linux-x64.tar.gz
+VibeSuperTonic-0.3.2-amd64.snap           (built by CI)
+VibeSuperTonic-0.3.2-x86_64.flatpak       (built by CI)
+VibeSuperTonic-0.3.2-x86_64.AppImage
+VibeSuperTonic-0.3.2-win.zip
+```
+
+## Reading mixed languages
+
+- **One paragraph, several languages.** Turn on *Detect language* and map each
+  writing system (Hebrew, Arabic, Cyrillic, Greek, Korean, Japanese, Chinese,
+  Devanagari, Latin) to an installed voice; each run of text is read by its own
+  voice. Off by default. A mapped voice that is not installed falls back to the
+  normal voice with a notice instead of going silent (`#97`).
+- **Pronunciation rules can belong to one language.** A rule with a language set
+  fires only on text in that language; rules without one fire everywhere, as
+  before. Existing `pronunciations.json` files load unchanged (`#99`).
+
+## Cleaner text before it is spoken
+
+- **Smart text cleanup, on by default.** Links read as "URL link" instead of
+  letter by letter, `[label](url)` reads its label, Markdown formatting marks,
+  decorative dividers and emojis are dropped, PDF ligatures (ﬁ, ﬂ) are expanded,
+  fenced code blocks read as "code block", and long hashes, IDs and deep file
+  paths are shortened. Citations like `[1]`, chat timestamps, quoted email and
+  splitting `camelCase` names are available but off. Every rule and spoken label
+  is in the Tune tab, and the Pronunciations tab's test box shows the result.
+  Highlighting and seeking still line up with the original text.
+
+## Sound
+
+- **Pitch.** A pitch slider (−6 to +6 semitones) that keeps the speaking speed,
+  in the Tune tab, in `vst-ctl render --pitch`, and from screen readers through
+  Speech Dispatcher's pitch setting.
+- **Less dead air.** Edge trimming between chunks now also applies to exports and
+  to Speech Dispatcher, and an optional setting trims the half second of silence
+  the Supertonic voices start with (always on for screen readers) (`#84`).
+- **Optional sound cues** for pause, resume, rate change and notices such as
+  "nothing selected".
+  Off by default (`#42`).
+
+## Controls
+
+- **Headphone and media keys (Linux).** Play/pause, stop, next and previous
+  sentence work from headphone buttons and the desktop's media widget while
+  something is being read. VibeSuperTonic shows up as a player only while it
+  reads, so it never takes the media keys from your music player when idle. The
+  widget says "Reading aloud" unless you opt in to showing the text.
+- **Shortcuts tab (Linux).** Lists all eight actions and their keys. On Plasma 6
+  and GNOME 48 or newer it opens the desktop's own shortcut dialog, so changes
+  apply at once without logging out.
+- **Re-binding keeps your keys.** Running `bind` again no longer resets
+  shortcuts you changed; `--reset-bindings` does that on purpose.
+- **Reader tab:** *Paste & read* and *Read clipboard* buttons, and a progress line
+  (sentence and time left).
+
+## Diagnostics and export
+
+- **`vst-ctl diagnostics --bundle`** (Linux) and **`VibeSuperTonic.exe --diag`**
+  (Windows) write a ZIP for bug reports with versions, settings, logs and status.
+  The text you had read aloud is left out.
+- **Very long exports split into chapters.** Inputs over about 2 million characters
+  are cut at headings, `---` or blank lines into numbered files (`#100`).
+  `vst-ctl render` gains `--bitrate`.
+
+## Windows
+
+- **Settings made on Linux no longer reset on Windows.** A `settings.json` without
+  a schema version is now read as the version it is, so engine speed, DirectML
+  and per-voice settings survive (`#145`).
+- **Stopping and errors:** stopping speech cancels the model run cleanly, a failed
+  DirectML load falls back to the CPU, and a read-only install folder no longer
+  optimises the model twice (`#113`, `#118`, `#141`, `#146`).
+- **Installed for all users:** a second, standard account now sees the shared
+  install as working, and *Repair* asks for each fix once (`#142`, `#143`).
+- **Command line:** conflicting commands and out-of-range `--set` values are
+  refused instead of half-applied (`#117`). A broken `settings.json` is reported
+  in Status and never overwritten (`#144`).
+- **Export tab:** the preview no longer freezes the window and leaves no temporary
+  files behind (`#163`).
+- **The ZIP** no longer carries `DirectML.Debug.dll`.
+
+## Fixes (Linux)
+
+- The last open items of the 2026-11-30 code review: native model sessions are
+  disposed only once a render has finished (`#156`); a corrupt resumed download
+  restarts from the beginning (`#164`); render honours the daemon's `--voice`
+  (`#159`); removing a voice cancels its calibration (`#160`); the portal copy key,
+  tray and Wayland clipboard clean up after themselves (`#132`, `#137`, `#109`);
+  Reader tab keyboard movement on wrapped lines and emoji (`#161`); and the
+  sandboxed file dialogs in the snap (`#157`).
+- `vst-ctl` refuses `render --format aac --out x.aac` and render options on verbs
+  that do not take them, and every verb has `--help` (`#136`).
+
+## Settings format
+
+`settings.json` moves to schema 9. New keys are additive and unknown keys are
+kept, so an older version reading the file loses nothing.
+
+---
+
+# VibeSuperTonic v0.3.1
+
+*Batch 1 (Linux safety, 0.3.0 regressions, packaging & docs). Windows fixes follow separately in Batch 2.*
+
+```
+VibeSuperTonic-0.3.1-linux-x64.tar.gz
+VibeSuperTonic-0.3.1-amd64.snap           (built by CI)
+VibeSuperTonic-0.3.1-x86_64.flatpak       (built by CI)
+VibeSuperTonic-0.3.1-x86_64.AppImage
+```
+
+> **Batch 1 scope:** This release ships the Linux fixes (Tracks 1A–1D). Windows SAPI / RenderHost / installer catch-up items (`#113`, `#117`–`#118`, `#141`–`#146`) are **not** in this cut and ship in **Batch 2**.
+
+## Audio, downloads & text pipeline (Track 1A)
+
+- **Audio sink drain & interruption safety:** `LazyAudioSink` tracks in-flight `Write`/`Drain` calls with a refcount and `_drained` gate so interrupting or disposing playback never races ahead of pending writes (`#112`).
+- **Reliable voice & model downloads:** `ModelDownloader` verifies SHA-256 into a temporary file before moving into place, validates `Content-Range` on HTTP 206, retries cleanly from byte 0 on HTTP 416, honours cancellation inside verification, and reports aggregated `OverallBytesReceived` / `OverallBytesTotal` progress; `PiperVoiceInstaller.PruneAsync` preserves `.part` files for resumable downloads (`#115`, `#124`).
+- **Smarter clause splitting, SSML & speed guards:** `SentenceChunker.CutSecondAtClause` prefers multi-sentence splits and handles CJK soft punctuation and curly quotes/guillemets (`#123`); `Ssml.Strip` / `TryParse` skips a leading `\uFEFF` BOM and handles apostrophes inside XML comments (`#125`); `Sonic`, `TimeStretch`, and `PiperRate` guard against non-finite or non-positive speed values (`#126`).
+- **Faster startup & cleaner errors:** `OrtSynthesizer.SampleRate` reads `tts.json` without loading the 380 MB model; `ExportRunner` keeps the rolling last 20 lines of ffmpeg stderr; `EdgeSilence` clamps with `long`; `SpeechSession.Resume` guards against `_disposed`; `Dehyphenator` handles soft hyphens before newlines (`#127`).
+
+## Background service & screen reader (Track 1B)
+
+- **Interrupting playback & provider re-evaluation:** Interrupting verbs stop active playback before probing/retuning the audio device (`#112`), and `ReadSelection` / `RestartAt` / `RenderAsync` re-evaluate the CPU/GPU provider policy when idle (`#114`). Utterance planning and startup are serialized under `_utteranceGate` with pinned `SpeechSessionOptions` (`#129`), and `Seek` inherits the interrupted utterance's voice/language only for in-place seeks rather than brand-new UI utterances (`#154`).
+- **Selection, rate & voice lifecycle:** X11 self-capture matches attached `vibesupertonic-ui` PIDs (`#130`) and skips the `CLIPBOARD TIMESTAMP` wait on fresh PRIMARY (`#131`); `StepRate` preserves per-utterance `--voice`/`--lang` and handles `Preparing`/`startPaused` (`#133`); `VoiceInstallAsync` logs calibration to `daemon.log` and `VoiceRemove` unloads active Piper sessions (`#134`).
+- **Subscriber events & snapshots:** `UiAttachedChanged` fires after `_subscribers` insertion and on all detach/slow-drop paths (`#128`); `--voice`/`--lang` snapshots, Piper-only startup logging, `engineNote` propagation, and `Seek` notices are fixed (`#135`).
+- **Speech Dispatcher responsiveness (`vst-speechd`):** The module polls `stdin` and `stdout` together so `STOP` and `PAUSE` interrupt mid-chunk (`#122`/`#55`), forwards named-voice language to espeak fallback/`CHAR`/`KEY`, and detects `POLLHUP`/`POLLERR` on `stdin` (`#139`).
+
+## Desktop window & UI tests (Track 1C)
+
+- **Reader, Export & Pronunciations tabs:** `ReaderTab` surfaces drop notices, handles `OpenReadAsync` drops, supports keyboard word/char/line navigation, clamps EOF seeks, deduplicates history, and guards `Reslice` boundaries (`#119`, `#120`, `#140`). `ExportTab` uses `ChosenVoice` on Read, disables controls while busy, hides WAV bitrate on initial load, chunks large file loads, and sets `AutomationProperties.SetName` (`#119`, `#45`, `#140`). `PronunciationsTab` uses portal-safe stream I/O (never truncating an opened export target if status refreshes concurrently, `#158`), validates 6-field rules strictly, and restores state in `try/finally` (`#119`).
+- **Voices, Tune, Status & MainWindow:** `VoicesTab` preserves status notices and download progress across re-renders/searches (`#121`) and leaves non-NC licence text foreground inherited so all 55 non-NC voices render visibly (`#155`); `TuneTab` and `SettingsFile` fix reset/picker/concurrency/save-guard races, preserve unsaved global toggles across non-All resets (`#158`), and use unique temp files (`#138`); `StatusTab` displays `"auto"` threads and `MainWindow` surfaces toolbar errors (`#140`).
+- **Headless UI test suite:** Added `VibeSuperTonic.Ui.Tests` (`Avalonia.Headless.XUnit`, 134 tests) (`#153`).
+
+## Packaging, CI, warnings & docs (Track 1D)
+
+- **Clean builds & pipeline safety:** Resolved all remaining Linux compiler and analyzer warnings (`0 Warning(s), 0 Error(s)` in Release and Debug, `#69`), and eliminated remaining early-exiting pipelines under `set -euo pipefail` in `build/` and `.github/workflows/` (`#74`).
+- **Tarball & AppImage hygiene:** `build/pack-tar.sh` writes `.espeak-*` probe files to a trap-cleaned temporary directory outside `$staging` and `build/check-composed-tree.sh` refuses any stray `.espeak-*` (`#116`); `build/appimage-speechd.sh` skips symlink creation on `--check`/`--remove`/`-h`/`--help`, verified by `build/check-appimage-speechd.sh --negative-control` (`#147`).
+- **CI, autotune & sabotage coverage:** Fixed `.github/workflows/release.yml` (`workflow_dispatch` version fallback, `tag_name`, trimmed `release-body.md`), documented `--cleanup=verbatim` for annotated tags, gated `snap`/`flatpak` on `parity` in `build.yml`, expanded `flathub.yml` path triggers, guarded `kill "$xvfb_pid"` in `pack-snap.sh`, added OpenVINO and WebGPU support to `vst-autotune.sh`, fixed quoting in `budget-sabotage.sh` (`#148`–`#149`), and added `he_dict`/`ar_dict` sabotage cases to `payload-sabotage.sh` (`#153`).
+- **Docs & release notes:** Updated `INSTALL.txt` (including the Linux AT-SPI accessibility note naming `vst-ctl` and `vst-speechd`, plus `SpeechRate.DefaultCeiling = 1.05f`), `README.md`, `RELEASE_NOTES.md` (correcting four factual errors in v0.3.0), `metainfo.xml`, `build/aur/`, and documentation counts (`#39`, `#111`, `#150`–`#152`, `#73`).
+
+---
+
 # VibeSuperTonic v0.3.0
 
 *Most of a 103-item code review, fixed in one release: fewer silences, more keys, and
@@ -60,7 +209,7 @@ VibeSuperTonic-0.3.0-win.zip              (built by CI)
 
 ## New keys
 
-Five new hotkeys, all on Ctrl+Alt, beside the read and stop keys:
+Six new hotkeys, all on Ctrl+Alt, beside the read and stop keys:
 
 | Key | What it does |
 | --- | --- |
@@ -92,11 +241,13 @@ notice or an error after the reading ends. `vst-ctl` gained the same commands:
 - **The Reader tab:** drop a `.txt` file on it to read it; Enter seeks to the
   sentence or reads a "Recently read" row; notices and errors are shown.
 - **The Export tab:** a Read button; a bitrate choice for MP3 and AAC; an
-  ffmpeg that fails says why. `.aac` files are real AAC, not MP4 under the wrong
-  name.
+  ffmpeg that fails says why. AAC export uses an MP4 container (`.m4a`), and
+  `--out *.aac` is refused with an explanation.
 - **Pronunciation rules** can be exported to a file and imported again.
 - Edits on the Tune tab survive a refresh, and a failed request to the daemon
-  no longer closes the window. Screen readers can name the controls.
+  no longer closes the window. Accessible control labels were added for UIA /
+  headless tests (Linux still has no AT-SPI accessibility tree in Avalonia 11.3,
+  so `vst-ctl` and `vst-speechd` remain the accessible Linux surfaces).
 - Voice downloads resume where they stopped.
 
 ## Installing (tarball)
@@ -108,7 +259,8 @@ notice or an error after the reading ends. `vst-ctl` gained the same commands:
 ## Windows
 
 - **Speed and volume set by the SAPI program apply as it changes them**, and
-  so do volume, pitch and emphasis inside the text.
+  so do volume and pitch inside the text (SAPI's SSML parser drops `<emphasis>`,
+  though legacy SAPI XML `<emph>` still applies).
 - **Reading punctuation aloud and spelling words out work.** Spelling out no
   longer applies the pronunciation rules first.
 - **One word no longer ends in over a second of silence**: the pause after it

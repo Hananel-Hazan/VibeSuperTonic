@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Win32;
 using VibeSuperTonic.Core.Audio;
+using VibeSuperTonic.Core.Settings;
 using VibeSuperTonic.Core.Synthesis;
 
 namespace VibeSuperTonic.Launcher;
@@ -14,11 +15,11 @@ internal enum QualityPreset { Draft, Balanced, Quality, HiFi, Custom }
 /// <see cref="DataPaths.SettingsFilePath"/> (default <c>&lt;BaseDir&gt;\data\settings.json</c>).
 /// The engine reads the same file via mtime-based caching.
 /// </summary>
-internal sealed class EngineSettings
+internal sealed class EngineSettings : IWindowsMigratableSettings
 {
     public QualityPreset Preset { get; set; } = QualityPreset.Balanced;
     public int TotalStep { get; set; } = 6;
-    public float EngineSpeed { get; set; } = 1.05f;
+    public float EngineSpeed { get; set; } = SettingsSchema.WindowsDefaultEngineSpeed;
     public float DspRate { get; set; } = 1.0f;
     public string DefaultVoice { get; set; } = "M1";
     /// <summary>
@@ -31,7 +32,7 @@ internal sealed class EngineSettings
 
     public int MaxChunkChars { get; set; } = 200;
     public int MinChunkChars { get; set; } = 100;
-    public int InterChunkSilenceMs { get; set; } = 200;
+    public int InterChunkSilenceMs { get; set; } = SettingsSchema.DefaultInterChunkSilenceMs;
     public float SynthesisSilenceSec { get; set; } = 0.3f;
     public float RateClampCeiling { get; set; } = 1.05f;
     public int OnnxThreads { get; set; } = 0;
@@ -50,6 +51,18 @@ internal sealed class EngineSettings
     /// </summary>
     public int TailSilenceMs { get; set; } = -1;
 
+    // --- Additive schema v9 cross-platform keys (omitted when null) ---
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? AutoDetectLanguage { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public Dictionary<string, string>? LanguageVoices { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public Dictionary<string, string>? ScriptLanguages { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public float? PitchSemitones { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? TrimChunkEdges { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? TrimLeadingSilence { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? ShortcutsMode { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? MprisEnabled { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? MprisShowTextSnippet { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public TextCleanupOptions? TextCleanup { get; set; }
+
     /// <summary>
     /// Schema version of the on-disk format. Bumped when fields are added or
     /// semantics shift; <see cref="EngineSettingsRegistry.EnsureMigrated"/>
@@ -58,6 +71,11 @@ internal sealed class EngineSettings
     public int SchemaVersion { get; set; } = 0;
 
     public Dictionary<string, VoiceOverride> PerVoice { get; set; } = new();
+
+    [JsonIgnore]
+    IEnumerable<IWindowsMigratableVoiceOverride> IWindowsMigratableSettings.VoiceOverrides => PerVoice.Values;
+
+    void IWindowsMigratableSettings.ClearVoiceOverrides() => PerVoice.Clear();
 
     /// <summary>
     /// Keys this build does not know about, carried through a read/write cycle
@@ -93,6 +111,9 @@ internal sealed class EngineSettings
     {
         var c = (EngineSettings)MemberwiseClone();
         c.PerVoice = PerVoice.ToDictionary(kv => kv.Key, kv => kv.Value.Clone());
+        c.LanguageVoices = LanguageVoices is null ? null : new Dictionary<string, string>(LanguageVoices, StringComparer.OrdinalIgnoreCase);
+        c.ScriptLanguages = ScriptLanguages is null ? null : new Dictionary<string, string>(ScriptLanguages, StringComparer.OrdinalIgnoreCase);
+        c.TextCleanup = TextCleanup?.Clone();
         // Copied rather than shared: the UI clones settings to build an "edited"
         // candidate it may discard, and a shared dictionary would let a discarded
         // edit reach the live object. JsonElement itself is immutable, so a
@@ -115,11 +136,11 @@ internal sealed class EngineSettings
 /// to say so (review item 32). Nothing in the window sets Tier B per voice; a
 /// hand-edited file still can, and the engine honours it.</para>
 /// </summary>
-internal sealed class VoiceOverride
+internal sealed class VoiceOverride : IWindowsMigratableVoiceOverride
 {
     public QualityPreset Preset { get; set; } = QualityPreset.Balanced;
     public int TotalStep { get; set; } = 6;
-    public float EngineSpeed { get; set; } = 1.05f;
+    public float EngineSpeed { get; set; } = SettingsSchema.WindowsDefaultEngineSpeed;
     public float DspRate { get; set; } = 1.0f;
     public string DefaultVoice { get; set; } = "M1";
     public string Language { get; set; } = SupertonicLanguages.Default;
@@ -132,6 +153,9 @@ internal sealed class VoiceOverride
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public float? RateClampCeiling { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? OnnxThreads { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? OnnxInterOpThreads { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public float? PitchSemitones { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? TrimChunkEdges { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? TrimLeadingSilence { get; set; }
 
     /// <summary>Carried through unchanged; see <see cref="EngineSettings.Extra"/>.</summary>
     [JsonExtensionData]
@@ -160,6 +184,9 @@ internal sealed class VoiceOverride
         if (RateClampCeiling is { } rc) s.RateClampCeiling = rc;
         if (OnnxThreads is { } ot) s.OnnxThreads = ot;
         if (OnnxInterOpThreads is { } io) s.OnnxInterOpThreads = io;
+        if (PitchSemitones is { } ps) s.PitchSemitones = ps;
+        if (TrimChunkEdges is { } tce) s.TrimChunkEdges = tce;
+        if (TrimLeadingSilence is { } tls) s.TrimLeadingSilence = tls;
         return s;
     }
 
@@ -173,6 +200,8 @@ internal sealed class VoiceOverride
 
 [JsonSourceGenerationOptions(WriteIndented = true, PropertyNameCaseInsensitive = true)]
 [JsonSerializable(typeof(EngineSettings))]
+[JsonSerializable(typeof(TextCleanupOptions))]
+[JsonSerializable(typeof(Dictionary<string, string>))]
 internal partial class EngineSettingsJsonContext : JsonSerializerContext { }
 
 /// <summary>
@@ -185,13 +214,52 @@ internal static class EngineSettingsRegistry
     private const string LegacyRegRoot = @"SOFTWARE\VibeSuperTonic\Settings";
     private const string LegacyDefaultSub = "Default";
     private const string LegacyPerVoiceSub = "PerVoice";
-    private const int CurrentSchemaVersion = 8;
+    private const int CurrentSchemaVersion = SettingsSchema.CurrentSchemaVersion;
     private static readonly object _writeGate = new();
 
     public static EngineSettings Load()
     {
         // No file, or one that does not parse: legacy registry, else built-in defaults.
         return TryLoadFile(DataPaths.SettingsFilePath) ?? ReadFromLegacyRegistry();
+    }
+
+    /// <summary>
+    /// Loads settings strictly: returns <c>false</c> with a diagnostic message when
+    /// <c>settings.json</c> exists on disk but fails to read or parse (#144).
+    /// When the file is absent, succeeds with legacy registry values or defaults.
+    /// </summary>
+    public static bool TryLoadStrict(out EngineSettings? settings, out string? error) =>
+        TryLoadStrictFromPath(DataPaths.SettingsFilePath, out settings, out error);
+
+    internal static bool TryLoadStrictFromPath(string path, out EngineSettings? settings, out string? error)
+    {
+        if (!File.Exists(path))
+        {
+            settings = ReadFromLegacyRegistry();
+            error = null;
+            return true;
+        }
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
+            var parsed = JsonSerializer.Deserialize(fs, EngineSettingsJsonContext.Default.EngineSettings);
+            if (parsed is null)
+            {
+                settings = null;
+                error = $"settings.json deserialized to null: {path}";
+                return false;
+            }
+            settings = parsed;
+            error = null;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            settings = null;
+            error = ex.Message;
+            return false;
+        }
     }
 
     /// <summary>The parsed file, or null when it is absent or does not parse.</summary>
@@ -212,7 +280,7 @@ internal static class EngineSettingsRegistry
     /// JSON, or truncated. <see cref="Load"/> answers defaults for it, so anything
     /// that saves what it loaded would replace the user's file with defaults.
     /// </summary>
-    private static bool FileExistsButBroken(string path) => File.Exists(path) && TryLoadFile(path) is null;
+    internal static bool FileExistsButBroken(string path) => File.Exists(path) && TryLoadFile(path) is null;
 
     /// <summary>
     /// Before a save replaces a file that does not parse, keep a copy beside it
@@ -246,7 +314,7 @@ internal static class EngineSettingsRegistry
         }
         s.PerVoice = prunedPerVoice;
 
-        if (s.SchemaVersion < CurrentSchemaVersion) s.SchemaVersion = CurrentSchemaVersion;
+        s.SchemaVersion = SettingsSchema.UpgradeSchemaVersion(s.SchemaVersion);
 
         DataPaths.EnsureExists();
         var bytes = JsonSerializer.SerializeToUtf8Bytes(s, EngineSettingsJsonContext.Default.EngineSettings);
@@ -265,7 +333,7 @@ internal static class EngineSettingsRegistry
     /// <see cref="File.Replace(string, string, string?)"/>, and if both fail it
     /// throws with the old file still in place.</para>
     /// </summary>
-    private static void WriteReplacing(string path, byte[] bytes)
+    internal static void WriteReplacing(string path, byte[] bytes)
     {
         string tmp = path + ".tmp";
         lock (_writeGate)
@@ -312,13 +380,26 @@ internal static class EngineSettingsRegistry
     /// <summary>
     /// Begins a temporary settings change. Dispose restores the snapshot taken
     /// here and clears the on-disk safety net. Always use with <c>using</c>.
+    /// Refuses when <c>settings.json</c> exists on disk but fails to parse so a
+    /// temporary run cannot silently replace a broken user file with defaults (#144).
     /// </summary>
     public static SettingsRestoreScope BeginTemporaryChange(IProgress<string>? log = null)
     {
+        EnsureSettingsFileValidForTemporaryChange(DataPaths.SettingsFilePath);
         var snapshot = Load();
         try { ArmRestore(snapshot); }
         catch (Exception ex) { log?.Report($"WARNING: could not arm settings recovery: {ex.Message}"); }
         return new SettingsRestoreScope(snapshot, log);
+    }
+
+    internal static void EnsureSettingsFileValidForTemporaryChange(string path)
+    {
+        if (FileExistsButBroken(path))
+        {
+            throw new InvalidDataException(
+                $"settings.json does not parse, so temporary settings cannot be applied safely: {path}. " +
+                "Fix the file by hand, or delete it to start from the defaults, then retry.");
+        }
     }
 
     private static void ArmRestore(EngineSettings snapshot)
@@ -363,6 +444,7 @@ internal static class EngineSettingsRegistry
                     || Math.Abs(current.DspRate - snapshot.DspRate) > 0.0001f
                     || Math.Abs(current.EngineSpeed - snapshot.EngineSpeed) > 0.0001f
                     || Math.Abs(current.VolumeTrimDb - snapshot.VolumeTrimDb) > 0.0001f
+                    || Math.Abs((current.PitchSemitones ?? 0f) - (snapshot.PitchSemitones ?? 0f)) > 0.0001f
                     || current.UseDirectML != snapshot.UseDirectML
                     || current.DefaultVoice != snapshot.DefaultVoice;
 
@@ -377,23 +459,11 @@ internal static class EngineSettingsRegistry
 
     /// <summary>
     /// True when the per-voice entry has the same effective values as the global
-    /// snapshot — meaning the override is doing nothing useful and should be pruned.
+    /// snapshot and carries no unknown extension keys — meaning the override is
+    /// doing nothing useful and should be pruned.
     /// </summary>
     private static bool IsEffectivelyGlobal(VoiceOverride pv, EngineSettings global) =>
-        pv.TotalStep           == global.TotalStep
-        && pv.EngineSpeed      == global.EngineSpeed
-        && pv.DspRate          == global.DspRate
-        && pv.DefaultVoice     == global.DefaultVoice
-        && pv.Language         == global.Language
-        && pv.VolumeTrimDb     == global.VolumeTrimDb
-        // An absent Tier B value IS the global one.
-        && (pv.MaxChunkChars       ?? global.MaxChunkChars)       == global.MaxChunkChars
-        && (pv.MinChunkChars       ?? global.MinChunkChars)       == global.MinChunkChars
-        && (pv.InterChunkSilenceMs ?? global.InterChunkSilenceMs) == global.InterChunkSilenceMs
-        && (pv.SynthesisSilenceSec ?? global.SynthesisSilenceSec) == global.SynthesisSilenceSec
-        && (pv.RateClampCeiling    ?? global.RateClampCeiling)    == global.RateClampCeiling
-        && (pv.OnnxThreads         ?? global.OnnxThreads)         == global.OnnxThreads
-        && (pv.OnnxInterOpThreads  ?? global.OnnxInterOpThreads)  == global.OnnxInterOpThreads;
+        SettingsSchema.IsVoiceOverrideEffectivelyGlobal(pv, global);
 
     /// <summary>
     /// One-shot per-build migration. Applies pending behavior changes:
@@ -433,7 +503,10 @@ internal static class EngineSettingsRegistry
     ///            or not anyone chose it, and the new default would reach no
     ///            existing install. A stored 1.3 becomes 1.05; any other value
     ///            was a choice and is kept, and so are per-voice values.
-    /// Idempotent — re-running is a no-op once SchemaVersion == CurrentSchemaVersion.
+    ///   v8 → v9: untouched Windows InterChunkSilenceMs=200 moves to 0 to match
+    ///            Linux's 0.3.0 default; Linux-created files missing SchemaVersion
+    ///            start at 8 rather than 0 (#145).
+    /// Idempotent — re-running is a no-op once SchemaVersion &gt;= CurrentSchemaVersion.
     /// </summary>
     public static void EnsureMigrated()
     {
@@ -452,53 +525,18 @@ internal static class EngineSettingsRegistry
             return;
         }
 
+        string? fileJson = null;
+        if (fileExists)
+        {
+            try { fileJson = File.ReadAllText(path); }
+            catch { return; }
+        }
+
         var s = Load();
-        int schema = fileExists ? s.SchemaVersion : 0;
+        int schema = SettingsSchema.ResolveMigrationStartSchema(fileExists, fileJson, s.SchemaVersion);
         if (schema >= CurrentSchemaVersion && fileExists) return;
 
-        if (schema < 2)
-        {
-            s.UseDirectML = true;
-            s.PerVoice.Clear();
-        }
-        if (schema < 3)
-        {
-            s.EngineSpeed = 1.0f;
-            foreach (var pv in s.PerVoice.Values) pv.EngineSpeed = 1.0f;
-        }
-        if (schema < 6)
-        {
-            foreach (var pv in s.PerVoice.Values) pv.Language = s.Language;
-        }
-        if (schema < 7)
-        {
-            foreach (var pv in s.PerVoice.Values)
-            {
-                pv.MaxChunkChars = null;
-                pv.MinChunkChars = null;
-                pv.InterChunkSilenceMs = null;
-                pv.SynthesisSilenceSec = null;
-                pv.RateClampCeiling = null;
-                pv.OnnxThreads = null;
-                pv.OnnxInterOpThreads = null;
-                if (pv.Extra is not null)
-                {
-                    foreach (var k in new[] { "UseDirectML", "DirectMLDeviceId", "GpuOnBattery", "SchemaVersion", "PerVoice" })
-                        pv.Extra.Remove(k);
-                    if (pv.Extra.Count == 0) pv.Extra = null;
-                }
-            }
-        }
-        if (schema < 8 && Math.Abs(s.RateClampCeiling - 1.3f) < 0.001f)
-        {
-            s.RateClampCeiling = 1.05f;
-        }
-        // schema < 4: just persist to disk so we own the data.
-        // schema < 5: the VocoderMode field is gone — the Save() below drops it
-        //             from settings.json since the property no longer exists in
-        //             the schema. Same for any VocoderMode entries in PerVoice.
-
-        s.SchemaVersion = CurrentSchemaVersion;
+        SettingsSchema.ApplyWindowsMigrations(s, schema);
         Save(s);
 
         // Now that the JSON file is the source of truth, remove the legacy
@@ -534,19 +572,89 @@ internal static class EngineSettingsRegistry
             return false;
         }
         var s = Load();
+        if (!TryApplySetting(s, key, value, out error)) return false;
         try
         {
+            Save(s);
+            return true;
+        }
+        catch (Exception ex) { error = ex.Message; return false; }
+    }
+
+    /// <summary>
+    /// Checks every <c>--set</c> pair against a scratch copy of the defaults, so
+    /// nothing is written unless all of them are valid. Measured on Windows
+    /// 2026-12-18: <c>--set totalstep=0</c> was refused but exited 1, the code
+    /// for a broken file, rather than 2.
+    /// </summary>
+    internal static bool ValidateAll(IEnumerable<(string Key, string Value)> sets, out string? error)
+    {
+        var scratch = new EngineSettings();
+        foreach (var (key, value) in sets)
+        {
+            if (!TryApplySetting(scratch, key, value, out error)) return false;
+        }
+        error = null;
+        return true;
+    }
+
+    internal static bool TryApplySetting(EngineSettings s, string key, string value, out string? error)
+    {
+        error = null;
+        try
+        {
+            static bool CheckIntRange(string name, int v, int min, int max, out string? err)
+            {
+                if (v < min || v > max) { err = $"{name} must be between {min} and {max} (got {v})"; return false; }
+                err = null; return true;
+            }
+
+            static bool CheckFloatRange(string name, float v, float min, float max, out string? err)
+            {
+                if (float.IsNaN(v) || float.IsInfinity(v)) { err = $"{name}: that is not a number"; return false; }
+                if (v < min || v > max) { err = $"{name} must be between {min.ToString("0.##", CultureInfo.InvariantCulture)} and {max.ToString("0.##", CultureInfo.InvariantCulture)} (got {v.ToString("0.###", CultureInfo.InvariantCulture)})"; return false; }
+                err = null; return true;
+            }
+
             switch (key.ToLowerInvariant())
             {
                 case "preset":
-                    if (!Enum.TryParse<QualityPreset>(value, ignoreCase: true, out var p))
+                    if (!Enum.TryParse<QualityPreset>(value, ignoreCase: true, out var p) || !Enum.IsDefined(p))
                     { error = $"Unknown preset: {value}"; return false; }
                     s.ApplyPreset(p);
                     break;
-                case "totalstep":      s.TotalStep = int.Parse(value, CultureInfo.InvariantCulture); s.Preset = QualityPreset.Custom; break;
-                case "enginespeed":    s.EngineSpeed = float.Parse(value, CultureInfo.InvariantCulture); s.Preset = QualityPreset.Custom; break;
-                case "dsprate":        s.DspRate = float.Parse(value, CultureInfo.InvariantCulture); break;
-                case "defaultvoice":   s.DefaultVoice = value; break;
+                case "totalstep":
+                {
+                    int v = int.Parse(value, NumberStyles.Integer, CultureInfo.InvariantCulture);
+                    if (!CheckIntRange("TotalStep", v, 2, 24, out error)) return false;
+                    s.TotalStep = v; s.Preset = QualityPreset.Custom;
+                    break;
+                }
+                case "enginespeed":
+                {
+                    float v = float.Parse(value, NumberStyles.Float, CultureInfo.InvariantCulture);
+                    if (!CheckFloatRange("EngineSpeed", v, 0.5f, 2.0f, out error)) return false;
+                    s.EngineSpeed = v; s.Preset = QualityPreset.Custom;
+                    break;
+                }
+                case "dsprate":
+                {
+                    float v = float.Parse(value, NumberStyles.Float, CultureInfo.InvariantCulture);
+                    if (!CheckFloatRange("DspRate", v, 0.5f, 2.0f, out error)) return false;
+                    s.DspRate = v;
+                    break;
+                }
+                case "defaultvoice":
+                {
+                    var match = Voices.All.FirstOrDefault(v => v.Id.Equals(value.Trim(), StringComparison.OrdinalIgnoreCase));
+                    if (match is null)
+                    {
+                        error = $"Unknown voice: {value}. Supported: {string.Join(", ", Voices.All.Select(v => v.Id))}";
+                        return false;
+                    }
+                    s.DefaultVoice = match.Id;
+                    break;
+                }
                 case "language":
                 {
                     // Reject rather than silently coerce: a CLI --set is an explicit
@@ -562,21 +670,97 @@ internal static class EngineSettingsRegistry
                     s.Language = want;
                     break;
                 }
-                case "volumetrimdb":   s.VolumeTrimDb = float.Parse(value, CultureInfo.InvariantCulture); break;
-                case "maxchunkchars":  s.MaxChunkChars = int.Parse(value, CultureInfo.InvariantCulture); break;
-                case "minchunkchars":  s.MinChunkChars = int.Parse(value, CultureInfo.InvariantCulture); break;
-                case "interchunksilencems": s.InterChunkSilenceMs = int.Parse(value, CultureInfo.InvariantCulture); break;
-                case "synthesissilencesec": s.SynthesisSilenceSec = float.Parse(value, CultureInfo.InvariantCulture); break;
-                case "rateclampceiling":    s.RateClampCeiling = float.Parse(value, CultureInfo.InvariantCulture); break;
-                case "onnxthreads":         s.OnnxThreads = int.Parse(value, CultureInfo.InvariantCulture); break;
-                case "onnxinteropthreads":  s.OnnxInterOpThreads = int.Parse(value, CultureInfo.InvariantCulture); break;
+                case "volumetrimdb":
+                {
+                    float v = float.Parse(value, NumberStyles.Float, CultureInfo.InvariantCulture);
+                    if (!CheckFloatRange("VolumeTrimDb", v, -24f, 12f, out error)) return false;
+                    s.VolumeTrimDb = v;
+                    break;
+                }
+                case "maxchunkchars":
+                {
+                    int v = int.Parse(value, NumberStyles.Integer, CultureInfo.InvariantCulture);
+                    if (!CheckIntRange("MaxChunkChars", v, 40, 2000, out error)) return false;
+                    s.MaxChunkChars = v;
+                    break;
+                }
+                case "minchunkchars":
+                {
+                    int v = int.Parse(value, NumberStyles.Integer, CultureInfo.InvariantCulture);
+                    if (!CheckIntRange("MinChunkChars", v, 0, 2000, out error)) return false;
+                    s.MinChunkChars = v;
+                    break;
+                }
+                case "interchunksilencems":
+                {
+                    int v = int.Parse(value, NumberStyles.Integer, CultureInfo.InvariantCulture);
+                    if (!CheckIntRange("InterChunkSilenceMs", v, 0, 5000, out error)) return false;
+                    s.InterChunkSilenceMs = v;
+                    break;
+                }
+                case "synthesissilencesec":
+                {
+                    double v = double.Parse(value, NumberStyles.Float, CultureInfo.InvariantCulture);
+                    if (KnobRanges.Check("SynthesisSilenceSec", v) is { } rangeErr)
+                    { error = $"SynthesisSilenceSec {rangeErr}"; return false; }
+                    s.SynthesisSilenceSec = (float)v;
+                    break;
+                }
+                case "rateclampceiling":
+                {
+                    double v = double.Parse(value, NumberStyles.Float, CultureInfo.InvariantCulture);
+                    if (KnobRanges.Check("RateClampCeiling", v) is { } rangeErr)
+                    { error = $"RateClampCeiling {rangeErr}"; return false; }
+                    s.RateClampCeiling = (float)v;
+                    break;
+                }
+                case "onnxthreads":
+                {
+                    int v = int.Parse(value, NumberStyles.Integer, CultureInfo.InvariantCulture);
+                    if (!CheckIntRange("OnnxThreads", v, 0, 256, out error)) return false;
+                    s.OnnxThreads = v;
+                    break;
+                }
+                case "onnxinteropthreads":
+                {
+                    int v = int.Parse(value, NumberStyles.Integer, CultureInfo.InvariantCulture);
+                    if (KnobRanges.Check("OnnxInterOpThreads", v) is { } rangeErr)
+                    { error = $"OnnxInterOpThreads {rangeErr}"; return false; }
+                    s.OnnxInterOpThreads = v;
+                    break;
+                }
                 case "usedirectml":         s.UseDirectML = bool.Parse(value); break;
                 case "gpuonbattery":        s.GpuOnBattery = bool.Parse(value); break;
-                case "directmldeviceid":    s.DirectMLDeviceId = int.Parse(value, CultureInfo.InvariantCulture); break;
-                case "tailsilencems":       s.TailSilenceMs = int.Parse(value, CultureInfo.InvariantCulture); break;
+                case "directmldeviceid":
+                {
+                    int v = int.Parse(value, NumberStyles.Integer, CultureInfo.InvariantCulture);
+                    if (!CheckIntRange("DirectMLDeviceId", v, 0, 64, out error)) return false;
+                    s.DirectMLDeviceId = v;
+                    break;
+                }
+                case "tailsilencems":
+                {
+                    int v = int.Parse(value, NumberStyles.Integer, CultureInfo.InvariantCulture);
+                    if (!CheckIntRange("TailSilenceMs", v, -1, 5000, out error)) return false;
+                    s.TailSilenceMs = v;
+                    break;
+                }
+                case "pitchsemitones":
+                {
+                    double ps = double.Parse(value, NumberStyles.Float, CultureInfo.InvariantCulture);
+                    if (KnobRanges.Check("PitchSemitones", ps) is { } rangeErr)
+                    {
+                        error = rangeErr;
+                        return false;
+                    }
+                    s.PitchSemitones = Math.Abs(ps) < 0.0001 ? null : (float)ps;
+                    break;
+                }
+                case "trimchunkedges":      s.TrimChunkEdges = bool.Parse(value); break;
+                case "trimleadingsilence":  s.TrimLeadingSilence = bool.Parse(value); break;
+                case "autodetectlanguage":  s.AutoDetectLanguage = bool.Parse(value); break;
                 default:               error = $"Unknown key: {key}"; return false;
             }
-            Save(s);
             return true;
         }
         catch (Exception ex) { error = ex.Message; return false; }

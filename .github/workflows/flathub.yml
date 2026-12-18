@@ -37,6 +37,9 @@ on:
       - 'build/build-ffmpeg.sh'
       - 'src/**/*.csproj'
       - 'Directory.Build.*'
+      - 'global.json'
+      - 'build/desktop/**'
+      - 'piper-voices.json'
       - '.github/workflows/flathub.yml'
   workflow_dispatch:
 

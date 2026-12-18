@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Windows.Forms;
+using VibeSuperTonic.Core.Diagnostics;
 using VibeSuperTonic.Launcher.Bench;
 using VibeSuperTonic.Launcher.Integrity;
 using VibeSuperTonic.Launcher.Ui;
@@ -40,47 +41,26 @@ internal static class Program
         }
 
         // Argument validation FIRST, and --version/--help before anything that can
-        // fail. Until 2026-08-20 "has arguments" meant "is CLI" and any unrecognised
-        // flag fell through to Application.Run — so `--version` opened a window, and
-        // so did a typo. That is the exact input that took vst-ctl down with SIGABRT
-        // on Linux, answered there in one sentence and exit 2; answering it with a
-        // GUI is the same defect wearing better clothes. A diagnostic flag must also
-        // not depend on the state it exists to diagnose, which is why these two run
-        // ahead of the migration below rather than beside --config.
-        if (isCli)
+        // fail. Single-pass parsing via LauncherCliArgs ensures value tokens (like
+        // `--bench --text --unregister`) are never misinterpreted as flags (#117).
+        if (!LauncherCliArgs.TryParse(args, out var cli, out var parseErr))
         {
-            if (TryFindUnknownArgument(args, out var bad))
-            {
-                Console.Error.WriteLine($"VibeSuperTonic: unrecognised argument '{bad}'");
-                Console.Error.WriteLine();
-                Console.Error.Write(UsageText());
-                return 2;
-            }
+            Console.Error.WriteLine($"VibeSuperTonic: {parseErr}");
+            Console.Error.WriteLine();
+            Console.Error.Write(UsageText());
+            return 2;
+        }
 
-            // Known words in a shape that does nothing: `--set onnxthreads` with no
-            // '=', a value flag with nothing after it, `--voice M1` with no command
-            // for it to modify. Each used to pass the check above and fall through
-            // to the window — the defect W2 fixed for unknown flags, again
-            // (review item 31).
-            if (TryFindMalformedArguments(args, out var why))
-            {
-                Console.Error.WriteLine($"VibeSuperTonic: {why}");
-                Console.Error.WriteLine();
-                Console.Error.Write(UsageText());
-                return 2;
-            }
+        if (cli!.Command == LauncherCommand.Help)
+        {
+            Console.Write(UsageText());
+            return 0;
+        }
 
-            if (HasFlag(args, "--help") || HasFlag(args, "-h") || HasFlag(args, "-?"))
-            {
-                Console.Write(UsageText());
-                return 0;
-            }
-
-            if (HasFlag(args, "--version"))
-            {
-                Console.WriteLine(VersionInfo.Own());
-                return 0;
-            }
+        if (cli.Command == LauncherCommand.Version)
+        {
+            Console.WriteLine(VersionInfo.Own());
+            return 0;
         }
 
         // One-shot schema migration — prunes stale per-voice overrides + flips GPU on
@@ -102,156 +82,66 @@ internal static class Program
 
         try
         {
-            // ---- CLI flag routing first
-            if (HasFlag(args, "--unregister"))
-                return Registration.Unregister(Console.WriteLine, elevatedChild: HasFlag(args, "--elevated"));
-
-            if (HasFlag(args, "--register"))
-                return Registration.Register(Console.WriteLine, elevatedChild: HasFlag(args, "--elevated"),
-                    scope: HasFlag(args, "--all-users") ? RegistrationScope.AllUsers
-                         : HasFlag(args, "--this-user") ? RegistrationScope.CurrentUser
-                         : null);
-
-            if (HasFlag(args, "--repair"))
-                return RunRepairAsync().GetAwaiter().GetResult();
-
-            if (HasFlag(args, "--bench"))
-                return RunBenchAsync(args).GetAwaiter().GetResult();
-
-            if (HasFlag(args, "--sweep"))
-                return RunSweepAsync(args).GetAwaiter().GetResult();
-
-            if (HasFlag(args, "--config"))
+            switch (cli.Command)
             {
-                Console.Write(InferenceReport.Build().ToPlainText());
-                return 0;
-            }
+                case LauncherCommand.Unregister:
+                    return Registration.Unregister(Console.WriteLine, elevatedChild: cli.Elevated);
 
-            if (TryGetSet(args, out var key, out var value))
-            {
-                if (!EngineSettingsRegistry.TrySetSingle(key!, value!, out var err))
-                {
-                    Console.Error.WriteLine($"--set failed: {err}");
-                    return 1;
-                }
-                Console.WriteLine($"set {key}={value}");
-                return 0;
-            }
+                case LauncherCommand.Register:
+                    return Registration.Register(Console.WriteLine, elevatedChild: cli.Elevated,
+                        scope: cli.AllUsers ? RegistrationScope.AllUsers
+                             : cli.ThisUser ? RegistrationScope.CurrentUser
+                             : null);
 
-            // ---- GUI default
-            ApplicationConfiguration.Initialize();
-            Application.Run(new MainForm());
-            return 0;
+                case LauncherCommand.Repair:
+                    return RunRepairAsync().GetAwaiter().GetResult();
+
+                case LauncherCommand.Bench:
+                    return RunBenchAsync(cli).GetAwaiter().GetResult();
+
+                case LauncherCommand.Sweep:
+                    return RunSweepAsync(cli).GetAwaiter().GetResult();
+
+                case LauncherCommand.Config:
+                    Console.Write(InferenceReport.Build().ToPlainText());
+                    return 0;
+
+                case LauncherCommand.Diag:
+                    return RunDiagnosticsBundle(cli);
+
+                case LauncherCommand.Set:
+                    // Every value is checked before anything is written: a bad
+                    // value is a usage error (exit 2, like a bad flag), and a
+                    // later bad pair must not leave earlier ones applied (#117).
+                    // Exit 1 stays for a file that cannot be read or saved.
+                    if (!EngineSettingsRegistry.ValidateAll(cli.Sets, out var badValue))
+                    {
+                        Console.Error.WriteLine($"--set refused, nothing was changed: {badValue}");
+                        return 2;
+                    }
+                    foreach (var (key, value) in cli.Sets)
+                    {
+                        if (!EngineSettingsRegistry.TrySetSingle(key, value, out var err))
+                        {
+                            Console.Error.WriteLine($"--set failed: {err}");
+                            return 1;
+                        }
+                        Console.WriteLine($"set {key}={value}");
+                    }
+                    return 0;
+
+                default:
+                    // ---- GUI default
+                    ApplicationConfiguration.Initialize();
+                    Application.Run(new MainForm());
+                    return 0;
+            }
         }
         catch (Exception ex)
         {
             Console.Error.WriteLine($"FATAL: {ex.GetType().Name}: {ex.Message}\n{ex.StackTrace}");
             return 1;
         }
-    }
-
-    private static bool HasFlag(string[] args, string flag) =>
-        args.Any(a => a.Equals(flag, StringComparison.OrdinalIgnoreCase));
-
-    /// <summary>Flags that stand alone.</summary>
-    private static readonly string[] KnownFlags =
-    {
-        "--register", "--unregister", "--elevated", "--repair", "--all-users", "--this-user",
-        "--bench", "--sweep", "--no-gpu", "--force",
-        "--config", "--version", "--help", "-h", "-?",
-    };
-
-    /// <summary>Flags that consume the token after them.</summary>
-    private static readonly string[] ValueFlags = { "--set", "--words", "--voice", "--text" };
-
-    /// <summary>
-    /// The first argument this build does not understand, if there is one.
-    ///
-    /// <para>Bare words are rejected alongside unknown switches: nothing here
-    /// takes a positional argument, so <c>VibeSuperTonic.exe config</c> is a typo
-    /// for <c>--config</c> rather than a request, and opening the GUI in response
-    /// is how the mistake went unnoticed.</para>
-    /// </summary>
-    private static bool TryFindUnknownArgument(string[] args, out string? unknown)
-    {
-        for (int i = 0; i < args.Length; i++)
-        {
-            string a = args[i];
-
-            if (ValueFlags.Contains(a, StringComparer.OrdinalIgnoreCase))
-            {
-                i++;   // its value is whatever follows, and is not ours to judge
-                continue;
-            }
-
-            if (KnownFlags.Contains(a, StringComparer.OrdinalIgnoreCase)) continue;
-
-            unknown = a;
-            return true;
-        }
-        unknown = null;
-        return false;
-    }
-
-    /// <summary>
-    /// Options that only mean something beside a command, and the commands they
-    /// modify. Alone they used to open the GUI.
-    /// </summary>
-    private static readonly (string Option, string[] Commands)[] Modifiers =
-    {
-        ("--voice",    new[] { "--bench", "--sweep" }),
-        ("--words",    new[] { "--bench" }),
-        ("--text",     new[] { "--bench" }),
-        ("--no-gpu",   new[] { "--sweep" }),
-        ("--force",    new[] { "--sweep" }),
-        ("--elevated", new[] { "--register", "--unregister" }),
-        ("--all-users", new[] { "--register" }),
-        ("--this-user", new[] { "--register" }),
-    };
-
-    /// <summary>
-    /// The first argument that is known but cannot do anything as given. Runs
-    /// after <see cref="TryFindUnknownArgument"/>, so every word here is one this
-    /// build understands.
-    /// </summary>
-    private static bool TryFindMalformedArguments(string[] args, out string? why)
-    {
-        bool Has(string flag) => args.Any(a => a.Equals(flag, StringComparison.OrdinalIgnoreCase));
-
-        for (int i = 0; i < args.Length; i++)
-        {
-            string a = args[i];
-            if (!ValueFlags.Contains(a, StringComparer.OrdinalIgnoreCase)) continue;
-            if (i + 1 >= args.Length)
-            {
-                why = $"{a} needs a value";
-                return true;
-            }
-            if (a.Equals("--set", StringComparison.OrdinalIgnoreCase) && args[i + 1].IndexOf('=') <= 0)
-            {
-                why = $"--set needs <key>=<value>, got '{args[i + 1]}'";
-                return true;
-            }
-            i++;
-        }
-
-        foreach (var (option, commands) in Modifiers)
-        {
-            if (Has(option) && !commands.Any(Has))
-            {
-                why = $"{option} only applies to {string.Join(" or ", commands)}";
-                return true;
-            }
-        }
-
-        if (Has("--all-users") && Has("--this-user"))
-        {
-            why = "--all-users and --this-user cannot both be given";
-            return true;
-        }
-
-        why = null;
-        return false;
     }
 
     private static string UsageText() =>
@@ -262,6 +152,7 @@ internal static class Program
 
           --version              Print the version and exit.
           --config               Print what inference will use, and why.
+          --diag [--out <path>]  Write a redacted diagnostics ZIP bundle.
           --help, -h, -?         This text.
 
           --register             Register the voices. Keeps the scope already
@@ -297,32 +188,22 @@ internal static class Program
 
         """;
 
-    private static bool TryGetSet(string[] args, out string? key, out string? value)
-    {
-        for (int i = 0; i < args.Length; i++)
-        {
-            if (!args[i].Equals("--set", StringComparison.OrdinalIgnoreCase)) continue;
-            if (i + 1 >= args.Length) break;
-            var pair = args[i + 1];
-            int eq = pair.IndexOf('=');
-            if (eq <= 0) break;
-            key = pair[..eq];
-            value = pair[(eq + 1)..];
-            return true;
-        }
-        key = value = null;
-        return false;
-    }
-
     private static async Task<int> RunRepairAsync()
     {
         var checks = Checks.RunAll();
         int unfixed = 0;
         var progress = new Progress<string>(Console.WriteLine);
+        var executedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         foreach (var c in checks.Where(c => !c.Ok))
         {
             Console.WriteLine($"--- {c.Title}: {c.Detail}");
             if (c.Repair is null) { unfixed++; continue; }
+            if (c.RepairKey is not null && !executedKeys.Add(c.RepairKey))
+            {
+                Console.WriteLine($"    already addressed by an earlier repair ({c.RepairKey}).");
+                continue;
+            }
             // Installing a machine-wide runtime is not something a --repair run
             // should do unasked; print the command and let the operator decide.
             if (c.NeedsConsent)
@@ -342,7 +223,7 @@ internal static class Program
         // 16 files on disk; a second run exited 0. The Status tab already
         // re-checks after "Repair all"; this is the same rule. Measured on
         // Windows 2026-11-20 (batch 5 and round 5c).
-        if (unfixed > 0)
+        if (unfixed > 0 || executedKeys.Count > 0)
         {
             var remaining = Checks.RunAll().Where(c => !c.Ok).ToList();
             foreach (var c in remaining) Console.WriteLine($"    still failing: {c.Title}: {c.Detail}");
@@ -352,11 +233,11 @@ internal static class Program
         return unfixed == 0 ? 0 : 1;
     }
 
-    private static async Task<int> RunBenchAsync(string[] args)
+    private static async Task<int> RunBenchAsync(LauncherCliArgs cli)
     {
-        int wordCap = TryGetIntArg(args, "--words", 500);
-        string voiceId = TryGetStringArg(args, "--voice", "M1") ?? "M1";
-        string text = TryGetStringArg(args, "--text", null) ?? LoadSampleText();
+        int wordCap = cli.Words ?? 500;
+        string voiceId = cli.Voice ?? "M1";
+        string text = cli.Text ?? LoadSampleText();
         var presets = new[] { QualityPreset.Draft, QualityPreset.Balanced, QualityPreset.Quality, QualityPreset.HiFi };
 
         var log = new Progress<string>(Console.Error.WriteLine);
@@ -385,11 +266,11 @@ internal static class Program
     /// given — a refusal is not a failure, and a script should be able to tell
     /// them apart.</para>
     /// </summary>
-    private static async Task<int> RunSweepAsync(string[] args)
+    private static async Task<int> RunSweepAsync(LauncherCliArgs cli)
     {
-        string voiceId = TryGetStringArg(args, "--voice", "M1") ?? "M1";
-        bool includeGpu = !HasFlag(args, "--no-gpu");
-        bool force = HasFlag(args, "--force");
+        string voiceId = cli.Voice ?? "M1";
+        bool includeGpu = !cli.NoGpu;
+        bool force = cli.Force;
 
         var log = new Progress<string>(Console.Error.WriteLine);
         var rows = new Progress<Core.Synthesis.BenchmarkProgress>(p =>
@@ -421,20 +302,23 @@ internal static class Program
         return 0;
     }
 
-    private static int TryGetIntArg(string[] args, string name, int fallback)
+    private static int RunDiagnosticsBundle(LauncherCliArgs cli)
     {
-        for (int i = 0; i < args.Length - 1; i++)
-            if (args[i].Equals(name, StringComparison.OrdinalIgnoreCase) && int.TryParse(args[i + 1], out var v))
-                return v;
-        return fallback;
-    }
+        string outPath = cli.OutPath
+            ?? Path.Combine(Environment.CurrentDirectory, $"vibesupertonic-diag-{DateTime.UtcNow:yyyyMMdd-HHmmss}.zip");
 
-    private static string? TryGetStringArg(string[] args, string name, string? fallback)
-    {
-        for (int i = 0; i < args.Length - 1; i++)
-            if (args[i].Equals(name, StringComparison.OrdinalIgnoreCase))
-                return args[i + 1];
-        return fallback;
+        string summary;
+        try { summary = InferenceReport.Build().ToPlainText(); }
+        catch (Exception ex) { summary = $"InferenceReport failed: {ex.Message}\n"; }
+
+        var entries = DiagBundle.Create(outPath, new DiagBundleInput(
+            AppVersion: VersionInfo.Own(),
+            DataDir: DataPaths.DataDir,
+            ExtraSummaryText: summary));
+
+        Console.WriteLine(Path.GetFullPath(outPath));
+        Console.Error.WriteLine($"wrote {entries.Count} redacted diagnostic entries to {Path.GetFullPath(outPath)}");
+        return 0;
     }
 
     private static string LoadSampleText()

@@ -137,7 +137,7 @@ pass "socket is mode 600"
 
 status="$(timeout 20 "$dir/vst-ctl" status 2>&1)" || die "vst-ctl status failed: $status"
 [[ "$status" == *"{"* ]] || die "vst-ctl status did not return JSON: $status"
-pass "status: $(echo "$status" | head -c 120)"
+pass "status: ${status:0:120}"
 
 config="$(timeout 20 "$dir/vst-ctl" config 2>&1)" || die "vst-ctl config failed: $config"
 pass "config answered"
@@ -156,7 +156,7 @@ if [[ -d "$dir/espeak" ]]; then
     grep -q "espeak-ng: .*beside the executable" <<<"$log" \
         || die "the daemon did not bind the espeak-ng in espeak/. It logged:
 $(grep -i espeak <<<"$log" || echo '  (nothing about espeak at all)')"
-    pass "$(grep -o 'espeak-ng: [^)]*)' <<<"$log" | head -1)"
+    pass "$(awk 'match($0, /espeak-ng: [^)]*\)/) && !seen { print substr($0, RSTART, RLENGTH); seen=1 }' <<<"$log")"
 else
     pass "no espeak/ in this archive — skipped (pre-P5 tarball)"
 fi

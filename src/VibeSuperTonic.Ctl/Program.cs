@@ -4,6 +4,7 @@ using System.Net.Sockets;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using VibeSuperTonic.Core.Diagnostics;
 using VibeSuperTonic.Core.Export;
 using VibeSuperTonic.Core.Ipc;
 using VibeSuperTonic.Core.SpeechD;
@@ -135,6 +136,8 @@ string? voice = parsed.Voice;
 string? language = parsed.Language;
 int? rate = parsed.Rate;
 int? volume = parsed.Volume;
+int? pitch = parsed.Pitch;
+bool? trimLeadingSilence = parsed.TrimLeadingSilence;
 bool marks = parsed.Marks;
 bool textFromStdin = parsed.TextFromStdin;
 string outPath = parsed.OutPath;
@@ -190,7 +193,13 @@ var request = new Request
     // `render` only, and both null otherwise so neither can acquire a second
     // meaning on another verb.
     Volume = verb == RequestVerb.Render ? volume : null,
+    Pitch = verb == RequestVerb.Render ? pitch : null,
+    TrimLeadingSilence = verb == RequestVerb.Render ? trimLeadingSilence : null,
     Marks = verb == RequestVerb.Render && marks ? true : null,
+    ClientKind = verb == RequestVerb.Render
+                 && Environment.GetEnvironmentVariable("VST_CLIENT") is { Length: > 0 } clientKind
+        ? clientKind.Trim()
+        : null,
 
     // The session travels with the request, because the daemon may not have one.
     // This process was started by the keybinding, the tray or a shell — all
@@ -227,6 +236,21 @@ if (verb == RequestVerb.Speak && string.IsNullOrWhiteSpace(request.Text))
 {
     Console.Error.WriteLine("speak needs text");
     return 2;
+}
+
+FfmpegTools? precheckedFfmpeg = null;
+if (verb == RequestVerb.Render && outPath != "-")
+{
+    ExportFormat preFormat = exportFormat ?? ExportFormat.Wav;
+    if (ExportFormats.NeedsFfmpeg(preFormat))
+    {
+        precheckedFfmpeg = FfmpegDetector.Detect();
+        if (FfmpegTools.Unavailable(preFormat, precheckedFfmpeg, FfmpegDetector.BundledPath()) is { } why)
+        {
+            Console.Error.WriteLine(why);
+            return 1;
+        }
+    }
 }
 
 string path = Protocol.SocketPath();
@@ -301,7 +325,32 @@ using (var reader = new StreamReader(stream, Encoding.UTF8))
     if (verb == RequestVerb.VoiceInstall) return RunVoiceInstall(reader);
 
     // The third, and the only one whose payload is bytes rather than text.
-    if (verb == RequestVerb.Render) return RunRender(reader, socket, outPath, exportFormat, marks);
+    if (verb == RequestVerb.Render)
+    {
+        int renderBitrate = parsed.Bitrate ?? ExportFormats.DefaultBitrateKbps;
+        bool shouldSplit = outPath != "-"
+                           && !string.IsNullOrWhiteSpace(request.Text)
+                           && (parsed.SplitChapters || ChapterSplitter.ShouldAutoSplit(request.Text));
+        if (shouldSplit)
+        {
+            var chapters = ChapterSplitter.Split(
+                request.Text!,
+                forceSplitOnHeadings: parsed.SplitChapters);
+            if (chapters.Count > 1)
+            {
+                // First connection was already written with the full request; close it and
+                // render each chapter cleanly on its own connection.
+                socket.Shutdown(SocketShutdown.Both);
+                return RunChapterRender(path, request, chapters, outPath, exportFormat, renderBitrate, precheckedFfmpeg);
+            }
+        }
+        return RunRender(reader, socket, outPath, exportFormat, marks, precheckedFfmpeg, renderBitrate);
+    }
+
+    if (verb == RequestVerb.Diagnostics && parsed.DiagnosticsBundle)
+    {
+        return RunDiagnosticsBundle(reader, writer, parsed.BundleOutPath);
+    }
 
     string? line = reader.ReadLine();
     if (line is null)
@@ -491,6 +540,14 @@ static void PrintUsage() =>
                        file's extension, then WAV. mp3/aac/flac are encoded by the
                        system's ffmpeg (a snap or Flatpak carries its own);
                        without one the command says how to get it.
+          --bitrate N  `render --out` only: MP3/AAC bitrate in kbit/s (64, 96, 128,
+                       192, 256 or 320; default 128).
+          --split-chapters
+                       `render --out` only: split long text on # headings, ---
+                       dividers, and blank lines into numbered chapter files.
+          --bundle [PATH]
+                       `diagnostics` only: write a text-redacted diagnostics ZIP
+                       bundle (versions, settings, benchmark, logs, status).
           --export-formats
                        say which formats `render --out` can write here, and with
                        which ffmpeg; exit 1 if any cannot. Needs no daemon.
@@ -500,6 +557,9 @@ static void PrintUsage() =>
           --volume N   render at a speech-dispatcher volume, -100..100, as a gain
                        on top of the configured trim. `render` only; 0 changes
                        nothing, -100 is silence.
+          --pitch N    render at a speech-dispatcher pitch, -100..100 (±6 semitones
+                       on top of settings.json's PitchSemitones). `render` only;
+                       0 changes nothing.
           --marks      with an SSML document, report each <mark> on stderr as
                        `@vst-mark <sample> <percent-encoded-name>`. `render` only.
           --text-stdin (or --stdin) read the text from stdin, to its end, instead of the
@@ -917,7 +977,7 @@ static void PrintVoices(VoicesPayload list)
 /// dead child every time; handled, the render stops, whatever was already
 /// produced is flushed, and the exit is 0. docs/SPEECHD-PLAN.md, S1.</para>
 /// </summary>
-static int RunRender(StreamReader reader, Socket socket, string outPath, ExportFormat? format, bool reportMarks)
+static int RunRender(StreamReader reader, Socket socket, string outPath, ExportFormat? format, bool reportMarks, FfmpegTools? precheckedFfmpeg = null, int bitrateKbps = ExportFormats.DefaultBitrateKbps)
 {
     // A FILE GOES THROUGH ExportRunner: written beside the target and renamed
     // into place, so a SIGINT, a dead daemon or a full disk leaves either the
@@ -925,9 +985,9 @@ static int RunRender(StreamReader reader, Socket socket, string outPath, ExportF
     // stays the streaming path a Speech Dispatcher module depends on.
     bool toFile = outPath != "-";
     ExportFormat fileFormat = format ?? ExportFormat.Wav;
-    FfmpegTools? ffmpeg = null;
+    FfmpegTools? ffmpeg = precheckedFfmpeg;
 
-    if (toFile && ExportFormats.NeedsFfmpeg(fileFormat))
+    if (toFile && ExportFormats.NeedsFfmpeg(fileFormat) && ffmpeg is null)
     {
         ffmpeg = FfmpegDetector.Detect();
         if (FfmpegTools.Unavailable(fileFormat, ffmpeg, FfmpegDetector.BundledPath()) is { } why)
@@ -972,7 +1032,7 @@ static int RunRender(StreamReader reader, Socket socket, string outPath, ExportF
 
     if (toFile)
     {
-        var outcome = ExportRunner.Run(ReadLine, fileFormat, outPath, ffmpeg, () => stopping);
+        var outcome = ExportRunner.Run(ReadLine, fileFormat, outPath, ffmpeg, () => stopping, bitrateKbps: bitrateKbps);
         switch (outcome.Status)
         {
             case ExportStatus.Done:
@@ -995,6 +1055,73 @@ static int RunRender(StreamReader reader, Socket socket, string outPath, ExportF
         : null;
 
     return RenderWav.Read(ReadLine, output!, Console.Error, () => stopping, null, onMark);
+}
+
+static int RunChapterRender(
+    string socketPath,
+    Request baseRequest,
+    IReadOnlyList<ExportChapter> chapters,
+    string baseOutPath,
+    ExportFormat? format,
+    int bitrateKbps,
+    FfmpegTools? precheckedFfmpeg)
+{
+    for (int i = 0; i < chapters.Count; i++)
+    {
+        var ch = chapters[i];
+        string chapterPath = ChapterSplitter.BuildChapterPath(baseOutPath, ch.Index, chapters.Count);
+        Console.Error.WriteLine($"chapter {ch.Index}/{chapters.Count}: {chapterPath}");
+        using var sock = Connect(socketPath);
+        if (sock is null)
+        {
+            Console.Error.WriteLine($"lost connection to daemon at {socketPath} on chapter {ch.Index}");
+            return 1;
+        }
+        using var stream = new NetworkStream(sock, ownsSocket: false);
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
+        writer.WriteLine(Protocol.Encode(baseRequest with { Text = ch.Text }));
+        int rc = RunRender(reader, sock, chapterPath, format, reportMarks: false, precheckedFfmpeg, bitrateKbps);
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
+static int RunDiagnosticsBundle(StreamReader reader, StreamWriter writer, string? outPath)
+{
+    string? diagLine = reader.ReadLine();
+    var diagReply = diagLine is not null ? Protocol.TryDecode<Response>(diagLine) : null;
+    if (diagReply is not { Ok: true })
+    {
+        Console.Error.WriteLine(diagReply?.Error ?? "diagnostics request failed");
+        return 1;
+    }
+
+    writer.WriteLine(Protocol.Encode(new Request { Verb = RequestVerb.Status }));
+    var statusReply = reader.ReadLine() is { } sLine ? Protocol.TryDecode<Response>(sLine) : null;
+
+    writer.WriteLine(Protocol.Encode(new Request { Verb = RequestVerb.Config }));
+    var configReply = reader.ReadLine() is { } cLine ? Protocol.TryDecode<Response>(cLine) : null;
+
+    string ver = Assembly.GetEntryAssembly()
+        ?.GetCustomAttribute<AssemblyInformationalVersionAttribute>()
+        ?.InformationalVersion
+        ?.Split('+')[0] ?? "unknown";
+
+    string target = string.IsNullOrWhiteSpace(outPath)
+        ? Path.Combine(Environment.CurrentDirectory, $"vibesupertonic-diag-{DateTime.UtcNow:yyyyMMdd-HHmmss}.zip")
+        : outPath;
+
+    var entries = DiagBundle.Create(target, new DiagBundleInput(
+        AppVersion: ver,
+        DataDir: configReply?.Config?.DataDir,
+        Status: statusReply?.Status,
+        Config: configReply?.Config,
+        Diagnostics: diagReply.Diagnostics));
+
+    Console.WriteLine(Path.GetFullPath(target));
+    Console.Error.WriteLine($"wrote {entries.Count} redacted diagnostic entries to {Path.GetFullPath(target)}");
+    return 0;
 }
 
 

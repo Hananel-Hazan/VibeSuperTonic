@@ -86,37 +86,98 @@ guard="$data/gpu-guard.json"
 # disagreeing about which flush they came from.
 read_usage() {
     python3 - "$usage" <<'PY'
-import json, sys
+import json, math, sys
 try:
     with open(sys.argv[1]) as f:
         doc = json.load(f)
+    if not isinstance(doc, dict):
+        doc = {}
 except Exception:
     doc = {}
 
-by = {p.get("Provider",""): p for p in doc.get("Providers", [])}
+providers = doc.get("Providers", [])
+if not isinstance(providers, list):
+    providers = []
+by = {p.get("Provider", ""): p for p in providers if isinstance(p, dict)}
 
-def field(name, key, default="0"):
+def safe_int(v):
+    try:
+        n = int(v)
+        return n if n >= 0 else 0
+    except Exception:
+        return 0
+
+def safe_float(v):
+    try:
+        x = float(v)
+        return x if math.isfinite(x) and x >= 0 else 0.0
+    except Exception:
+        return 0.0
+
+for name in ("cpu", "cuda", "openvino", "webgpu"):
     p = by.get(name)
-    if not p: return default
-    v = p.get(key, default)
-    return str(v)
-
-for name in ("cpu", "cuda"):
-    p = by.get(name) or {}
-    print(f'{name}_n={len(p.get("Recent", []))}')
-    print(f'{name}_total={p.get("Count", 0)}')
-    print(f'{name}_rtf={p.get("MedianRtf", 0) or 0}')
+    if not isinstance(p, dict):
+        p = {}
+    recent = p.get("Recent", [])
+    n = len(recent) if isinstance(recent, list) else 0
+    total = safe_int(p.get("Count", 0))
+    rtf = safe_float(p.get("MedianRtf", 0))
+    print(f"{name}_n={n}")
+    print(f"{name}_total={total}")
+    print(f"{name}_rtf={rtf:.8f}")
 PY
 }
 
 eval "$(read_usage)"
 
+# Detect the installed or active GPU provider in GpuPacks.All precedence order
+# (cuda -> openvino -> webgpu). Capture `vst-ctl config` first (no `| grep -q`
+# early-exiting pipeline).
+has_gpu=0
+gpu_name=""
+if [[ -n "$ctl" ]]; then
+    cfg="$("$ctl" --no-start config 2>/dev/null || true)"
+    if [[ -n "$cfg" ]]; then
+        cfg_provider="$(python3 -c '
+import json, sys
+try:
+    p = str(json.loads(sys.argv[1]).get("Provider", "")).lower()
+    if p in ("cuda", "openvino", "webgpu"):
+        print(p)
+except Exception:
+    pass
+' "$cfg" || true)"
+        if [[ -n "$cfg_provider" ]]; then
+            gpu_name="$cfg_provider"
+            has_gpu=1
+        fi
+    fi
+fi
+if (( ! has_gpu )); then
+    store_root="$(dirname "$data")"
+    for p in cuda openvino webgpu; do
+        if [[ -d "$store_root/runtime/$p" ]]; then
+            gpu_name="$p"
+            has_gpu=1
+            break
+        fi
+    done
+fi
+
 fmt() { python3 -c 'import sys; v=float(sys.argv[1]); print("n/a" if v<=0 else f"{v:.4f}")' "$1"; }
 
 if [[ "$mode" == "status" ]]; then
     echo "usage samples in $usage"
-    echo "  cpu   window=$cpu_n  lifetime=$cpu_total  median rtf=$(fmt "$cpu_rtf")"
-    echo "  cuda  window=$cuda_n lifetime=$cuda_total median rtf=$(fmt "$cuda_rtf")"
+    printf '  %-8s  window=%-4s lifetime=%-6s median rtf=%s\n' "cpu" "$cpu_n" "$cpu_total" "$(fmt "$cpu_rtf")"
+    shown_gpu=0
+    for p in cuda openvino webgpu; do
+        vn="${p}_n"; vt="${p}_total"; vr="${p}_rtf"
+        if [[ "$p" == "$gpu_name" ]] || (( ${!vn} > 0 || ${!vt} > 0 )); then
+            printf '  %-8s  window=%-4s lifetime=%-6s median rtf=%s\n' "$p" "${!vn}" "${!vt}" "$(fmt "${!vr}")"
+            shown_gpu=1
+        fi
+    done
+    (( shown_gpu )) || echo "  (no GPU provider installed)"
     echo "  need $min_samples in the window of each to decide"
     [[ -f "$marker" ]] && { echo "  autotune marker:"; cat "$marker"; }
     exit 0
@@ -154,6 +215,7 @@ except FileNotFoundError:
     doc = {}
 doc["Provider"] = value
 d = os.path.dirname(path) or "."
+os.makedirs(d, exist_ok=True)
 fd, tmp = tempfile.mkstemp(dir=d, prefix=".settings-", suffix=".json")
 with os.fdopen(fd, "w") as f:
     json.dump(doc, f, indent=2)
@@ -173,16 +235,10 @@ if [[ "$current" != "auto" ]] && (( ! ours )); then
     exit 0
 fi
 
-# Is there even a GPU to compare against? Without the provider pack the daemon
+# Is there even a GPU to compare against? Without a provider pack the daemon
 # has one option, and alternating would just be turning the CPU off and on.
-has_gpu=0
-if [[ -n "$ctl" ]]; then
-    "$ctl" --no-start config 2>/dev/null \
-        | grep -q '"Provider":"cuda"' && has_gpu=1
-fi
-if [[ -d "$data/../runtime/cuda" ]]; then has_gpu=1; fi
-if (( ! has_gpu )) && ! command -v nvidia-smi >/dev/null 2>&1; then
-    say "no GPU provider installed (see install-gpu.sh); nothing to compare."
+if (( ! has_gpu )); then
+    say "no GPU provider installed (see install-gpu.sh, install-openvino.sh, or install-webgpu.sh); nothing to compare."
     exit 0
 fi
 
@@ -212,9 +268,12 @@ with open(sys.argv[1], "w") as f:
 # Short of samples on either side: go and get some. Whichever provider has fewer
 # is the one to run next, so the two windows fill at roughly the same rate rather
 # than the machine spending a week on whichever it happened to start with.
-if (( cpu_n < min_samples || cuda_n < min_samples )); then
-    if (( cuda_n <= cpu_n )); then
-        want=gpu; short="cuda has $cuda_n of $min_samples samples"
+vn="${gpu_name}_n"; gpu_n="${!vn}"
+vr="${gpu_name}_rtf"; gpu_rtf="${!vr}"
+
+if (( cpu_n < min_samples || gpu_n < min_samples )); then
+    if (( gpu_n <= cpu_n )); then
+        want=gpu; short="$gpu_name has $gpu_n of $min_samples samples"
     else
         want=cpu; short="cpu has $cpu_n of $min_samples samples"
     fi
@@ -232,19 +291,19 @@ fi
 # provider that is 3% faster is a provider that is the same speed with a
 # different set of rounding errors, and flipping the setting for that would
 # rebuild the ONNX session — about a second and ~380 MB — for nothing.
-decision=$(python3 - "$cpu_rtf" "$cuda_rtf" <<'PY'
+decision=$(python3 - "$cpu_rtf" "$gpu_rtf" "$gpu_name" <<'PY'
 import sys
-cpu, cuda = float(sys.argv[1]), float(sys.argv[2])
-if cpu <= 0 or cuda <= 0:
+cpu, gpu, gpu_name = float(sys.argv[1]), float(sys.argv[2]), sys.argv[3]
+if cpu <= 0 or gpu <= 0:
     print("skip unusable-median"); raise SystemExit
 
 margin = 0.10
-if cuda < cpu * (1 - margin):
-    print(f"gpu cuda {cuda:.4f} vs cpu {cpu:.4f} — {cpu/cuda:.1f}x faster")
-elif cpu < cuda * (1 - margin):
-    print(f"cpu cpu {cpu:.4f} vs cuda {cuda:.4f} — {cuda/cpu:.1f}x faster")
+if gpu < cpu * (1 - margin):
+    print(f"gpu {gpu_name} {gpu:.4f} vs cpu {cpu:.4f} — {cpu/gpu:.1f}x faster")
+elif cpu < gpu * (1 - margin):
+    print(f"cpu cpu {cpu:.4f} vs {gpu_name} {gpu:.4f} — {gpu/cpu:.1f}x faster")
 else:
-    print(f"tie within {int(margin*100)}% — cpu {cpu:.4f}, cuda {cuda:.4f}")
+    print(f"tie within {int(margin*100)}% — cpu {cpu:.4f}, {gpu_name} {gpu:.4f}")
 PY
 )
 

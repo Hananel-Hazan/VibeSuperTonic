@@ -207,6 +207,17 @@ internal static class Registration
                 k.SetValue("BaseDir", s.BaseDir, RegistryValueKind.String);
             }
             log($"Engine class and BaseDir written to HKLM: every account on this PC can use the voices.");
+        }
+        else if (HklmClsidExists())
+        {
+            RemoveHklmClass();
+            log("Removed the all-users engine class from HKLM: only this account can use the voices now.");
+        }
+
+        // Emit the user-profile warning in the visible parent process too (not only
+        // inside a UAC-elevated child whose console closes immediately, #142).
+        if (allUsers && !elevatedChild)
+        {
             string profiles = Path.GetDirectoryName(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)) ?? "";
             if (profiles.Length > 0 && s.BaseDir.StartsWith(profiles + "\\", StringComparison.OrdinalIgnoreCase))
             {
@@ -215,11 +226,6 @@ internal static class Registration
                 log("         Move the folder somewhere every account can read (for example");
                 log("         C:\\VibeSuperTonic), run VibeSuperTonic.exe there, and Repair all.");
             }
-        }
-        else if (HklmClsidExists())
-        {
-            RemoveHklmClass();
-            log("Removed the all-users engine class from HKLM: only this account can use the voices now.");
         }
 
         WriteClsid(RegistryHive.CurrentUser, RegistryView.Registry64, s.X64ComHostPath);
@@ -331,17 +337,73 @@ internal static class Registration
 
     public static bool ClsidPathMatches(RegistryView view, string expectedDllPath)
     {
-        using var baseKey = RegistryKey.OpenBaseKey(RegistryHive.CurrentUser, view);
-        using var k = baseKey.OpenSubKey($@"SOFTWARE\Classes\CLSID\{Voices.EngineClsid}\InprocServer32");
-        if (k is null) return false;
-        var actual = k.GetValue(null) as string;
-        return string.Equals(actual, expectedDllPath, StringComparison.OrdinalIgnoreCase);
+        // Match COM activation order (HKCU overrides HKLM; fall back to HKLM when
+        // HKCU has no entry so an all-users install validates on other accounts, #142).
+        using (var cuBase = RegistryKey.OpenBaseKey(RegistryHive.CurrentUser, view))
+        using (var cuKey = cuBase.OpenSubKey($@"SOFTWARE\Classes\CLSID\{Voices.EngineClsid}\InprocServer32"))
+        {
+            if (cuKey is not null)
+            {
+                var actual = cuKey.GetValue(null) as string;
+                return string.Equals(actual, expectedDllPath, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+        using (var lmBase = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view))
+        using (var lmKey = lmBase.OpenSubKey($@"SOFTWARE\Classes\CLSID\{Voices.EngineClsid}\InprocServer32"))
+        {
+            if (lmKey is null) return false;
+            var actual = lmKey.GetValue(null) as string;
+            return string.Equals(actual, expectedDllPath, StringComparison.OrdinalIgnoreCase);
+        }
     }
 
     public static string? BaseDirRecorded()
     {
-        using var k = Registry.CurrentUser.OpenSubKey(@"SOFTWARE\VibeSuperTonic");
-        return k?.GetValue("BaseDir") as string;
+        using (var cu = Registry.CurrentUser.OpenSubKey(@"SOFTWARE\VibeSuperTonic"))
+        {
+            if (cu?.GetValue("BaseDir") is string s && !string.IsNullOrWhiteSpace(s))
+                return s;
+        }
+        foreach (var view in new[] { RegistryView.Registry64, RegistryView.Registry32 })
+        {
+            try
+            {
+                using var lmBase = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view);
+                using var lm = lmBase.OpenSubKey(@"SOFTWARE\VibeSuperTonic");
+                if (lm?.GetValue("BaseDir") is string s && !string.IsNullOrWhiteSpace(s))
+                    return s;
+            }
+            catch { }
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// When an all-users registration is present in HKLM, returns a description of
+    /// any staleness (e.g. moved folder or missing DLL) or <c>null</c> when HKLM
+    /// matches <paramref name="s"/> (#142).
+    /// </summary>
+    public static string? HklmRegistrationIssue(State s)
+    {
+        if (!HklmClsidExists()) return null;
+        if (HklmClassCurrent(s)) return null;
+
+        string? hklmBase = null;
+        try
+        {
+            using var lmBase = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+            using var lm = lmBase.OpenSubKey(@"SOFTWARE\VibeSuperTonic");
+            hklmBase = lm?.GetValue("BaseDir") as string;
+        }
+        catch { }
+
+        if (string.IsNullOrWhiteSpace(hklmBase))
+            return "HKLM all-users registration is missing BaseDir";
+        if (!Directory.Exists(hklmBase))
+            return $"HKLM all-users registration points to a missing folder ({hklmBase})";
+        if (!string.Equals(hklmBase.TrimEnd('\\'), s.BaseDir.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+            return $"HKLM all-users registration points to a different folder ({hklmBase})";
+        return "HKLM all-users CLSID entries are out of sync with this install";
     }
 
     // ---------------------------------------------------------- mutation

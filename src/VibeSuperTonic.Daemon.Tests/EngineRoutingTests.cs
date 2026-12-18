@@ -277,6 +277,103 @@ public class EngineRoutingTests : IDisposable
         Assert.False(supertonic.Disposed);
     }
 
+    // ------------------------------------------------------------------ #134
+
+    [Fact]
+    public void Voice_remove_of_active_piper_voice_with_force_unloads_it()
+    {
+        string root = Path.Combine(Path.GetTempPath(), $"vst-vr-{Guid.NewGuid():N}");
+        try
+        {
+            string data = Path.Combine(root, "data");
+            Directory.CreateDirectory(data);
+            Directory.CreateDirectory(Path.Combine(_models, "onnx"));
+            const string id = "en_US-lessac-medium";
+            InstallVoice(id);
+            File.WriteAllText(Path.Combine(data, "settings.json"), $$"""{ "VoiceId": "piper:{{id}}" }""");
+
+            var config = new HostConfig(data, _models);
+            config.Reload(force: true);
+
+            var supertonic = new TrackingSynth(44100);
+            var piper = new TrackingSynth(22050);
+            using var router = Router(supertonic, _ => piper, () => SpeechStateProbe.Idle);
+            using var session = new VibeSuperTonic.Core.Session.SpeechSession(
+                router, new NoDevice(), new VibeSuperTonic.Core.Session.SpeechSessionOptions(PrimeMs: 10));
+            using var server = new DaemonServer(
+                new DaemonOptions(Version: "test"), config, router, session, engines: router);
+
+            Assert.Equal("piper", router.Select(id).Error is null ? router.Engine : "");
+            Assert.Equal(id, router.PiperVoice);
+
+            var removed = server.Invoke(new VibeSuperTonic.Core.Ipc.Request
+            {
+                Verb = VibeSuperTonic.Core.Ipc.RequestVerb.VoiceRemove,
+                Voice = id,
+                Force = true,
+            });
+            Assert.True(removed.Ok, removed.Error);
+            Assert.Equal("supertonic", router.Engine);
+            Assert.Null(router.PiperVoice);
+            Assert.True(SpinWait.SpinUntil(() => piper.Disposed, TimeSpan.FromSeconds(5)),
+                "removed Piper voice was never unloaded/disposed");
+        }
+        finally
+        {
+            try { Directory.Delete(root, recursive: true); } catch { }
+        }
+    }
+
+    private sealed class NoDevice : VibeSuperTonic.Core.Audio.IAudioSink
+    {
+        public int SampleRate => 22050;
+        public long WrittenFrames => 0;
+        public long LatencyUsec => 0;
+        public void Write(ReadOnlySpan<short> pcm) { }
+        public void Flush() { }
+        public void RequestFlush() { }
+        public void Drain() { }
+        public void Dispose() { }
+    }
+
+    [Fact]
+    public void Unloading_the_active_piper_voice_disposes_it_switches_to_supertonic_and_allows_fresh_reload()
+    {
+        const string id = "en_US-lessac-medium";
+        InstallVoice(id);
+        int buildCount = 0;
+        var builtSynths = new List<TrackingSynth>();
+        using var router = Router(new UnloadableSynth(), _ =>
+        {
+            buildCount++;
+            var s = new TrackingSynth(22050);
+            builtSynths.Add(s);
+            return s;
+        }, () => SpeechStateProbe.Idle);
+
+        Assert.True(router.Select(id).Changed);
+        Assert.Equal("piper", router.Engine);
+        Assert.Equal(id, router.PiperVoice);
+
+        Assert.True(router.UnloadPiperVoice(id));
+        Assert.Equal("supertonic", router.Engine);
+        Assert.Null(router.PiperVoice);
+        Assert.True(SpinWait.SpinUntil(() => builtSynths[0].Disposed, TimeSpan.FromSeconds(5)));
+
+        // Re-selecting builds a fresh instance instead of reusing the unloaded one.
+        var reload = router.Select(id);
+        Assert.True(reload.Changed);
+        Assert.Equal(2, buildCount);
+
+        // An active render lease defers disposal until the lease is disposed.
+        Assert.Null(router.Select(id, out var lease).Error);
+        Assert.NotNull(lease);
+        Assert.True(router.UnloadPiperVoice(id));
+        Assert.False(builtSynths[1].Disposed);
+        lease.Dispose();
+        Assert.True(SpinWait.SpinUntil(() => builtSynths[1].Disposed, TimeSpan.FromSeconds(5)));
+    }
+
     private sealed class TrackingSynth(int sampleRate) : ISynthesizer
     {
         public int SampleRate { get; } = sampleRate;
@@ -284,5 +381,29 @@ public class EngineRoutingTests : IDisposable
         public short[] Synthesize(string text, SynthesisOptions options, CancellationToken cancellationToken = default) => [];
         public Task PreloadAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public void Dispose() => Disposed = true;
+    }
+
+    [Fact]
+    public void UnloadPiperVoice_accepts_qualified_piper_ids_and_rejects_supertonic_ids()
+    {
+        const string id = "en_US-lessac-medium";
+        InstallVoice(id);
+        using var router = Router(new UnloadableSynth(), _ => new TrackingSynth(22050), () => SpeechStateProbe.Idle);
+
+        Assert.True(router.Select(id).Changed);
+        Assert.True(router.UnloadPiperVoice($"piper:{id}"));
+        Assert.Equal("supertonic", router.Engine);
+
+        Assert.True(router.Select(id).Changed);
+        Assert.True(router.UnloadPiperVoice($"  PIPER:{id}  "));
+        Assert.Equal("supertonic", router.Engine);
+
+        Assert.True(router.Select(id).Changed);
+        Assert.False(router.UnloadPiperVoice($"supertonic:{id}"));
+        Assert.False(router.UnloadPiperVoice("supertonic:M1"));
+        Assert.Equal("piper", router.Engine);
+
+        Assert.True(router.UnloadPiperVoice(id));
+        Assert.Equal("supertonic", router.Engine);
     }
 }

@@ -218,6 +218,72 @@ public sealed class X11SelectionSourceTests(ITestOutputHelper output)
         Assert.False(source.Capture(server.Display).Ok);
     }
 
+    // ------------------------------------------------------------------ #131
+
+    [Fact]
+    public void A_fresh_primary_selection_does_not_wait_for_a_stalled_clipboard_owner()
+    {
+        using var server = PrivateXServer.TryStart(output);
+        if (server is null) return;
+
+        using var clipboard = ScriptedOwner.Stalled(server.Display, "CLIPBOARD");
+        var source = new X11SelectionSource(clipboardFallback: true);
+
+        using (var primary1 = ScriptedOwner.Start(server.Display, "PRIMARY", "fresh 1", time: 1000))
+        {
+            var clock1 = Stopwatch.StartNew();
+            var r1 = source.Capture(server.Display);
+            clock1.Stop();
+            Assert.True(r1.Ok, r1.Reason);
+            Assert.Equal("fresh 1", r1.Text);
+            Assert.True(clock1.ElapsedMilliseconds < 1000,
+                $"initial fresh PRIMARY took {clock1.ElapsedMilliseconds} ms waiting on stalled CLIPBOARD");
+        }
+
+        using var primary2 = ScriptedOwner.Start(server.Display, "PRIMARY", "fresh 2", time: 2000);
+
+        var clock2 = Stopwatch.StartNew();
+        var r2 = source.Capture(server.Display);
+        clock2.Stop();
+        Assert.True(r2.Ok, r2.Reason);
+        Assert.Equal("fresh 2", r2.Text);
+        Assert.True(clock2.ElapsedMilliseconds < 1000,
+            $"new fresh PRIMARY took {clock2.ElapsedMilliseconds} ms waiting on stalled CLIPBOARD");
+    }
+
+    // ------------------------------------------------------------------ #130
+
+    [Fact]
+    public void A_selection_owned_by_the_attached_ui_process_is_refused()
+    {
+        using var server = PrivateXServer.TryStart(output);
+        if (server is null) return;
+
+        const int uiPid = 999_999;
+        const int otherPid = 888_888;
+        using var clipboardUi = ScriptedOwner.Start(server.Display, "CLIPBOARD", "copied in our ui", time: 2000, pid: uiPid);
+        var source = new X11SelectionSource(clipboardFallback: true, isOwnPid: p => p == uiPid);
+
+        using (var primaryUi = ScriptedOwner.Start(server.Display, "PRIMARY", "text in our ui", time: 1000, pid: uiPid))
+        {
+            var pri = source.Capture(server.Display);
+            Assert.False(pri.Ok);
+            Assert.Contains("VibeSuperTonic's own window", pri.Reason);
+
+            var clip = source.CaptureClipboard(server.Display);
+            Assert.False(clip.Ok);
+            Assert.Contains("VibeSuperTonic's own window", clip.Reason);
+        }
+
+        // Also verify fallback ignores CLIPBOARD owned by UI when PRIMARY is an unchanged foreign window.
+        using var foreignPrimary = ScriptedOwner.Start(server.Display, "PRIMARY", "foreign text", time: 1500, pid: otherPid);
+        Assert.Equal("foreign text", source.Capture(server.Display).Text);
+        var fallback = source.Capture(server.Display);
+        Assert.True(fallback.Ok);
+        Assert.Equal("foreign text", fallback.Text);
+        Assert.DoesNotContain("read from the clipboard", fallback.Notice ?? "");
+    }
+
     // ------------------------------------------------------------ harness
 
     /// <summary>
@@ -371,15 +437,21 @@ public sealed class X11SelectionSourceTests(ITestOutputHelper output)
         public static ScriptedOwner Stalled(string display, string selection) =>
             Create(display, selection, text: null, time: null, pump: false);
 
-        public static ScriptedOwner Start(string display, string selection, string? text, uint? time) =>
-            Create(display, selection, text, time, pump: true);
+        public static ScriptedOwner Start(string display, string selection, string? text, uint? time, int? pid = null) =>
+            Create(display, selection, text, time, pump: true, pid: pid);
 
-        private static ScriptedOwner Create(string display, string selectionName, string? text, uint? time, bool pump)
+        private static ScriptedOwner Create(string display, string selectionName, string? text, uint? time, bool pump, int? pid = null)
         {
             IntPtr dpy = X11Native.XOpenDisplay(display);
             Assert.True(dpy != IntPtr.Zero, $"XOpenDisplay({display}) failed: {PrivateXServer.Diagnose(display)}");
 
             IntPtr window = X11Native.XCreateSimpleWindow(dpy, X11Native.XDefaultRootWindow(dpy), 0, 0, 1, 1, 0, 0, 0);
+            if (pid is int p)
+            {
+                IntPtr pidAtom = X11Native.XInternAtom(dpy, "_NET_WM_PID", false);
+                nint[] pidVal = [(nint)p];
+                OwnerIo.XChangeProperty(dpy, window, pidAtom, X11Native.XA_CARDINAL, 32, 0, pidVal, 1);
+            }
             IntPtr selection = X11Native.XInternAtom(dpy, selectionName, false);
             IntPtr timestamp = X11Native.XInternAtom(dpy, "TIMESTAMP", false);
             IntPtr utf8 = X11Native.XInternAtom(dpy, "UTF8_STRING", false);
@@ -462,7 +534,11 @@ public sealed class X11SelectionSourceTests(ITestOutputHelper output)
         public void Dispose()
         {
             Stop();
-            if (!_abandoned) X11Native.XCloseDisplay(_dpy);
+            if (!_abandoned)
+            {
+                _abandoned = true;
+                X11Native.XCloseDisplay(_dpy);
+            }
         }
     }
 

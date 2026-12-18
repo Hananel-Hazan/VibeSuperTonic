@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Text.RegularExpressions;
 using VibeSuperTonic.Core.Audio;
+using VibeSuperTonic.Core.Settings;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Text;
 
@@ -59,6 +60,25 @@ namespace VibeSuperTonic.Core.Session;
 /// and write no <c>InterChunkSilenceMs</c> at a cut. The first chunk's start and
 /// the last chunk's end are kept. Off here, on in the product.
 /// </param>
+/// <summary>
+/// One contiguous run inside an utterance when script-based voice/language
+/// routing (<c>AutoDetectLanguage</c>) splits a paragraph across multiple voices
+/// or languages. <see cref="Start"/> and <see cref="Length"/> index into the
+/// spoken text slice (starting after <c>startOffset</c>).
+/// </summary>
+public sealed record SpeechUtteranceRun(
+    int Start,
+    int Length,
+    SynthesisOptions Synthesis,
+    string? Language = null,
+    double StretchFactor = 1.0,
+    double PitchSemitones = 0.0,
+    float VolumeScale = 1.0f,
+    int InterChunkSilenceMs = 0,
+    bool TrimChunkEdges = false,
+    bool TrimLeadingSilence = false,
+    int SampleRate = 0);
+
 public sealed record SpeechSessionOptions(
     PronunciationsConfig? Pronunciations = null,
     IReadOnlyList<Regex?>? CompiledPronunciations = null,
@@ -71,7 +91,12 @@ public sealed record SpeechSessionOptions(
     int LeadChunkChars = 64,
     int InterChunkSilenceMs = 0,
     bool CutSecondAtClause = false,
-    bool TrimChunkEdges = false);
+    bool TrimChunkEdges = false,
+    bool TrimLeadingSilence = false,
+    double PitchSemitones = 0.0,
+    string? Language = null,
+    Func<string, IReadOnlyList<SpeechUtteranceRun>>? PlanRuns = null,
+    TextCleanupOptions? TextCleanup = null);
 
 /// <summary>
 /// One utterance at a time, from text to speakers, with a running answer to
@@ -131,6 +156,7 @@ public sealed class SpeechSession : IDisposable
     private Task _worker = Task.CompletedTask;
     private SpeechState _state = SpeechState.Idle;
     private bool _disposed;
+    private bool _unpausedDisposed;
 
     // Pause is a modifier on Preparing and Speaking rather than a state of its
     // own: the hotkey contract has four states and adding a fifth would change
@@ -212,6 +238,12 @@ public sealed class SpeechSession : IDisposable
     public string? CurrentText { get; private set; }
 
     /// <summary>
+    /// The <c>startOffset</c> passed to <see cref="Speak"/> for the active
+    /// utterance, or 0 when idle.
+    /// </summary>
+    public int CurrentStartOffset { get; private set; }
+
+    /// <summary>
     /// The most recent utterance, <em>retained after it ends</em> — unlike
     /// <see cref="CurrentText"/>, which is cleared on the terminal event.
     ///
@@ -264,13 +296,21 @@ public sealed class SpeechSession : IDisposable
     /// update), not a normal path.
     /// </returns>
     public bool Speak(string text, SynthesisOptions synthesisOptions, int startOffset = 0,
-        string? notice = null)
+        string? notice = null, SpeechSessionOptions? sessionOptions = null, bool startPaused = false)
     {
         ArgumentNullException.ThrowIfNull(text);
         ArgumentNullException.ThrowIfNull(synthesisOptions);
         if (startOffset < 0 || startOffset > text.Length)
             throw new ArgumentOutOfRangeException(nameof(startOffset));
 
+        if (startOffset > 0 && startOffset < text.Length
+            && char.IsLowSurrogate(text[startOffset])
+            && char.IsHighSurrogate(text[startOffset - 1]))
+        {
+            startOffset--;
+        }
+
+        var effectiveOptions = sessionOptions ?? _options;
         CancellationTokenSource cts;
         lock (_emitGate)
         {
@@ -286,7 +326,8 @@ public sealed class SpeechSession : IDisposable
                 // Pause that had found the PREVIOUS utterance speaking could
                 // reset the event after this set it, and the new utterance sat
                 // paused before making a sound, with nothing anywhere saying why.
-                _unpaused.Set();
+                if (startPaused) _unpaused.Reset();
+                else _unpaused.Set();
             }
 
             // Set BEFORE the event, not after. A subscriber's natural reaction to
@@ -297,26 +338,36 @@ public sealed class SpeechSession : IDisposable
             // it or a client that uses both sees two different answers for one
             // utterance.
             CurrentText = text;
+            CurrentStartOffset = startOffset;
             LastText = text;
             LastBoundary = null;
 
             // Under _emitGate, so a Stop() racing this cannot announce Stopping
             // before the Preparing it is stopping.
             Emit(SessionEvent.Preparing(text, startOffset, notice));
-        }
+            if (startPaused)
+                Emit(SessionEvent.Of(SessionEventKind.Paused));
 
-        // A DEDICATED THREAD, not the pool. This task blocks for the whole
-        // utterance — paced by the device, seconds at a time — and so does the
-        // renderer it starts, which is the textbook case for LongRunning. On the
-        // pool, the renderer was queued from this worker onto its thread's LOCAL
-        // queue, and the worker then blocked waiting for it: unless another pool
-        // thread happened to be idle to steal it, the first word waited for the
-        // pool's starvation injection, about a second. CI measured 971 ms for one
-        // short sentence against a no-op sink; a busy daemon pays the same second
-        // between a keypress and speech. One thread start per utterance costs
-        // tens of microseconds. See SpeechSessionStressTests, pool starvation.
-        _worker = Task.Factory.StartNew(() => Run(text, startOffset, synthesisOptions, cts),
-            CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            // A DEDICATED THREAD, not the pool. This task blocks for the whole
+            // utterance — paced by the device, seconds at a time — and so does the
+            // renderer it starts, which is the textbook case for LongRunning. On the
+            // pool, the renderer was queued from this worker onto its thread's LOCAL
+            // queue, and the worker then blocked waiting for it: unless another pool
+            // thread happened to be idle to steal it, the first word waited for the
+            // pool's starvation injection, about a second. CI measured 971 ms for one
+            // short sentence against a no-op sink; a busy daemon pays the same second
+            // between a keypress and speech. One thread start per utterance costs
+            // tens of microseconds. See SpeechSessionStressTests, pool starvation.
+            //
+            // Started inside _emitGate and assigned under _gate (matching lock
+            // order: _emitGate, then _gate) so Dispose() cannot observe Preparing
+            // and yet wait on the previous utterance's completed _worker.
+            lock (_gate)
+            {
+                _worker = Task.Factory.StartNew(() => Run(text, startOffset, synthesisOptions, effectiveOptions, cts),
+                    CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            }
+        }
         return true;
     }
 
@@ -365,7 +416,12 @@ public sealed class SpeechSession : IDisposable
             // is about to be thrown away, then release the writer — which may be
             // blocked inside the sink and will only notice between blocks.
             try { cts.Cancel(); } catch (ObjectDisposedException) { /* raced with completion */ }
-            _unpaused.Set();                 // a paused writer must wake to see the flush
+            AfterStopCancel?.Invoke();
+            lock (_gate)
+            {
+                if (!_unpausedDisposed && ReferenceEquals(_cts, cts))
+                    _unpaused.Set();         // a paused writer must wake to see the flush
+            }
             try { _sink.RequestFlush(); } catch { /* the worker's teardown covers it */ }
         }
     }
@@ -373,14 +429,19 @@ public sealed class SpeechSession : IDisposable
     /// <summary>Stop feeding the device. Buffered audio plays out, then silence.</summary>
     public void Pause()
     {
-        // Check and reset under one lock. Reset after releasing it was a pause
-        // that found utterance A speaking and then — if it lost the CPU while A
-        // was stopped and B started — reset the event B's Speak had just set.
-        lock (_gate)
+        // Ordered under _emitGate -> _gate like every other state announcement,
+        // so Paused is never emitted after Stopping or Idle, and subscribers
+        // never run while _gate is held.
+        lock (_emitGate)
         {
-            if (_state is not (SpeechState.Preparing or SpeechState.Speaking)) return;
-            AfterPauseCheck?.Invoke();
-            _unpaused.Reset();
+            lock (_gate)
+            {
+                if (_disposed || _state is not (SpeechState.Preparing or SpeechState.Speaking)) return;
+                if (!_unpaused.IsSet) return;
+                AfterPauseCheck?.Invoke();
+                _unpaused.Reset();
+            }
+            Emit(SessionEvent.Of(SessionEventKind.Paused));
         }
     }
 
@@ -393,6 +454,9 @@ public sealed class SpeechSession : IDisposable
     [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
     public Action? AfterPauseCheck { get; set; }
 
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public Action? AfterStopCancel { get; set; }
+
     /// <summary>
     /// How long an utterance's teardown waits for its renderer to return after
     /// cancelling it. Ten seconds in the product; a test seam, like
@@ -402,7 +466,27 @@ public sealed class SpeechSession : IDisposable
     [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
     public TimeSpan RendererStopTimeout { get; set; } = TimeSpan.FromSeconds(10);
 
-    public void Resume() => _unpaused.Set();
+    /// <summary>
+    /// How long <see cref="Dispose"/> waits for the worker thread to finish
+    /// before leaving <see cref="_unpaused"/> for the garbage collector instead of
+    /// disposing it under a still-running worker. Never set outside tests.
+    /// </summary>
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public TimeSpan DisposeTimeout { get; set; } = TimeSpan.FromSeconds(10);
+
+    public void Resume()
+    {
+        lock (_emitGate)
+        {
+            lock (_gate)
+            {
+                if (_disposed || _state is not (SpeechState.Preparing or SpeechState.Speaking)) return;
+                if (_unpaused.IsSet) return;
+                _unpaused.Set();
+            }
+            Emit(SessionEvent.Of(SessionEventKind.Resumed));
+        }
+    }
 
     /// <summary>
     /// Stop whatever is playing and immediately speak <paramref name="text"/>
@@ -423,7 +507,8 @@ public sealed class SpeechSession : IDisposable
     /// </summary>
     /// <returns>False if the previous utterance did not release in time.</returns>
     public bool Restart(string text, SynthesisOptions synthesisOptions, int timeoutMs = 3000,
-        int startOffset = 0, string? notice = null)
+        int startOffset = 0, string? notice = null, SpeechSessionOptions? sessionOptions = null,
+        bool startPaused = false)
     {
         ArgumentNullException.ThrowIfNull(text);
         ArgumentNullException.ThrowIfNull(synthesisOptions);
@@ -438,7 +523,7 @@ public sealed class SpeechSession : IDisposable
         Stop();                                   // returns immediately if already Idle
         try { worker.Wait(timeoutMs); } catch { /* faulted or cancelled: either way it is done */ }
 
-        return Speak(text, synthesisOptions, startOffset, notice);
+        return Speak(text, synthesisOptions, startOffset, notice, sessionOptions, startPaused);
     }
 
     /// <summary>Wait for the current utterance to finish or stop. For tests and shutdown.</summary>
@@ -466,15 +551,9 @@ public sealed class SpeechSession : IDisposable
     /// would make the offsets depend on text nobody is going to hear.</para>
     /// </param>
     private void Run(string text, int startOffset, SynthesisOptions synthesisOptions,
-        CancellationTokenSource cts)
+        SpeechSessionOptions options, CancellationTokenSource cts)
     {
         var token = cts.Token;
-
-        // Snapshot once. Options is swappable (reload), and every read below
-        // has to see the same generation of config: the pipeline map, the chunk
-        // boundaries and the offset maps are all computed from it and are only
-        // consistent with each other.
-        var options = _options;
 
         var scheduler = new BoundaryScheduler();
         var clock = new PlaybackClock(_sink.SampleRate, options.PrimeMs);
@@ -522,23 +601,62 @@ public sealed class SpeechSession : IDisposable
 
         try
         {
-            // The composition the Windows engine uses, in the one order that is
-            // correct: prepare once, chunk the result, then chain each chunk's
-            // map onto the pipeline's. Reversing it is R-2; skipping the chunk
-            // map is R-14.
-            string spoken = SynthTextPipeline.Prepare(
-                startOffset == 0 ? text : text[startOffset..],
-                options.Pronunciations, options.CompiledPronunciations, out var pipelineMap);
+            string activeText = startOffset == 0 ? text : text[startOffset..];
+            var runs = options.PlanRuns?.Invoke(activeText);
+            if (runs is null || runs.Count == 0)
+            {
+                runs =
+                [
+                    new SpeechUtteranceRun(
+                        Start: 0,
+                        Length: activeText.Length,
+                        Synthesis: synthesisOptions,
+                        Language: options.Language ?? (synthesisOptions as SupertonicOptions)?.Language,
+                        StretchFactor: options.StretchFactor,
+                        PitchSemitones: options.PitchSemitones,
+                        VolumeScale: options.VolumeScale,
+                        InterChunkSilenceMs: options.InterChunkSilenceMs,
+                        TrimChunkEdges: options.TrimChunkEdges,
+                        TrimLeadingSilence: options.TrimLeadingSilence,
+                        SampleRate: 0),
+                ];
+            }
 
-            // Whitespace-only chunks are dropped rather than rendered. A model
-            // asked to speak "" still produces audio — a breath, or a click —
-            // and an empty selection is meant to be a no-op, not a noise. The
-            // chunker can also emit one mid-text from a run of separators.
-            var chunks = SentenceChunker
-                .ChunkWithOffsets(spoken, options.MaxChunkChars, options.MinChunkChars,
-                    options.LeadChunkChars, options.CutSecondAtClause)
-                .Where(c => !string.IsNullOrWhiteSpace(c.Text))
-                .ToList();
+            // The composition the Windows engine uses, in the one order that is
+            // correct: prepare once per run, chunk the result, then chain each
+            // chunk's map onto the pipeline's. Reversing it is R-2; skipping the
+            // chunk map is R-14.
+            var chunks = new List<(string Text, TextOffsetMap ComposedMap, int SourceBase, SpeechUtteranceRun Run)>();
+            foreach (var run in runs)
+            {
+                int runStart = Math.Clamp(run.Start, 0, activeText.Length);
+                int runLen = Math.Clamp(run.Length, 0, activeText.Length - runStart);
+                if (runLen == 0 && activeText.Length > 0) continue;
+
+                string slice = activeText.Substring(runStart, runLen);
+                string? activeLang = run.Language ?? (run.Synthesis as SupertonicOptions)?.Language;
+                string spoken = SynthTextPipeline.Prepare(
+                    slice, options.Pronunciations, options.CompiledPronunciations, out var pipelineMap, activeLang, options.TextCleanup);
+
+                bool firstRunWithChunks = chunks.Count == 0;
+                foreach (var c in SentenceChunker.ChunkWithOffsets(
+                             spoken, options.MaxChunkChars, options.MinChunkChars,
+                             firstRunWithChunks ? options.LeadChunkChars : 0,
+                             firstRunWithChunks && options.CutSecondAtClause))
+                {
+                    // Whitespace-only chunks are dropped rather than rendered. A model
+                    // asked to speak "" still produces audio — a breath, or a click —
+                    // and an empty selection is meant to be a no-op, not a noise.
+                    if (!string.IsNullOrWhiteSpace(c.Text))
+                    {
+                        chunks.Add((
+                            c.Text,
+                            TextOffsetMap.Chain(c.Map, pipelineMap),
+                            startOffset + runStart,
+                            run));
+                    }
+                }
+            }
 
             if (chunks.Count == 0)
             {
@@ -570,41 +688,31 @@ public sealed class SpeechSession : IDisposable
                     for (int i = 0; i < chunks.Count; i++)
                     {
                         token.ThrowIfCancellationRequested();
-                        short[] pcm = _synth.Synthesize(chunks[i].Text, synthesisOptions, token);
+                        var current = chunks[i];
+                        short[] pcm = _synth.Synthesize(current.Text, current.Run.Synthesis, token);
+                        int synthRate = current.Run.SampleRate > 0 ? current.Run.SampleRate : _synth.SampleRate;
 
                         // DSP here, in the renderer, and NOT on the write path.
-                        // Two reasons, both load-bearing:
-                        //
-                        //  - It is CPU work, and the consumer loop is paced by
-                        //    the device; doing it there would stall writes and
-                        //    show up as an underrun rather than as slowness.
-                        //  - The stretch CHANGES THE FRAME COUNT, and the
-                        //    consumer plans word boundaries from pcm.Length.
-                        //    Stretching before the queue means boundaries are
-                        //    planned against the audio that will actually be
-                        //    heard, so nothing needs retiming and the playback
-                        //    clock stays the only source of position. Applying
-                        //    it after planning would desynchronise every
-                        //    highlight by the stretch ratio.
-                        // The rate the SYNTHESIZER rendered at, which is what
-                        // this buffer is — not the sink's, even though the two
-                        // agree by the time anything is written. They are
-                        // separately owned: the sink re-tunes to follow the
-                        // engine between utterances, and reading it here would
-                        // make the DSP depend on that having already happened.
-                        if (options.TrimChunkEdges)
-                        {
-                            // Before the stretch and before the queue, for the
-                            // stretch's reason below: boundaries are planned from
-                            // pcm.Length, so the audio planned is the audio heard.
-                            bool midBefore = i > 0 && !SentenceChunker.EndsSentence(chunks[i - 1].Text);
-                            bool midAfter = i + 1 < chunks.Count && !SentenceChunker.EndsSentence(chunks[i].Text);
-                            pcm = EdgeSilence.Trim(pcm, _synth.SampleRate,
-                                i == 0 ? -1 : midBefore ? EdgeSilence.ClauseKeepMs : EdgeSilence.SentenceKeepMs,
-                                i + 1 == chunks.Count ? -1 : midAfter ? EdgeSilence.ClauseKeepMs : EdgeSilence.SentenceKeepMs);
-                        }
-                        pcm = TimeStretch.Stretch(pcm, options.StretchFactor, _synth.SampleRate);
-                        SpeechRate.ApplyGain(pcm, options.VolumeScale);
+                        // Stretching, pitch-shifting and edge-trimming before the
+                        // queue means boundaries are planned against the exact audio
+                        // frame count that will actually be heard.
+                        bool midBefore = i > 0 && !SentenceChunker.EndsSentence(chunks[i - 1].Text);
+                        bool midAfter = i + 1 < chunks.Count && !SentenceChunker.EndsSentence(current.Text);
+                        int keepLead = i == 0
+                            ? (current.Run.TrimLeadingSilence ? EdgeSilence.LeadKeepMs : -1)
+                            : (current.Run.TrimChunkEdges ? (midBefore ? EdgeSilence.ClauseKeepMs : EdgeSilence.SentenceKeepMs) : -1);
+                        int keepTrail = i + 1 == chunks.Count
+                            ? -1
+                            : (current.Run.TrimChunkEdges ? (midAfter ? EdgeSilence.ClauseKeepMs : EdgeSilence.SentenceKeepMs) : -1);
+                        if (keepLead >= 0 || keepTrail >= 0)
+                            pcm = EdgeSilence.Trim(pcm, synthRate, keepLead, keepTrail);
+
+                        double pitchFactor = PitchShift.SemitonesToFactor(
+                            Math.Clamp(current.Run.PitchSemitones, PitchShift.MinSemitones, PitchShift.MaxSemitones));
+                        pcm = PitchShift.Apply(pcm, current.Run.StretchFactor, pitchFactor, synthRate);
+                        if (synthRate != _sink.SampleRate)
+                            pcm = PitchShift.ResampleToRate(pcm, synthRate, _sink.SampleRate);
+                        SpeechRate.ApplyGain(pcm, current.Run.VolumeScale);
 
                         rendered.Add((i, pcm), token);
                     }
@@ -627,20 +735,12 @@ public sealed class SpeechSession : IDisposable
             int blockFrames = (int)Math.Clamp((long)_sink.SampleRate * options.WriteBlockMs / 1000, 1, 1 << 20);
             var planned = new List<BoundaryEvent>();
 
-            long gapFrames = options.InterChunkSilenceMs > 0
-                ? Math.Max(1, (long)_sink.SampleRate * options.InterChunkSilenceMs / 1000)
-                : 0;
+            short[]? silence = null;
 
-            // One block of zeros, allocated once and never written to, written
-            // as many times as the gap needs. Read-only to the sink; and sized
-            // by the block rather than the gap, so no setting can make the gap
-            // an allocation — 50 s was 4 MB, and int.MaxValue ms would not fit.
-            short[]? silence = gapFrames > 0 ? new short[(int)Math.Min(blockFrames, gapFrames)] : null;
-
-            // Only called when gapFrames > 0, which is exactly when silence exists.
             void WriteSilence(long frames)
             {
-                short[] block = silence!;
+                silence ??= new short[(int)Math.Min(blockFrames, frames)];
+                short[] block = silence;
                 for (long left = frames; left > 0; left -= block.Length)
                     WriteFrames(left >= block.Length ? block : block[..(int)left]);
             }
@@ -664,17 +764,6 @@ public sealed class SpeechSession : IDisposable
 
                     if (!started)
                     {
-                        // First audio accepted by the device. Not "first audio
-                        // heard" — that is the clock's business — but it is the
-                        // moment the session stops being able to fail silently,
-                        // and the moment the tray should stop blinking.
-                        //
-                        // Only FROM Preparing. A stop that landed during
-                        // Preparing has set Stopping and not yet cancelled, and
-                        // this write used to overwrite it with Speaking — so the
-                        // cancel then arrived at an utterance whose state said
-                        // nobody had asked, and an ordinary stop was logged as
-                        // the "should not be reachable" error below.
                         started = true;
                         if (PromoteToSpeaking())
                             Emit(SessionEvent.Of(SessionEventKind.Started));
@@ -688,14 +777,6 @@ public sealed class SpeechSession : IDisposable
             int taken = 0;
             while (true)
             {
-                // WHAT AN UNDERRUN IS HERE: the device ran out of audio while this
-                // loop waited for the renderer. Measured around the one blocking
-                // call, against what the device still held when the wait began —
-                // see UnderrunPolicy. The first chunk is exempt: waiting for it
-                // is the pipeline's start-up latency, not a gap in anything heard.
-                // (Equivalent to the foreach over GetConsumingEnumerable this
-                // replaced: TryTake with an infinite timeout returns false only
-                // when adding is complete and the queue is empty.)
                 double bufferedMs = taken > 0 ? _sink.LatencyUsec / 1000.0 : 0;
                 long waitStart = System.Diagnostics.Stopwatch.GetTimestamp();
                 if (!rendered.TryTake(out var item, Timeout.Infinite, token)) break;
@@ -704,34 +785,22 @@ public sealed class SpeechSession : IDisposable
                     Interlocked.Increment(ref _underruns);
 
                 var (index, pcm) = item;
+                var current = chunks[index];
                 planned.Clear();
                 BoundaryPlanner.PlanChunk(
-                    planned, chunks[index].Text,
-                    TextOffsetMap.Chain(chunks[index].Map, pipelineMap),
-                    sourceBase: startOffset, chunkFrames: pcm.Length, streamStartFrame: streamFrame);
+                    planned, current.Text,
+                    current.ComposedMap,
+                    sourceBase: current.SourceBase, chunkFrames: pcm.Length, streamStartFrame: streamFrame);
                 scheduler.AddRange(planned);
                 streamFrame += pcm.Length;
 
                 WriteFrames(pcm);
 
-                // The gap the Windows engine writes between chunks, from the same
-                // settings key, so one settings.json paces both platforms alike.
-                //
-                // Counted into streamFrame as well as written, and that is the
-                // half that is easy to omit: the NEXT chunk is planned against
-                // streamFrame, so a gap the planner did not know about would
-                // schedule every subsequent boundary early — by 200 ms after the
-                // first sentence and by a growing multiple of that after the
-                // rest. It would sound perfect and highlight the wrong word,
-                // which is trap 12 exactly.
-                //
-                // Not after the last chunk: that is trailing silence before the
-                // drain, which delays Finished to no end. Windows guards the same
-                // way — it writes the gap only when another chunk follows.
-                // Nor at a cut made mid-sentence when edges are trimmed: that
-                // boundary is a comma, and the trimmed edges already are its pause.
+                long gapFrames = current.Run.InterChunkSilenceMs > 0
+                    ? Math.Max(1, (long)_sink.SampleRate * current.Run.InterChunkSilenceMs / 1000)
+                    : 0;
                 if (gapFrames > 0 && index + 1 < chunks.Count
-                    && !(options.TrimChunkEdges && !SentenceChunker.EndsSentence(chunks[index].Text)))
+                    && !(current.Run.TrimChunkEdges && !SentenceChunker.EndsSentence(current.Text)))
                 {
                     streamFrame += gapFrames;
                     WriteSilence(gapFrames);
@@ -870,6 +939,7 @@ public sealed class SpeechSession : IDisposable
         // Cleared after the terminal event, not before: a subscriber reacting to
         // Finished may want to know what finished.
         CurrentText = null;
+        CurrentStartOffset = 0;
         LastBoundary = null;
 
         SetStateLocked(SpeechState.Idle);
@@ -938,7 +1008,17 @@ public sealed class SpeechSession : IDisposable
         }
 
         Stop();
-        try { _worker.Wait(TimeSpan.FromSeconds(10)); } catch { /* stopping */ }
-        _unpaused.Dispose();
+        Task worker;
+        lock (_gate) worker = _worker;
+        bool completed = false;
+        try { completed = worker.Wait(DisposeTimeout); } catch { completed = true; }
+        if (completed)
+        {
+            lock (_gate)
+            {
+                _unpausedDisposed = true;
+                _unpaused.Dispose();
+            }
+        }
     }
 }

@@ -235,6 +235,69 @@ public sealed class WaylandAutoCopyTests
         Assert.True(opened[0].Disposed);
     }
 
+    [Fact]
+    public void AutoCopy_restores_prior_clipboard_when_unchanged_and_skips_when_user_changed_it()
+    {
+        var d = new Desktop
+        {
+            Primary = "Old.",
+            Clipboard = "User important clipboard",
+            Highlighted = "AutoCopied highlight",
+        };
+        string? restored = null;
+        var restorer = new RecordingRestorer(t => { restored = t; d.Clipboard = t; });
+        var source = new WaylandSelectionSource(
+            false,
+            isPrimary => new WaylandNative.WaylandCapture(true, true, true, isPrimary ? d.Primary : d.Clipboard, null),
+            d,
+            copyWaitMs: 60,
+            clipboardRestorer: restorer);
+
+        var res = source.Capture();
+        Assert.True(res.Ok);
+        Assert.Equal("AutoCopied highlight", res.Text);
+        Assert.Equal("User important clipboard", restored);
+        Assert.Equal("User important clipboard", d.Clipboard);
+
+        // If user changed the clipboard concurrently before restore check, never clobber it.
+        restored = null;
+        int clipReads = 0;
+        var d2 = new Desktop
+        {
+            Primary = "Old.",
+            Clipboard = "Initial",
+            Highlighted = "AutoCopied",
+        };
+        var source2 = new WaylandSelectionSource(
+            false,
+            isPrimary =>
+            {
+                if (isPrimary) return new(true, true, true, d2.Primary, null);
+                clipReads++;
+                // Read 1 = before ("Initial"), Read 2 = poll ("AutoCopied"), Read 3 = restore check (user copied "NewUserCopy").
+                string val = clipReads switch
+                {
+                    1 => "Initial",
+                    2 => "AutoCopied",
+                    _ => "NewUserCopy",
+                };
+                return new(true, true, true, val, null);
+            },
+            d2,
+            copyWaitMs: 60,
+            clipboardRestorer: new RecordingRestorer(t => restored = t));
+
+        var res2 = source2.Capture();
+        Assert.True(res2.Ok);
+        Assert.Equal("AutoCopied", res2.Text);
+        Assert.Null(restored);
+    }
+
+    private sealed class RecordingRestorer(Action<string> onRestore) : IClipboardRestorer
+    {
+        public void Restore(string text) => onRestore(text);
+    }
+
     private sealed class CountingReader(Desktop d) : WaylandSelectionSource.ISelectionReader
     {
         public int Reads;
@@ -249,5 +312,115 @@ public sealed class WaylandAutoCopyTests
         }
 
         public void Dispose() => Disposed = true;
+    }
+
+    // ---- #132, #44/#110, #109 -------------------------------------------------
+
+    [Fact]
+    public void PortalCopyKey_reports_setup_failure_without_immediately_reprompting()
+    {
+        int setupsStarted = 0;
+        string tempDir = Path.Combine(Path.GetTempPath(), $"vst-pck-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            using var portal = new PortalCopyKey(tempDir, _ => { }, () =>
+            {
+                Interlocked.Increment(ref setupsStarted);
+                return Task.CompletedTask;
+            });
+            portal.RecordSetupFailureForTest("the desktop did not allow the key press");
+
+            // First press after failure reports the failure reason WITHOUT re-popping the dialog.
+            var afterFailure = portal.Send();
+            Assert.False(afterFailure.Sent);
+            Assert.False(afterFailure.Pending);
+            Assert.Contains("did not allow", afterFailure.Why);
+            Assert.Equal(0, Volatile.Read(ref setupsStarted));
+
+            // Subsequent press starts a new setup attempt ("Press again to be asked once more").
+            var retry = portal.Send();
+            Assert.False(retry.Sent);
+            Assert.True(retry.Pending);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Failed_key_press_surfaces_failure_reason_on_fallback_notice_and_empty_selection()
+    {
+        var d = new Desktop { Primary = "Selected.", Clipboard = "x", Result = new(false, "the desktop did not allow the key press") };
+        var fallback = d.Source().Capture();
+        Assert.True(fallback.Ok);
+        Assert.Equal("Selected.", fallback.Text);
+        Assert.Contains("did not allow", fallback.Notice);
+
+        var empty = new Desktop { Primary = null, Clipboard = null, Result = new(false, "the desktop did not allow the key press") };
+        var emptyResult = empty.Source().Capture();
+        Assert.False(emptyResult.Ok);
+        Assert.Contains("did not allow", emptyResult.Reason);
+    }
+
+    [Fact]
+    public void AutoCopy_skips_pressing_Ctrl_C_when_own_UI_window_is_focused()
+    {
+        var d = new Desktop { Primary = "External passage.", Clipboard = "x", Highlighted = "Reader tab selection." };
+        bool focused = true;
+        var source = new WaylandSelectionSource(false,
+            isPrimary => new(true, true, true, isPrimary ? d.Primary : d.Clipboard, null),
+            d, copyWaitMs: 60, uiFocused: () => focused);
+
+        var whileFocused = source.Capture();
+        Assert.True(whileFocused.Ok);
+        Assert.Equal("External passage.", whileFocused.Text);
+        Assert.Equal(0, d.KeysSent);
+
+        // Once another application has focus, AutoCopy works normally again.
+        focused = false;
+        var whileUnfocused = source.Capture();
+        Assert.True(whileUnfocused.Ok);
+        Assert.Equal("Reader tab selection.", whileUnfocused.Text);
+        Assert.Equal(1, d.KeysSent);
+    }
+
+    [Fact]
+    public void OfferTracker_keeps_unassigned_offers_across_turns_and_destroys_only_overwritten_offers()
+    {
+        var destroyed = new List<IntPtr>();
+        var tracker = new WaylandNative.OfferTracker(destroyed.Add);
+
+        IntPtr offerA = new(101);
+        IntPtr offerB = new(202);
+
+        // Turn 1 (wlroots/Sway): compositor sends data_offer(A) + mime before selection(A) arrives.
+        tracker.OnDataOffer(offerA);
+        tracker.OnOfferMime(offerA, "text/plain;charset=utf-8");
+        tracker.DestroyReplacedOffers();
+
+        Assert.Empty(destroyed);
+        Assert.True(tracker.Offers.ContainsKey(offerA));
+
+        // Turn 2: selection(A) arrives.
+        tracker.OnSelection(offerA);
+        tracker.DestroyReplacedOffers();
+        Assert.Empty(destroyed);
+        Assert.Equal(offerA, tracker.ClipboardOffer);
+
+        // Turn 3: data_offer(B) arrives before selection(B).
+        tracker.OnDataOffer(offerB);
+        tracker.OnOfferMime(offerB, "text/plain;charset=utf-8");
+        tracker.DestroyReplacedOffers();
+        Assert.Empty(destroyed);
+        Assert.True(tracker.Offers.ContainsKey(offerB));
+
+        // Turn 4: selection(B) overwrites selection(A) -> only now is A destroyed!
+        tracker.OnSelection(offerB);
+        tracker.DestroyReplacedOffers();
+        Assert.Equal([offerA], destroyed);
+        Assert.False(tracker.Offers.ContainsKey(offerA));
+        Assert.True(tracker.Offers.ContainsKey(offerB));
     }
 }

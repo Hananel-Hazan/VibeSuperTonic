@@ -108,10 +108,11 @@ internal sealed class Voices
     /// </param>
     internal Process StartNeural(
         string text, string? voice, string? language = null, int rate = 0,
-        int volume = 0, bool marks = false)
+        int volume = 0, bool marks = false, int pitch = 0)
     {
         var psi = Base(CtlPath);
-        foreach (string argument in NeuralArguments(voice, language, rate, volume, marks))
+        psi.Environment["VST_CLIENT"] = VibeSuperTonic.Core.Ipc.Request.ClientKindSpeechd;
+        foreach (string argument in NeuralArguments(voice, language, rate, volume, marks, pitch))
             psi.ArgumentList.Add(argument);
         return Start(psi, text);
     }
@@ -123,7 +124,7 @@ internal sealed class Voices
     /// </summary>
     internal static IReadOnlyList<string> NeuralArguments(
         string? voice, string? language, int rate,
-        int volume = 0, bool marks = false)
+        int volume = 0, bool marks = false, int pitch = 0)
     {
         var arguments = new List<string> { "render", "--out", "-" };
 
@@ -141,6 +142,12 @@ internal sealed class Voices
         {
             arguments.Add("--volume");
             arguments.Add(volume.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+
+        if (pitch != 0)
+        {
+            arguments.Add("--pitch");
+            arguments.Add(pitch.ToString(System.Globalization.CultureInfo.InvariantCulture));
         }
 
         if (marks) arguments.Add("--marks");
@@ -179,10 +186,10 @@ internal sealed class Voices
     /// <param name="rateAdj">An SSML fragment's own rate adjustment, −10..10.</param>
     /// <param name="echo">How a <c>CHAR</c> is said; the default is ordinary text.</param>
     internal Process StartEspeak(
-        string text, string? language, int rate, int volume = 0, int rateAdj = 0, EspeakEcho echo = default)
+        string text, string? language, int rate, int volume = 0, int rateAdj = 0, EspeakEcho echo = default, int pitch = 0)
     {
         var psi = Base(EspeakPath);
-        foreach (string argument in EspeakArguments(language, rate, volume, rateAdj, echo))
+        foreach (string argument in EspeakArguments(language, rate, volume, rateAdj, echo, pitch))
             psi.ArgumentList.Add(argument);
         return Start(psi, text);
     }
@@ -192,7 +199,7 @@ internal sealed class Voices
     /// reason <see cref="NeuralArguments"/> is.
     /// </summary>
     internal IReadOnlyList<string> EspeakArguments(
-        string? language, int rate, int volume = 0, int rateAdj = 0, EspeakEcho echo = default)
+        string? language, int rate, int volume = 0, int rateAdj = 0, EspeakEcho echo = default, int pitch = 0)
     {
         var args = new List<string>
         {
@@ -209,6 +216,12 @@ internal sealed class Voices
         {
             args.Add("-a");
             args.Add(EspeakAmplitude(volume).ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+
+        if (pitch != 0)
+        {
+            args.Add("-p");
+            args.Add(EspeakPitch(pitch).ToString(System.Globalization.CultureInfo.InvariantCulture));
         }
 
         if (!string.IsNullOrWhiteSpace(language))
@@ -283,6 +296,8 @@ internal sealed class Voices
     /// </summary>
     internal static int EspeakAmplitude(int volume) =>
         Math.Clamp((int)Math.Round(100 * SpeechRate.SpeechdVolumeScale(volume)), 0, 200);
+
+    internal static int EspeakPitch(int pitch) => SpeechRate.SpeechdEspeakPitch(pitch);
 
     private static ProcessStartInfo Base(string file) => new()
     {

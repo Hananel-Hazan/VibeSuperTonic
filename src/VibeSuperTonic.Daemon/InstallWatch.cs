@@ -111,8 +111,7 @@ internal static class InstallWatch
                 // the shortcut invokes, which is not a path and must not be
                 // stat-ed — `Exec=/opt/vst/vst-ctl read` names one file.
                 string command = line["Exec=".Length..].Trim();
-                string program = command.Split(' ', StringSplitOptions.RemoveEmptyEntries)
-                    .FirstOrDefault() ?? "";
+                string program = ExtractExecProgram(command);
 
                 // Only absolute paths. A bare name is resolved through $PATH by
                 // the desktop environment, and deciding it is missing from in
@@ -127,5 +126,53 @@ internal static class InstallWatch
         catch (Exception) { /* not our file, and not worth a failed start */ }
 
         return broken;
+    }
+
+    internal static string ExtractExecProgram(string command)
+    {
+        if (string.IsNullOrWhiteSpace(command)) return "";
+        ReadOnlySpan<char> s = command.AsSpan().TrimStart();
+        if (s.IsEmpty) return "";
+
+        var sb = new System.Text.StringBuilder(s.Length);
+        if (s[0] is '"' or '\'')
+        {
+            char quote = s[0];
+            for (int i = 1; i < s.Length; i++)
+            {
+                char ch = s[i];
+                if (ch == '\\' && i + 1 < s.Length && (quote == '"' || s[i + 1] == quote))
+                {
+                    sb.Append(s[++i]);
+                }
+                else if (ch == quote)
+                {
+                    break;
+                }
+                else
+                {
+                    sb.Append(ch);
+                }
+            }
+            return sb.ToString();
+        }
+
+        for (int i = 0; i < s.Length; i++)
+        {
+            char ch = s[i];
+            if (ch == '\\' && i + 1 < s.Length)
+            {
+                sb.Append(s[++i]);
+            }
+            else if (char.IsWhiteSpace(ch))
+            {
+                break;
+            }
+            else
+            {
+                sb.Append(ch);
+            }
+        }
+        return sb.ToString();
     }
 }

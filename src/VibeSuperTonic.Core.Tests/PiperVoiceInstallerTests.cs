@@ -46,6 +46,8 @@ public class PiperVoiceInstallerTests : IDisposable
         private readonly HttpListener _listener = new();
         private readonly Dictionary<string, byte[]> _files = new();
         private readonly HashSet<string> _truncate = new();
+        private readonly Dictionary<string, (byte[] Body, int StallAfter, TaskCompletionSource Stalled)> _stalling = new();
+        public List<(string Path, string? Range)> Requests { get; } = new();
         public string Prefix { get; }
 
         public Server()
@@ -71,6 +73,12 @@ public class PiperVoiceInstallerTests : IDisposable
             return Prefix + name;
         }
 
+        public string AddStallingRanged(string name, byte[] content, int stallAfter, TaskCompletionSource stalled)
+        {
+            _stalling[name] = (content, stallAfter, stalled);
+            return Prefix + name;
+        }
+
         private async Task Serve()
         {
             while (_listener.IsListening)
@@ -79,25 +87,48 @@ public class PiperVoiceInstallerTests : IDisposable
                 try { ctx = await _listener.GetContextAsync(); }
                 catch { return; }
 
-                string name = ctx.Request.Url!.AbsolutePath.TrimStart('/');
-                try
+                _ = Task.Run(async () =>
                 {
-                    if (!_files.TryGetValue(name, out var body))
+                    string name = ctx.Request.Url!.AbsolutePath.TrimStart('/');
+                    lock (Requests) Requests.Add((name, ctx.Request.Headers["Range"]));
+                    try
                     {
-                        ctx.Response.StatusCode = 404;
+                        if (_stalling.TryGetValue(name, out var s))
+                        {
+                            if (ctx.Request.Headers["Range"] is { } r && r.StartsWith("bytes=") && r.EndsWith("-"))
+                            {
+                                int start = int.Parse(r[6..^1]);
+                                ctx.Response.StatusCode = 206;
+                                ctx.Response.AddHeader("Content-Range", $"bytes {start}-{s.Body.Length - 1}/{s.Body.Length}");
+                                ctx.Response.ContentLength64 = s.Body.Length - start;
+                                await ctx.Response.OutputStream.WriteAsync(s.Body.AsMemory(start));
+                            }
+                            else
+                            {
+                                ctx.Response.ContentLength64 = s.Body.Length;
+                                await ctx.Response.OutputStream.WriteAsync(s.Body.AsMemory(0, s.StallAfter));
+                                await ctx.Response.OutputStream.FlushAsync();
+                                s.Stalled.TrySetResult();
+                                await Task.Delay(10_000);
+                            }
+                        }
+                        else if (!_files.TryGetValue(name, out var body))
+                        {
+                            ctx.Response.StatusCode = 404;
+                        }
+                        else
+                        {
+                            // A truncated response is the mirror failure the
+                            // downloader's re-verify rule exists for: the transfer
+                            // succeeds and the bytes are wrong.
+                            var send = _truncate.Contains(name) ? body[..(body.Length / 2)] : body;
+                            ctx.Response.ContentLength64 = send.Length;
+                            await ctx.Response.OutputStream.WriteAsync(send);
+                        }
                     }
-                    else
-                    {
-                        // A truncated response is the mirror failure the
-                        // downloader's re-verify rule exists for: the transfer
-                        // succeeds and the bytes are wrong.
-                        var send = _truncate.Contains(name) ? body[..(body.Length / 2)] : body;
-                        ctx.Response.ContentLength64 = send.Length;
-                        await ctx.Response.OutputStream.WriteAsync(send);
-                    }
-                }
-                catch { /* client went away */ }
-                finally { try { ctx.Response.Close(); } catch { } }
+                    catch { /* client went away */ }
+                    finally { try { ctx.Response.Close(); } catch { } }
+                });
             }
         }
 
@@ -460,5 +491,44 @@ public class PiperVoiceInstallerTests : IDisposable
         Assert.Equal("piper", PiperVoiceInstaller.StoreFolderName);
         Assert.Equal("calibration.json", PiperVoiceInstaller.CalibrationFileName);
         Assert.Equal(Path.Combine(_root, "piper"), NewInstaller().StoreRoot);
+    }
+
+    // -------------------------------------------------------- #115 part resume
+
+    [Fact]
+    public async Task Cancelling_mid_install_keeps_part_file_and_next_install_resumes()
+    {
+        using var server = new Server();
+        var onnx = new byte[400_000];
+        new Random(11).NextBytes(onnx);
+        var cfg = Encoding.UTF8.GetBytes("""{"audio":{"sample_rate":22050}}""");
+        var stalled = new TaskCompletionSource();
+        var voice = Voice("en_US-resume-high",
+            server.AddStallingRanged("resume.onnx", onnx, 200_000, stalled), onnx,
+            server.Add("resume.onnx.json", cfg), cfg);
+
+        var installer = NewInstaller();
+        using var cts = new CancellationTokenSource();
+        var run = installer.InstallAsync(voice, null, null, cts.Token);
+        await stalled.Task;
+        await Task.Delay(300);
+        cts.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+
+        string dir = installer.DirectoryFor("en_US-resume-high");
+        string partPath = Path.Combine(dir, "en_US-resume-high.onnx.part");
+        Assert.False(installer.IsInstalled("en_US-resume-high"));
+        Assert.True(File.Exists(partPath));
+        long kept = new FileInfo(partPath).Length;
+        Assert.InRange(kept, 1, onnx.Length - 1);
+
+        var resumed = await installer.InstallAsync(voice, null, null, CancellationToken.None);
+        Assert.True(resumed.Ok, resumed.Message);
+        Assert.True(installer.IsInstalled("en_US-resume-high"));
+        Assert.False(File.Exists(partPath));
+        Assert.Equal(onnx, File.ReadAllBytes(Path.Combine(dir, "en_US-resume-high.onnx")));
+        lock (server.Requests)
+            Assert.Contains(server.Requests, r => r.Path == "resume.onnx" && r.Range == $"bytes={kept}-");
     }
 }

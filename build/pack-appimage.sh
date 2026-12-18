@@ -11,8 +11,8 @@
 # composed, at dist/release-linux/VibeSuperTonic, and refuses to run if that
 # tree is absent or reports a different version.
 #
-# That is the whole design. The tarball's six assertions — one version across
-# three binaries, a native vst-ctl rather than a managed apphost, no models, no
+# That is the whole design. The tarball's twelve assertions — one version across
+# four binaries, a native vst-ctl rather than a managed apphost, no models, no
 # 330 MB CUDA provider, install-gpu.sh fetching the ORT version the daemon links,
 # and a glibc floor that has not risen — are properties of a composed tree, so
 # consuming that tree inherits them instead of copying them somewhere they can
@@ -71,6 +71,12 @@ fi
 
 staging="$root/dist/release-linux/VibeSuperTonic"
 appdir="$root/dist/build-linux/AppDir"
+squash="$root/dist/build-linux/app.squashfs"
+_cleanup_appimage_stage() {
+    rm -rf "$appdir" "$squash"
+    rmdir "$root/dist/build-linux" 2>/dev/null || true
+}
+trap _cleanup_appimage_stage EXIT
 # A FIXED RELEASE TAG, never `continuous`: that tag is rebuilt upstream (its
 # asset changed on 2026-09-28 and again 2026-10-19) and a pin on a moving target
 # goes stale. Tag 20251108 is immutable in practice; 944632 bytes. The hash
@@ -100,7 +106,7 @@ for tool in mksquashfs curl sha256sum; do
        squashfs-tools provides mksquashfs."
 done
 
-# ASSERTION 1, inherited and re-asked of THIS tree. pack-tar.sh asserts the three
+# ASSERTION 1, inherited and re-asked of THIS tree. pack-tar.sh asserts the four
 # binaries agree before it archives; asking again here is what catches the
 # sequence that actually happens — a tarball built yesterday, a rebuild since,
 # and an AppImage packaged from whatever is on disk now.
@@ -168,7 +174,7 @@ mkdir -p "$appdir/usr/lib/vibesupertonic" \
 cp -a "$staging/." "$appdir/usr/lib/vibesupertonic/"
 
 # AppRun. One entry point, several programs — an AppImage has exactly one, and
-# this product is three binaries plus two shell scripts.
+# this product is four binaries plus shell helpers.
 #
 # Dispatch on the first argument rather than on argv[0] alone, because the file
 # a user downloads is named for the release and nobody symlinks it. argv[0] is
@@ -287,12 +293,16 @@ case "${1-}" in
         exec bash "$APP/install-webgpu.sh" --dir "$store" "$@" ;;
     --version) exec "$APP/vibesupertonicd" --version ;;
     -h|--help)
-        sed -n '3,25p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '3,36p' "$0" | sed 's/^# \{0,1\}//'
         exit 0 ;;
     *) exec "$APP/vibesupertonic-ui" "$@" ;;
 esac
 APPRUN
 chmod +x "$appdir/AppRun"
+
+help_check="$("$appdir/AppRun" --help 2>&1 || true)"
+[[ "$help_check" == *"pkill -u"* && "$help_check" == *"starts the new daemon by itself."* && "$help_check" != *"Kept to POSIX sh"* ]] \
+    || die "AppRun --help output is truncated or malformed"
 
 # The desktop entry, at the root where the AppImage spec looks for it and under
 # usr/share where a desktop that integrates the file expects to find it.
@@ -370,7 +380,7 @@ mksquashfs "$appdir" "$squash" -root-owned -noappend -comp zstd -Xcompression-le
 mkdir -p "$root/dist"
 cat "$runtime" "$squash" > "$out"
 chmod +x "$out"
-rm -f "$squash"
+_cleanup_appimage_stage
 
 # ---------------------------------------------------------------- assertions
 step "Checking what came out…"

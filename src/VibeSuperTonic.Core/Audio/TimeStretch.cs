@@ -54,34 +54,32 @@ public static class TimeStretch
     /// </param>
     public static short[] Stretch(short[] input, double factor, int sampleRate)
     {
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sampleRate);
+        ArgumentOutOfRangeException.ThrowIfLessThan(sampleRate, Sonic.MinSampleRate);
+        float speed = (float)factor;
+        if (!double.IsFinite(factor) || factor <= 0 || !float.IsFinite(speed) || speed <= 0)
+            throw new ArgumentOutOfRangeException(nameof(factor), factor, "stretch factor must be finite and positive");
         if (Math.Abs(factor - 1.0) < 0.001) return input;
 
-        // Sonic needs ~2× the max pitch period to grip — 1350 samples at
-        // 44.1 kHz, and proportionally fewer at a lower rate, which is why this
-        // floor scales rather than staying the 4096 it was when there was only
-        // one rate in the product.
-        if (input.Length < 4096L * sampleRate / SupertonicSampleRate) return input;
+        // Sonic needs 2× the max pitch period to grip — 1356 samples (~30.7 ms) at
+        // 44.1 kHz, 678 at 22.05 kHz, 492 at 16 kHz — so short single-word Piper
+        // and screen-reader utterances (50–90 ms) stretch cleanly rather than
+        // sitting below the old 4096-sample phase-vocoder floor (review item 65).
+        if (input.Length < Sonic.MinGripSamples(sampleRate)) return input;
 
-        var sonic = new Sonic(sampleRate, (float)factor);
+        var sonic = new Sonic(sampleRate, speed);
         sonic.WriteSamples(input, 0, input.Length);
         sonic.Flush();
 
-        int expected = (int)(input.Length / factor);
-        var output = new short[expected + 4096];
+        double rawExpected = input.Length / factor;
+        int expected = rawExpected >= Array.MaxLength ? Array.MaxLength : (int)rawExpected;
+        int target = Math.Min(sonic.NumOutputSamples, expected);
+        var output = new short[target];
         int written = 0;
         int read;
-        while ((read = sonic.ReadSamples(output, written, output.Length - written)) > 0)
-        {
+        while (written < target && (read = sonic.ReadSamples(output, written, target - written)) > 0)
             written += read;
-            if (output.Length - written < 1024)
-                Array.Resize(ref output, output.Length * 2);
-        }
-        // Sonic's flush pads with silence, so the tail can run slightly past
-        // the expected duration. Truncate to the predicted length to avoid
-        // emitting trailing zeros that would extend perceived playback time.
-        if (written > expected) written = expected;
-        Array.Resize(ref output, written);
+        if (written != output.Length)
+            Array.Resize(ref output, written);
         return output;
     }
 }

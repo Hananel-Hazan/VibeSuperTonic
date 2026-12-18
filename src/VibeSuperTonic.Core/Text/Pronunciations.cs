@@ -1,4 +1,6 @@
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
 namespace VibeSuperTonic.Core.Text;
@@ -18,7 +20,53 @@ public sealed class PronunciationRule
     public bool   CaseSensitive { get; set; } = true;
     public string Notes         { get; set; } = "";
 
-    public PronunciationRule Clone() => (PronunciationRule)MemberwiseClone();
+    /// <summary>
+    /// Optional language tag (<c>"en"</c>, <c>"de"</c>, <c>"en-GB"</c>) restricting
+    /// when this rule fires (review item 99). Null or blank means universal —
+    /// applied across every language.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Language { get; set; }
+
+    /// <summary>Unknown keys preserved across cross-platform read/write cycles.</summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? Extra { get; set; }
+
+    public PronunciationRule Clone()
+    {
+        var copy = (PronunciationRule)MemberwiseClone();
+        copy.Extra = Extra is null ? null : new Dictionary<string, JsonElement>(Extra);
+        return copy;
+    }
+
+    /// <summary>
+    /// True when <paramref name="ruleLanguage"/> applies to an utterance in
+    /// <paramref name="activeLanguage"/>. A null or blank <paramref name="ruleLanguage"/>
+    /// applies everywhere; a non-blank <paramref name="ruleLanguage"/> matches
+    /// when <paramref name="activeLanguage"/> is provided and agrees on the
+    /// exact normalized tag (when both carry regions) or on the primary subtag.
+    /// </summary>
+    public static bool MatchesLanguage(string? ruleLanguage, string? activeLanguage)
+    {
+        if (string.IsNullOrWhiteSpace(ruleLanguage)) return true;
+
+        string ruleNorm = ScriptDetector.NormalizeTag(ruleLanguage);
+        if (ruleNorm is "" or "*" or "all") return true;
+
+        if (string.IsNullOrWhiteSpace(activeLanguage)) return false;
+        string activeNorm = ScriptDetector.NormalizeTag(activeLanguage);
+        if (activeNorm.Length == 0) return false;
+
+        bool ruleHasRegion = ruleNorm.Contains('-');
+        bool activeHasRegion = activeNorm.Contains('-');
+        if (ruleHasRegion && activeHasRegion)
+            return string.Equals(ruleNorm, activeNorm, StringComparison.Ordinal);
+
+        return string.Equals(
+            ScriptDetector.PrimarySubtag(ruleNorm),
+            ScriptDetector.PrimarySubtag(activeNorm),
+            StringComparison.Ordinal);
+    }
 }
 
 /// <summary>
@@ -43,17 +91,34 @@ public sealed class PronunciationsConfig
     /// off, the list is empty, or no rule fires.
     /// </summary>
     public string Apply(string text, IReadOnlyList<Regex?> compiled) =>
-        Apply(text, compiled, out _);
+        Apply(text, compiled, language: null, out _);
+
+    /// <summary>
+    /// Apply every enabled rule matching <paramref name="language"/> in order,
+    /// using cached regexes when provided.
+    /// </summary>
+    public string Apply(string text, IReadOnlyList<Regex?>? compiled, string? language) =>
+        Apply(text, compiled, language, out _);
 
     /// <summary>
     /// Apply every enabled rule in order, compiling regexes on demand. For
     /// callers that run this rarely enough not to want a cache — the launcher's
     /// Test pane — and want to be certain they see exactly what the engine will.
     /// </summary>
-    public string Apply(string text) => Apply(text, null, out _);
+    public string Apply(string text) => Apply(text, null, language: null, out _);
+
+    /// <summary>Apply every enabled rule matching <paramref name="language"/>, compiling on demand.</summary>
+    public string Apply(string text, string? language) => Apply(text, null, language, out _);
 
     /// <summary>
-    /// Apply every enabled rule in order and report where the result came from.
+    /// Apply every enabled universal rule in order and report where the result came from.
+    /// </summary>
+    public string Apply(string text, IReadOnlyList<Regex?>? compiled, out TextOffsetMap map) =>
+        Apply(text, compiled, language: null, out map);
+
+    /// <summary>
+    /// Apply every enabled rule matching <paramref name="language"/> in order and
+    /// report where the result came from.
     ///
     /// <paramref name="map"/> resolves an index in the returned string back to
     /// an index in <paramref name="text"/>. Without it, a length-changing rule
@@ -62,7 +127,7 @@ public sealed class PronunciationsConfig
     ///
     /// Pass null for <paramref name="compiled"/> to compile on demand.
     /// </summary>
-    public string Apply(string text, IReadOnlyList<Regex?>? compiled, out TextOffsetMap map)
+    public string Apply(string text, IReadOnlyList<Regex?>? compiled, string? language, out TextOffsetMap map)
     {
         if (string.IsNullOrEmpty(text))
         {
@@ -83,6 +148,7 @@ public sealed class PronunciationsConfig
         {
             var rule = Rules[i];
             if (!rule.Enabled || string.IsNullOrEmpty(rule.Match)) continue;
+            if (!PronunciationRule.MatchesLanguage(rule.Language, language)) continue;
 
             Regex? re = compiled is null
                 ? Compile(rule)

@@ -251,7 +251,22 @@ for app in daemon ctl speechd; do
        confinement. See decision 2 in snapcraft.yaml.in."
     done
 done
-info "version $version, strict, five apps, ctl is bare, and the daemon's starters carry its plugs and the window's"
+# MPRIS2 SLOT ON ALL FOUR DAEMON-STARTING APPS: the daemon inherits whichever
+# app launched it (usually bare ctl) and needs slots: mpris to claim
+# org.mpris.MediaPlayer2.vibesupertonic on the session bus under strict confinement.
+slot_pairs="$(awk '
+    /^apps:/ { inapps = 1; next }
+    inapps && /^[^ ]/ { inapps = 0 }
+    inapps && /^  [A-Za-z0-9-]+:/ { app = $1; sub(/:$/, "", app); key = ""; next }
+    inapps && /^    [A-Za-z0-9_-]+:/ { key = $1; next }
+    inapps && key == "slots:" && /^ *- / { print app, $2 }' "$meta")"
+has_slot() { [[ $'\n'"$slot_pairs"$'\n' == *$'\n'"$1 $2"$'\n'* ]]; }
+for app in vibesupertonic daemon ctl speechd; do
+    has_slot "$app" "mpris" || die "the '$app' app does not declare slot 'mpris'. A daemon it starts
+       cannot claim org.mpris.MediaPlayer2.vibesupertonic on the session bus
+       for headphone/media-widget controls. See snapcraft.yaml.in."
+done
+info "version $version, strict, five apps, ctl is bare, and the daemon's starters carry its plugs, window plugs, and mpris slot"
 
 # AND A DESKTOP ENTRY, hidden, for the same reason: without one, the portal
 # grants the tray-opened window's save dialog to an app called "." (see the
@@ -490,6 +505,9 @@ if (( test_install )); then
        With a session bus and no tray host it should say that nothing implements
        the watcher. See unity7 in snapcraft.yaml.in."
         info "the daemon reaches the session bus: $tray"
+        mpris_slot="$(snap connections vibesupertonic 2>/dev/null | awk '$1 == "mpris" { print $0 }' || true)"
+        [[ -n "$mpris_slot" ]] || die "snap connections vibesupertonic does not expose the mpris slot."
+        info "snap exposes the mpris slot for headphone/media-widget controls"
     else
         info "NOT CHECKED: the tray (no /run/user/$uid or no dbus-daemon here)"
     fi
@@ -510,7 +528,7 @@ if (( test_install )); then
         xvfb_pid=$!
         for _ in $(seq 50); do [[ -e "/tmp/.X11-unix/X${display#:}" ]] && break; sleep 0.1; done
         window_cmd="$("${as_user[@]}" timeout 30 snap run --shell vibesupertonic.ctl -c '"$SNAP/vibesupertonicd" --window-command' 2>&1)" \
-            || { kill "$xvfb_pid" 2>/dev/null; die "vibesupertonicd --window-command failed inside the snap: $window_cmd"; }
+            || { kill "$xvfb_pid" 2>/dev/null || true; die "vibesupertonicd --window-command failed inside the snap: $window_cmd"; }
         mapfile -t window_argv <<<"$window_cmd"
         in_ctl() { "${as_user[@]}" DISPLAY="$display" timeout 10 snap run --shell vibesupertonic.ctl -c 'exec "$@"' vst "$@" 2>&1; }
         chained_rc=0; chained_out="$(in_ctl "${window_argv[@]}")" || chained_rc=$?

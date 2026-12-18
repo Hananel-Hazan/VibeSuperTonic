@@ -190,4 +190,28 @@ public class SsmlTests
         Assert.Equal("Hello there", Ssml.Strip(xml));
         Assert.True(Ssml.IsDocument("\uFEFF<?xml version=\"1.0\"?>\n<!DOCTYPE speak>\n<speak>x</speak>"));
     }
+
+    // --------------------------------------------------- #125 BOM & comments
+
+    [Fact]
+    public void Bom_and_prolog_are_stripped_and_comments_with_apostrophes_do_not_leak()
+    {
+        Assert.Equal("hello", Ssml.Strip("\uFEFF<speak>hello</speak>"));
+        Assert.Equal("x", Ssml.Strip(" \uFEFF\uFEFF<?xml version=\"1.0\"?>\n<!DOCTYPE speak>\n<speak>x</speak>"));
+        Assert.Equal("Hello", Ssml.Strip("<speak><!-- don't speak -->Hello<!-- can't --></speak>"));
+        Assert.Equal("Hello <!-- unclosed", Ssml.Strip("<speak>Hello <!-- unclosed</speak>"));
+    }
+
+    [Fact]
+    public void Multiple_unclosed_comments_preserve_literal_text_and_strip_tags()
+    {
+        Assert.Equal("Hello <!-- first <!-- second",
+            Ssml.Strip("<speak>Hello <!-- first <!-- second </speak>"));
+        Assert.Equal("Hello <!-- first <!-- second bold",
+            Ssml.Strip("<speak>Hello <!-- first <!-- second <b>bold</b></speak>"));
+        Assert.Equal("Hello <!-- first <!-- second",
+            Ssml.Strip("<speak><!-- closed -->Hello <!-- first <!-- second </speak>"));
+        Assert.Equal("Hello <!--", Ssml.Strip("<speak>Hello <!--</speak>"));
+        Assert.Equal("Hello <!--", Ssml.Strip("<speak>Hello <!--"));
+    }
 }

@@ -69,9 +69,20 @@ if [[ -n "$vst_portable_home" ]]; then
 fi
 
 bindir="$home/.local/bin"
-mkdir -p "$bindir"
-ln -sfn "$APPIMAGE" "$bindir/vst-speechd"
-info "$bindir/vst-speechd -> $APPIMAGE"
+installing=1
+removing=0
+for arg in "$@"; do
+    case "$arg" in
+        --no-restart|--force) ;;
+        --remove)             installing=0; removing=1 ;;
+        *)                    installing=0 ;;
+    esac
+done
+if (( installing )); then
+    mkdir -p "$bindir"
+    ln -sfn "$APPIMAGE" "$bindir/vst-speechd"
+    info "$bindir/vst-speechd -> $APPIMAGE"
+fi
 
 # Rebound to the real home, and only when there is a portable one to escape:
 # a user who set XDG_CONFIG_HOME themselves meant it.
@@ -90,11 +101,9 @@ bash "$here/speechd-install.sh" "$@" || rc=$?
 # --remove takes the symlink with it. Left behind, it is a dangling link in the
 # user's PATH the day they move the image — and this script's whole job is that
 # path staying true.
-for arg in "$@"; do
-    if [[ "$arg" == "--remove" && $rc -eq 0 ]]; then
-        rm -f "$bindir/vst-speechd"
-        info "removed $bindir/vst-speechd"
-    fi
-done
+if (( removing && rc == 0 )); then
+    rm -f "$bindir/vst-speechd"
+    info "removed $bindir/vst-speechd"
+fi
 
 exit $rc

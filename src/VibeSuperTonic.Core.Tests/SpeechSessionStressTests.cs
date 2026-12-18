@@ -377,7 +377,9 @@ public class SpeechSessionStressTests
 
             var t = System.Diagnostics.Stopwatch.StartNew();
             Assert.True(session.Speak("A short sentence.", Voice));
+#pragma warning disable xUnit1031 // Synchronous on purpose: every pool thread is parked on `hold` (see lines 355-356).
             bool done = session.Completion.Wait(TimeSpan.FromSeconds(3));
+#pragma warning restore xUnit1031
             double ms = t.Elapsed.TotalMilliseconds;
 
             Assert.True(done && ms < 500,

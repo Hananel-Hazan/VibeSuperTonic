@@ -53,7 +53,7 @@ public static class SettingsScope
     [
         "Language", "TotalStep", "EngineSpeed", "DspRate", "VolumeTrimDb",
         "RateClampCeiling", "SynthesisSilenceSec", "MaxChunkChars", "MinChunkChars",
-        "InterChunkSilenceMs",
+        "InterChunkSilenceMs", "PitchSemitones", "TrimChunkEdges", "TrimLeadingSilence",
     ];
 
     public static bool IsScoped(string key) => Array.IndexOf(Keys, key) >= 0;

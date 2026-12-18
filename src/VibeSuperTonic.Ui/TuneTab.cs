@@ -51,12 +51,49 @@ public sealed class TuneTab : UserControl
     /// asynchronous and lands after a person has already typed a rate. Revert is
     /// the button that discards on purpose, and it says so.</para>
     /// </summary>
-    private readonly ScopedFields _state = new(["Language", .. Numbers.Select(n => n.Key)]);
+    private readonly ScopedFields _state = new(["Language", "TrimChunkEdges", "TrimLeadingSilence", .. Numbers.Select(n => n.Key)]);
+    private readonly Slider _pitchSlider = new()
+    {
+        Width = 180,
+        Minimum = -6,
+        Maximum = 6,
+        TickFrequency = 0.5,
+        IsSnapToTickEnabled = true,
+        VerticalAlignment = VerticalAlignment.Center,
+    };
+    private readonly CheckBox _trimChunkEdges = new()
+    {
+        Content = "Trim silent edges on each synthesized chunk",
+    };
+    private readonly CheckBox _trimLeadingSilence = new()
+    {
+        Content = "Trim initial leading silence on first chunk (faster start)",
+    };
+    private bool _syncingPitch;
     private readonly TextBlock _benchmarkStatus = Ui.Label("");
     private readonly TextBlock _inForce = Ui.Label("");
     private readonly Button _benchmark;
     private readonly CheckBox _autoCopy = new() { Content = "Press Ctrl+C for me when the selection has not changed" };
     private readonly CheckBox _clipboardFallback = new() { Content = "Read the clipboard when I copy after selecting, or when nothing is selected" };
+    private readonly CheckBox _mprisEnabled = new() { Content = "Media controls (headphones & desktop media widget, MPRIS2)" };
+    private readonly CheckBox _mprisShowTextSnippet = new() { Content = "Show a short text snippet in the media widget (privacy: off by default)" };
+    private readonly CheckBox _earconsEnabled = new() { Content = "Play subtle audio cues for pause/resume, speed changes, and empty selection" };
+
+    // --- Smart speech text cleanup (settings.json → TextCleanup) ---
+    private readonly CheckBox _cleanupEnabled = new() { Content = "Clean noisy formatting before speaking (URLs, Markdown, code blocks, emojis)" };
+    private readonly ComboBox _cleanupCodeBlocks = new() { Width = 120, ItemsSource = new[] { "label", "skip", "literal" } };
+    private readonly ComboBox _cleanupUrls = new() { Width = 120, ItemsSource = new[] { "label", "domain", "skip", "literal" } };
+    private readonly ComboBox _cleanupEmails = new() { Width = 120, ItemsSource = new[] { "label", "domain", "skip", "literal" } };
+    private readonly ComboBox _cleanupHashes = new() { Width = 120, ItemsSource = new[] { "short", "skip", "literal" } };
+    private readonly CheckBox _cleanupMarkdown = new() { Content = "Strip Markdown formatting and keep link labels" };
+    private readonly CheckBox _cleanupDividers = new() { Content = "Skip decorative dividers (====, ----) and table borders" };
+    private readonly CheckBox _cleanupEmojis = new() { Content = "Strip emojis and expand PDF ligatures (fi/fl)" };
+    private readonly CheckBox _cleanupTimestamps = new() { Content = "Skip chat/log timestamps and quoted email threads" };
+    private readonly CheckBox _cleanupCitations = new() { Content = "Skip Wikipedia/academic citations ([1], (Smith et al., 2021))" };
+    private readonly CheckBox _cleanupIdentifiers = new() { Content = "Split camelCase and snake_case code identifiers" };
+    private readonly TextBox _cleanupUrlLabel = new() { Width = 160 };
+    private readonly TextBox _cleanupEmailLabel = new() { Width = 160 };
+    private readonly TextBox _cleanupCodeLabel = new() { Width = 160 };
 
     /// <summary>
     /// auto / cpu / gpu. Not a text box, because there are exactly three answers
@@ -93,7 +130,6 @@ public sealed class TuneTab : UserControl
     private readonly ComboBox _engine = new() { Width = 160 };
     private readonly ComboBox _voiceLanguage = new() { Width = 220 };
     private readonly ComboBox _speaker = new() { Width = 220 };
-    private readonly TextBlock _speakerLabel = Ui.Label("Speaker");
 
     /// <summary>Said beside the controls a Piper voice cannot honour, and blank otherwise.</summary>
     private readonly TextBlock _engineNote = Ui.Label("");
@@ -130,6 +166,11 @@ public sealed class TuneTab : UserControl
 
     /// <summary>Suppresses the selection handler while <see cref="RefreshAsync"/> populates the picker.</summary>
     private bool _loading;
+    private bool _benchmarking;
+    private int _refreshSeq;
+    private int _pendingForceSeq;
+    private int _statusSeq;
+    private Button? _measureAnyway;
 
     /// <summary>The last voice list, so the engine rules can read a row's details without a round trip.</summary>
     private List<VoiceEntry> _installedVoices = [];
@@ -143,6 +184,7 @@ public sealed class TuneTab : UserControl
         ("TotalStep", "Model steps", "8 by default. Fewer is faster and rougher."),
         ("EngineSpeed", "Engine speed", "1.05 by default. The model's own rate."),
         ("DspRate", "Playback rate", "1.0 by default. Time-stretch after synthesis, up to 2.0."),
+        ("PitchSemitones", "Pitch (semitones)", "0 by default, -6 to +6. Shifts pitch without changing speaking speed."),
         ("RateClampCeiling", "Rate clamp ceiling",
             "1.05 by default, 1.05 to 1.50. The fastest the Supertonic model itself is asked to speak; "
             + "the rest of a fast rate is done by time-stretch instead. Above about 1.1 the model loses the "
@@ -173,11 +215,29 @@ public sealed class TuneTab : UserControl
         AutomationProperties.SetName(_voiceLanguage, "Voice language");
         AutomationProperties.SetName(_speaker, "Speaker");
         AutomationProperties.SetName(_scope, "These settings apply to");
+        AutomationProperties.SetName(_pitchSlider, "Pitch slider (semitones)");
+        AutomationProperties.SetName(_trimChunkEdges, "Trim silent edges on each synthesized chunk");
+        AutomationProperties.SetName(_trimLeadingSilence, "Trim initial leading silence on first chunk");
+        AutomationProperties.SetName(_mprisEnabled, "Media controls (MPRIS2)");
+        AutomationProperties.SetName(_mprisShowTextSnippet, "Show short text snippet in media widget");
+        AutomationProperties.SetName(_earconsEnabled, "Play subtle audio cues");
+        AutomationProperties.SetName(_cleanupEnabled, "Smart speech text cleanup");
+        AutomationProperties.SetName(_cleanupCodeBlocks, "Fenced code blocks cleanup mode");
+        AutomationProperties.SetName(_cleanupUrls, "URLs cleanup mode");
+        AutomationProperties.SetName(_cleanupEmails, "Emails cleanup mode");
+        AutomationProperties.SetName(_cleanupHashes, "Hashes and paths cleanup mode");
+        AutomationProperties.SetName(_cleanupUrlLabel, "Spoken URL label");
+        AutomationProperties.SetName(_cleanupEmailLabel, "Spoken email label");
+        AutomationProperties.SetName(_cleanupCodeLabel, "Spoken code block label");
 
         var language = new TextBox { Width = 120 };
         AutomationProperties.SetName(language, "Language");
         _fields["Language"] = language;
-        language.TextChanged += (_, _) => { if (!_loading) _state.Typed("Language", language.Text); };
+        language.TextChanged += (_, _) =>
+        {
+            if (!_loading && (language.Text ?? "") != _state["Language"])
+                _state.Typed("Language", language.Text);
+        };
 
         // Each level rebuilds the ones below it. Guarded by _loading so filling
         // the controls during a refresh does not look like a user choosing.
@@ -199,18 +259,80 @@ public sealed class TuneTab : UserControl
         // refresh on every tab attach used to overwrite from the file (item 24).
         _autoCopy.IsCheckedChanged += (_, _) => { if (!_loading) _togglesTouched = true; };
         _clipboardFallback.IsCheckedChanged += (_, _) => { if (!_loading) _togglesTouched = true; };
+        _mprisEnabled.IsCheckedChanged += (_, _) =>
+        {
+            _mprisShowTextSnippet.IsEnabled = _mprisEnabled.IsChecked == true;
+            if (!_loading) _togglesTouched = true;
+        };
+        _mprisShowTextSnippet.IsCheckedChanged += (_, _) => { if (!_loading) _togglesTouched = true; };
+        _earconsEnabled.IsCheckedChanged += (_, _) => { if (!_loading) _togglesTouched = true; };
+        _cleanupEnabled.IsCheckedChanged += (_, _) =>
+        {
+            UpdateCleanupControlsEnabled();
+            if (!_loading) _cleanupTouched = true;
+        };
+        _cleanupCodeBlocks.SelectionChanged += (_, _) => { if (!_loading) _cleanupTouched = true; };
+        _cleanupUrls.SelectionChanged += (_, _) => { if (!_loading) _cleanupTouched = true; };
+        _cleanupEmails.SelectionChanged += (_, _) => { if (!_loading) _cleanupTouched = true; };
+        _cleanupHashes.SelectionChanged += (_, _) => { if (!_loading) _cleanupTouched = true; };
+        _cleanupMarkdown.IsCheckedChanged += (_, _) => { if (!_loading) _cleanupTouched = true; };
+        _cleanupDividers.IsCheckedChanged += (_, _) => { if (!_loading) _cleanupTouched = true; };
+        _cleanupEmojis.IsCheckedChanged += (_, _) => { if (!_loading) _cleanupTouched = true; };
+        _cleanupTimestamps.IsCheckedChanged += (_, _) => { if (!_loading) _cleanupTouched = true; };
+        _cleanupCitations.IsCheckedChanged += (_, _) => { if (!_loading) _cleanupTouched = true; };
+        _cleanupIdentifiers.IsCheckedChanged += (_, _) => { if (!_loading) _cleanupTouched = true; };
+        _cleanupUrlLabel.TextChanged += (_, _) =>
+        {
+            if (!_loading && (_cleanupUrlLabel.Text ?? "") != _loadedUrlLabel) _cleanupTouched = true;
+        };
+        _cleanupEmailLabel.TextChanged += (_, _) =>
+        {
+            if (!_loading && (_cleanupEmailLabel.Text ?? "") != _loadedEmailLabel) _cleanupTouched = true;
+        };
+        _cleanupCodeLabel.TextChanged += (_, _) =>
+        {
+            if (!_loading && (_cleanupCodeLabel.Text ?? "") != _loadedCodeLabel) _cleanupTouched = true;
+        };
         _gpuOnBattery.IsCheckedChanged += (_, _) => { if (!_loading) _togglesTouched = true; };
         _provider.SelectionChanged += (_, _) => { if (!_loading) _togglesTouched = true; };
+        _trimChunkEdges.IsCheckedChanged += (_, _) =>
+        {
+            if (!_loading)
+                _state.Typed("TrimChunkEdges", _trimChunkEdges.IsChecked == true ? "true" : "false");
+        };
+        _trimLeadingSilence.IsCheckedChanged += (_, _) =>
+        {
+            if (!_loading)
+                _state.Typed("TrimLeadingSilence", _trimLeadingSilence.IsChecked == true ? "true" : "false");
+        };
+        _pitchSlider.ValueChanged += (_, _) =>
+        {
+            if (_loading || _syncingPitch || !_fields.TryGetValue("PitchSemitones", out var pitchBox)) return;
+            _syncingPitch = true;
+            try
+            {
+                double snapped = Math.Round(_pitchSlider.Value * 2.0, MidpointRounding.AwayFromZero) / 2.0;
+                string formatted = snapped.ToString("0.#", CultureInfo.InvariantCulture);
+                pitchBox.Text = formatted;
+                if (formatted != _state["PitchSemitones"])
+                    _state.Typed("PitchSemitones", formatted);
+            }
+            finally
+            {
+                _syncingPitch = false;
+            }
+        };
         _clearScope.Click += async (_, _) => await ClearScopeAsync();
 
         var grid = new StackPanel { Spacing = 8 };
         grid.Children.Add(Row("These settings apply to", _scope,
             "Choose a voice below, then decide whether what you set here is for every voice, "
             + "for that whole engine, or for that voice alone."));
-        grid.Children.Add(new StackPanel
+        _clearScope.SetValue(DockPanel.DockProperty, Dock.Left);
+        _clearScope.VerticalAlignment = VerticalAlignment.Top;
+        _clearScope.Margin = new Thickness(0, 0, 8, 0);
+        grid.Children.Add(new DockPanel
         {
-            Orientation = Orientation.Horizontal,
-            Spacing = 8,
             Children = { _clearScope, _scopeNote },
         });
         grid.Children.Add(Row("Engine", _engine,
@@ -233,18 +355,7 @@ public sealed class TuneTab : UserControl
         // daemon speaks from settings.json, so testing an unsaved rate would
         // test the old one and quietly say so with the wrong voice. The button
         // says "Save & test" for that reason rather than hiding it.
-        _test.Click += async (_, _) =>
-        {
-            await SaveAsync();
-            var reply = await _client.SendAsync(new Request
-            {
-                Verb = RequestVerb.Speak,
-                Voice = ChosenVoice() is { Length: > 0 } v ? v : null,
-                Text = "The quick brown fox jumps over the lazy dog. "
-                     + "This is how the current settings sound.",
-            });
-            if (reply?.Ok == false) _status.Text = reply.Error ?? "the daemon refused to speak.";
-        };
+        _test.Click += async (_, _) => await SaveAndTestAsync();
         _stop.Click += async (_, _) => await _client.SendAsync(new Request { Verb = RequestVerb.Stop });
         grid.Children.Add(new StackPanel
         {
@@ -257,10 +368,43 @@ public sealed class TuneTab : UserControl
         {
             var box = new TextBox { Width = 120 };
             AutomationProperties.SetName(box, label);
-            box.TextChanged += (_, _) => { if (!_loading) _state.Typed(key, box.Text); };
+            box.TextChanged += (_, _) =>
+            {
+                if (!_loading && (box.Text ?? "") != _state[key])
+                    _state.Typed(key, box.Text);
+
+                if (key == "PitchSemitones" && !_syncingPitch)
+                {
+                    _syncingPitch = true;
+                    try
+                    {
+                        _pitchSlider.Value = double.TryParse(
+                            box.Text,
+                            NumberStyles.Float,
+                            CultureInfo.InvariantCulture,
+                            out double parsed)
+                            ? Math.Clamp(parsed, -6.0, 6.0)
+                            : 0.0;
+                    }
+                    finally
+                    {
+                        _syncingPitch = false;
+                    }
+                }
+            };
             _fields[key] = box;
-            grid.Children.Add(Row(label, box, hint));
+            var row = Row(label, box, hint);
+            if (key == "PitchSemitones" && row is DockPanel dock)
+            {
+                _pitchSlider.SetValue(DockPanel.DockProperty, Dock.Left);
+                _pitchSlider.Margin = new Thickness(0, 0, 10, 0);
+                dock.Children.Insert(2, _pitchSlider);
+            }
+            grid.Children.Add(row);
         }
+
+        grid.Children.Add(_trimChunkEdges);
+        grid.Children.Add(_trimLeadingSilence);
 
         grid.Children.Add(Row("Execution provider", _provider,
             "auto follows the benchmark. gpu means whichever optional GPU pack is installed — "
@@ -268,6 +412,8 @@ public sealed class TuneTab : UserControl
             + "(install-webgpu.sh). Without one, auto and gpu "
             + "both mean CPU, and the line below says so."));
         grid.Children.Add(WrongTextGroup());
+        grid.Children.Add(MprisGroup());
+        grid.Children.Add(TextCleanupGroup());
         grid.Children.Add(_gpuOnBattery);
 
         _resetConfirm.Children.Add(_resetQuestion);
@@ -293,17 +439,9 @@ public sealed class TuneTab : UserControl
         save.Click += async (_, _) => await SaveAsync();
 
         var revert = new Button { Content = "Revert", HorizontalAlignment = HorizontalAlignment.Left };
-        // The one button that discards on purpose, so it clears the flag first —
-        // otherwise the refresh it triggers would politely keep the very edits
-        // the user just asked to throw away.
-        revert.Click += async (_, _) =>
-        {
-            _state.Discard();
-            _togglesTouched = false;
-            _voiceTouched = false;
-            ShowFields();
-            await RefreshAsync();
-        };
+        // The one button that discards on purpose, so force: true discards
+        // pending edits only after reading settings.json succeeds.
+        revert.Click += async (_, _) => await RefreshAsync(force: true);
 
         // WIRED IN PHASE 8B, and it was an exit criterion: parity does not
         // permit a dead control to reach v1. It calls the same verb `vst-ctl
@@ -375,6 +513,63 @@ public sealed class TuneTab : UserControl
         },
     };
 
+    private Control MprisGroup() => new StackPanel
+    {
+        Spacing = 4,
+        Children =
+        {
+            new TextBlock { Text = "Media controls (MPRIS2)", FontWeight = FontWeight.SemiBold },
+            _mprisEnabled,
+            Note("Lets Bluetooth headphones and desktop media widgets pause, stop, skip sentences, and "
+               + "adjust speed while reading. Released automatically when idle so music/video players keep control."),
+            _mprisShowTextSnippet,
+            Note("By default the media widget only shows \"Reading aloud\" to keep private text off the lock screen."),
+            _earconsEnabled,
+            Note("Short synthesized tone cues when pausing, resuming, stepping speed, or pressing the hotkey with nothing selected."),
+        },
+    };
+
+    private Control TextCleanupGroup() => new StackPanel
+    {
+        Spacing = 4,
+        Children =
+        {
+            new TextBlock { Text = "Text cleanup", FontWeight = FontWeight.SemiBold },
+            _cleanupEnabled,
+            Row("Fenced code blocks", _cleanupCodeBlocks, "label (\"code block\"), skip, or literal."),
+            Row("URLs", _cleanupUrls, "label (\"URL link\"), domain (\"link to github.com\"), skip, or literal."),
+            Row("Email addresses", _cleanupEmails, "label (\"email address\"), domain (\"email at host\"), skip, or literal."),
+            Row("Hashes, UUIDs & paths", _cleanupHashes, "short (ID / hash / filename only), skip, or literal."),
+            Row("URL spoken label", _cleanupUrlLabel, "Customizable for any language (default \"URL link\")."),
+            Row("Email spoken label", _cleanupEmailLabel, "Customizable for any language (default \"email address\")."),
+            Row("Code block label", _cleanupCodeLabel, "Customizable for any language (default \"code block\")."),
+            _cleanupMarkdown,
+            _cleanupDividers,
+            _cleanupEmojis,
+            _cleanupTimestamps,
+            _cleanupCitations,
+            _cleanupIdentifiers,
+        },
+    };
+
+    private void UpdateCleanupControlsEnabled()
+    {
+        bool on = _cleanupEnabled.IsChecked == true;
+        _cleanupCodeBlocks.IsEnabled = on;
+        _cleanupUrls.IsEnabled = on;
+        _cleanupEmails.IsEnabled = on;
+        _cleanupHashes.IsEnabled = on;
+        _cleanupMarkdown.IsEnabled = on;
+        _cleanupDividers.IsEnabled = on;
+        _cleanupEmojis.IsEnabled = on;
+        _cleanupTimestamps.IsEnabled = on;
+        _cleanupCitations.IsEnabled = on;
+        _cleanupIdentifiers.IsEnabled = on;
+        _cleanupUrlLabel.IsEnabled = on;
+        _cleanupEmailLabel.IsEnabled = on;
+        _cleanupCodeLabel.IsEnabled = on;
+    }
+
     /// <summary>Dim explanatory text, indented under its checkbox unless it introduces the group.</summary>
     private static TextBlock Note(string text, bool underCheckbox = true) => new()
     {
@@ -385,24 +580,30 @@ public sealed class TuneTab : UserControl
         Margin = new Thickness(underCheckbox ? 26 : 0, 0, 0, 6),
     };
 
-    private static Control Row(string label, Control field, string hint) => new StackPanel
+    private static Control Row(string label, Control field, string hint)
     {
-        Orientation = Orientation.Horizontal,
-        Spacing = 10,
-        Children =
+        var labelText = new TextBlock { Text = label, Width = 220, VerticalAlignment = VerticalAlignment.Center };
+        labelText.SetValue(DockPanel.DockProperty, Dock.Left);
+        field.SetValue(DockPanel.DockProperty, Dock.Left);
+        field.Margin = new Thickness(10, 0);
+
+        return new DockPanel
         {
-            new TextBlock { Text = label, Width = 220, VerticalAlignment = VerticalAlignment.Center },
-            field,
-            new TextBlock
+            Children =
             {
-                Text = hint,
-                Opacity = 0.6,
-                VerticalAlignment = VerticalAlignment.Center,
-                TextWrapping = TextWrapping.Wrap,
-                MaxWidth = 420,
+                labelText,
+                field,
+                new TextBlock
+                {
+                    Text = hint,
+                    Opacity = 0.6,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    TextWrapping = TextWrapping.Wrap,
+                    MaxWidth = 420,
+                },
             },
-        },
-    };
+        };
+    }
 
     /// <summary>
     /// Read the daemon's effective configuration for the paths and the truth
@@ -410,81 +611,210 @@ public sealed class TuneTab : UserControl
     /// because they answer different questions: the file says what was asked
     /// for, and <c>config</c> says what the daemon made of it.
     /// </summary>
-    private async Task RefreshAsync()
+    public Task RefreshAsync() => RefreshCoreAsync(force: false);
+
+    private Task<bool> RefreshAsync(bool force) => RefreshCoreAsync(force);
+
+    private async Task<bool> RefreshCoreAsync(
+        bool force,
+        Func<ConfigPayload, string>? formatStatus = null,
+        string? fallbackStatusOnNoDaemon = null)
     {
-        var config = await _client.SendAsync(new Request { Verb = RequestVerb.Config });
-        if (config?.Config is not { } c)
+        bool protectNonForced = force || formatStatus is not null;
+        if (!force && _pendingForceSeq != 0) return false;
+
+        int seq = ++_refreshSeq;
+        int statusSeq = ++_statusSeq;
+        if (protectNonForced) _pendingForceSeq = seq;
+
+        try
         {
-            _status.Text = "no daemon is running, so there is nothing to read or write yet.";
-            return;
+            var reply = await _client.SendAsync(new Request { Verb = RequestVerb.Config });
+            if (seq != _refreshSeq) return false;
+
+            ConfigPayload? c = reply is { Ok: true, Config: { } cfg } ? cfg : null;
+            string path;
+            if (c is { DataDir: string dir })
+            {
+                path = Path.Combine(dir, "settings.json");
+            }
+            else if ((force || formatStatus is not null) && _settingsPath is not null)
+            {
+                path = _settingsPath;
+            }
+            else
+            {
+                if (force || statusSeq == _statusSeq)
+                {
+                    _statusSeq++;
+                    _status.Text = fallbackStatusOnNoDaemon
+                        ?? (reply is null
+                            ? "no daemon is running, so there is nothing to read or write yet."
+                            : (reply.Error ?? "no daemon is running, so there is nothing to read or write yet."));
+                }
+                return false;
+            }
+
+            JsonObject root;
+            try { root = SettingsFile.Read(path); }
+            catch (Exception ex)
+            {
+                if (force || statusSeq == _statusSeq)
+                {
+                    _statusSeq++;
+                    _status.Text = $"{path} could not be read: {ex.Message}. Saving is disabled "
+                                 + "until it parses — overwriting a file we cannot read would discard settings.";
+                }
+                _settingsPath = null;
+                return false;
+            }
+
+            _settingsPath = path;
+            if (force)
+            {
+                _state.Discard();
+                _togglesTouched = false;
+                _cleanupTouched = false;
+                _voiceTouched = false;
+            }
+
+            _file = root;
+            _state.Load(root);
+
+            if (!_togglesTouched)
+            {
+                _loading = true;
+                try
+                {
+                    _clipboardFallback.IsChecked = root.Bool("ClipboardFallback") ?? false;
+                    _autoCopy.IsChecked = root.Bool("AutoCopy") ?? false;
+                    _mprisEnabled.IsChecked = root.Bool(SettingsSchema.MprisEnabledKey) ?? true;
+                    _mprisShowTextSnippet.IsChecked = root.Bool(SettingsSchema.MprisShowTextSnippetKey) ?? false;
+                    _mprisShowTextSnippet.IsEnabled = _mprisEnabled.IsChecked == true;
+                    _earconsEnabled.IsChecked = root.Bool("EarconsEnabled") ?? false;
+                    _gpuOnBattery.IsChecked = root.Bool("GpuOnBattery") ?? false;
+                    _provider.SelectedItem = root.String("Provider") is { Length: > 0 } p
+                                             && new[] { "auto", "cpu", "gpu" }.Contains(p)
+                        ? p
+                        : "auto";
+                }
+                finally
+                {
+                    _loading = false;
+                }
+            }
+
+            if (!_cleanupTouched)
+            {
+                _loading = true;
+                try
+                {
+                    var tc = root[SettingsSchema.TextCleanupKey] as JsonObject;
+                    _cleanupEnabled.IsChecked = tc?.Bool("Enabled") ?? true;
+                    _cleanupCodeBlocks.SelectedItem = tc?.String("CodeBlocks") is { Length: > 0 } cb
+                        && new[] { "label", "skip", "literal" }.Contains(cb) ? cb : "label";
+                    _cleanupUrls.SelectedItem = tc?.String("Urls") is { Length: > 0 } u
+                        && new[] { "label", "domain", "skip", "literal" }.Contains(u) ? u : "label";
+                    _cleanupEmails.SelectedItem = tc?.String("Emails") is { Length: > 0 } em
+                        && new[] { "label", "domain", "skip", "literal" }.Contains(em) ? em : "label";
+                    _cleanupHashes.SelectedItem = tc?.String("HashesAndPaths") is { Length: > 0 } hp
+                        && new[] { "short", "skip", "literal" }.Contains(hp) ? hp : "short";
+                    _cleanupMarkdown.IsChecked = tc?.Bool("Markdown") ?? true;
+                    _cleanupDividers.IsChecked = tc?.Bool("Dividers") ?? true;
+                    _cleanupEmojis.IsChecked = tc?.Bool("EmojisAndLigatures") ?? true;
+                    _cleanupTimestamps.IsChecked = tc?.Bool("TimestampsAndQuotes") ?? false;
+                    _cleanupCitations.IsChecked = tc?.Bool("Citations") ?? false;
+                    _cleanupIdentifiers.IsChecked = tc?.Bool("SplitIdentifiers") ?? false;
+                    _loadedUrlLabel = tc?.String("UrlLabel") ?? "URL link";
+                    _loadedEmailLabel = tc?.String("EmailLabel") ?? "email address";
+                    _loadedCodeLabel = tc?.String("CodeBlockLabel") ?? "code block";
+                    _cleanupUrlLabel.Text = _loadedUrlLabel;
+                    _cleanupEmailLabel.Text = _loadedEmailLabel;
+                    _cleanupCodeLabel.Text = _loadedCodeLabel;
+                    UpdateCleanupControlsEnabled();
+                }
+                finally
+                {
+                    _loading = false;
+                }
+            }
+
+            if (c is null)
+            {
+                if (_installedVoices.Count > 0 && !_voiceTouched)
+                {
+                    string fallbackVoice = root.String("VoiceId") ?? root.String("DefaultVoice") ?? _at.Voice;
+                    ApplyVoicePicker(fallbackVoice);
+                }
+                else
+                {
+                    ApplyScope();
+                }
+
+                if (force || statusSeq == _statusSeq)
+                {
+                    _statusSeq++;
+                    _status.Text = fallbackStatusOnNoDaemon
+                        ?? $"reverted from {_settingsPath} — no daemon is running.";
+                }
+                return false;
+            }
+
+            // The picker cascade ends in ApplyScope, which is the ONE place the
+            // boxes are filled — from whatever scope is selected, which is what this
+            // read cannot know and must not assume.
+            // A voice picked here and not yet saved survives the refresh: rebuilding
+            // the cascade from the file would put the old voice back (item 24).
+            if (_voiceTouched) ApplyScope();
+            else
+            {
+                await RefreshVoicePickerAsync(c.Voice, seq);
+                if (seq != _refreshSeq) return false;
+            }
+
+            // Blank means "not set in the file", and the placeholder shows what the
+            // daemon is using instead. An empty box that silently means 8 would make
+            // "clear it to get the default" indistinguishable from "it is 8".
+            _fields["Language"].Watermark = c.Language;
+
+            _fields["TotalStep"].Watermark = c.TotalStep.ToString(CultureInfo.InvariantCulture);
+            _fields["MaxChunkChars"].Watermark = c.MaxChunkChars.ToString(CultureInfo.InvariantCulture);
+            _fields["MinChunkChars"].Watermark = c.MinChunkChars.ToString(CultureInfo.InvariantCulture);
+            _fields["InterChunkSilenceMs"].Watermark = c.InterChunkSilenceMs.ToString(CultureInfo.InvariantCulture);
+
+            // Not in `config`, so these show the built-in defaults — the same ones
+            // LinuxSettings holds. Blank still means "not set in the file".
+            _fields["PitchSemitones"].Watermark = "0";
+            _fields["RateClampCeiling"].Watermark = "1.05";
+            _fields["SynthesisSilenceSec"].Watermark = "0.3";
+            _fields["OnnxInterOpThreads"].Watermark = "1";
+
+            if (force || statusSeq == _statusSeq)
+            {
+                _statusSeq++;
+                _status.Text = formatStatus is not null
+                    ? formatStatus(c)
+                    : $"read from {_settingsPath}"
+                      + (c.DataDirWritable ? "" : " — this data directory is NOT writable, so a save will fail");
+            }
+
+            // The daemon's answer, not the file's. "cuda (benchmark 2026-08-24)" and
+            // "cpu, 2 threads (on battery, benchmark 2026-08-24)" are the same
+            // profile reporting two different outcomes, and the second one is a
+            // question the user would otherwise ask by unplugging things and
+            // guessing.
+            string threads = StatusFormat.FormatThreads(c.IntraOpThreads);
+            _inForce.Text = $"In force now: {c.Provider}, {threads} ({c.ThreadsReason})."
+                          + (c.Benchmark is { } b
+                              ? $" Last measured {b.MeasuredUtc[..Math.Min(10, b.MeasuredUtc.Length)]}"
+                                + (b.Applied ? "." : $" — not applied: {string.Join("; ", b.Staleness)}.")
+                              : " This machine has never been measured.");
+            return true;
         }
-
-        _settingsPath = Path.Combine(c.DataDir, "settings.json");
-
-        JsonObject root;
-        try { root = SettingsFile.Read(_settingsPath); }
-        catch (Exception ex)
+        finally
         {
-            _status.Text = $"{_settingsPath} could not be read: {ex.Message}. Saving is disabled "
-                         + "until it parses — overwriting a file we cannot read would discard settings.";
-            _settingsPath = null;
-            return;
+            if (protectNonForced && _pendingForceSeq == seq) _pendingForceSeq = 0;
         }
-
-        _file = root;
-        _state.Load(root);
-
-        // The picker cascade ends in ApplyScope, which is the ONE place the
-        // boxes are filled — from whatever scope is selected, which is what this
-        // read cannot know and must not assume.
-        // A voice picked here and not yet saved survives the refresh: rebuilding
-        // the cascade from the file would put the old voice back (item 24).
-        if (_voiceTouched) ApplyScope();
-        else await RefreshVoicePickerAsync(c.Voice);
-
-        // Blank means "not set in the file", and the placeholder shows what the
-        // daemon is using instead. An empty box that silently means 8 would make
-        // "clear it to get the default" indistinguishable from "it is 8".
-        _fields["Language"].Watermark = c.Language;
-
-        _fields["TotalStep"].Watermark = c.TotalStep.ToString(CultureInfo.InvariantCulture);
-        _fields["MaxChunkChars"].Watermark = c.MaxChunkChars.ToString(CultureInfo.InvariantCulture);
-        _fields["MinChunkChars"].Watermark = c.MinChunkChars.ToString(CultureInfo.InvariantCulture);
-        _fields["InterChunkSilenceMs"].Watermark = c.InterChunkSilenceMs.ToString(CultureInfo.InvariantCulture);
-
-        // Not in `config`, so these show the built-in defaults — the same ones
-        // LinuxSettings holds. Blank still means "not set in the file".
-        _fields["RateClampCeiling"].Watermark = "1.05";
-        _fields["SynthesisSilenceSec"].Watermark = "0.3";
-        _fields["OnnxInterOpThreads"].Watermark = "1";
-
-        if (!_togglesTouched)
-        {
-            _loading = true;
-            _clipboardFallback.IsChecked = root.Bool("ClipboardFallback") ?? false;
-            _autoCopy.IsChecked = root.Bool("AutoCopy") ?? false;
-            _gpuOnBattery.IsChecked = root.Bool("GpuOnBattery") ?? false;
-            _provider.SelectedItem = root.String("Provider") is { Length: > 0 } p
-                                     && new[] { "auto", "cpu", "gpu" }.Contains(p)
-                ? p
-                : "auto";
-            _loading = false;
-        }
-
-        _status.Text = $"read from {_settingsPath}"
-                     + (c.DataDirWritable ? "" : " — this data directory is NOT writable, so a save will fail");
-
-        // The daemon's answer, not the file's. "cuda (benchmark 2026-08-24)" and
-        // "cpu, 2 threads (on battery, benchmark 2026-08-24)" are the same
-        // profile reporting two different outcomes, and the second one is a
-        // question the user would otherwise ask by unplugging things and
-        // guessing.
-        string threads = c.IntraOpThreads == 0 ? "auto" : $"{c.IntraOpThreads} threads";
-        _inForce.Text = $"In force now: {c.Provider}, {threads} ({c.ThreadsReason})."
-                      + (c.Benchmark is { } b
-                          ? $" Last measured {b.MeasuredUtc[..Math.Min(10, b.MeasuredUtc.Length)]}"
-                            + (b.Applied ? "." : $" — not applied: {string.Join("; ", b.Staleness)}.")
-                          : " This machine has never been measured.");
     }
 
     /// <summary>
@@ -497,11 +827,24 @@ public sealed class TuneTab : UserControl
     /// force, so the tab still shows the truth and simply cannot offer
     /// alternatives.</para>
     /// </summary>
-    private async Task RefreshVoicePickerAsync(string inForce)
+    private async Task RefreshVoicePickerAsync(string inForce, int seq)
     {
         var reply = await _client.SendAsync(new Request { Verb = RequestVerb.Voices });
+        if (seq != _refreshSeq) return;
+
         _installedVoices = reply?.Voices?.Installed.ToList() ?? [];
 
+        if (_voiceTouched)
+        {
+            ApplyScope();
+            return;
+        }
+
+        ApplyVoicePicker(inForce);
+    }
+
+    private void ApplyVoicePicker(string inForce)
+    {
         // Where the cascade should stand for the voice in force — which also
         // turns a settings file still holding a bare "M4" into supertonic:M4,
         // rather than offering the same voice twice under two spellings.
@@ -509,8 +852,14 @@ public sealed class TuneTab : UserControl
         _voiceTouched = false;
 
         _loading = true;
-        Fill(_engine, VoicePicker.Engines(_installedVoices), _at.Engine);
-        _loading = false;
+        try
+        {
+            Fill(_engine, VoicePicker.Engines(_installedVoices), _at.Engine);
+        }
+        finally
+        {
+            _loading = false;
+        }
 
         RebuildLanguages();
     }
@@ -537,6 +886,10 @@ public sealed class TuneTab : UserControl
     /// saved. A refresh keeps them, like the text boxes and the voice.
     /// </summary>
     private bool _togglesTouched;
+    private bool _cleanupTouched;
+    private string _loadedUrlLabel = "URL link";
+    private string _loadedEmailLabel = "email address";
+    private string _loadedCodeLabel = "code block";
 
     /// <summary>
     /// The settings file as last read. Held so the scope selector can show what
@@ -552,13 +905,19 @@ public sealed class TuneTab : UserControl
         var rows = VoicePicker.Languages(_installedVoices, engine);
 
         _loading = true;
-        Fill(_voiceLanguage, rows, _at.Language);
-        // Supertonic has no language LEVEL — it is one model set that takes its
-        // language per utterance, in the Language field further down this tab.
-        // Hiding the row is the honest form of that: an empty dropdown would
-        // read as "no languages", which is the opposite of true.
-        RowOf(_voiceLanguage).IsVisible = rows.Count > 0;
-        _loading = false;
+        try
+        {
+            Fill(_voiceLanguage, rows, _at.Language);
+            // Supertonic has no language LEVEL — it is one model set that takes its
+            // language per utterance, in the Language field further down this tab.
+            // Hiding the row is the honest form of that: an empty dropdown would
+            // read as "no languages", which is the opposite of true.
+            RowOf(_voiceLanguage).IsVisible = rows.Count > 0;
+        }
+        finally
+        {
+            _loading = false;
+        }
 
         RebuildVoices();
     }
@@ -570,8 +929,14 @@ public sealed class TuneTab : UserControl
         var rows = VoicePicker.Voices(_installedVoices, engine, language);
 
         _loading = true;
-        Fill(_voice, rows, _at.Voice);
-        _loading = false;
+        try
+        {
+            Fill(_voice, rows, _at.Voice);
+        }
+        finally
+        {
+            _loading = false;
+        }
 
         RebuildSpeakers();
         RebuildScopes();
@@ -599,8 +964,14 @@ public sealed class TuneTab : UserControl
         };
 
         _loading = true;
-        Fill(_scope, rows, Selected(_scope) ?? nameof(SettingsScopeKind.All));
-        _loading = false;
+        try
+        {
+            Fill(_scope, rows, Selected(_scope) ?? nameof(SettingsScopeKind.All));
+        }
+        finally
+        {
+            _loading = false;
+        }
 
         ApplyScope();
     }
@@ -703,12 +1074,48 @@ public sealed class TuneTab : UserControl
     private void ShowFields()
     {
         _loading = true;
-        foreach (var (key, box) in _fields) box.Text = _state[key];
-        _loading = false;
+        try
+        {
+            foreach (var (key, box) in _fields) box.Text = _state[key];
+
+            _syncingPitch = true;
+            try
+            {
+                _pitchSlider.Value = double.TryParse(
+                    _state["PitchSemitones"],
+                    NumberStyles.Float,
+                    CultureInfo.InvariantCulture,
+                    out double parsed)
+                    ? Math.Clamp(parsed, -6.0, 6.0)
+                    : 0.0;
+            }
+            finally
+            {
+                _syncingPitch = false;
+            }
+
+            _trimChunkEdges.IsChecked = _state["TrimChunkEdges"] switch
+            {
+                "false" => false,
+                _ => true,
+            };
+            _trimLeadingSilence.IsChecked = _state["TrimLeadingSilence"] switch
+            {
+                "true" => true,
+                _ => false,
+            };
+        }
+        finally
+        {
+            _loading = false;
+        }
     }
 
     private async Task ClearScopeAsync()
     {
+        int seq = ++_refreshSeq;
+        _statusSeq++;
+        _pendingForceSeq = 0;
         if (_settingsPath is null) return;
 
         var (engine, voiceKey) = ScopeNames();
@@ -720,9 +1127,22 @@ public sealed class TuneTab : UserControl
         try { SettingsFile.Write(_settingsPath, root); }
         catch (Exception ex) { _status.Text = $"could not write {_settingsPath}: {ex.Message}"; return; }
 
-        _status.Text = "overrides cleared — this scope follows the ones above it again.";
-        await _client.SendAsync(new Request { Verb = RequestVerb.Reload });
-        await RefreshAsync();
+        _state.Discard();
+        _pendingForceSeq = seq;
+        try
+        {
+            await _client.SendAsync(new Request { Verb = RequestVerb.Reload });
+            if (seq != _refreshSeq) return;
+        }
+        finally
+        {
+            if (_pendingForceSeq == seq) _pendingForceSeq = 0;
+        }
+
+        await RefreshCoreAsync(
+            force: false,
+            formatStatus: _ => "overrides cleared — this scope follows the ones above it again.",
+            fallbackStatusOnNoDaemon: "overrides cleared — this scope follows the ones above it again.");
     }
 
     /// <summary>
@@ -733,6 +1153,9 @@ public sealed class TuneTab : UserControl
     /// </summary>
     private async Task ResetAsync()
     {
+        int seq = ++_refreshSeq;
+        _statusSeq++;
+        _pendingForceSeq = 0;
         _resetConfirm.IsVisible = false;
         if (_settingsPath is null) { _status.Text = "nothing to reset."; return; }
 
@@ -754,9 +1177,27 @@ public sealed class TuneTab : UserControl
         catch (Exception ex) { _status.Text = $"could not write {_settingsPath}: {ex.Message}"; return; }
 
         _state.Discard();
-        await _client.SendAsync(new Request { Verb = RequestVerb.Reload });
-        await RefreshAsync();
-        _status.Text = $"reset to defaults: {string.Join(", ", removed)}.";
+        if (kind == SettingsScopeKind.All)
+        {
+            _togglesTouched = false;
+            _cleanupTouched = false;
+        }
+        _pendingForceSeq = seq;
+        try
+        {
+            await _client.SendAsync(new Request { Verb = RequestVerb.Reload });
+            if (seq != _refreshSeq) return;
+        }
+        finally
+        {
+            if (_pendingForceSeq == seq) _pendingForceSeq = 0;
+        }
+
+        string msg = $"reset to defaults: {string.Join(", ", removed)}.";
+        await RefreshCoreAsync(
+            force: false,
+            formatStatus: _ => msg,
+            fallbackStatusOnNoDaemon: msg);
     }
 
     private void RebuildSpeakers()
@@ -764,9 +1205,15 @@ public sealed class TuneTab : UserControl
         var rows = VoicePicker.Speakers(_installedVoices, Selected(_voice) ?? "");
 
         _loading = true;
-        Fill(_speaker, rows, _at.Speaker?.ToString() ?? "0");
-        RowOf(_speaker).IsVisible = rows.Count > 0;
-        _loading = false;
+        try
+        {
+            Fill(_speaker, rows, _at.Speaker?.ToString() ?? "0");
+            RowOf(_speaker).IsVisible = rows.Count > 0;
+        }
+        finally
+        {
+            _loading = false;
+        }
     }
 
     /// <summary>The id the settings file should hold, from where the cascade stands.</summary>
@@ -834,13 +1281,42 @@ public sealed class TuneTab : UserControl
             : "";
     }
 
-    private async Task SaveAsync()
+    private async Task SaveAndTestAsync()
     {
-        if (_settingsPath is null) { _status.Text = "nothing to save to."; return; }
+        _test.IsEnabled = false;
+        try
+        {
+            if (!await SaveAsync()) return;
+            int statusSeq = _statusSeq;
+            var reply = await _client.SendAsync(new Request
+            {
+                Verb = RequestVerb.Seek,
+                Offset = 0,
+                Voice = ChosenVoice() is { Length: > 0 } v ? v : null,
+                Text = "The quick brown fox jumps over the lazy dog. "
+                     + "This is how the current settings sound.",
+            });
+            if (statusSeq != _statusSeq) return;
+            if (reply is null) { _statusSeq++; _status.Text = "no daemon is running."; }
+            else if (!reply.Ok) { _statusSeq++; _status.Text = reply.Error ?? "the daemon refused to speak."; }
+        }
+        finally
+        {
+            _test.IsEnabled = true;
+        }
+    }
+
+    private async Task<bool> SaveAsync()
+    {
+        int saveSeq = ++_refreshSeq;
+        _statusSeq++;
+        _pendingForceSeq = 0;
+
+        if (_settingsPath is null) { _status.Text = "nothing to save to."; return false; }
 
         JsonObject root;
         try { root = SettingsFile.Read(_settingsPath); }
-        catch (Exception ex) { _status.Text = $"could not re-read the file: {ex.Message}"; return; }
+        catch (Exception ex) { _status.Text = $"could not re-read the file: {ex.Message}"; return false; }
 
         // Re-read immediately before writing rather than editing the copy loaded
         // when the tab opened: settings.json is a file a person also edits in an
@@ -883,6 +1359,18 @@ public sealed class TuneTab : UserControl
         }
 
         Offer("Language", Text(_fields["Language"]));
+        scoped["TrimChunkEdges"] = _state["TrimChunkEdges"] switch
+        {
+            "true" => JsonValue.Create(true),
+            "false" => JsonValue.Create(false),
+            _ => null,
+        };
+        scoped["TrimLeadingSilence"] = _state["TrimLeadingSilence"] switch
+        {
+            "true" => JsonValue.Create(true),
+            "false" => JsonValue.Create(false),
+            _ => null,
+        };
 
         foreach (var (key, label, _) in Numbers)
         {
@@ -892,7 +1380,7 @@ public sealed class TuneTab : UserControl
             if (!double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out double value))
             {
                 _status.Text = $"{label}: \"{raw}\" is not a number. Nothing was saved.";
-                return;
+                return false;
             }
 
             // The ranges the Windows Advanced tab's up-downs enforce. A text box
@@ -901,7 +1389,7 @@ public sealed class TuneTab : UserControl
             if (KnobRanges.Check(key, value) is { } problem)
             {
                 _status.Text = $"{label}: {raw} {problem}. Nothing was saved.";
-                return;
+                return false;
             }
 
             // Integers stay integers on the wire. A TotalStep of 8.0 parses
@@ -913,35 +1401,77 @@ public sealed class TuneTab : UserControl
 
         SettingsScope.Save(root, kind, scopeEngine, scopeVoice, scoped);
 
-        root.Set("ClipboardFallback", JsonValue.Create(_clipboardFallback.IsChecked == true));
-        root.Set("AutoCopy", JsonValue.Create(_autoCopy.IsChecked == true));
-        root.Set("GpuOnBattery", JsonValue.Create(_gpuOnBattery.IsChecked == true));
+        if (_togglesTouched)
+        {
+            root.Set("ClipboardFallback", JsonValue.Create(_clipboardFallback.IsChecked == true));
+            root.Set("AutoCopy", JsonValue.Create(_autoCopy.IsChecked == true));
+            root.Set(SettingsSchema.MprisEnabledKey, JsonValue.Create(_mprisEnabled.IsChecked == true));
+            root.Set(SettingsSchema.MprisShowTextSnippetKey, JsonValue.Create(_mprisShowTextSnippet.IsChecked == true));
+            root.Set("EarconsEnabled", JsonValue.Create(_earconsEnabled.IsChecked == true));
+            root.Set("GpuOnBattery", JsonValue.Create(_gpuOnBattery.IsChecked == true));
 
-        // Written even when it is "auto", which is the default: it is a setting a
-        // person went looking for, and a key that vanishes when set back to its
-        // default reads as a save that did not take.
-        root.Set("Provider", JsonValue.Create((string)(_provider.SelectedItem ?? "auto")));
+            // Written even when it is "auto", which is the default: it is a setting a
+            // person went looking for, and a key that vanishes when set back to its
+            // default reads as a save that did not take.
+            root.Set("Provider", JsonValue.Create((string)(_provider.SelectedItem ?? "auto")));
+        }
+
+        if (_cleanupTouched)
+        {
+            var tcObj = root[SettingsSchema.TextCleanupKey] as JsonObject ?? new JsonObject();
+            tcObj["Enabled"] = JsonValue.Create(_cleanupEnabled.IsChecked == true);
+            tcObj["CodeBlocks"] = JsonValue.Create((string)(_cleanupCodeBlocks.SelectedItem ?? "label"));
+            tcObj["Urls"] = JsonValue.Create((string)(_cleanupUrls.SelectedItem ?? "label"));
+            tcObj["Emails"] = JsonValue.Create((string)(_cleanupEmails.SelectedItem ?? "label"));
+            tcObj["HashesAndPaths"] = JsonValue.Create((string)(_cleanupHashes.SelectedItem ?? "short"));
+            tcObj["Markdown"] = JsonValue.Create(_cleanupMarkdown.IsChecked == true);
+            tcObj["Dividers"] = JsonValue.Create(_cleanupDividers.IsChecked == true);
+            tcObj["EmojisAndLigatures"] = JsonValue.Create(_cleanupEmojis.IsChecked == true);
+            tcObj["TimestampsAndQuotes"] = JsonValue.Create(_cleanupTimestamps.IsChecked == true);
+            tcObj["Citations"] = JsonValue.Create(_cleanupCitations.IsChecked == true);
+            tcObj["SplitIdentifiers"] = JsonValue.Create(_cleanupIdentifiers.IsChecked == true);
+            string urlLbl = _cleanupUrlLabel.Text?.Trim() ?? "";
+            string emailLbl = _cleanupEmailLabel.Text?.Trim() ?? "";
+            string codeLbl = _cleanupCodeLabel.Text?.Trim() ?? "";
+            tcObj["UrlLabel"] = JsonValue.Create(urlLbl.Length > 0 ? urlLbl : "URL link");
+            tcObj["EmailLabel"] = JsonValue.Create(emailLbl.Length > 0 ? emailLbl : "email address");
+            tcObj["CodeBlockLabel"] = JsonValue.Create(codeLbl.Length > 0 ? codeLbl : "code block");
+            root[SettingsSchema.TextCleanupKey] = tcObj;
+        }
 
         try { SettingsFile.Write(_settingsPath, root); }
-        catch (Exception ex) { _status.Text = $"could not write {_settingsPath}: {ex.Message}"; return; }
+        catch (Exception ex) { _status.Text = $"could not write {_settingsPath}: {ex.Message}"; return false; }
 
         _state.Committed();
         _togglesTouched = false;
+        _cleanupTouched = false;
         _voiceTouched = false;
         _status.Text = "saved — waiting for the daemon to pick it up…";
 
         // Ask the daemon rather than asserting. `reload` is a verb vst-ctl has,
         // and the answer that follows is the daemon's own reading of the file,
         // which is the only report worth showing.
-        await _client.SendAsync(new Request { Verb = RequestVerb.Reload });
-        await RefreshAsync();
+        _pendingForceSeq = saveSeq;
+        try
+        {
+            await _client.SendAsync(new Request { Verb = RequestVerb.Reload });
+            if (saveSeq != _refreshSeq) return false;
+        }
+        finally
+        {
+            if (_pendingForceSeq == saveSeq) _pendingForceSeq = 0;
+        }
 
-        var config = await _client.SendAsync(new Request { Verb = RequestVerb.Config });
-        if (config?.Config is { } after)
-            _status.Text = $"saved. In force now: voice {after.Voice}/{after.Language}, "
-                         + $"{after.TotalStep} steps, chunks {after.MinChunkChars}–{after.MaxChunkChars}, "
-                         + $"{after.InterChunkSilenceMs} ms between them."
-                         + (after.Notes.Count > 0 ? " " + string.Join(" ", after.Notes) : "");
+        int beforeRefreshSeq = _refreshSeq;
+        await RefreshCoreAsync(
+            force: false,
+            formatStatus: after =>
+                $"saved. In force now: voice {after.Voice}/{after.Language}, "
+                + $"{after.TotalStep} steps, chunks {after.MinChunkChars}–{after.MaxChunkChars}, "
+                + $"{after.InterChunkSilenceMs} ms between them."
+                + (after.Notes.Count > 0 ? " " + string.Join(" ", after.Notes) : ""),
+            fallbackStatusOnNoDaemon: "saved.");
+        return _refreshSeq == beforeRefreshSeq + 1;
     }
 
     /// <summary>
@@ -968,11 +1498,20 @@ public sealed class TuneTab : UserControl
 
     private async Task BenchmarkAsync(bool force)
     {
+        if (_benchmarking) return;
+        _benchmarking = true;
+        if (_measureAnyway is { } stale)
+        {
+            ((StackPanel?)stale.Parent)?.Children.Remove(stale);
+            _measureAnyway = null;
+        }
+
         _benchmark.IsEnabled = false;
         _benchmarkStatus.Text = force
             ? "measuring anyway…"
             : "measuring… this takes about a minute, and the daemon cannot speak while it runs.";
 
+        bool streamDone = false;
         try
         {
             var reply = await _client.SendStreamingAsync(
@@ -985,12 +1524,16 @@ public sealed class TuneTab : UserControl
                     // are single-threaded and this is the one place in the window
                     // where something else is talking.
                     Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+                    {
+                        if (streamDone) return;
                         _benchmarkStatus.Text = p.Row.Failed
                             ? $"{p.Index} of {p.Total}: {p.Row.Label} could not be measured ({p.Row.Error})"
                             : $"{p.Index} of {p.Total}: {p.Row.Label} — "
                               + $"{p.Row.MedianWallMs:F0} ms, RTF {p.Row.Rtf:F3}, "
-                              + $"{p.Row.AvgCores:F1} cores busy");
+                              + $"{p.Row.AvgCores:F1} cores busy";
+                    });
                 });
+            streamDone = true;
 
             if (reply is null)
             {
@@ -1012,9 +1555,11 @@ public sealed class TuneTab : UserControl
                         Content = "Measure anyway",
                         HorizontalAlignment = HorizontalAlignment.Left,
                     };
+                    _measureAnyway = anyway;
                     anyway.Click += async (_, _) =>
                     {
-                        ((StackPanel)_benchmark.Parent!).Children.Remove(anyway);
+                        ((StackPanel?)anyway.Parent)?.Children.Remove(anyway);
+                        _measureAnyway = null;
                         await BenchmarkAsync(force: true);
                     };
                     ((StackPanel)_benchmark.Parent!).Children.Add(anyway);
@@ -1028,7 +1573,7 @@ public sealed class TuneTab : UserControl
                 return;
             }
 
-            string picked = result.Profile.Threads == 0 ? "auto" : $"{result.Profile.Threads} threads";
+            string picked = StatusFormat.FormatThreads(result.Profile.Threads);
             _benchmarkStatus.Text =
                 $"measured: {result.Profile.Provider}, {picked}"
                 + (result.Profile.Winner is { } w ? $" — RTF {w.Rtf:F3}, {w.AvgCores:F1} cores busy" : "")
@@ -1039,10 +1584,12 @@ public sealed class TuneTab : UserControl
         }
         catch (Exception ex)
         {
+            streamDone = true;
             _benchmarkStatus.Text = $"the sweep could not be run: {ex.Message}";
         }
         finally
         {
+            _benchmarking = false;
             _benchmark.IsEnabled = true;
         }
     }

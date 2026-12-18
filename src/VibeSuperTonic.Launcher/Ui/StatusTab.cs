@@ -218,7 +218,7 @@ internal sealed class StatusTab : UserControl
             "just for this program.\n\n" +
             $"{r.FixHint}\n\n" +
             "Install it now?",
-            "Install the .NET runtime?",
+            $"Install {r.Title}?",
             MessageBoxButtons.YesNo,
             MessageBoxIcon.Question) == DialogResult.Yes;
 
@@ -229,10 +229,10 @@ internal sealed class StatusTab : UserControl
         _repairAll.Enabled = false;
         try
         {
-            foreach (var r in _last.Where(r => !r.Ok && r.Repair is not null))
+            foreach (var r in RepairPlanner.Deduplicate(_last))
             {
                 // Registry writes and model downloads are what this button
-                // promises. Installing a machine-wide .NET runtime is not, so it
+                // promises. Installing a machine-wide runtime is not, so it
                 // is asked for separately rather than swept along with the rest.
                 if (r.NeedsConsent && !ConfirmConsent(r))
                 {

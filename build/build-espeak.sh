@@ -188,6 +188,7 @@ cmake -S "$src" -B "$src/build" \
 cmake --build "$src/build" -j"$(nproc)" >/dev/null
 rm -rf "$prefix"
 cmake --install "$src/build" >/dev/null
+rm -rf "$src/build"
 
 # A glob rather than `ls | head -1`: under `set -o pipefail` the assignment
 # takes ls's SIGPIPE when head closes first, and `set -e` then kills this script

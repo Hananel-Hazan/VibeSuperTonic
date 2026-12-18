@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Download the Supertonic model files named in models-manifest.json and verify
     every one against its SHA-256 / byte size.
@@ -206,7 +206,6 @@ foreach ($f in $manifest.files) {
     for ($i = 0; $i -lt $urls.Count -and -not $got; $i++) {
         try {
             Invoke-WebRequest -Uri $urls[$i] -OutFile $tmp -MaximumRedirection 10 -TimeoutSec 1800
-            Move-Item $tmp $target -Force
         }
         catch {
             $code = $_.Exception.Response.StatusCode.value__
@@ -215,7 +214,10 @@ foreach ($f in $manifest.files) {
             continue
         }
 
-        if (Test-File $target $f) {
+        # Verify hash/size on $tmp BEFORE moving into $target so a corrupt download
+        # or LFS pointer never replaces or creates a broken $target (#149).
+        if (Test-File $tmp $f) {
+            Move-Item $tmp $target -Force
             $host_ = ([uri]$urls[$i]).Host
             $suffix = if ($i -gt 0) { " (source $($i+1): $host_)" } else { "" }
             Write-Host "  verified$suffix"
@@ -223,13 +225,14 @@ foreach ($f in $manifest.files) {
             $ok++; $totalBytes += (Get-Item $target).Length
         }
         else {
-            $len = (Get-Item $target).Length
+            $len = if (Test-Path $tmp) { (Get-Item $tmp).Length } else { 0 }
             Write-Host " [src$($i+1): got $len bytes, manifest says $($f.bytes)]" -NoNewline
             # A pointer file is ~130 bytes and is the classic failure here — name
             # it, because "hash mismatch" sends people hunting for corruption.
             if ($len -lt 1024 -and $f.bytes -gt 1MB) {
                 Write-Host " (that is an LFS pointer — use resolve/ not raw/)" -NoNewline
             }
+            if (Test-Path $tmp) { Remove-Item $tmp -Force -ErrorAction SilentlyContinue }
         }
     }
 

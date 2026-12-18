@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Win32;
+using VibeSuperTonic.Core.Settings;
 using VibeSuperTonic.Core.Synthesis;
 
 namespace VibeSuperTonic.Engine.Settings;
@@ -35,7 +36,7 @@ internal sealed class EngineSettings
     public float  VolumeTrimDb        { get; set; } = 0f;
     public int    MaxChunkChars       { get; set; } = 200;
     public int    MinChunkChars       { get; set; } = 100;
-    public int    InterChunkSilenceMs { get; set; } = 200;
+    public int    InterChunkSilenceMs { get; set; } = SettingsSchema.DefaultInterChunkSilenceMs;
     public float  SynthesisSilenceSec { get; set; } = 0.3f;
     public float  RateClampCeiling    { get; set; } = 1.05f;
     public int    OnnxThreads         { get; set; } = 0;
@@ -55,6 +56,16 @@ internal sealed class EngineSettings
     /// Global only. Review item 51.
     /// </summary>
     public int    TailSilenceMs       { get; set; } = -1;
+
+    // --- Schema v9 multilingual & audio parity settings ---
+    public bool   AutoDetectLanguage  { get; set; } = false;
+    public Dictionary<string, string>? LanguageVoices  { get; set; }
+    public Dictionary<string, string>? ScriptLanguages { get; set; }
+    public float  PitchSemitones      { get; set; } = 0f;
+    public bool?  TrimChunkEdges      { get; set; }
+    public bool?  TrimLeadingSilence  { get; set; }
+    public TextCleanupOptions? TextCleanup { get; set; }
+
     public Dictionary<string, VoiceOverride> PerVoice { get; set; } = new();
 
     /// <summary>
@@ -100,6 +111,13 @@ internal sealed class EngineSettings
             OnnxThreads         = pv.OnnxThreads ?? OnnxThreads,
             OnnxInterOpThreads  = pv.OnnxInterOpThreads is > 0 and var io ? io : OnnxInterOpThreads,
             TailSilenceMs       = TailSilenceMs,
+            AutoDetectLanguage  = AutoDetectLanguage,
+            LanguageVoices      = LanguageVoices,
+            ScriptLanguages     = ScriptLanguages,
+            PitchSemitones      = pv.PitchSemitones ?? PitchSemitones,
+            TrimChunkEdges      = pv.TrimChunkEdges ?? TrimChunkEdges,
+            TrimLeadingSilence  = pv.TrimLeadingSilence ?? TrimLeadingSilence,
+            TextCleanup         = TextCleanup,
         };
     }
 }
@@ -126,6 +144,9 @@ internal sealed class VoiceOverride
     public float?  RateClampCeiling    { get; set; }
     public int?    OnnxThreads         { get; set; }
     public int?    OnnxInterOpThreads  { get; set; }
+    public float?  PitchSemitones      { get; set; }
+    public bool?   TrimChunkEdges      { get; set; }
+    public bool?   TrimLeadingSilence  { get; set; }
 
     /// <summary>Carried through unchanged; see <see cref="EngineSettings.Extra"/>.</summary>
     [JsonExtensionData]
@@ -145,6 +166,7 @@ internal sealed class VoiceOverride
 
 [JsonSourceGenerationOptions(WriteIndented = true, PropertyNameCaseInsensitive = true)]
 [JsonSerializable(typeof(EngineSettings))]
+[JsonSerializable(typeof(Dictionary<string, string>))]
 internal partial class EngineSettingsJsonContext : JsonSerializerContext { }
 
 internal static class EngineSettingsCache
@@ -183,18 +205,30 @@ internal static class EngineSettingsCache
         lock (_gate)
         {
             if (_everLoaded && _cachedMtimeTicks == mtimeTicks) return _cached;
-            var loaded = TryLoadFile(path);
-            if (loaded is null && _everLoaded && _loadedFromFile)
+            var loaded = TryLoadFile(path, out bool transientIoError);
+            if (loaded is null)
             {
-                // A file this process read successfully is now missing or
-                // unreadable: half-written, hand-edited into invalid JSON, or
-                // briefly absent while a writer replaces it. Keep the settings in
-                // force rather than dropping every voice to the built-in defaults
-                // mid-session (review item 66). The mtime is remembered so the
-                // broken file is not re-parsed on every Speak; the next write
-                // moves it and is read normally.
-                _cachedMtimeTicks = mtimeTicks;
-                return _cached;
+                if (transientIoError)
+                {
+                    // Transient I/O lock (e.g. anti-virus scan or concurrent replace):
+                    // keep current settings AND do NOT advance _cachedMtimeTicks so the
+                    // next Speak retries once the lock clears (#144).
+                    if (!_everLoaded)
+                    {
+                        _cached = ReadFromLegacyRegistry();
+                        _loadedFromFile = false;
+                    }
+                    return _cached;
+                }
+                if (_everLoaded && _loadedFromFile)
+                {
+                    // A file this process read successfully is now missing or
+                    // malformed JSON. Keep the settings in force rather than dropping
+                    // every voice to built-in defaults mid-session (review item 66).
+                    // Remember the mtime so the broken file is not re-parsed on every Speak.
+                    _cachedMtimeTicks = mtimeTicks;
+                    return _cached;
+                }
             }
             _cached = loaded ?? ReadFromLegacyRegistry();
             _loadedFromFile = loaded is not null;
@@ -208,8 +242,9 @@ internal static class EngineSettingsCache
     private static bool _loadedFromFile;
 
     /// <summary>The parsed file, or null when it is absent or does not parse.</summary>
-    private static EngineSettings? TryLoadFile(string path)
+    private static EngineSettings? TryLoadFile(string path, out bool transientIoError)
     {
+        transientIoError = false;
         if (!File.Exists(path)) return null;
         try
         {
@@ -218,7 +253,9 @@ internal static class EngineSettingsCache
             var parsed = JsonSerializer.Deserialize(fs, EngineSettingsJsonContext.Default.EngineSettings);
             if (parsed is not null) return parsed;
         }
-        catch { /* treated as absent */ }
+        catch (IOException) { transientIoError = true; }
+        catch (UnauthorizedAccessException) { transientIoError = true; }
+        catch { /* malformed JSON — treated as broken */ }
         return null;
     }
 

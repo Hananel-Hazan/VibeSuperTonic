@@ -56,7 +56,11 @@ public sealed class PiperSynthesizer : ISynthesizer
     private readonly ManualResetEventSlim _drained = new(initialState: true);
 
     /// <summary>Matches <see cref="OrtSynthesizer"/>'s, and for the same reason.</summary>
-    private static readonly TimeSpan DisposeDrainTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan DefaultDrainTimeout = TimeSpan.FromSeconds(30);
+    internal TimeSpan DrainTimeout { get; set; } = DefaultDrainTimeout;
+    internal Action? BeforeCallForTest { get; set; }
+    internal int NativeDisposals => Volatile.Read(ref _nativeDisposals);
+    private int _nativeDisposals;
 
     /// <param name="modelPath">The voice's <c>.onnx</c>. Its config is <c>.onnx.json</c> beside it.</param>
     /// <param name="phonemizer">
@@ -133,6 +137,7 @@ public sealed class PiperSynthesizer : ISynthesizer
 
         try
         {
+            BeforeCallForTest?.Invoke();
             var silence = new float[(int)Math.Max(0, opts.SilenceSeconds * _config.SampleRate)];
             var audio = new List<float>();
 
@@ -260,18 +265,9 @@ public sealed class PiperSynthesizer : ISynthesizer
             return _session;
         }
 
-        var sessionOptions = NewOptions();
-        try
-        {
-            OrtProviders.Append(sessionOptions, _provider, 0);
-            _session = new InferenceSession(_modelPath, sessionOptions);
-        }
-        catch
-        {
-            sessionOptions.Dispose();
-            throw;
-        }
-
+        using var sessionOptions = NewOptions();
+        OrtProviders.Append(sessionOptions, _provider, 0);
+        _session = new InferenceSession(_modelPath, sessionOptions);
         return _session;
     }
 
@@ -290,16 +286,25 @@ public sealed class PiperSynthesizer : ISynthesizer
             _disposed = true;
         }
 
-        bool drained = _drained.Wait(DisposeDrainTimeout);
+        bool drained = _drained.Wait(DrainTimeout);
 
+        InferenceSession? session;
         lock (_gate)
         {
-            _session?.Dispose();
+            session = _session;
             _session = null;
         }
 
         // The phonemiser is NOT disposed: it is the caller's, one per process,
         // and it outlives every engine switch.
-        if (drained) _drained.Dispose();
+        if (drained)
+        {
+            if (session is not null)
+            {
+                session.Dispose();
+                Interlocked.Increment(ref _nativeDisposals);
+            }
+            _drained.Dispose();
+        }
     }
 }

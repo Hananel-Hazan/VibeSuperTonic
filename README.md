@@ -83,15 +83,15 @@ GitHub opens each file on its own page; press **View raw** there to play it. For
 It can do more than you'd expect from something that started as a weekend project and then took over a lot of weekends.
 
 - 🗣️ **Two neural engines, many voices.** **Supertonic** has 10 voice styles (5 female, 5 male) that speak **31 languages**. **Piper** adds **65 voices in 35 languages**, one download per voice, each pinned by SHA-256.
-- ⌨️ **Global hotkeys.** Ctrl+` reads whatever is selected and interrupts anything already playing, so you can change the selection and press again. Ctrl+~ stops.
+- ⌨️ **Global hotkeys.** ``Ctrl+` `` reads whatever is selected and interrupts anything already playing, `Ctrl+~` stops, and six `Ctrl+Alt` keys pause/resume (``Ctrl+Alt+` ``), change speed (`Ctrl+Alt+=` / `Ctrl+Alt+-`), jump by sentence (`Ctrl+Alt+PgDn` / `Ctrl+Alt+PgUp`), and read the clipboard (`Ctrl+Alt+~`).
 - 👀 **A Reader window** that highlights each word as it's spoken. Click any word to jump there.
 - 🦮 **A Speech Dispatcher module**, so Orca and other speechd clients can use these voices. It refuses to register while no voice is installed, and it **puts every other synthesizer back**. Adding one module the naive way removes all the others, and a blind user's desktop going quiet is the worst bug this project can ship.
 - ⚡ **Keystroke echo stays on espeak-ng.** We measured a single letter at 383 ms with the neural voice and 4 ms with espeak-ng. So typing echo goes to the fast voice and reading goes to the nice one. That's a decision made from a measurement, not something nobody noticed.
 - 🎛️ **Tuning:** speed up to 2× without the chipmunk effect (pitch-preserving Sonic time-stretch), quality presets, and volume trim. Settings can apply to all voices, to one engine, or to a single voice.
 - 📖 **A pronunciation dictionary.** Teach it that "Tcl" is "tickle", that "kg" is "kilograms", and how to say your colleague's name.
 - 🧮 **It measures your machine** once and picks a thread count and CPU or GPU from the result, instead of guessing.
-- 🎮 **Optional GPU acceleration** (CUDA on Linux, DirectML on Windows). If the GPU isn't available it falls back to the CPU on its own.
-- 🖥️ **A command-line client**, `vst-ctl`: speak, stop, pause, render to WAV, install voices, and benchmark. It's scriptable, and good for cron jobs that should announce themselves.
+- 🎮 **Optional GPU acceleration** (CUDA, Intel OpenVINO, and Vulkan/WebGPU on Linux; DirectML on Windows). If the GPU isn't available it falls back to the CPU on its own.
+- 🖥️ **A command-line client**, `vst-ctl`: speak, stop, pause/resume, adjust rate, seek by sentence, read the clipboard, render to WAV, MP3, AAC (`.m4a`), or FLAC, install/remove voices, inspect diagnostics/config, and benchmark. It's scriptable, and good for cron jobs that should announce themselves.
 - 🔒 **Private by design.** Nothing leaves your computer except the one-time voice download from Hugging Face, which happens after you accept the voice's licence.
 - 🪟 **Windows too.** A SAPI 5 engine that shows up in NVDA, Narrator, Balabolka and every other SAPI program. [Details below](#windows).
 
@@ -103,11 +103,11 @@ These are the missing things, stated plainly so you don't find them the hard way
 - 🐢 **The first sentence is slow.** The model has to load into memory first, so expect 2 to 5 seconds of "did it crash?" silence on a CPU. After that, sentences start in well under a second.
 - 🧷 **In the snap and the Flatpak, the hotkeys and the screen reader take one terminal command.** A sandbox isn't allowed to change your desktop's shortcuts or Speech Dispatcher's configuration, and we'd rather ask you than ask the store for scary permissions. See [the commands](#snap-ubuntu-app-center-and-kubuntu-discover).
 - 🔁 **On KDE you need to log out and back in** once after binding the hotkeys, because KDE reads new shortcuts only at login.
-- 📦 **After a snap update, the screen-reader voice keeps running the old version until you next log in.** Speech Dispatcher never restarts a voice module, so we can't swap it underneath you. The hotkey switches to the new version by itself after five quiet minutes.
-- 🎵 **No pitch control and no phoneme tags.** Supertonic works from spelling and has no pitch parameter.
+- 📦 **After a snap update, the screen-reader voice keeps running the old version until you next log in.** Speech Dispatcher never restarts a voice module, so we can't swap it underneath you. Updates wait until you choose **Update now** in the notification or tray menu (or until snapd applies them within 14 days).
+- 🎵 **No Linux pitch control and no phoneme tags.** Supertonic works from spelling (Windows SAPI supports `<pitch>` via Sonic pitch shifting; the Linux UI has no pitch slider).
 - 🧪 **Orca works on Kubuntu, but it hasn't had a daily screen-reader user yet.** Someone who lives in Orca will notice things we don't. [We'd love your report](#calling-ai-riders-and-ai-agents).
-- 🏪 **It isn't on Flathub.** The Flatpak is a file on the [Releases page](https://github.com/Hananel-Hazan/VibeSuperTonic/releases/latest).
-- 🪟 **On Windows it speaks English only, and the binaries are unsigned**, so SmartScreen will look at you suspiciously on first run.
+- 🏪 **It isn't on Flathub yet** (`flathub/flathub#10671` passed test build and awaits Flathub's `too-new` review window). Until then, download the `.flatpak` file on the [Releases page](https://github.com/Hananel-Hazan/VibeSuperTonic/releases/latest).
+- 🪟 **The Windows binaries are unsigned**, so SmartScreen will look at you suspiciously on first run.
 
 ## Install
 
@@ -126,11 +126,11 @@ bash /snap/vibesupertonic/current/sandbox-setup.sh speechd-install   # the scree
 
 Log out and back in on KDE. The first time you open the app it offers to download the voices. Models and settings live in `~/snap/vibesupertonic/common` and survive updates.
 
-Updates arrive on their own, and `sudo snap refresh vibesupertonic` works while it's running. The background service switches to the new version after five minutes without use, and the screen-reader voice switches at your next login. Only an open VibeSuperTonic window holds an update back, the way any open app does. (Before 0.2.17 you had to stop everything first.)
+When snapd stages an update, the daemon shows a notification and tray menu item (**Update now** / **Later**); picking **Update now** stops the app so snapd can apply it (or snapd auto-applies within 14 days). For an unattended `sudo snap refresh vibesupertonic` while it's running, stop the processes first (`vibesupertonic.ctl shutdown`, `systemctl --user stop speech-dispatcher.service`, and close the window).
 
 ### Flatpak
 
-Not on Flathub. Download `VibeSuperTonic-<version>-x86_64.flatpak` from the [Releases page](https://github.com/Hananel-Hazan/VibeSuperTonic/releases/latest), then:
+Not on Flathub yet (`flathub/flathub#10671` is in review). Download `VibeSuperTonic-<version>-x86_64.flatpak` from the [Releases page](https://github.com/Hananel-Hazan/VibeSuperTonic/releases/latest), then:
 
 ```bash
 flatpak install --user VibeSuperTonic-*.flatpak
@@ -174,7 +174,7 @@ mkdir VibeSuperTonic.AppImage.home     # or: ./VibeSuperTonic.AppImage --appimag
 - **Moving the folder:** move all of it, then run `./VibeSuperTonic.AppImage bind` once in the new place.
 - **What stays outside:** two registrations that belong to your desktop, not to the app: the hotkeys and the screen-reader voice. The desktop only ever looks for them in your real home, so `bind` and `speechd-install` write them there even under a portable home. That's on purpose.
 
-It has been submitted to [AppImageHub](https://appimage.github.io/), the AppImage catalog, and is listed there once its review passes.
+It is listed on [AppImageHub](https://appimage.github.io/), the AppImage catalog (`AppImage/appimage.github.io#10295`).
 
 ### Tarball
 
@@ -183,7 +183,7 @@ The portable folder that every other Linux package is built from:
 ```bash
 tar -xzf VibeSuperTonic-<version>-linux-x64.tar.gz
 cd VibeSuperTonic
-./install.sh          # binds the hotkeys and adds a menu entry; nothing autostarts
+./install.sh          # binds the hotkeys and adds a menu entry; pass --autostart to load at login
 ./speechd-install.sh  # optional: the screen reader voice
 ```
 
@@ -203,16 +203,23 @@ cd VibeSuperTonic
 | --- | --- |
 | **Ctrl+`** | read the selection, interrupting whatever is playing (on KDE with a Hebrew layout the same key is **Ctrl+;**, and that is bound too) |
 | **Ctrl+~** | stop |
-| Tray icon | open the window, or read the selection from the menu |
+| **Ctrl+Alt+`** | pause or resume (KDE Hebrew alternate **Ctrl+Alt+;**) |
+| **Ctrl+Alt+=** / **Ctrl+Alt+-** | 10% faster / 10% slower |
+| **Ctrl+Alt+PgDn** / **Ctrl+Alt+PgUp** | next / previous sentence |
+| **Ctrl+Alt+~** | read the clipboard |
+| Tray icon | open the window, read the selection, pause or resume reading, or apply a pending snap update |
 | `vst-ctl speak "text"` | say something from a script |
-| `vst-ctl render --voice F1 "text" > hi.wav` | save speech to a WAV file |
+| `vst-ctl pausetoggle` / `rate +1\|-1\|reset` / `seek --sentence +1\|-1` | control active playback |
+| `vst-ctl read --clipboard` | read the clipboard directly |
+| `vst-ctl render --voice F1 --out hi.wav "text"` | render speech to WAV, MP3, AAC (`.m4a`), or FLAC (`--out` or stdout for WAV) |
 | `vst-ctl voices` | list installed voices and the 65 you could download |
-| `vst-ctl voice install en_US-lessac-medium --accept-licence` | install a Piper voice |
+| `vst-ctl voice install en_US-lessac-medium --accept-licence` / `voice remove <id>` | install or remove a Piper voice |
+| `vst-ctl diagnostics` / `config` | inspect runtime diagnostics and active configuration |
 | `spd-say -o vibesupertonic "hello"` | test the screen reader module |
 
 In the snap the client is called `vibesupertonic.ctl`.
 
-The window has five tabs: **Reader**, **Voices**, **Tune**, **Pronunciations** and **Status**. The Voices tab shows each Piper voice's licence *before* anything downloads, because a few of the English voices are licensed for non-commercial use only.
+The Linux window has seven tabs: **Reader**, **Voices**, **Tune**, **Pronunciations**, **Export**, **Status** and **About**. The Voices tab shows each Piper voice's licence *before* anything downloads, because ten of the Piper voices are licensed for non-commercial use only.
 
 ## Calling AI riders and AI agents
 
@@ -223,13 +230,12 @@ It was built by one human and one AI, and it shows in the best way: every fix in
 **Where to start.** These are real, open, and useful to real people:
 
 - 🦮 **Use it with Orca for a day** and tell us what a screen-reader user notices. It works on Kubuntu, but only a daily user finds the things that matter. This is the most valuable contribution there is, and it needs a human ear. An agent can prepare the test plan.
-- 🐧 **The Flatpak on KDE/Wayland:** does selection capture work inside the sandbox? Does the tray icon appear?
+- 🐧 **The Flatpak on KDE/Wayland:** window opening, tray icon, export, and Wayland selection source were verified in 0.2.18; pressing the Flatpak hotkey on Plasma/Wayland, the tray icon after logout/login, and Orca through the Flatpak module still need desktop testing.
 - 🔁 **Move the screen-reader voice to a new snap version without a logout.** speech-dispatcher 0.12 never restarts a module that exits (we measured it), so this probably means a change in speech-dispatcher itself. That would be a good upstream contribution.
 - 🖥️ **Handle a stale `XAUTHORITY` on X11** for a daemon that outlived a logout. The window and X11 selection capture both already follow the latest client's `XAUTHORITY` (`NativeXAuthority`, applied in `DaemonServer.CaptureSelection`). What remains open: other X11 paths (for example the AutoCopy key press and the clipboard fallback) are not re-checked, and none of it has been tried across a real logout. Verify before closing.
-- 📸 **Screenshots for the Flathub listing**, which the Flathub submission is waiting on.
-- 🎵 **Pitch shifting**, separate from time-stretch.
+- 🎵 **Pitch shifting on Linux**, separate from time-stretch (Windows SAPI already supports `<pitch>` via Sonic pitch shifting).
 - 🪟 **The Windows catch-up list** in [docs/WINDOWS-PLAN.md](docs/WINDOWS-PLAN.md).
-- 🌍 **More languages** on Windows, and pronunciation dictionaries for yours.
+- 🌍 **Pronunciation dictionaries** for more languages.
 
 **House rules, for humans and models alike:**
 
@@ -271,7 +277,7 @@ The tarball packer runs a set of assertions against what it built: matching vers
 
 ## Windows
 
-The project started here: a **portable SAPI 5 engine** that shows up in any SAPI 5 client, including Balabolka, NVDA, Microsoft Narrator, System.Speech, Edge Read Aloud and Lingoes. It has ten English voices (`VibeSuperTonic M1`…`F5`) and full SAPI events (word and sentence boundaries, bookmarks, SSML `<prosody rate>`, sentence skip), plus a Control Panel with Status, Tune, Benchmark, Monitor, Advanced and About tabs.
+The project started here: a **portable SAPI 5 engine** that shows up in any SAPI 5 client, including Balabolka, NVDA, Microsoft Narrator, System.Speech, Edge Read Aloud and Lingoes. It has ten voices (`VibeSuperTonic M1`…`F5`) speaking 31 languages and full SAPI events (word and sentence boundaries, bookmarks, SSML `<prosody rate>` and `<pitch>`, sentence skip), plus a Control Panel with Status, Tune, Pronunciations, Export, Benchmark, Monitor, Advanced and About tabs.
 
 **Install:** download `VibeSuperTonic-<version>-win.zip` from [Releases](https://github.com/Hananel-Hazan/VibeSuperTonic/releases), extract it anywhere, run `VibeSuperTonic.exe` and press **Repair all**. That's one UAC prompt to register the voices, then a ~380 MB model download. After that the folder is fully portable.
 
@@ -299,7 +305,7 @@ In both cases the Control Panel's own Test button keeps working, because the Con
 
 ## Under the hood
 
-- **One platform-neutral core** (`VibeSuperTonic.Core`), with the text pipeline, DSP, model download and telemetry, and more than 1,300 tests.
+- **One platform-neutral core** (`VibeSuperTonic.Core`), with the text pipeline, DSP, model download and telemetry, and 2,476 Linux tests (more than 2,400 tests across the Linux suites).
 - **Linux:** `vibesupertonicd` owns the model and the audio device. `vst-ctl` is a NativeAOT client, so a hotkey press doesn't pay for starting .NET. `vibesupertonic-ui` is the Avalonia window. `vst-speechd` is the Speech Dispatcher module. Piper's ONNX graph runs on the ONNX Runtime already in the box, and it's checked for phoneme parity against Piper itself on every push (327 sentences, 8 languages, zero divergences).
 - **Windows:** a pure-C# COM in-process server (`ISpTTSEngine`) registered through .NET ComHosting, with an HKLM voice token written once and an HKCU CLSID that *Repair all* rewrites after the folder moves, without admin rights.
 - Design notes: [LINUX-PORT-PLAN](docs/LINUX-PORT-PLAN.md), [PIPER-PLAN](docs/PIPER-PLAN.md), [SPEECHD-PLAN](docs/SPEECHD-PLAN.md), [STORE-SUBMISSION](docs/STORE-SUBMISSION.md), [RELEASING](docs/RELEASING.md), [WINDOWS-PLAN](docs/WINDOWS-PLAN.md).
@@ -312,15 +318,15 @@ In both cases the Control Panel's own Test button keeps working, because the Con
 - [x] Speech Dispatcher module for Orca *(0.2.11)*
 - [x] Snap, working under strict confinement on Kubuntu *(0.2.17)*
 - [x] Snap on `stable`, with a store listing and screenshots *(0.2.17)*
-- [ ] Flatpak on Flathub
+- [ ] Flatpak on Flathub *(submission `flathub/flathub#10671` passed test build, awaiting `too-new` review)*
 - [x] Orca speaking through the snap on Kubuntu *(0.2.17)*
 - [x] The read key stops a reading of the same selection *(0.2.19)*
 - [x] Programs that publish no highlight: a clipboard switch, and opt-in AutoCopy through the RemoteDesktop portal, Wayland only *(0.2.19)*
 - [ ] AutoCopy inside the snap and the Flatpak, and restoring the clipboard afterwards
 - [ ] A report from a daily screen-reader user
-- [ ] Pitch shifting
+- [ ] Pitch shifting on Linux *(Windows SAPI supports pitch via Sonic)*
 - [ ] Signed Windows binaries
-- [ ] Windows: more than English, and the rest of [WINDOWS-PLAN](docs/WINDOWS-PLAN.md)
+- [x] Windows: 31 Supertonic languages *(the remaining Windows catch-up items are in [WINDOWS-PLAN](docs/WINDOWS-PLAN.md))*
 
 ## License
 

@@ -7,6 +7,7 @@ using VibeSuperTonic.Engine.Synth;
 using VibeSuperTonic.Engine.Telemetry;
 using VibeSuperTonic.Core.Audio;
 using VibeSuperTonic.Core.Diagnostics;
+using VibeSuperTonic.Core.Settings;
 using VibeSuperTonic.Core.Synthesis;
 
 namespace VibeSuperTonic.Engine;
@@ -259,8 +260,8 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
 
             string defaultLang = SupertonicLanguages.Normalize(resolved.Language);
             bool speakPunctuation = (dwSpeakFlags & SapiConstants.SPF_NLP_SPEAK_PUNC) != 0;
-            var planItems = BuildSpeakPlan(pTextFragList, defaultLang, speakPunctuation);
-            Trace("Speak", $"siteRate={siteRate}, voiceId={_voiceId}, lang={defaultLang}, volume={siteVolumePct}%×{volTrimLinear:F2}, totalStep={resolved.TotalStep}, engSpeed={resolved.EngineSpeed:F2}, dspRate={resolved.DspRate:F2}, punctuation={(speakPunctuation ? "all" : "default")}, plan: {planItems.Count} item(s)");
+            var planItems = BuildSpeakPlan(pTextFragList, globalSettings, _voiceId, defaultLang, speakPunctuation);
+            Trace("Speak", $"siteRate={siteRate}, voiceId={_voiceId}, lang={defaultLang}, autoLang={globalSettings.AutoDetectLanguage}, pitchSt={resolved.PitchSemitones:F1}, volume={siteVolumePct}%×{volTrimLinear:F2}, totalStep={resolved.TotalStep}, engSpeed={resolved.EngineSpeed:F2}, dspRate={resolved.DspRate:F2}, punctuation={(speakPunctuation ? "all" : "default")}, plan: {planItems.Count} item(s)");
 
             // Telemetry: announce we're starting work. BeginUtterance first, so
             // the figures MarkIdle publishes at the end belong to THIS utterance
@@ -279,42 +280,84 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
             // its parent SpeakTextItem's RateAdj so SSML <prosody rate=...> tags
             // affect only their own enclosed text.
             var execPlan = new List<object>(); // SpeakChunkExec | SpeakSilenceItem | SpeakBookmarkItem
+            bool seenFirstChunk = false;
             foreach (var item in planItems)
             {
                 if (item is SpeakTextItem speakItem)
                 {
-                    // ChunkWithOffsets, not Chunk + IndexOf: the chunker
-                    // normalises whitespace, so a chunk built from text with a
-                    // newline or a double space between sentences is not a
-                    // substring of its input and IndexOf misses every time. The
-                    // old fallback then walked forward in rewritten coordinates
-                    // and drifted — the same class of defect as R-2.
+                    var itemSettings = string.Equals(speakItem.VoiceId, _voiceId, StringComparison.OrdinalIgnoreCase)
+                        ? resolved
+                        : globalSettings.ResolveFor(speakItem.VoiceId);
+                    int leadCap = !seenFirstChunk ? 64 : 0;
+                    bool cutSecond = !seenFirstChunk;
                     foreach (var chunk in SentenceChunker.ChunkWithOffsets(
-                                 speakItem.Text, resolved.MaxChunkChars, resolved.MinChunkChars))
+                                 speakItem.Text, itemSettings.MaxChunkChars, itemSettings.MinChunkChars,
+                                 leadCap, cutSecond))
                     {
-                        // Two rewrites sit between a chunk index and the client's
-                        // text, and BOTH have to be undone:
-                        //   chunk index -> rewritten  (chunk.Map: the chunker
-                        //                              collapsed whitespace)
-                        //   rewritten   -> source     (speakItem.Offsets: rules
-                        //                              and the sanitizer, R-2)
-                        // Composing them once per chunk means the emit path is a
-                        // single lookup and cannot get the order wrong. Carrying
-                        // only chunk.Start instead was correct exactly while every
-                        // separator was one character long — so single spaces,
-                        // newlines and tabs looked right and double spaces and
-                        // paragraph breaks drifted one character per separator.
+                        if (string.IsNullOrWhiteSpace(chunk.Text)) continue;
+                        seenFirstChunk = true;
                         execPlan.Add(new SpeakChunkExec(
                             chunk.Text, speakItem.SourceCharOffset,
                             TextOffsetMap.Chain(chunk.Map, speakItem.Offsets),
                             speakItem.RateAdj, speakItem.Lang,
-                            speakItem.Gain, speakItem.PitchFactor));
+                            speakItem.Gain, speakItem.PitchFactor,
+                            speakItem.VoiceId));
                     }
                 }
                 else
                 {
                     execPlan.Add(item);
                 }
+            }
+
+            // Annotate edge-silence trimming parameters across adjacent speech chunks.
+            bool annotatedFirst = false;
+            for (int idx = 0; idx < execPlan.Count; idx++)
+            {
+                if (execPlan[idx] is not SpeakChunkExec curChunk) continue;
+                bool isFirst = !annotatedFirst;
+                annotatedFirst = true;
+
+                var chunkSettings = string.Equals(curChunk.VoiceId, _voiceId, StringComparison.OrdinalIgnoreCase)
+                    ? resolved
+                    : globalSettings.ResolveFor(curChunk.VoiceId);
+                bool trimEdges = chunkSettings.TrimChunkEdges ?? true;
+                bool trimLead = chunkSettings.TrimLeadingSilence ?? false;
+
+                int prevTextIdx = -1;
+                for (int p = idx - 1; p >= 0; p--)
+                {
+                    if (execPlan[p] is SpeakSilenceItem) break;
+                    if (execPlan[p] is SpeakChunkExec) { prevTextIdx = p; break; }
+                }
+
+                int nextTextIdx = -1;
+                for (int n = idx + 1; n < execPlan.Count; n++)
+                {
+                    if (execPlan[n] is SpeakSilenceItem) break;
+                    if (execPlan[n] is SpeakChunkExec) { nextTextIdx = n; break; }
+                }
+
+                bool midBefore = prevTextIdx >= 0
+                    && !SentenceChunker.EndsSentence(((SpeakChunkExec)execPlan[prevTextIdx]).Text);
+                bool midAfter = nextTextIdx >= 0
+                    && !SentenceChunker.EndsSentence(curChunk.Text);
+
+                int keepLead = isFirst
+                    ? (trimLead ? EdgeSilence.LeadKeepMs : -1)
+                    : (prevTextIdx >= 0 && trimEdges
+                        ? (midBefore ? EdgeSilence.ClauseKeepMs : EdgeSilence.SentenceKeepMs)
+                        : -1);
+                int keepTrail = nextTextIdx >= 0 && trimEdges
+                    ? (midAfter ? EdgeSilence.ClauseKeepMs : EdgeSilence.SentenceKeepMs)
+                    : -1;
+
+                execPlan[idx] = curChunk with
+                {
+                    KeepLeadMs = keepLead,
+                    KeepTrailMs = keepTrail,
+                    SkipInterChunkGap = trimEdges && midAfter,
+                };
             }
             Trace("Speak", $"flattened to {execPlan.Count} exec item(s)");
 
@@ -370,7 +413,7 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
             // next chunk's synthesis.
             int nextSynthIdx = 1;
             var firstChunkExec = (SpeakChunkExec)execPlan[synthIndices[0]];
-            Task<short[]> currentSynth = StartSynth(adapter, firstChunkExec, siteRate, resolved, speakToken);
+            Task<short[]> currentSynth = StartSynthForChunk(firstChunkExec, adapter, _voiceId, globalSettings, resolved, siteRate, speakToken);
             // The site rate the in-flight synthesis was started at. SPVES_RATE can
             // move siteRate while it runs; the result is then re-stretched to the
             // new rate rather than played at the old one (review item 49).
@@ -424,7 +467,7 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
                     if (getSkipInfo(sitePtr, &skipType, &skipCount) >= 0 && skipCount != 0)
                     {
                         int skipped = ApplySkip(execPlan, ref i, skipCount, ref nextSynthIdx, synthIndices,
-                            adapter, siteRate, ref currentSynth, ref currentSynthRate, resolved, speakToken);
+                            adapter, _voiceId, globalSettings, siteRate, ref currentSynth, ref currentSynthRate, resolved, speakToken);
                         Trace("Speak", $"skip {skipCount} requested, {skipped} applied (i={i})");
                         completeSkip(sitePtr, skipped);
                         continue; // re-evaluate from new i
@@ -570,25 +613,37 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
                             && (getActions(sitePtr) & SapiConstants.SPVES_ABORT) == 0)
                         {
                             var nextChunkExec = (SpeakChunkExec)execPlan[synthIndices[nextSynthIdx]];
-                            currentSynth = StartSynth(adapter, nextChunkExec, siteRate, resolved, speakToken);
+                            currentSynth = StartSynthForChunk(nextChunkExec, adapter, _voiceId, globalSettings, resolved, siteRate, speakToken);
                             currentSynthRate = siteRate;
                             nextSynthIdx++;
                         }
 
+                        var chunkResolved = string.Equals(chunk.VoiceId, _voiceId, StringComparison.OrdinalIgnoreCase)
+                            ? resolved
+                            : globalSettings.ResolveFor(chunk.VoiceId);
+                        float chunkVolScale = string.Equals(chunk.VoiceId, _voiceId, StringComparison.OrdinalIgnoreCase)
+                            ? volumeScale
+                            : Math.Clamp(siteVolumePct / 100f * (float)Math.Pow(10.0, Math.Clamp(chunkResolved.VolumeTrimDb, -12f, 6f) / 20.0), 0f, 4f);
+
                         // Site volume × the fragment's own: SSML <prosody volume>,
                         // SAPI <volume>, and <emph> (review item 50).
-                        ApplyVolume(pcm, volumeScale * chunk.Gain);
+                        ApplyVolume(pcm, chunkVolScale * chunk.Gain);
                         EmitSentenceBoundary(addEvents, sitePtr, chunk, pcm.Length, totalStreamBytes);
                         EmitWordBoundaries(addEvents, sitePtr, chunk, pcm.Length, totalStreamBytes);
 
                         // Count what was written, not what was meant to be: an
                         // abort mid-chunk used to add the whole chunk (review item 35).
                         int hr = StreamPcm(pcm, sitePtr, getActions, write, out ulong chunkWritten);
-                        if (hr < 0) return hr;
+                        if (hr < 0)
+                        {
+                            try { speakCts.Cancel(); } catch { }
+                            return hr;
+                        }
                         totalStreamBytes += chunkWritten;
 
-                        if (i + 1 < execPlan.Count && execPlan[i + 1] is SpeakChunkExec)
-                            totalStreamBytes += WriteSilence(interChunkSilenceMs, volumeScale, sitePtr, getActions, write);
+                        uint chunkInterSilence = (uint)Math.Max(0, chunkResolved.InterChunkSilenceMs);
+                        if (chunkInterSilence > 0 && i + 1 < execPlan.Count && execPlan[i + 1] is SpeakChunkExec && !chunk.SkipInterChunkGap)
+                            totalStreamBytes += WriteSilence(chunkInterSilence, chunkVolScale, sitePtr, getActions, write);
                         break;
                     }
                     case SpeakSilenceItem sil:
@@ -717,7 +772,11 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
         int RateAdj,
         string Lang,
         float Gain,
-        double PitchFactor)
+        double PitchFactor,
+        string VoiceId,
+        int KeepLeadMs = -1,
+        int KeepTrailMs = -1,
+        bool SkipInterChunkGap = false)
     {
         /// <summary>Absolute offset in the client's text of a position within this chunk.</summary>
         public uint SourceOffsetAt(int indexInChunk) =>
@@ -771,7 +830,7 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
     /// still emits them; skipping backward reverses to a previous SpeakChunkExec.
     /// </summary>
     private static int ApplySkip(List<object> execPlan, ref int i, int skipCount,
-        ref int nextSynthIdx, List<int> synthIndices, SupertonicAdapter adapter, int siteRate,
+        ref int nextSynthIdx, List<int> synthIndices, SupertonicAdapter adapter, string baseVoiceId, EngineSettings globalSettings, int siteRate,
         ref Task<short[]> currentSynth, ref int currentSynthRate, EngineSettings resolved, CancellationToken speakToken)
     {
         int actuallySkipped = 0;
@@ -799,7 +858,7 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
         if (currentSynthIdx < synthIndices.Count)
         {
             var nextExec = (SpeakChunkExec)execPlan[synthIndices[currentSynthIdx]];
-            currentSynth = StartSynth(adapter, nextExec, siteRate, resolved, speakToken);
+            currentSynth = StartSynthForChunk(nextExec, adapter, baseVoiceId, globalSettings, resolved, siteRate, speakToken);
             currentSynthRate = siteRate;
             nextSynthIdx = currentSynthIdx + 1;
             i = synthIndices[currentSynthIdx] - 1;
@@ -846,28 +905,42 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
         return (synthSpeed, stretchFactor);
     }
 
+    private static Task<short[]> StartSynthForChunk(
+        SpeakChunkExec chunk,
+        SupertonicAdapter baseAdapter,
+        string baseVoiceId,
+        EngineSettings globalSettings,
+        EngineSettings baseResolved,
+        int siteRate,
+        CancellationToken token)
+    {
+        bool sameVoice = string.Equals(chunk.VoiceId, baseVoiceId, StringComparison.OrdinalIgnoreCase);
+        var chunkAdapter = sameVoice ? baseAdapter : GetAdapter(chunk.VoiceId);
+        var chunkResolved = sameVoice ? baseResolved : globalSettings.ResolveFor(chunk.VoiceId);
+        return StartSynth(chunkAdapter, chunk, siteRate, chunkResolved, token);
+    }
+
     /// <summary>
     /// Synthesise one chunk on a worker thread: the model at the speed it can
-    /// take, the DSP stretch for the rest, then the fragment's pitch. One place,
-    /// because the first chunk, every prefetch and a skip all start one, and
-    /// three copies of this lambda is how one of them missed a parameter.
+    /// take, edge-silence trim, then single-pass DSP stretch + pitch.
     /// </summary>
     private static Task<short[]> StartSynth(SupertonicAdapter adapter, SpeakChunkExec chunk, int siteRate,
         EngineSettings resolved, CancellationToken token)
     {
         var (synthSpeed, stretch) = ComputeSpeed(siteRate, chunk.RateAdj, resolved);
-        int totalStep = resolved.TotalStep;
-        // The Advanced tab's knob, which never reached the model before 0.3.0
-        // (review item 33). The model inserts it only where its own splitter cuts
-        // a chunk — above 300 characters — so it is heard only when Max chunk
-        // chars is raised past that.
+        int totalStep = Math.Max(1, resolved.TotalStep);
         float silenceSec = Math.Clamp(resolved.SynthesisSilenceSec, 0f, 2f);
+        double configuredPitch = PitchShift.SemitonesToFactor(
+            Math.Clamp(resolved.PitchSemitones, PitchShift.MinSemitones, PitchShift.MaxSemitones));
+        double totalPitch = configuredPitch * chunk.PitchFactor;
+
         return Task.Run(() =>
         {
             var raw = adapter.Synthesize(chunk.Text, totalStep: totalStep, speed: synthSpeed,
                 cancellationToken: token, lang: chunk.Lang, silenceSec: silenceSec);
-            var pcm = TimeStretch.Stretch(raw, stretch, SampleRate);
-            return ShiftPitch(pcm, chunk.PitchFactor);
+            if (chunk.KeepLeadMs >= 0 || chunk.KeepTrailMs >= 0)
+                raw = EdgeSilence.Trim(raw, SampleRate, chunk.KeepLeadMs, chunk.KeepTrailMs);
+            return PitchShift.Apply(raw, stretch, totalPitch, SampleRate);
         }, token);
     }
 
@@ -884,34 +957,6 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
         double from = fromSynth * fromStretch, to = toSynth * toStretch;
         if (from <= 0 || to <= 0) return pcm;
         return TimeStretch.Stretch(pcm, Math.Clamp(to / from, 0.5, 2.0), SampleRate);
-    }
-
-    /// <summary>
-    /// SAPI's pitch, <c>&lt;pitch middle&gt;</c> and SSML <c>&lt;prosody
-    /// pitch&gt;</c>, as a frequency ratio: resampling raises the pitch and
-    /// shortens the audio by the same factor, and the pitch-preserving stretch
-    /// then puts the duration back. Review item 50: it used to be dropped.
-    /// </summary>
-    private static short[] ShiftPitch(short[] pcm, double factor)
-    {
-        if (pcm.Length == 0 || Math.Abs(factor - 1.0) < 0.01) return pcm;
-        int n = (int)(pcm.Length / factor);
-        if (n < 2) return pcm;
-        var resampled = new short[n];
-        for (int i = 0; i < n; i++)
-        {
-            double src = i * factor;
-            int j = (int)src;
-            double frac = src - j;
-            int a = pcm[Math.Min(j, pcm.Length - 1)];
-            int b = pcm[Math.Min(j + 1, pcm.Length - 1)];
-            resampled[i] = (short)Math.Clamp(Math.Round(a + (b - a) * frac), short.MinValue, short.MaxValue);
-        }
-        var restored = TimeStretch.Stretch(resampled, 1.0 / factor, SampleRate);
-        // TimeStretch leaves audio too short for its pitch search untouched; such
-        // a fragment keeps the shifted pitch and the shorter duration, which for a
-        // syllable is the lesser of the two errors.
-        return restored;
     }
 
     // <emph>: the model has no emphasis input, so it is approximated the way a
@@ -1220,20 +1265,40 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
     /// <param name="Gain">The fragment's own volume (SPVSTATE.Volume, emphasis) as a linear factor.</param>
     /// <param name="PitchFactor">The fragment's pitch (SPVSTATE.PitchAdj.MiddleAdj) as a frequency ratio.</param>
     private sealed record SpeakTextItem(string Text, uint SourceCharOffset, int RateAdj, string Lang, TextOffsetMap Offsets,
-        float Gain, double PitchFactor) : SpeakItem;
+        float Gain, double PitchFactor, string VoiceId) : SpeakItem;
     private sealed record SpeakSilenceItem(uint Milliseconds) : SpeakItem;
     private sealed record SpeakBookmarkItem(string Name, uint SourceCharOffset) : SpeakItem;
 
-    /// <summary>
-    /// Flatten SAPI's fragment list into our plan. <paramref name="defaultLang"/>
-    /// is the configured language (global, or the per-voice override); a fragment
-    /// that carries its own <c>LangID</c> — which is how SSML <c>xml:lang</c>
-    /// reaches an engine — wins for that fragment only, so a German paragraph
-    /// inside an English document is spoken by the German model without the user
-    /// touching a setting.
-    /// </summary>
-    /// <param name="speakPunctuation">The client passed <c>SPF_NLP_SPEAK_PUNC</c>.</param>
-    private static List<SpeakItem> BuildSpeakPlan(IntPtr pTextFragList, string defaultLang, bool speakPunctuation)
+    private static readonly HashSet<string> KnownSupertonicStyles = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "M1", "M2", "M3", "M4", "M5", "F1", "F2", "F3", "F4", "F5",
+    };
+
+    private static string ResolveWindowsLanguageVoice(
+        IReadOnlyDictionary<string, string>? languageVoices,
+        string language,
+        string script,
+        string fallbackVoice)
+    {
+        string? mapped = ScriptDetector.LookupLanguageVoice(languageVoices, language, script);
+        if (string.IsNullOrWhiteSpace(mapped)) return fallbackVoice;
+        if (!VoiceId.TryParse(mapped, out var parsed) || parsed.Engine == VoiceEngine.Piper)
+            return fallbackVoice;
+
+        foreach (string style in KnownSupertonicStyles)
+        {
+            if (string.Equals(style, parsed.Bare, StringComparison.OrdinalIgnoreCase))
+                return style;
+        }
+        return fallbackVoice;
+    }
+
+    private static List<SpeakItem> BuildSpeakPlan(
+        IntPtr pTextFragList,
+        EngineSettings globalSettings,
+        string baseVoiceId,
+        string defaultLang,
+        bool speakPunctuation)
     {
         var items = new List<SpeakItem>();
         if (pTextFragList == IntPtr.Zero) return items;
@@ -1256,63 +1321,71 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
                 case SPVACTIONS.SPVA_Pronounce:
                     if (!string.IsNullOrEmpty(text))
                     {
-                        // Pronounce is a SAPI-level override and the rules still
-                        // apply to it, since the user wrote the rule expecting it to
-                        // fire regardless of how the fragment was tagged. SpellOut
-                        // is the exception: what is spelled is the letters the user
-                        // wrote, so the rules are skipped and only the line-break
-                        // join and the sanitizer run. Spelled after the rules, a
-                        // rule "SAPI" → "sappy" made <spell>SAPI</spell> say
-                        // "S, A, P, P, Y" (the Fable review of 5A, risk 1).
-                        // Strip invisible characters (control chars, zero-width
-                        // marks, private-use) that have non-deterministically
-                        // wedged the synth in the field. Done before chunking so
-                        // the chunker sees clean text and the engine's downstream
-                        // IndexOf on the same string still finds chunks.
-                        // Prepare returns the text the model will speak plus a map
-                        // from that text's indices back to the client's. Both stages
-                        // change length — rules substitute, the sanitizer strips —
-                        // so without the map every later boundary offset is wrong by
-                        // the accumulated delta (R-2).
                         bool spelled = frag.State.eAction == SPVACTIONS.SPVA_SpellOut;
-                        string spoken = SynthTextPipeline.Prepare(text,
-                            spelled ? null : pron, spelled ? null : pronCompiled, out var offsets);
-                        if (!string.IsNullOrEmpty(spoken))
+                        uint vol = frag.State.Volume is 0 or > 100 ? 100u : frag.State.Volume;
+                        bool emphasis = frag.State.EmphAdj != 0;
+                        float gain = vol / 100f * (emphasis ? EmphasisGain : 1f);
+                        int rateAdj = frag.State.RateAdj + (emphasis ? EmphasisRateAdj : 0);
+                        double pitch = PitchFactorFor(frag.State.PitchAdj.MiddleAdj);
+
+                        if (!spelled && frag.State.LangID == 0 && globalSettings.AutoDetectLanguage)
                         {
-                            // FromLcid returns null both for "fragment carries no
-                            // language" (LangID 0, the common case) and for "a
-                            // language Supertonic doesn't speak" — both fall back
-                            // to the user's configured language.
+                            foreach (var sr in ScriptDetector.Split(text))
+                            {
+                                string slice = text.Substring(sr.Start, sr.Length);
+                                string detectedLang = ScriptDetector.ResolveLanguage(
+                                    sr.Script, defaultLang, globalSettings.ScriptLanguages, slice);
+                                string runVoice = ResolveWindowsLanguageVoice(
+                                    globalSettings.LanguageVoices, detectedLang, sr.Script, baseVoiceId);
+                                string runLang = SupertonicLanguages.FromTag(detectedLang)
+                                                 ?? SupertonicLanguages.Normalize(globalSettings.ResolveFor(runVoice).Language);
+
+                                string runSpoken = SynthTextPipeline.Prepare(
+                                    slice, pron, pronCompiled, out var runOffsets, detectedLang,
+                                    speakPunctuation ? null : (globalSettings.TextCleanup ?? new TextCleanupOptions()));
+                                if (string.IsNullOrEmpty(runSpoken)) continue;
+
+                                if (speakPunctuation)
+                                {
+                                    runSpoken = SapiTextModes.SpeakPunctuation(runSpoken, runLang, out var puncMap);
+                                    runOffsets = TextOffsetMap.Chain(puncMap, runOffsets);
+                                }
+
+                                Trace("BuildSpeakPlan", $"script={sr.Script} detected={detectedLang} voice={runVoice} lang={runLang} spoken=\"{Truncate(runSpoken, 200)}\"");
+                                items.Add(new SpeakTextItem(
+                                    runSpoken, frag.ulTextSrcOffset + (uint)sr.Start,
+                                    rateAdj, runLang, runOffsets, gain, pitch, runVoice));
+                            }
+                        }
+                        else
+                        {
                             string fragLang = SupertonicLanguages.FromLcid(frag.State.LangID) ?? defaultLang;
                             Trace("BuildSpeakPlan", $"frag LangID=0x{frag.State.LangID:X4} → lang={fragLang}");
 
-                            // Review item 48: both modes change what is said, so
-                            // they rewrite the spoken text, and their maps chain
-                            // onto the pipeline's so highlights still land on the
-                            // user's characters.
-                            if (frag.State.eAction == SPVACTIONS.SPVA_SpellOut)
+                            string spoken = SynthTextPipeline.Prepare(
+                                text,
+                                spelled ? null : pron,
+                                spelled ? null : pronCompiled,
+                                out var offsets,
+                                fragLang,
+                                (spelled || speakPunctuation) ? null : (globalSettings.TextCleanup ?? new TextCleanupOptions()));
+                            if (!string.IsNullOrEmpty(spoken))
                             {
-                                spoken = SapiTextModes.SpellOut(spoken, fragLang, out var spellMap);
-                                offsets = TextOffsetMap.Chain(spellMap, offsets);
-                            }
-                            else if (speakPunctuation)
-                            {
-                                spoken = SapiTextModes.SpeakPunctuation(spoken, fragLang, out var puncMap);
-                                offsets = TextOffsetMap.Chain(puncMap, offsets);
-                            }
+                                if (spelled)
+                                {
+                                    spoken = SapiTextModes.SpellOut(spoken, fragLang, out var spellMap);
+                                    offsets = TextOffsetMap.Chain(spellMap, offsets);
+                                }
+                                else if (speakPunctuation)
+                                {
+                                    spoken = SapiTextModes.SpeakPunctuation(spoken, fragLang, out var puncMap);
+                                    offsets = TextOffsetMap.Chain(puncMap, offsets);
+                                }
 
-                            // Review item 50: the fragment's own volume, pitch and
-                            // emphasis, which were never read. Volume 0 is taken as
-                            // "not set" rather than as silence: a host that sends
-                            // a zeroed state must not mute a screen reader, and
-                            // <volume level="0"> is the one markup that loses.
-                            uint vol = frag.State.Volume is 0 or > 100 ? 100u : frag.State.Volume;
-                            bool emphasis = frag.State.EmphAdj != 0;
-                            float gain = vol / 100f * (emphasis ? EmphasisGain : 1f);
-                            int rateAdj = frag.State.RateAdj + (emphasis ? EmphasisRateAdj : 0);
-                            double pitch = PitchFactorFor(frag.State.PitchAdj.MiddleAdj);
-                            Trace("BuildSpeakPlan", $"frag action={frag.State.eAction} volume={vol} pitch={frag.State.PitchAdj.MiddleAdj} emph={frag.State.EmphAdj} spoken=\"{Truncate(spoken, 200)}\"");
-                            items.Add(new SpeakTextItem(spoken, frag.ulTextSrcOffset, rateAdj, fragLang, offsets, gain, pitch));
+                                Trace("BuildSpeakPlan", $"frag action={frag.State.eAction} volume={vol} pitch={frag.State.PitchAdj.MiddleAdj} emph={frag.State.EmphAdj} spoken=\"{Truncate(spoken, 200)}\"");
+                                items.Add(new SpeakTextItem(
+                                    spoken, frag.ulTextSrcOffset, rateAdj, fragLang, offsets, gain, pitch, baseVoiceId));
+                            }
                         }
                     }
                     break;

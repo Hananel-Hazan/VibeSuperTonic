@@ -223,23 +223,57 @@ public static class SentenceChunker
         string second = merged[1];
         if (second.Length <= limit) return;
 
+        var sentences = SplitSentences(second, 1);
+        if (sentences.Count > 1 && sentences[0].Length <= limit)
+        {
+            string packed = sentences[0];
+            int used = 1;
+            while (used < sentences.Count)
+            {
+                string j = Joiner(packed);
+                if (packed.Length + j.Length + sentences[used].Length > limit) break;
+                packed += j + sentences[used];
+                used++;
+            }
+            string tail = "";
+            for (int k = used; k < sentences.Count; k++)
+                tail = tail.Length == 0 ? sentences[k] : tail + Joiner(tail) + sentences[k];
+            merged[1] = packed;
+            AppendSecondTail(merged, tail, minChars, mergeCeiling);
+            return;
+        }
+
         int lo = Math.Max(merged[0].Length, 20), cutAt = -1;
-        for (int i = Math.Min(limit, second.Length - 2); i >= lo && cutAt < 0; i--)
+        for (int i = Math.Min(limit - 1, second.Length - 2); i >= lo && cutAt < 0; i--)
         {
             char c = second[i];
-            bool next = char.IsWhiteSpace(second[i + 1]);
-            if (next && (c is ',' or ';' or ':' or '\u2014' or '\u2013' || (c == '"' && second[i - 1] == ',')))
+            char nextChar = second[i + 1];
+            bool next = char.IsWhiteSpace(nextChar);
+            if (next && (c is ',' or ';' or ':' or '\u2014' or '\u2013'
+                         || ((c is '"' or '\u201D') && second[i - 1] == ',')))
                 cutAt = i + 1;
             else if ((c is '\u2014' or '\u2013') && char.IsWhiteSpace(second[i - 1]))
+                cutAt = i + 1;
+            else if (c is '\u3001' or '\uFF0C' or '\uFF1B' or '\uFF1A'
+                     && !CjkClosers.Contains(nextChar) && nextChar is not ('"' or '\''))
+                cutAt = i + 1;
+            else if (CjkClosers.Contains(c)
+                     && second[i - 1] is '\u3001' or '\uFF0C' or '\uFF1B' or '\uFF1A'
+                     && !CjkClosers.Contains(nextChar) && nextChar is not ('"' or '\''))
                 cutAt = i + 1;
         }
         if (cutAt < 0) return;
 
         string first = second[..cutAt].Trim(), rest = second[cutAt..].Trim();
         merged[1] = first;
+        AppendSecondTail(merged, rest, minChars, mergeCeiling);
+    }
+
+    private static void AppendSecondTail(List<string> merged, string rest, int minChars, int mergeCeiling)
+    {
         if (rest.Length == 0) return;
         if (merged.Count > 2 && (rest.Length < minChars || merged[2].Length < minChars)
-            && rest.Length + 1 + merged[2].Length <= mergeCeiling)
+            && rest.Length + Joiner(rest).Length + merged[2].Length <= mergeCeiling)
             merged[2] = rest + Joiner(rest) + merged[2];
         else
             merged.Insert(2, rest);
@@ -254,7 +288,7 @@ public static class SentenceChunker
     public static bool EndsSentence(string chunk)
     {
         int i = chunk.Length - 1;
-        while (i >= 0 && (char.IsWhiteSpace(chunk[i]) || chunk[i] is '"' or '\'' or ')' or ']' or '\u201D' or '\u2019'
+        while (i >= 0 && (char.IsWhiteSpace(chunk[i]) || chunk[i] is '"' or '\'' or ')' or ']' or '\u201D' or '\u2019' or '\u00BB' or '\u203A'
                           || CjkClosers.Contains(chunk[i])))
             i--;
         return i >= 0 && (chunk[i] is '.' or '!' or '?' or '\u2026' or '\u0964' or '\u061F' || FullwidthTerminators.Contains(chunk[i]));

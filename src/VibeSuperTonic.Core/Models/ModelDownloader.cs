@@ -39,11 +39,20 @@ public delegate string? FileLockDescriber(string path);
 /// <param name="Path">The manifest-relative path being fetched.</param>
 /// <param name="BytesReceived">Written so far, this attempt.</param>
 /// <param name="BytesTotal">Expected total, or 0 when the manifest does not say.</param>
-public readonly record struct DownloadProgress(string Path, long BytesReceived, long BytesTotal)
+public readonly record struct DownloadProgress(
+    string Path,
+    long BytesReceived,
+    long BytesTotal,
+    long OverallBytesReceived = 0,
+    long OverallBytesTotal = 0)
 {
     /// <summary>0..1, or null when the total is unknown.</summary>
     public double? Fraction =>
         BytesTotal > 0 ? Math.Clamp((double)BytesReceived / BytesTotal, 0, 1) : null;
+
+    /// <summary>0..1 across all manifest files, or null when the overall total is unknown.</summary>
+    public double? OverallFraction =>
+        OverallBytesTotal > 0 ? Math.Clamp((double)OverallBytesReceived / OverallBytesTotal, 0, 1) : null;
 }
 
 public sealed class ModelDownloader
@@ -107,13 +116,39 @@ public sealed class ModelDownloader
     {
         bool allOk = true;
         bool anyEmptyUrl = false;
+        long overallTotal = _manifest.Files.Any(f => f.Bytes <= 0)
+            ? 0
+            : _manifest.Files.Sum(f => f.Bytes);
+        var fileReceived = new long[_manifest.Files.Count];
+        var progressGate = new object();
+
+        void ReportProgress(int index, string path, long received, long total)
+        {
+            if (bytes is null) return;
+            long overallReceived;
+            lock (progressGate)
+            {
+                fileReceived[index] = received;
+                overallReceived = 0;
+                for (int i = 0; i < fileReceived.Length; i++) overallReceived += fileReceived[i];
+                bytes.Report(new DownloadProgress(path, received, total, overallReceived, overallTotal));
+            }
+        }
+
+        void RecordVerified(int index, long len)
+        {
+            lock (progressGate) fileReceived[index] = len;
+        }
+
         using var gate = new SemaphoreSlim(MaxParallelFiles);
-        var tasks = _manifest.Files.Select(async f =>
+        var tasks = _manifest.Files.Select(async (f, index) =>
         {
             await gate.WaitAsync(ct);
             try
             {
-                var (ok, empty) = await EnsureOneAsync(f, log, bytes, ct);
+                var (ok, empty) = await EnsureOneAsync(
+                    f, index, log, bytes is null ? null : (r) => ReportProgress(index, f.Path, r, f.Bytes),
+                    RecordVerified, ct);
                 if (!ok) Volatile.Write(ref allOk, false);
                 if (empty) Volatile.Write(ref anyEmptyUrl, true);
             }
@@ -131,7 +166,8 @@ public sealed class ModelDownloader
     }
 
     private async Task<(bool Ok, bool EmptyUrl)> EnsureOneAsync(
-        ManifestEntry f, IProgress<string>? log, IProgress<DownloadProgress>? bytes, CancellationToken ct)
+        ManifestEntry f, int fileIndex, IProgress<string>? log,
+        Action<long>? reportProgress, Action<int, long> recordVerified, CancellationToken ct)
     {
         {
             if (ResolveInsideBase(f.Path) is not { } fullPath)
@@ -142,6 +178,8 @@ public sealed class ModelDownloader
 
             if (await VerifyAsync(fullPath, f, ct))
             {
+                long existing = f.Bytes > 0 ? f.Bytes : new FileInfo(fullPath).Length;
+                recordVerified(fileIndex, existing);
                 log?.Report($"OK   {f.Path}");
                 return (true, false);
             }
@@ -166,10 +204,7 @@ public sealed class ModelDownloader
 
             log?.Report($"DL   {f.Path}  ({f.Bytes / (1024 * 1024)} MB)…");
 
-            // Try every source in turn, and re-verify after EACH one. A mirror
-            // that serves a truncated or stale file must fall through to the
-            // next source rather than leaving a corrupt model on disk. A source
-            // that downloads fine but hashes wrong is a bad source.
+            // Try every source in turn, verifying tmp BEFORE moving over the target.
             bool got = false;
             for (int i = 0; i < sources.Count && !got; i++)
             {
@@ -179,10 +214,13 @@ public sealed class ModelDownloader
                     log?.Report($"     primary failed — trying mirror {i}: {Shorten(src)}");
                     // A partial from another source must not be resumed by this one.
                     try { File.Delete(fullPath + ".part"); } catch { }
+                    recordVerified(fileIndex, 0);
                 }
-                if (!await DownloadAsync(fullPath, src, f, log, bytes, ct)) continue;
-                if (await VerifyAsync(fullPath, f, ct)) { got = true; break; }
-                log?.Report($"FAIL hash mismatch on {f.Path} from {Shorten(src)}");
+                if (await DownloadAsync(fullPath, src, f, log, reportProgress, ct))
+                {
+                    got = true;
+                    break;
+                }
             }
 
             if (got) log?.Report($"OK   {f.Path}");
@@ -200,7 +238,7 @@ public sealed class ModelDownloader
         Uri.TryCreate(url, UriKind.Absolute, out var u) ? $"{u.Host}/…/{u.Segments[^1]}" : url;
 
     private async Task<bool> DownloadAsync(string fullPath, string url, ManifestEntry f,
-        IProgress<string>? log, IProgress<DownloadProgress>? bytes, CancellationToken ct)
+        IProgress<string>? log, Action<long>? reportProgress, CancellationToken ct)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
         string tmp = fullPath + ".part";
@@ -211,61 +249,116 @@ public sealed class ModelDownloader
             long have = File.Exists(tmp) ? new FileInfo(tmp).Length : 0;
             if (have > 0 && f.Bytes > 0 && have >= f.Bytes) { File.Delete(tmp); have = 0; }
 
-            using var req = new HttpRequestMessage(HttpMethod.Get, url);
-            if (have > 0) req.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(have, null);
-            using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
-
-            if (resp.StatusCode == System.Net.HttpStatusCode.RequestedRangeNotSatisfiable)
+            for (int attempt = 0; attempt < 2; attempt++)
             {
-                File.Delete(tmp);
-                log?.Report($"FAIL {f.Path}: server refused the resume range; partial discarded, retry will start over");
-                return false;
-            }
-            resp.EnsureSuccessStatusCode();
+                using var req = new HttpRequestMessage(HttpMethod.Get, url);
+                if (have > 0) req.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(have, null);
+                using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
 
-            bool resumed = resp.StatusCode == System.Net.HttpStatusCode.PartialContent && have > 0;
-            if (!resumed) have = 0;   // a 200 sends the whole body
-
-            // Refuse a wrong length before reading a byte (review item 47).
-            long? declared = resp.Content.Headers.ContentLength;
-            long expected = f.Bytes > 0 ? f.Bytes - have : -1;
-            if (declared is long d && expected >= 0 && d != expected)
-            {
-                log?.Report($"FAIL {f.Path}: server declares {d} bytes, expected {expected}; refused before download");
-                if (!resumed) { try { File.Delete(tmp); } catch { } }
-                return false;
-            }
-
-            await using var src = await resp.Content.ReadAsStreamAsync(ct);
-            await using (var dst = new FileStream(tmp, resumed ? FileMode.Append : FileMode.Create,
-                                                  FileAccess.Write, FileShare.None))
-            {
-                if (bytes is null)
+                if (resp.StatusCode == System.Net.HttpStatusCode.RequestedRangeNotSatisfiable)
                 {
-                    await src.CopyToAsync(dst, 81920, ct);
+                    try { File.Delete(tmp); } catch { }
+                    if (have > 0 && attempt == 0)
+                    {
+                        have = 0;
+                        continue;
+                    }
+                    log?.Report($"FAIL {f.Path}: server refused the resume range; partial discarded");
+                    return false;
+                }
+                resp.EnsureSuccessStatusCode();
+
+                bool resumed = resp.StatusCode == System.Net.HttpStatusCode.PartialContent && have > 0;
+                if (resumed)
+                {
+                    long? rangeFrom = resp.Content.Headers.ContentRange?.From;
+                    if (rangeFrom != have)
+                    {
+                        try { File.Delete(tmp); } catch { }
+                        if (attempt == 0)
+                        {
+                            log?.Report($"     {f.Path}: server returned 206 with Content-Range start " +
+                                        $"{rangeFrom?.ToString() ?? "missing"}, expected {have}; retrying from byte 0");
+                            reportProgress?.Invoke(0);
+                            have = 0;
+                            continue;
+                        }
+                        log?.Report($"FAIL {f.Path}: server returned 206 with Content-Range start " +
+                                    $"{rangeFrom?.ToString() ?? "missing"}, expected {have}; partial discarded");
+                        return false;
+                    }
                 }
                 else
                 {
-                    bytes.Report(new DownloadProgress(f.Path, have, f.Bytes));
-                    var buffer = new byte[81920];
-                    long done = have;
-                    long lastReported = have;
-                    int n;
-                    while ((n = await src.ReadAsync(buffer, ct)) > 0)
-                    {
-                        await dst.WriteAsync(buffer.AsMemory(0, n), ct);
-                        done += n;
+                    have = 0;   // a 200 sends the whole body
+                }
 
-                        // Roughly every 512 KB rather than every 80 KB chunk; the
-                        // receiver is a UI thread marshal on the far side of a socket.
-                        if (done - lastReported < 512 * 1024 && done != f.Bytes) continue;
-                        lastReported = done;
-                        bytes.Report(new DownloadProgress(f.Path, done, f.Bytes));
+                // Refuse a wrong length before reading a byte (review item 47).
+                long? declared = resp.Content.Headers.ContentLength;
+                long expected = f.Bytes > 0 ? f.Bytes - have : -1;
+                if (declared is long d && expected >= 0 && d != expected)
+                {
+                    try { File.Delete(tmp); } catch { }
+                    if (have > 0 && attempt == 0)
+                    {
+                        log?.Report($"     {f.Path}: server declares {d} bytes on resume, expected {expected}; retrying from byte 0");
+                        reportProgress?.Invoke(0);
+                        have = 0;
+                        continue;
+                    }
+                    log?.Report($"FAIL {f.Path}: server declares {d} bytes, expected {expected}; refused before download");
+                    return false;
+                }
+
+                await using var src = await resp.Content.ReadAsStreamAsync(ct);
+                await using (var dst = new FileStream(tmp, resumed ? FileMode.Append : FileMode.Create,
+                                                      FileAccess.Write, FileShare.None))
+                {
+                    if (reportProgress is null)
+                    {
+                        await src.CopyToAsync(dst, 81920, ct);
+                    }
+                    else
+                    {
+                        reportProgress(have);
+                        var buffer = new byte[81920];
+                        long done = have;
+                        long lastReported = have;
+                        int n;
+                        while ((n = await src.ReadAsync(buffer, ct)) > 0)
+                        {
+                            await dst.WriteAsync(buffer.AsMemory(0, n), ct);
+                            done += n;
+
+                            // Roughly every 512 KB rather than every 80 KB chunk; the
+                            // receiver is a UI thread marshal on the far side of a socket.
+                            if (done - lastReported < 512 * 1024 && (f.Bytes <= 0 || done != f.Bytes)) continue;
+                            lastReported = done;
+                            reportProgress(done);
+                        }
+                        if (done != lastReported) reportProgress(done);
                     }
                 }
+
+                if (!await VerifyAsync(tmp, f, ct))
+                {
+                    try { File.Delete(tmp); } catch { }
+                    if (have > 0 && attempt == 0)
+                    {
+                        log?.Report($"     hash mismatch on resumed {f.Path}; retrying from byte 0");
+                        reportProgress?.Invoke(0);
+                        have = 0;
+                        continue;
+                    }
+                    log?.Report($"FAIL hash mismatch on {f.Path} from {Shorten(url)}");
+                    return false;
+                }
+
+                File.Move(tmp, fullPath, overwrite: true);
+                return true;
             }
-            File.Move(tmp, fullPath, overwrite: true);
-            return true;
+
+            return false;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -311,6 +404,10 @@ public sealed class ModelDownloader
             var hash = await sha.ComputeHashAsync(fs, ct);
             var hex = Convert.ToHexString(hash);
             return string.Equals(hex, f.Sha256, StringComparison.OrdinalIgnoreCase);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
         }
         catch { return false; }
     }

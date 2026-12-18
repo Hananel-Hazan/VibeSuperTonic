@@ -53,7 +53,7 @@ public static class Ssml
     /// Skips whitespace, a BOM, <c>&lt;?...?&gt;</c>, comments and
     /// <c>&lt;!DOCTYPE ...&gt;</c> before the root element.
     /// </summary>
-    private static int SkipProlog(string text, int at)
+    internal static int SkipProlog(string text, int at)
     {
         while (at < text.Length)
         {
@@ -96,9 +96,19 @@ public static class Ssml
 
         var sb = new System.Text.StringBuilder(text.Length);
         var tags = new TagScanner(text);
+        bool noMoreComments = false;
 
-        for (int i = 0; i < text.Length;)
+        for (int i = SkipProlog(text, 0); i < text.Length;)
         {
+            if (text[i] == '<' && string.CompareOrdinal(text, i, "<!--", 0, 4) == 0)
+            {
+                int close = noMoreComments ? -1 : text.IndexOf("-->", i + 4, StringComparison.Ordinal);
+                if (close >= 0) { sb.Append(' '); i = close + 3; continue; }
+                noMoreComments = true;
+                sb.Append(text[i++]);
+                continue;
+            }
+
             if (text[i] == '<' && tags.TagEnd(i) is { } end)
             {
                 sb.Append(' ');

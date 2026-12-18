@@ -77,21 +77,19 @@ public class TimeStretchTests
     [Fact]
     public void Buffers_too_short_to_grip_are_passed_through()
     {
-        // Below ~2x the maximum pitch period Sonic has nothing to align, so the
-        // engine hands the buffer back rather than emitting noise.
-        var input = Voiced(2048);
+        // Below 2x the maximum pitch period (1356 samples at 44.1 kHz) Sonic has
+        // nothing to align, so the engine hands the buffer back rather than emitting noise.
+        var input = Voiced(1000);
         Assert.Same(input, TimeStretch.Stretch(input, 2.0, SampleRate));
     }
 
     [Fact]
     public void The_grip_floor_scales_with_the_rate()
     {
-        // 2048 samples is a twentieth of a second at 44.1 kHz and a tenth at
-        // 22.05 kHz — the same buffer is below the floor at one rate and above
-        // it at the other, because the floor is about pitch PERIODS and a
-        // period is a count of samples. A fixed 4096 would silently refuse to
-        // stretch the first tenth-second of every Piper utterance.
-        var input = Voiced(2048, f0: 200.0, sampleRate: PiperSampleRate);
+        // 1000 samples (~22.7 ms at 44.1 kHz, ~45.4 ms at 22.05 kHz) sits below the
+        // 2x max-period floor (1356) at 44.1 kHz and above it (678) at 22.05 kHz,
+        // because the floor is about pitch PERIODS and a period is a count of samples.
+        var input = Voiced(1000, f0: 200.0, sampleRate: PiperSampleRate);
         Assert.Same(input, TimeStretch.Stretch(input, 1.5, SampleRate));
         Assert.NotSame(input, TimeStretch.Stretch(input, 1.5, PiperSampleRate));
     }
@@ -222,5 +220,99 @@ public class TimeStretchTests
         for (int lag = minLag; lag <= maxLag; lag++)
             if (score[lag] >= peak * 0.9) return lag;
         return minLag;
+    }
+
+    // --------------------------------------------------- #126 speed validation
+
+    [Theory]
+    [InlineData(0.0)]
+    [InlineData(-1.0)]
+    [InlineData(double.NaN)]
+    [InlineData(double.PositiveInfinity)]
+    [InlineData(double.NegativeInfinity)]
+    public void Invalid_stretch_factors_are_refused(double factor)
+    {
+        var input = Voiced(SampleRate);
+        var ex = Assert.Throws<ArgumentOutOfRangeException>(() => TimeStretch.Stretch(input, factor, SampleRate));
+        Assert.Equal("factor", ex.ParamName);
+    }
+
+    [Theory]
+    [InlineData(0, 1.0f)]
+    [InlineData(-44100, 1.0f)]
+    [InlineData(1, 1.5f)]
+    [InlineData(64, 1.5f)]
+    [InlineData(44100, 0.0f)]
+    [InlineData(44100, -1.0f)]
+    [InlineData(44100, float.NaN)]
+    [InlineData(44100, float.PositiveInfinity)]
+    [InlineData(44100, float.NegativeInfinity)]
+    public void Sonic_constructor_refuses_invalid_rate_or_speed(int sampleRate, float speed)
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => new Sonic(sampleRate, speed));
+    }
+
+    [Fact]
+    public void Sonic_with_tiny_speed_terminates_without_looping()
+    {
+        var input = Voiced(SampleRate);
+        var sonic = new Sonic(SampleRate, 0.001f);
+        sonic.WriteSamples(input, 0, input.Length);
+        sonic.Flush();
+        Assert.True(sonic.NumOutputSamples > 0);
+    }
+
+    [Fact]
+    public void Stretch_with_tiny_positive_factor_does_not_overflow_or_overallocate()
+    {
+        var zeros = TimeStretch.Stretch(new short[30_000], 1e-5, SampleRate);
+        Assert.NotEmpty(zeros);
+
+        var voiced = TimeStretch.Stretch(Voiced(4096), 1e-5, SampleRate);
+        Assert.NotEmpty(voiced);
+
+        var underflowEx = Assert.Throws<ArgumentOutOfRangeException>(
+            () => TimeStretch.Stretch(Voiced(SampleRate), 1e-50, SampleRate));
+        Assert.Equal("factor", underflowEx.ParamName);
+
+        var overflowEx = Assert.Throws<ArgumentOutOfRangeException>(
+            () => TimeStretch.Stretch(Voiced(SampleRate), 1e300, SampleRate));
+        Assert.Equal("factor", overflowEx.ParamName);
+    }
+
+    [Fact]
+    public void Stretch_refuses_sample_rate_below_Sonic_minimum()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => TimeStretch.Stretch(new short[100], 1.5, 64));
+        Assert.Throws<ArgumentOutOfRangeException>(() => TimeStretch.Stretch(new short[100], 1.5, 1));
+    }
+
+    [Fact]
+    public void Sonic_at_minimum_sample_rate_65_terminates()
+    {
+        var s = new Sonic(65, 1.5f);
+        s.WriteSamples(new short[512], 0, 512);
+        s.Flush();
+        Assert.True(s.NumOutputSamples > 0);
+    }
+
+    [Theory]
+    [InlineData(22050, 1.5)]
+    [InlineData(22050, 2.0)]
+    [InlineData(22050, 0.5)]
+    [InlineData(16000, 1.8)]
+    public void Short_Piper_utterance_under_93ms_is_stretched_cleanly(int sampleRate, double factor)
+    {
+        // 60 ms ("Yes." / single word in Orca) sits below the old 93 ms phase-vocoder floor
+        // (4096 * sr / 44100) yet is ~2x Sonic's 30.7 ms grip requirement (#65).
+        int inputSamples = (int)(sampleRate * 0.060);
+        short[] input = Voiced(inputSamples, f0: 180.0, sampleRate: sampleRate);
+
+        short[] output = TimeStretch.Stretch(input, factor, sampleRate);
+
+        Assert.NotSame(input, output);
+        int expected = (int)(input.Length / factor);
+        Assert.InRange(output.Length, (int)(expected * 0.85), Math.Max(expected, (int)(expected * 1.05)));
+        Assert.InRange(Rms(output), Rms(input) * 0.65, Rms(input) * 1.35);
     }
 }
