@@ -377,7 +377,8 @@ and closing the window.
 | GitHub Releases | Latest 0.3.0 (tag `v0.3.0`), with the tarball, AppImage, Windows ZIP, snap and Flatpak |
 | Flathub | flathub/flathub#10671, open, labels `leave-open` and `too-new`. Opened 2026-10-17 from `Hananel-Hazan/flathub` branch `add-vibesupertonic`, with a manifest the maintainer wrote by hand, building `v0.2.18`. Flathub's test build passed 2026-10-24 with one linter warning, `finish-args-contains-both-x11-and-wayland`. A reviewer objected to "vibe" in the name on 2026-10-21. On 2026-11-05 the submission bot answered that Flathub requires a meaningful history of development, evidence of real-world use and a commitment to ongoing maintenance, and that the submission will be revisited in 1 to 2 months |
 | AppImageHub | Listed (AppImage/appimage.github.io#10295, merged 2026-10-16) |
-| AUR, winget | Drafted in `build/aur/` and `build/winget/`, not submitted |
+| winget | 0.3.2 submitted 2026-12-18 as microsoft/winget-pkgs#510887 with `wingetcreate submit` (GitHub sign-in through the browser). Waiting on the maintainer to sign Microsoft's Contributor License Agreement (label `Needs-CLA`); validation has not started |
+| AUR | Drafted in `build/aur/` (0.3.2, AppImage SHA-256 pinned), not submitted: AUR account registration was closed on 2026-12-18 |
 
 ## Submitting
 
@@ -530,6 +531,21 @@ named for the version it describes, so each release adds one.
   window detects it missing and offers the winget command.
 
 Validated against winget's published 1.10.0 JSON schemas, with a sabotaged copy
-seen failing (a string boolean and a short hash). Not yet run: `winget validate
---manifest <dir>` and `winget install --manifest <dir>` on Windows, which come
-before the pull request to `microsoft/winget-pkgs`.
+seen failing (a string boolean and a short hash). On 2026-12-18 the 0.3.2
+manifests ran on a Windows 10 LTSC VM through winget 1.30: `validate`, then
+`install --manifest` from an ordinary (non-admin) window, because winget refuses
+a per-user portable install from an elevated one (`0x8A15007D`). Install, PATH,
+version, `--register` (10 voices seen by 64-bit SAPI), `--unregister` and
+uninstall all passed. Three things seen there:
+
+- **winget's local-archive check fails on the ZIP** ("Archive scan detected
+  malware", `0x8A150060`; its log says *Archive malware scan failed*), while
+  Defender's own scan of the same file (`MpCmdRun -Scan -ScanType 3`) found no
+  threat, Windows' attachment scan returned 0 and Defender recorded no
+  detection. The check runs only for `--manifest` installs; the test passed it
+  with `--ignore-local-archive-malware-scan`. Why it fails is not known.
+- **`winget uninstall --id` finds nothing after a `--manifest` install** although
+  `winget list --id` does; `uninstall --manifest <dir>` works. Not expected for
+  users installing from the winget source; not verified.
+- **`wingetcreate` targets .NET 9** and will not start on a machine with only
+  .NET 10 unless `DOTNET_ROLL_FORWARD=Major` is set.
