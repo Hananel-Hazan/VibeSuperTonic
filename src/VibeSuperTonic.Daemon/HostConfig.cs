@@ -596,7 +596,7 @@ public sealed class HostConfig
 
         if (!state.Settings.AutoDetectLanguage || !string.IsNullOrWhiteSpace(explicitLanguage) || string.IsNullOrEmpty(text))
         {
-            var singlePlan = Utterance(explicitVoice, explicitLanguage, rateScale);
+            var singlePlan = Utterance(state, explicitVoice, explicitLanguage, rateScale);
             return
             [
                 new ResolvedScriptRun(
@@ -651,7 +651,7 @@ public sealed class HostConfig
             }
 
             var scoped = SettingsFor(state, chosenVoice);
-            var plan = Utterance(chosenVoice, detectedLang, rateScale);
+            var plan = Utterance(state, chosenVoice, detectedLang, rateScale);
             resolved.Add(new ResolvedScriptRun(
                 Start: sr.Start,
                 Length: sr.Length,
@@ -810,9 +810,11 @@ public sealed class HostConfig
     /// replaces, so a person who set 1.2x in the Tune tab and never moved Orca's
     /// slider still hears 1.2x.</para>
     /// </param>
-    public UtterancePlan Utterance(string? voice, string? language, double rateScale = 1.0)
+    public UtterancePlan Utterance(string? voice, string? language, double rateScale = 1.0) =>
+        Utterance(_state, voice, language, rateScale);
+
+    private UtterancePlan Utterance(ConfigState state, string? voice, string? language, double rateScale)
     {
-        var state = _state;
         string configured = ConfiguredVoiceOf(state.Settings);
         // The one place the qualified form is unwrapped. Everything downstream —
         // the options record, the store, the calibration file, the engine router
@@ -931,12 +933,13 @@ public sealed class HostConfig
     /// </param>
     public string BenchmarkVoiceFor(string? voice)
     {
-        string effective = string.IsNullOrWhiteSpace(voice) ? ConfiguredVoice : voice.Trim();
+        var state = _state;
+        string effective = string.IsNullOrWhiteSpace(voice) ? ConfiguredVoiceOf(state.Settings) : voice.Trim();
         if (!IsPiper(effective)) return effective;
 
-        string style = string.IsNullOrWhiteSpace(Settings.DefaultVoice)
+        string style = string.IsNullOrWhiteSpace(state.Settings.DefaultVoice)
             ? "M1"
-            : Settings.DefaultVoice.Trim();
+            : state.Settings.DefaultVoice.Trim();
 
         return new VoiceId(VoiceEngine.Supertonic,
             IsPiper(style) ? "M1" : VoiceId.Parse(style).Bare).ToString();

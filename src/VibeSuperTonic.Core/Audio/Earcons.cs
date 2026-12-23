@@ -30,7 +30,7 @@ public static class Earcons
     public static short[] Generate(EarconKind kind, int sampleRate = 44100, float gain = DefaultGain)
     {
         if (sampleRate <= 0) throw new ArgumentOutOfRangeException(nameof(sampleRate));
-        float clampedGain = Math.Clamp(gain, 0f, 0.9f);
+        float clampedGain = float.IsFinite(gain) ? Math.Clamp(gain, 0f, 0.9f) : DefaultGain;
 
         return kind switch
         {
@@ -45,7 +45,7 @@ public static class Earcons
 
     private static short[] SingleTone(double freqHz, int sampleRate, float gain)
     {
-        int n = Math.Max(1, sampleRate * ToneDurationMs / 1000);
+        int n = (int)Math.Clamp((long)sampleRate * ToneDurationMs / 1000L, 1L, int.MaxValue / 4);
         var pcm = new short[n];
         FillHannSine(pcm, 0, n, freqHz, sampleRate, gain);
         return pcm;
@@ -53,8 +53,8 @@ public static class Earcons
 
     private static short[] TwoTones(double freq1Hz, double freq2Hz, int sampleRate, float gain)
     {
-        int toneSamples = Math.Max(1, sampleRate * ToneDurationMs / 1000);
-        int gapSamples = Math.Max(0, sampleRate * GapDurationMs / 1000);
+        int toneSamples = (int)Math.Clamp((long)sampleRate * ToneDurationMs / 1000L, 1L, int.MaxValue / 4);
+        int gapSamples = (int)Math.Clamp((long)sampleRate * GapDurationMs / 1000L, 0L, int.MaxValue / 4);
         var pcm = new short[toneSamples * 2 + gapSamples];
         FillHannSine(pcm, 0, toneSamples, freq1Hz, sampleRate, gain);
         FillHannSine(pcm, toneSamples + gapSamples, toneSamples, freq2Hz, sampleRate, gain);

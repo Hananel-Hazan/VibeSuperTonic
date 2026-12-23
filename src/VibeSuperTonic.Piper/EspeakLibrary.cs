@@ -84,6 +84,9 @@ public static class EspeakLibrary
         if (Directory.Exists(shipped))
         {
             var candidates = Directory.GetFiles(shipped, "libespeak-ng.so*")
+                .Where(f => !f.EndsWith(".debug", StringComparison.OrdinalIgnoreCase)
+                            && !f.EndsWith(".sha256", StringComparison.OrdinalIgnoreCase)
+                            && !f.EndsWith(".bak", StringComparison.OrdinalIgnoreCase))
                 .OrderByDescending(f => f.Length)
                 .ToArray();
             if (candidates.Length > 0)
@@ -156,7 +159,14 @@ public static class EspeakLibrary
                    $"set {LibraryVariable} to a build of it, or install libespeak-ng.";
         }
 
-        if (NativeLibrary.TryGetExport(handle, TerminatorExport, out _)) return null;
+        try
+        {
+            if (NativeLibrary.TryGetExport(handle, TerminatorExport, out _)) return null;
+        }
+        finally
+        {
+            NativeLibrary.Free(handle);
+        }
 
         return $"the espeak-ng at {resolution.Path ?? "the loader path"} has no {TerminatorExport}, " +
                "so it cannot tell a clause that ends a sentence from one that does not. " +

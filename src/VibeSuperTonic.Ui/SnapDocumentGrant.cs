@@ -40,7 +40,10 @@ internal static class SnapDocumentGrant
         if (ExportRunner.DocumentId(path) is not { } id) return null;
 
         string? dir = Path.GetDirectoryName(path);
-        if (string.IsNullOrEmpty(dir) || Directory.Exists(dir)) return null;
+        // For read-only access, an already visible portal folder is enough. For
+        // write access, still grant read+write because an earlier read-only grant
+        // may already have made the directory exist without write permission.
+        if (string.IsNullOrEmpty(dir) || (!write && Directory.Exists(dir))) return null;
 
         string? address = Environment.GetEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS");
         if (string.IsNullOrEmpty(address)) return "the folder for that file is not visible, and there is no session bus to fix it";
@@ -48,8 +51,9 @@ internal static class SnapDocumentGrant
         try
         {
             using var connection = new Connection(address);
-            await connection.ConnectAsync();
-            await connection.CallMethodAsync(Build(connection, id, $"snap.{instance}", write));
+            await connection.ConnectAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+            await connection.CallMethodAsync(Build(connection, id, $"snap.{instance}", write))
+                .WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
         }
         catch (DBusException ex)
         {

@@ -264,7 +264,20 @@ internal sealed class SupertonicAdapter
 
         // Honor the in-process latch: repeated GPU device-loss in this process
         // means the DML path is unhealthy here; force CPU until process exit.
-        if (_useDmlLatchedOff || forceCpu) useDml = false;
+        if (_useDmlLatchedOff || forceCpu)
+        {
+            useDml = false;
+            if (applied is not null)
+            {
+                var cpuFallback = DirectMlPolicy.Decide(
+                    applied, useDirectMl: false, PowerStates.Unknown, gpuOnBattery: false);
+                if (cpuFallback.FromProfile)
+                {
+                    intraOp = cpuFallback.Threads;
+                    ProfileApplied = true;
+                }
+            }
+        }
         try
         {
             _sharedTts = Helper.LoadTextToSpeech(onnxDir, out bool gpuActive, useGpu: useDml,
@@ -286,6 +299,11 @@ internal sealed class SupertonicAdapter
         return _sharedTts;
     }
 
+    private static volatile int _effectiveIntraOpThreads = -1;
+    private static volatile string _effectiveProvider = "";
+    private static volatile bool _profileApplied;
+    private static volatile bool _gpuSkippedForBattery;
+
     /// <summary>
     /// Intra-op threads the live shared session was built with, or -1 when there
     /// is no session in this process yet.
@@ -294,13 +312,21 @@ internal sealed class SupertonicAdapter
     /// measured profile's count, and those are different numbers with the same
     /// spelling.</para>
     /// </summary>
-    internal static int EffectiveIntraOpThreads { get; private set; } = -1;
+    internal static int EffectiveIntraOpThreads
+    {
+        get => _effectiveIntraOpThreads;
+        private set => _effectiveIntraOpThreads = value;
+    }
 
     /// <summary>
     /// Execution provider the live shared session actually got — "directml" only
     /// when DirectML genuinely appended, never merely because it was requested.
     /// </summary>
-    internal static string EffectiveProvider { get; private set; } = "";
+    internal static string EffectiveProvider
+    {
+        get => _effectiveProvider;
+        private set => _effectiveProvider = value;
+    }
 
     /// <summary>
     /// Whether the live shared session was built from a stored benchmark profile
@@ -315,14 +341,22 @@ internal sealed class SupertonicAdapter
     /// itself into. Without this flag the sweep has no way to tell "ORT picked
     /// this" from "the last sweep did".</para>
     /// </summary>
-    internal static bool ProfileApplied { get; private set; }
+    internal static bool ProfileApplied
+    {
+        get => _profileApplied;
+        private set => _profileApplied = value;
+    }
 
     /// <summary>
     /// True when DirectML would have been used and the battery rule is the only
     /// reason it was not. Published so the Status tab can say so instead of
     /// leaving "why is my GPU idle" with three indistinguishable causes.
     /// </summary>
-    internal static bool GpuSkippedForBattery { get; private set; }
+    internal static bool GpuSkippedForBattery
+    {
+        get => _gpuSkippedForBattery;
+        private set => _gpuSkippedForBattery = value;
+    }
 
     /// <summary>
     /// Is this ONNX Runtime's native DLL failing to load, in any of the shapes
@@ -460,6 +494,18 @@ internal sealed class SupertonicAdapter
     /// scenarios).
     /// </para>
     /// </summary>
+    private static bool IsOrWrapsOnnxTermination(Exception? ex, int depth = 0)
+    {
+        if (ex is null || depth > 16) return false;
+        if (ex is OnnxRuntimeException or OperationCanceledException) return true;
+        if (ex is AggregateException agg)
+        {
+            foreach (var inner in agg.InnerExceptions)
+                if (IsOrWrapsOnnxTermination(inner, depth + 1)) return true;
+        }
+        return IsOrWrapsOnnxTermination(ex.InnerException, depth + 1);
+    }
+
     private static bool IsDeviceLoss(Exception ex) => IsDeviceLossInternal(ex, depth: 0);
 
     private static bool IsDeviceLossInternal(Exception? ex, int depth)
@@ -561,6 +607,7 @@ internal sealed class SupertonicAdapter
                 // could already have been freed and reused, turning the next
                 // Run into an AV that takes down the SAPI host.
                 var tts = GetSharedTtsLocked(out _, forceCpu: attempt > 0);
+                bool sessionIsGpu = string.Equals(EffectiveProvider, "directml", StringComparison.OrdinalIgnoreCase);
                 Task? orphanedCall = null;
                 RunOptions? runOptions = null;
                 bool runOptionsTransferred = false;
@@ -619,16 +666,26 @@ internal sealed class SupertonicAdapter
                         try { runOptions.Terminate = true; } catch { /* best-effort */ }
                         orphanedCall = callTask;
 
-                        // Throw a synthetic device-loss-shaped exception. The
-                        // catch handler below transfers runOptions + dead session
-                        // disposal into callTask.ContinueWith and falls through to
-                        // attempt 1 (forceCpu=true).
-                        throw new InvalidOperationException(
-                            $"[ErrorCode:Fail] VIBESUPERTONIC_TEST_DEVICE_LOSS — synth watchdog timeout after {SynthCallWatchdogMs} ms (treating as device-loss for recovery)");
+                        // Only treat a watchdog timeout as DirectML device-loss when
+                        // the session actually ran on DirectML (or hang test injection).
+                        // On CPU, drop the stalled session and fail with TimeoutException
+                        // without falsely incrementing DeviceLossCount or latching DML off.
+                        if (sessionIsGpu || injectHang)
+                        {
+                            throw new InvalidOperationException(
+                                $"[ErrorCode:Fail] VIBESUPERTONIC_TEST_DEVICE_LOSS — synth watchdog timeout after {SynthCallWatchdogMs} ms (treating as device-loss for recovery)");
+                        }
+                        runOptionsTransferred = true;
+                        DisposeSharedTtsLocked(waitBeforeDispose: orphanedCall, runOptionsToDispose: runOptions);
+                        throw new TimeoutException($"CPU synthesis watchdog timeout after {SynthCallWatchdogMs} ms.");
                     }
 
                     var (wav, _) = callTask.Result;
                     return FloatToInt16(wav);
+                }
+                catch (Exception ex) when (cancellationToken.IsCancellationRequested && IsOrWrapsOnnxTermination(ex))
+                {
+                    throw new OperationCanceledException("Synthesis cancelled.", ex, cancellationToken);
                 }
                 catch (Exception ex) when (IsDeviceLoss(ex))
                 {

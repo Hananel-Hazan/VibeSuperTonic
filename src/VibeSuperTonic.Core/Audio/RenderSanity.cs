@@ -7,10 +7,10 @@ namespace VibeSuperTonic.Core.Audio;
 /// <param name="HopMs">Milliseconds per frame.</param>
 public sealed record SpeechEnvelope(float[] Frames, int HopMs)
 {
-    public double DurationSeconds => Frames.Length * HopMs / 1000.0;
+    public double DurationSeconds => HopMs > 0 ? Frames.Length * HopMs / 1000.0 : 0.0;
 
     /// <summary>Envelope sampling rate in Hz — what modulation analysis works against.</summary>
-    public double FrameRateHz => 1000.0 / HopMs;
+    public double FrameRateHz => HopMs > 0 ? 1000.0 / HopMs : 0.0;
 }
 
 /// <summary>A run of near-silence: a pause between phrases.</summary>
@@ -154,6 +154,7 @@ public static class RenderSanity
         SpeechEnvelope envelope, double threshold = SilenceThreshold, int minMs = MinPauseMs)
     {
         ArgumentNullException.ThrowIfNull(envelope);
+        if (envelope.HopMs <= 0) throw new ArgumentOutOfRangeException(nameof(envelope), "HopMs must be positive");
         var pauses = new List<PauseSpan>();
         int minFrames = Math.Max(1, minMs / envelope.HopMs);
 
@@ -202,6 +203,7 @@ public static class RenderSanity
     public static (double RateHz, double Strength) Modulation(SpeechEnvelope envelope)
     {
         ArgumentNullException.ThrowIfNull(envelope);
+        if (envelope.HopMs <= 0) return (0, 0);
         int n = envelope.Frames.Length;
         if (n < 8) return (0, 0);
 
@@ -224,16 +226,19 @@ public static class RenderSanity
         double frameRate = envelope.FrameRateHz;
         double best = 0, bestMag = 0;
 
-        // Step finer than the bin spacing an FFT of this length would give, since
-        // we are only evaluating a handful of frequencies anyway.
-        for (double hz = MinModulationHz; hz <= MaxModulationHz; hz += 0.05)
+        // Integer step count avoids binary floating-point drift skipping MaxModulationHz (8.0 Hz).
+        const double StepHz = 0.05;
+        int steps = (int)Math.Round((MaxModulationHz - MinModulationHz) / StepHz);
+        for (int s = 0; s <= steps; s++)
         {
+            double hz = MinModulationHz + s * StepHz;
             double re = 0, im = 0;
             double w = 2 * Math.PI * hz / frameRate;
             for (int i = 0; i < n; i++)
             {
-                re += centred[i] * Math.Cos(w * i);
-                im -= centred[i] * Math.Sin(w * i);
+                (double sin, double cos) = Math.SinCos(w * i);
+                re += centred[i] * cos;
+                im -= centred[i] * sin;
             }
             double mag = re * re + im * im;
             if (mag > bestMag) { bestMag = mag; best = hz; }
@@ -332,6 +337,7 @@ public static class RenderSanity
 
     private static double[] Bucket(SpeechEnvelope env, int windowMs)
     {
+        if (env.HopMs <= 0) return Array.Empty<double>();
         int per = Math.Max(1, windowMs / env.HopMs);
         int count = env.Frames.Length / per;
         var outp = new double[count];

@@ -2,7 +2,9 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Media;
+using VibeSuperTonic.Core.Diagnostics;
 using VibeSuperTonic.Core.Ipc;
+using VibeSuperTonic.Core.Synthesis;
 
 namespace VibeSuperTonic.Ui;
 
@@ -67,12 +69,23 @@ public sealed class StatusTab : UserControl
         int seq = ++_refreshSeq;
         var status = await _client.SendAsync(new Request { Verb = RequestVerb.Status });
         if (seq != _refreshSeq) return;
-        var config = await _client.SendAsync(new Request { Verb = RequestVerb.Config });
-        if (seq != _refreshSeq) return;
-        var voices = await _client.SendAsync(new Request { Verb = RequestVerb.Voices });
+
+        if (status?.Status is not { } s)
+        {
+            _body.Text = "no daemon is running.\n\n"
+                       + "the next hotkey press starts one; this window reconnects by itself.";
+            return;
+        }
+
+        var configTask = _client.SendAsync(new Request { Verb = RequestVerb.Config });
+        var voicesTask = _client.SendAsync(new Request { Verb = RequestVerb.Voices });
+        await Task.WhenAll(configTask, voicesTask);
         if (seq != _refreshSeq) return;
 
-        if (status?.Status is not { } s || config?.Config is not { } c)
+        var config = configTask.Result;
+        var voices = voicesTask.Result;
+
+        if (config?.Config is not { } c)
         {
             _body.Text = "no daemon is running.\n\n"
                        + "the next hotkey press starts one; this window reconnects by itself.";
@@ -134,7 +147,21 @@ public sealed class StatusTab : UserControl
     /// </summary>
     private static string Rate(Response? voices, StatusPayload s)
     {
-        var entry = voices?.Voices?.Installed.FirstOrDefault(v => v.IsDefault);
+        var installed = voices?.Voices?.Installed;
+        VoiceEntry? entry = null;
+        if (installed is not null)
+        {
+            string activeBase = string.IsNullOrWhiteSpace(s.Voice)
+                ? ""
+                : VoiceId.Parse(s.Voice).WithSpeaker(null).ToString();
+            entry = installed.FirstOrDefault(v =>
+                !string.IsNullOrWhiteSpace(s.Voice)
+                && (string.Equals(v.Id, s.Voice, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(VoiceId.Parse(v.Id).WithSpeaker(null).ToString(), activeBase, StringComparison.OrdinalIgnoreCase)
+                    || (string.Equals(s.Engine, "supertonic", StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(v.Engine, "supertonic", StringComparison.OrdinalIgnoreCase))))
+                ?? installed.FirstOrDefault(v => v.IsDefault);
+        }
         if (entry?.SampleRate is not { } rate) return "unknown";
 
         string calibration = entry.Engine == "piper" && entry.Calibrated == false
@@ -172,7 +199,7 @@ public sealed class AboutTab : UserControl
     /// </summary>
     public AboutTab()
     {
-        string version = typeof(AboutTab).Assembly.GetName().Version?.ToString(3) ?? "unknown";
+        string version = AppVersion.Current();
 
         Content = new ScrollViewer
         {

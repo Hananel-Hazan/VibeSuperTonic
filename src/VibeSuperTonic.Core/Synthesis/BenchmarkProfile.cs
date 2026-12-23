@@ -1,3 +1,7 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json.Serialization;
+
 namespace VibeSuperTonic.Core.Synthesis;
 
 /// <summary>
@@ -89,7 +93,20 @@ public sealed record BenchmarkMachine(
     string Language,
     string PowerState,
     double IdleCpuPercent,
-    string Engine = "");
+    string Engine = "")
+{
+    /// <summary>
+    /// Keyed 64-bit hex hash of a machine identifier (Linux <c>/etc/machine-id</c>
+    /// or Windows <c>MachineGuid</c>), shared across Linux Daemon, Windows Engine,
+    /// and Windows Launcher so portable benchmark profiles always agree.
+    /// </summary>
+    public static string HashMachineId(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "unknown-machine";
+        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes("vibesupertonic-benchmark\n" + raw.Trim()));
+        return Convert.ToHexString(hash, 0, 8).ToLowerInvariant();
+    }
+}
 
 /// <summary>
 /// The answer a machine reached about itself, with everything needed to judge
@@ -143,6 +160,11 @@ public sealed record BenchmarkProfile(
     {
         ArgumentNullException.ThrowIfNull(now);
         var reasons = new List<string>();
+        if (Machine is null)
+        {
+            reasons.Add("stored benchmark has no machine metadata");
+            return reasons;
+        }
 
         if (!string.Equals(Machine.MachineId, now.MachineId, StringComparison.Ordinal))
             reasons.Add("measured on a different machine");
@@ -175,8 +197,9 @@ public sealed record BenchmarkProfile(
     }
 
     /// <summary>The winning row, for reporting alongside the pick.</summary>
+    [JsonIgnore]
     public BenchmarkRow? Winner =>
-        Table.FirstOrDefault(r => !r.Failed && r.Threads == Threads && r.Provider == Provider);
+        Table?.FirstOrDefault(r => !r.Failed && r.Threads == Threads && r.Provider == Provider);
 
     /// <summary>
     /// The noisiest row's spread among the rows the tie band actually
@@ -202,10 +225,12 @@ public sealed record BenchmarkProfile(
     /// so excluding it would hide the instability this property exists to
     /// expose.</para>
     /// </summary>
+    [JsonIgnore]
     public double MaxSpread
     {
         get
         {
+            if (Table is null || Table.Count == 0) return 0;
             var usable = Table.Where(r => !r.Failed && r.MedianWallMs > 0).ToList();
             if (usable.Count == 0) return 0;
 
@@ -232,6 +257,7 @@ public sealed record BenchmarkProfile(
     /// this is a check on a measurement that was taken, not an accusation against
     /// one that was not.</para>
     /// </summary>
+    [JsonIgnore]
     public bool BandClearsNoise => TieBand >= MaxSpread;
 }
 

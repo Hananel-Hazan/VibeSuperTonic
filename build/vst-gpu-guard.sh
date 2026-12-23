@@ -173,6 +173,7 @@ except FileNotFoundError:
     doc = {}
 doc["Provider"] = value
 d = os.path.dirname(path) or "."
+os.makedirs(d, exist_ok=True)
 fd, tmp = tempfile.mkstemp(dir=d, prefix=".settings-", suffix=".json")
 with os.fdopen(fd, "w") as f:
     json.dump(doc, f, indent=2)
@@ -235,14 +236,19 @@ case "$state" in
         say "pinning Provider=cpu (was $current)."
         if (( ! dry )); then
             python3 -c '
-import json,sys,datetime
-with open(sys.argv[1], "w") as f:
+import json,sys,os,tempfile,datetime
+path = sys.argv[1]
+d = os.path.dirname(path) or "."
+os.makedirs(d, exist_ok=True)
+fd, tmp = tempfile.mkstemp(dir=d, prefix=".gpu-guard-", suffix=".json")
+with os.fdopen(fd, "w") as f:
     json.dump({
         "pinnedCpuUtc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "previousProvider": sys.argv[2],
         "reason": sys.argv[3],
     }, f, indent=2)
     f.write("\n")
+os.replace(tmp, path)
 ' "$marker" "$current" "$why"
         fi
         apply cpu

@@ -420,10 +420,10 @@ public static class SsmlDocument
 
                 case "sub":
                     // The alias is what is said; what it replaces is not.
+                    // Attributes() already decoded XML entities once.
                     if (attrs.TryGetValue("alias", out string? alias) && !parent.Silent)
                     {
-                        string said = Ssml.Entities.Decode(alias);
-                        if (!string.IsNullOrWhiteSpace(said)) AppendText(said, frame.Lang, frame.Adj);
+                        if (!string.IsNullOrWhiteSpace(alias)) AppendText(alias, frame.Lang, frame.Adj);
                         frame.Silent = true;
                     }
                     break;

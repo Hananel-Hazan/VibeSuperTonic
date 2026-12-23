@@ -56,7 +56,7 @@ internal static unsafe class WaylandNative
     [DllImport(WL)] internal static extern IntPtr wl_proxy_marshal_array_flags(
         IntPtr proxy, uint opcode, IntPtr iface, uint version, uint flags, IntPtr args);
 
-    [DllImport("libc", SetLastError = true)] private static extern int pipe(int* fds);
+    [DllImport("libc", SetLastError = true)] private static extern int pipe2(int* fds, int flags);
     [DllImport("libc", SetLastError = true)] private static extern int close(int fd);
     [DllImport("libc", SetLastError = true)] private static extern nint read(int fd, byte* buf, nuint count);
     [DllImport("libc", SetLastError = true)] private static extern int poll(PollFd* fds, nuint nfds, int timeoutMs);
@@ -66,8 +66,16 @@ internal static unsafe class WaylandNative
 
     private const short POLLIN = 0x001;
     private const int EINTR = 4;
+    private const int O_CLOEXEC = 0x80000;
+    private const int MaxReceiveBytes = WaylandSelectionSource.MaxChars * 4 + 65536;
     private const uint WlDisplayGetRegistry = 1;
     private const uint WlRegistryBind = 0;
+
+    private static readonly string[] TextMimeOrder =
+    [
+        "text/plain;charset=utf-8", "text/plain;charset=UTF-8",
+        "UTF8_STRING", "text/plain", "STRING", "TEXT",
+    ];
 
     // x86-64 layouts.
     //   wl_message   { char *name; char *signature; wl_interface **types; }      24
@@ -310,11 +318,11 @@ internal readonly record struct ReceiveResult(string Text, bool TimedOut, bool S
             Build();
             ResetState();
 
-            IntPtr regArgs = Zeroed(IntPtr.Size);
+            IntPtr* regArgs = stackalloc IntPtr[1];
+            regArgs[0] = IntPtr.Zero;
             _registry = wl_proxy_marshal_array_flags(
                 _display, WlDisplayGetRegistry, _wlRegistryIface,
-                wl_proxy_get_version(_display), 0, regArgs);
-            Marshal.FreeHGlobal(regArgs);
+                wl_proxy_get_version(_display), 0, (IntPtr)regArgs);
             if (_registry == IntPtr.Zero)
                 return new WaylandCapture(true, false, false, null, "no wl_registry");
 
@@ -331,12 +339,11 @@ internal readonly record struct ReceiveResult(string Text, bool TimedOut, bool S
                 return new WaylandCapture(true, true, false, null, "bind failed");
 
             // device = manager.get_data_device(seat)  — opcode 1, "no"
-            IntPtr devArgs = Zeroed(IntPtr.Size * 2);
-            Marshal.WriteIntPtr(devArgs, 0, IntPtr.Zero);       // new_id placeholder
-            Marshal.WriteIntPtr(devArgs, IntPtr.Size, _seat);
+            IntPtr* devArgs = stackalloc IntPtr[2];
+            devArgs[0] = IntPtr.Zero;                           // new_id placeholder
+            devArgs[1] = _seat;
             _device = wl_proxy_marshal_array_flags(
-                _manager, 1, _ifaceDevice, wl_proxy_get_version(_manager), 0, devArgs);
-            Marshal.FreeHGlobal(devArgs);
+                _manager, 1, _ifaceDevice, wl_proxy_get_version(_manager), 0, (IntPtr)devArgs);
             if (_device == IntPtr.Zero)
                 return new WaylandCapture(true, true, false, null, "get_data_device returned null");
 
@@ -427,10 +434,10 @@ internal readonly record struct ReceiveResult(string Text, bool TimedOut, bool S
     /// <summary>A protocol destroy request, which also frees the proxy (WL_MARSHAL_FLAG_DESTROY).</summary>
     private static void DestroyRequest(IntPtr proxy, uint opcode)
     {
-        IntPtr none = Zeroed(IntPtr.Size);
+        IntPtr* none = stackalloc IntPtr[1];
+        none[0] = IntPtr.Zero;
         wl_proxy_marshal_array_flags(proxy, opcode, IntPtr.Zero, wl_proxy_get_version(proxy),
-                                     WlMarshalFlagDestroy, none);
-        Marshal.FreeHGlobal(none);
+                                     WlMarshalFlagDestroy, (IntPtr)none);
     }
 
     /// <summary>
@@ -491,16 +498,22 @@ internal readonly record struct ReceiveResult(string Text, bool TimedOut, bool S
     {
         // wl_registry.bind is the one request whose new_id carries an explicit
         // interface name and version on the wire — signature "usun".
-        IntPtr args = Zeroed(IntPtr.Size * 4);
+        IntPtr* args = stackalloc IntPtr[4];
         IntPtr nameStr = Utf8(ifaceName);
-        Marshal.WriteInt32(args, 0, (int)name);
-        Marshal.WriteIntPtr(args, IntPtr.Size, nameStr);
-        Marshal.WriteInt32(args, IntPtr.Size * 2, (int)version);
-        Marshal.WriteIntPtr(args, IntPtr.Size * 3, IntPtr.Zero);
-        IntPtr p = wl_proxy_marshal_array_flags(registry, WlRegistryBind, iface, version, 0, args);
-        Marshal.FreeHGlobal(args);
-        Marshal.FreeHGlobal(nameStr);
-        return p;
+        try
+        {
+            args[0] = IntPtr.Zero;
+            *(uint*)&args[0] = name;
+            args[1] = nameStr;
+            args[2] = IntPtr.Zero;
+            *(uint*)&args[2] = version;
+            args[3] = IntPtr.Zero;
+            return wl_proxy_marshal_array_flags(registry, WlRegistryBind, iface, version, 0, (IntPtr)args);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(nameStr);
+        }
     }
 
     /// <summary>
@@ -511,12 +524,7 @@ internal readonly record struct ReceiveResult(string Text, bool TimedOut, bool S
     /// </summary>
     private static string? PickTextMime(List<string> offered)
     {
-        string[] order =
-        {
-            "text/plain;charset=utf-8", "text/plain;charset=UTF-8",
-            "UTF8_STRING", "text/plain", "STRING", "TEXT",
-        };
-        foreach (string want in order)
+        foreach (string want in TextMimeOrder)
             foreach (string have in offered)
                 if (string.Equals(have, want, StringComparison.OrdinalIgnoreCase))
                     return have;
@@ -526,72 +534,81 @@ internal readonly record struct ReceiveResult(string Text, bool TimedOut, bool S
     private static ReceiveResult Receive(IntPtr display, IntPtr offer, string mime, ReceiveBudget budget)
     {
         int* fds = stackalloc int[2];
-        if (pipe(fds) != 0) return new ReceiveResult("", TimedOut: false, SawEof: false);
+        if (pipe2(fds, O_CLOEXEC) != 0) return new ReceiveResult("", TimedOut: false, SawEof: false);
 
-        IntPtr args = Zeroed(IntPtr.Size * 2);
-        IntPtr mimeStr = Utf8(mime);
-        Marshal.WriteIntPtr(args, 0, mimeStr);
-        Marshal.WriteInt32(args, IntPtr.Size, fds[1]);
-        wl_proxy_marshal_array_flags(offer, 0, IntPtr.Zero, wl_proxy_get_version(offer), 0, args);
-        Marshal.FreeHGlobal(args);
-        Marshal.FreeHGlobal(mimeStr);
-
-        // Flush BEFORE closing our write end, so the request is on the socket.
-        // Then close it: while this process holds the write end open, the read
-        // below never sees EOF and the capture hangs for as long as the daemon
-        // lives. libwayland has sent its own copy of the descriptor by now.
-        wl_display_flush(display);
-        close(fds[1]);
-
-        var buf = new byte[16 * 1024];
-
-        // ONE DECODER ACROSS EVERY read(), NOT ONE PER READ — see
-        // Utf8PipeDecoder, which is where that is explained and where it is
-        // tested. Decoding each block on its own mangled a character wherever
-        // one straddled a 16 KB boundary, and reached the user as a word eaten
-        // in the middle of a sentence.
-        var text = new Utf8PipeDecoder();
-
-        // The loop lives in Pump, which is where it is explained and where it is
-        // tested. Everything here is the part that needs a compositor: poll a
-        // descriptor and feed the decoder. Pump owns the deadlines and the
-        // decision about what ended the transfer, because that decision is what
-        // was wrong and a decision no test can reach is a decision nobody
-        // checks — this exact conflation survived a first round of tests.
-        ReceiveResult result;
-        fixed (byte* p = buf)
+        bool writeClosed = false;
+        try
         {
-            byte* pinned = p;
-            result = Pump(
-                budget,
-                allowedMs =>
-                {
-                    int ready = PollWithRetry(ms =>
-                    {
-                        PollFd pfd = new() { Fd = fds[0], Events = POLLIN };
-                        int r = poll(&pfd, 1, ms);
-                        return (r, r < 0 ? Marshal.GetLastPInvokeError() : 0);
-                    }, allowedMs);
-                    if (ready == 0) return new ChunkResult(ChunkOutcome.Timeout, 0);
-                    if (ready < 0) return new ChunkResult(ChunkOutcome.Error, 0);
+            IntPtr* args = stackalloc IntPtr[2];
+            IntPtr mimeStr = Utf8(mime);
+            try
+            {
+                args[0] = mimeStr;
+                args[1] = IntPtr.Zero;
+                *(int*)&args[1] = fds[1];
+                wl_proxy_marshal_array_flags(offer, 0, IntPtr.Zero, wl_proxy_get_version(offer), 0, (IntPtr)args);
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(mimeStr);
+            }
 
-                    nint n;
-                    do
-                    {
-                        n = read(fds[0], pinned, (nuint)buf.Length);
-                    }
-                    while (n < 0 && Marshal.GetLastPInvokeError() == EINTR);
-                    if (n == 0) return new ChunkResult(ChunkOutcome.Eof, 0);
-                    if (n < 0) return new ChunkResult(ChunkOutcome.Error, 0);
+            // Flush BEFORE closing our write end, so the request is on the socket.
+            // Then close it: while this process holds the write end open, the read
+            // below never sees EOF and the capture hangs for as long as the daemon
+            // lives. libwayland has sent its own copy of the descriptor by now.
+            int flushed = wl_display_flush(display);
+            close(fds[1]);
+            writeClosed = true;
+            if (flushed < 0)
+                return new ReceiveResult("", TimedOut: false, SawEof: false);
 
-                    text.Feed(buf, (int)n);
-                    return new ChunkResult(ChunkOutcome.Data, (int)n);
-                },
-                () => text.Finish());
+            var buf = new byte[16 * 1024];
+            var text = new Utf8PipeDecoder();
+            int totalBytes = 0;
+
+            fixed (byte* p = buf)
+            {
+                byte* pinned = p;
+                return Pump(
+                    budget,
+                    allowedMs =>
+                    {
+                        if (totalBytes >= MaxReceiveBytes)
+                            return new ChunkResult(ChunkOutcome.Eof, 0);
+
+                        int ready = PollWithRetry(ms =>
+                        {
+                            PollFd pfd = new() { Fd = fds[0], Events = POLLIN };
+                            int r = poll(&pfd, 1, ms);
+                            return (r, r < 0 ? Marshal.GetLastPInvokeError() : 0);
+                        }, allowedMs);
+                        if (ready == 0) return new ChunkResult(ChunkOutcome.Timeout, 0);
+                        if (ready < 0) return new ChunkResult(ChunkOutcome.Error, 0);
+
+                        int want = Math.Min(buf.Length, MaxReceiveBytes - totalBytes);
+                        nint n;
+                        do
+                        {
+                            n = read(fds[0], pinned, (nuint)want);
+                        }
+                        while (n < 0 && Marshal.GetLastPInvokeError() == EINTR);
+                        if (n == 0) return new ChunkResult(ChunkOutcome.Eof, 0);
+                        if (n < 0) return new ChunkResult(ChunkOutcome.Error, 0);
+
+                        int got = (int)n;
+                        totalBytes += got;
+                        text.Feed(buf, got);
+                        return new ChunkResult(ChunkOutcome.Data, got);
+                    },
+                    () => text.Finish());
+            }
         }
-
-        close(fds[0]);
-        return result;
+        finally
+        {
+            if (!writeClosed) close(fds[1]);
+            close(fds[0]);
+        }
     }
 
     /// <summary>What one attempt at reading from the owner produced.</summary>
@@ -779,13 +796,19 @@ internal readonly record struct ReceiveResult(string Text, bool TimedOut, bool S
     }
 
     // ---------------------------------------------------------- event handlers
+    // Every [UnmanagedCallersOnly] callback swallows managed exceptions so
+    // nothing can unwind across libwayland's C ABI boundary and abort the process.
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
     private static void OnGlobal(IntPtr data, IntPtr registry, uint name, IntPtr iface, uint version)
     {
-        string? s = Marshal.PtrToStringUTF8(iface);
-        if (s == "ext_data_control_manager_v1") { _managerName = name; _managerVersion = version; _sawManager = true; }
-        else if (s == "wl_seat" && !_sawSeat)   { _seatName = name;    _seatVersion = version;    _sawSeat = true; }
+        try
+        {
+            string? s = Marshal.PtrToStringUTF8(iface);
+            if (s == "ext_data_control_manager_v1") { _managerName = name; _managerVersion = version; _sawManager = true; }
+            else if (s == "wl_seat" && !_sawSeat)   { _seatName = name;    _seatVersion = version;    _sawSeat = true; }
+        }
+        catch { }
     }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
@@ -797,22 +820,36 @@ internal readonly record struct ReceiveResult(string Text, bool TimedOut, bool S
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
     private static void OnDataOffer(IntPtr data, IntPtr device, IntPtr offer)
     {
-        LiveOffers.OnDataOffer(offer);
-        wl_proxy_add_listener(offer, _offerListener, IntPtr.Zero);
+        try
+        {
+            LiveOffers.OnDataOffer(offer);
+            wl_proxy_add_listener(offer, _offerListener, IntPtr.Zero);
+        }
+        catch { }
     }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
     private static void OnOfferMime(IntPtr data, IntPtr offer, IntPtr mime)
     {
-        string? s = Marshal.PtrToStringUTF8(mime);
-        if (s is not null) LiveOffers.OnOfferMime(offer, s);
+        try
+        {
+            string? s = Marshal.PtrToStringUTF8(mime);
+            if (s is not null) LiveOffers.OnOfferMime(offer, s);
+        }
+        catch { }
     }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-    private static void OnSelection(IntPtr data, IntPtr device, IntPtr offer) => LiveOffers.OnSelection(offer);
+    private static void OnSelection(IntPtr data, IntPtr device, IntPtr offer)
+    {
+        try { LiveOffers.OnSelection(offer); } catch { }
+    }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
-    private static void OnPrimarySelection(IntPtr data, IntPtr device, IntPtr offer) => LiveOffers.OnPrimarySelection(offer);
+    private static void OnPrimarySelection(IntPtr data, IntPtr device, IntPtr offer)
+    {
+        try { LiveOffers.OnPrimarySelection(offer); } catch { }
+    }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
     private static void OnFinished(IntPtr data, IntPtr device) => _finished = true;

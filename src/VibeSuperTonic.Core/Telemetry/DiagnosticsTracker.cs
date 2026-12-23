@@ -55,7 +55,9 @@ public sealed class DiagnosticsTracker
 
     public DiagnosticsTracker(Func<long>? nowMs = null, Func<DateTime>? utcNow = null)
     {
-        _nowMs = nowMs ?? (() => Stopwatch.GetTimestamp() * 1000 / Stopwatch.Frequency);
+        // Environment.TickCount64 uses CLOCK_MONOTONIC without Int64 multiplication
+        // overflow (Stopwatch.GetTimestamp() * 1000 overflows at ~106.75 days uptime on Linux).
+        _nowMs = nowMs ?? (() => Environment.TickCount64);
         _utcNow = utcNow ?? (() => DateTime.UtcNow);
     }
 

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -155,19 +156,20 @@ public sealed class PronunciationsConfig
                 : (i < compiled.Count ? compiled[i] : null);
             if (re is null) continue; // rule failed to compile — skip silently
 
-            var matches = re.Matches(current);
-            if (matches.Count == 0) continue;
+            Match first = re.Match(current);
+            if (!first.Success) continue;
 
             var sb = new StringBuilder(current.Length);
             var next = new List<int>(current.Length);
             int last = 0;
 
-            foreach (Match m in matches)
+            for (Match m = first; m.Success; m = m.NextMatch())
             {
-                for (int k = last; k < m.Index; k++)
+                if (m.Index > last)
                 {
-                    sb.Append(current[k]);
-                    next.Add(OriginOf(origin, k, sourceLength));
+                    sb.Append(current, last, m.Index - last);
+                    for (int k = last; k < m.Index; k++)
+                        next.Add(OriginOf(origin, k, sourceLength));
                 }
 
                 // Match.Result is what Regex.Replace calls per match, so "$&" and
@@ -182,10 +184,11 @@ public sealed class PronunciationsConfig
                 last = m.Index + m.Length;
             }
 
-            for (int k = last; k < current.Length; k++)
+            if (last < current.Length)
             {
-                sb.Append(current[k]);
-                next.Add(OriginOf(origin, k, sourceLength));
+                sb.Append(current, last, current.Length - last);
+                for (int k = last; k < current.Length; k++)
+                    next.Add(OriginOf(origin, k, sourceLength));
             }
 
             current = sb.ToString();
@@ -213,42 +216,50 @@ public sealed class PronunciationsConfig
             // (or U+02BC); a rule typed with ' must still fire on it, and the
             // reverse. Each such character becomes a class of all three, which
             // keeps the match the same length, so offsets are unaffected.
-            pattern = Regex.Replace(pattern, "['\u2019\u02BC]", "['\u2019\u02BC]");
+            if (pattern.IndexOfAny(['\'', '\u2019', '\u02BC']) >= 0)
+            {
+                var sb = new StringBuilder(pattern.Length + 16);
+                foreach (char c in pattern)
+                {
+                    if (c is '\'' or '\u2019' or '\u02BC') sb.Append("['\u2019\u02BC]");
+                    else sb.Append(c);
+                }
+                pattern = sb.ToString();
+            }
 
-            // \b is a transition between a word and a non-word character, so it
-            // can only anchor a side that actually starts or ends with a word
-            // character. Wrapping a symbol in \b...\b produces a rule that can
-            // never fire: "\b=\b" does not match "3 = 4", because the spaces on
-            // either side are already non-word and there is no transition to
-            // find. It matches only "3=4", where the digits supply the
-            // boundaries — which looks like the rule working intermittently.
-            //
-            // This mattered: the Pronunciations tab defaults WholeWord to true,
-            // so every symbol rule a user adds is born dead. Found from Linux
-            // (a "=" -> " equal " rule that did nothing) but the defect is
-            // shared Core code and was live on Windows for as long as the
-            // feature has existed.
-            //
-            // Anchoring each side independently is the whole fix. Word matches
-            // are completely unaffected -- "kg" still compiles to "\bkg\b".
             if (r.WholeWord)
             {
-                if (IsWordChar(r.Match[0])) pattern = @"\b" + pattern;
-                if (IsWordChar(r.Match[^1])) pattern += @"\b";
+                if (IsWordCharStart(r.Match)) pattern = @"\b" + pattern;
+                if (IsWordCharEnd(r.Match)) pattern += @"\b";
             }
 
             var opts = RegexOptions.CultureInvariant | RegexOptions.Compiled;
             if (!r.CaseSensitive) opts |= RegexOptions.IgnoreCase;
-            return new Regex(pattern, opts);
+            return new Regex(pattern, opts, TimeSpan.FromSeconds(1));
         }
         catch { return null; }
     }
 
     /// <summary>
-    /// What <c>\b</c> considers a word character: .NET's definition is
-    /// <c>[\p{L}\p{Mn}\p{Nd}\p{Pc}]</c>, which underscore falls into and which
-    /// <see cref="char.IsLetterOrDigit"/> otherwise matches closely enough for
-    /// deciding whether an anchor can bind at all.
+    /// Exact match for .NET regex <c>\w</c> (<c>[\p{L}\p{Mn}\p{Nd}\p{Pc}]</c>)
+    /// including combining marks (e.g. Hebrew niqqud, accents) and supplementary
+    /// Unicode code points so <c>\b</c> anchors only when <c>\w</c> matches.
     /// </summary>
-    private static bool IsWordChar(char c) => char.IsLetterOrDigit(c) || c == '_';
+    private static bool IsRegexWordRune(Rune rune) =>
+        Rune.GetUnicodeCategory(rune) is UnicodeCategory.UppercaseLetter
+            or UnicodeCategory.LowercaseLetter
+            or UnicodeCategory.TitlecaseLetter
+            or UnicodeCategory.ModifierLetter
+            or UnicodeCategory.OtherLetter
+            or UnicodeCategory.NonSpacingMark
+            or UnicodeCategory.DecimalDigitNumber
+            or UnicodeCategory.ConnectorPunctuation;
+
+    private static bool IsWordCharStart(string s) =>
+        Rune.DecodeFromUtf16(s, out Rune first, out _) == System.Buffers.OperationStatus.Done
+        && IsRegexWordRune(first);
+
+    private static bool IsWordCharEnd(string s) =>
+        Rune.DecodeLastFromUtf16(s, out Rune last, out _) == System.Buffers.OperationStatus.Done
+        && IsRegexWordRune(last);
 }

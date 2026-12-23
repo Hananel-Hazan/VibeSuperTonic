@@ -127,8 +127,8 @@ public static class ScriptDetector
                 rune = Rune.ReplacementChar;
             }
 
-            string script = ClassifyRune(rune, lastBaseScript);
-            if (script != Common)
+            string script = ClassifyRune(rune, lastBaseScript, out bool isCombiningOrJoiner);
+            if (!isCombiningOrJoiner)
                 lastBaseScript = script;
 
             if (raw.Count > 0 && raw[^1].Script == script)
@@ -479,20 +479,22 @@ public static class ScriptDetector
     private static bool IsOpeningPunctuation(char c) =>
         c is '(' or '[' or '{' or '«' or '„' or '“' or '‘' or '「' or '『' or '【' or '⟨' or '¿' or '¡';
 
-    private static string ClassifyRune(Rune rune, string previousScript)
+    private static string ClassifyRune(Rune rune, string previousScript, out bool isCombiningOrJoiner)
     {
         int v = rune.Value;
 
         // Combining marks, zero-width joiners, and variation selectors stay with
-        // the character they modify.
+        // the character they immediately follow.
         var cat = Rune.GetUnicodeCategory(rune);
         if (cat is System.Globalization.UnicodeCategory.NonSpacingMark
                 or System.Globalization.UnicodeCategory.SpacingCombiningMark
                 or System.Globalization.UnicodeCategory.EnclosingMark
             || v is 0x200C or 0x200D or (>= 0xFE00 and <= 0xFE0F))
         {
+            isCombiningOrJoiner = true;
             return previousScript;
         }
+        isCombiningOrJoiner = false;
 
         // Hebrew (including Alphabetic Presentation Forms Hebrew subset)
         if ((v >= 0x0590 && v <= 0x05FF) || (v >= 0xFB1D && v <= 0xFB4F))

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Diagnostics;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
@@ -79,6 +80,10 @@ internal sealed class SpeechdModule
     /// </summary>
     private const int HeaderPollMs = 30;
 
+    private static readonly byte[] SilenceBlock = new byte[AudioBlock.MaxChunkBytes];
+
+    /// <summary>Signals that the server-facing stdout pipe broke, distinct from child renderer I/O errors.</summary>
+    private sealed class OutputBrokenException(IOException inner) : Exception(inner.Message, inner);
     /// <summary>espeak-ng's own output rate, for silence written before any audio exists.</summary>
     private const int FallbackRate = 22050;
 
@@ -163,6 +168,10 @@ internal sealed class SpeechdModule
                         else Reply("300 ERROR UNKNOWN COMMAND");
                         break;
                 }
+            }
+            catch (OutputBrokenException ex)
+            {
+                throw ex.InnerException!;
             }
             catch (Exception ex)
             {
@@ -597,15 +606,14 @@ internal sealed class SpeechdModule
         remaining -= remaining % 2;
         if (remaining <= 0) return false;
 
-        var block = new byte[AudioBlock.MaxChunkBytes];
         bool sent = false;
 
         while (remaining > 0)
         {
             if (DrainCommandsAndCheckInterrupt()) return sent;
 
-            int n = (int)Math.Min(remaining, block.Length);
-            AudioBlock.Write(_out, block.AsSpan(0, n), _streamRate, 1, 16);
+            int n = (int)Math.Min(remaining, SilenceBlock.Length);
+            WriteAudioBlock(SilenceBlock.AsSpan(0, n), _streamRate, 1, 16);
             _samplesSent += n / 2;
             remaining -= n;
             sent = true;
@@ -660,27 +668,26 @@ internal sealed class SpeechdModule
             return null;
         }
 
+        long sent = 0;
         try
         {
             var stdout = process.StandardOutput.BaseStream;
 
-            // THE HEADER IS WAITED FOR WITH ONE EAR ON STDIN. Its first bytes
-            // arrive only when the first audio exists, which after a cold model
-            // load is seconds away, and a blocking read here meant a STOP pressed
-            // during the load was obeyed only once there was audio to play. So the
-            // read runs aside and the loop below keeps asking the question the
-            // audio loop asks. On an interruption the finally kills the renderer,
-            // which ends the read.
-            var headerRead = Task.Run(() => WavHeader.Read(stdout));
-            if (!AwaitAside(headerRead)) return RenderOutcome.Silent;
-
-            // GetResult rather than Result so a failed read is logged as itself
-            // and not as an AggregateException wrapping it.
-            if (headerRead.GetAwaiter().GetResult() is not { } wav)
+            WavHeader? wav;
+            if (_in.HasFd && StreamHandle(stdout) is { IsInvalid: false, IsClosed: false } hdrHandle)
             {
-                // Not a WAV. Either the renderer refused — vst-ctl exits non-zero
-                // with a reason on stderr, which is exactly what "never exit 0
-                // with no audio" bought us — or it is not the program we think.
+                wav = WavHeader.Read(new PollReadStream(stdout, hdrHandle, this));
+                if (Interrupted) return RenderOutcome.Silent;
+            }
+            else
+            {
+                var headerRead = Task.Run(() => WavHeader.Read(stdout));
+                if (!AwaitAside(headerRead)) return RenderOutcome.Silent;
+                wav = headerRead.GetAwaiter().GetResult();
+            }
+
+            if (wav is not { } parsedWav)
+            {
                 if (checkLanguage && Lacks() is { } missing) { why = missing; return RenderOutcome.LanguageMissing; }
                 pump.WaitForEnd();
                 _log($"{what}: no audio ({pump.Message})");
@@ -695,17 +702,26 @@ internal sealed class SpeechdModule
                 pcm = gate.Pcm;
             }
 
-            _streamRate = wav.SampleRate;
-            long sent = SendAudio(pcm, wav, marks);
+            _streamRate = parsedWav.SampleRate;
+            sent = SendAudio(pcm, parsedWav, marks);
 
-            // NEVER REPORT SUCCESS HAVING PRODUCED NO AUDIO. A renderer can emit
-            // a header and then nothing at all, and that is the failure this
-            // whole feature keeps finding.
+            // NEVER REPORT SUCCESS HAVING PRODUCED NO AUDIO.
             if (sent == 0 && !Interrupted)
             {
                 pump.WaitForEnd();
                 _log($"{what}: a header and no samples ({pump.Message})");
                 return RenderOutcome.Silent;
+            }
+
+            // Check child exit status on normal EOF so truncated/errored renders are logged.
+            if (!Interrupted)
+            {
+                try { process.WaitForExit(500); } catch { }
+                if (process.HasExited && process.ExitCode != 0)
+                {
+                    pump.WaitForEnd();
+                    _log($"{what}: exited {process.ExitCode} after {sent} bytes ({pump.Message})");
+                }
             }
 
             // The audio is all handed over, so every bookmark the renderer
@@ -719,14 +735,22 @@ internal sealed class SpeechdModule
 
             return RenderOutcome.Spoke;
         }
+        catch (OutputBrokenException)
+        {
+            // Server-facing stdout pipe died: never swallow or fall back to espeak.
+            throw;
+        }
         catch (Exception ex)
         {
             _log($"{what}: {ex.GetType().Name}: {ex.Message}");
-            return RenderOutcome.Silent;
+            // Once audio has already been written to speech-dispatcher, never fall
+            // back to espeak and double-speak the whole sentence.
+            return sent > 0 ? RenderOutcome.Spoke : RenderOutcome.Silent;
         }
         finally
         {
             StopProcess(process);
+            pump.WaitForEnd(500);
         }
     }
 
@@ -845,8 +869,9 @@ internal sealed class SpeechdModule
             while (true)
             {
                 if (DrainCommandsAndCheckInterrupt()) return false;
+                if (_in.IsEof) { _stopRequested = true; return false; }
 
-                bool watchIn = _in.HasFd && !_in.IsEof;
+                bool watchIn = _in.HasFd;
                 nuint nfds = watchIn ? 2u : 1u;
                 if (watchIn)
                 {
@@ -872,6 +897,7 @@ internal sealed class SpeechdModule
                 else if (watchIn && (fds[0].Revents & (LineReader.PollIn | LineReader.PollHup | LineReader.PollErr)) != 0)
                 {
                     if (DrainCommandsAndCheckInterrupt()) return false;
+                    if (_in.IsEof) { _stopRequested = true; return false; }
                 }
 
                 short outRevents = watchIn ? fds[1].Revents : fds[0].Revents;
@@ -902,10 +928,42 @@ internal sealed class SpeechdModule
         return read.GetAwaiter().GetResult();
     }
 
-    /// <summary>
-    /// The audio loop, and its shape is the reason a stop works: one block, then
-    /// a look at stdin, then the next block.
-    /// </summary>
+    /// <summary>Wraps a renderer stdout pipe so <see cref="WavHeader.Read"/> wakes on stdin STOP/PAUSE via poll(2).</summary>
+    private sealed class PollReadStream(Stream inner, SafeHandle handle, SpeechdModule owner) : Stream
+    {
+        public override int Read(byte[] buffer, int offset, int count) =>
+            Read(buffer.AsSpan(offset, count));
+
+        public override int Read(Span<byte> buffer)
+        {
+            if (buffer.IsEmpty) return 0;
+            if (!owner.WaitForAudioOrInterrupt(handle)) return 0;
+            return inner.Read(buffer);
+        }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private void WriteAudioBlock(ReadOnlySpan<byte> pcm, int sampleRate, int channels, int bits)
+    {
+        try
+        {
+            AudioBlock.Write(_out, pcm, sampleRate, channels, bits);
+        }
+        catch (IOException ex)
+        {
+            throw new OutputBrokenException(ex);
+        }
+    }
+
     private long SendAudio(Stream pcmSource, WavHeader wav, StderrPump? pump)
     {
         var buffer = new byte[AudioBlock.MaxChunkBytes];
@@ -927,14 +985,6 @@ internal sealed class SpeechdModule
             int whole = held - held % wav.FrameBytes;
             if (whole == 0) continue;
 
-            // INDEX MARKS, announced just before the block that contains them.
-            // speechd with server-side audio does not synchronise a module's
-            // events to its own playback — upstream's espeak module reports them
-            // at synthesis time too — so "as the audio holding it is handed over"
-            // is the honest position: at most one block (about 0.1 s) early, and
-            // a mark at the very start precedes the first sample, when the
-            // renderer's line has arrived by then. A line that arrives late is
-            // reported with the next block, or at the end at the latest.
             long blockEnd = _samplesSent + whole / wav.FrameBytes;
             if (pump is not null)
             {
@@ -942,20 +992,12 @@ internal sealed class SpeechdModule
                 ReportMarks(before: blockEnd);
             }
 
-            AudioBlock.Write(_out, buffer.AsSpan(0, whole), wav.SampleRate, wav.Channels, wav.Bits);
+            WriteAudioBlock(buffer.AsSpan(0, whole), wav.SampleRate, wav.Channels, wav.Bits);
             total += whole;
             _samplesSent = blockEnd;
 
             held -= whole;
             if (held > 0) Array.Copy(buffer, whole, buffer, 0, held);
-        }
-
-        if (held >= wav.FrameBytes)
-        {
-            int whole = held - held % wav.FrameBytes;
-            AudioBlock.Write(_out, buffer.AsSpan(0, whole), wav.SampleRate, wav.Channels, wav.Bits);
-            total += whole;
-            _samplesSent += whole / wav.FrameBytes;
         }
 
         return total;
@@ -1096,8 +1138,19 @@ internal sealed class SpeechdModule
 
     private void Reply(string line)
     {
-        _out.Write(Encoding.UTF8.GetBytes(line + "\n"));
-        _out.Flush();
+        int maxBytes = Encoding.UTF8.GetMaxByteCount(line.Length) + 1;
+        byte[] rented = ArrayPool<byte>.Shared.Rent(maxBytes);
+        try
+        {
+            int len = Encoding.UTF8.GetBytes(line, rented);
+            rented[len++] = (byte)'\n';
+            _out.Write(rented.AsSpan(0, len));
+            _out.Flush();
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
 
         // Pay down the debt Run's catch would otherwise settle. Any terminator
         // settles an utterance, so a STOP or a PAUSE is not followed by an END;

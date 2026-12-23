@@ -227,8 +227,11 @@ internal static class ThreadSweep
             notes.Add("The machine's load before the sweep could not be read, so it is unknown rather than low.");
 
         var settings = EngineSettingsRegistry.Load();
+        var effective = settings.PerVoice.TryGetValue(voiceId, out var pv)
+            ? pv.Over(settings)
+            : settings;
         var machine = MachineFacts.Current(
-            MachineFacts.ModelsRoot, settings.TotalStep, voiceId, settings.Language, Math.Max(load, 0));
+            MachineFacts.ModelsRoot, effective.TotalStep, voiceId, effective.Language, Math.Max(load, 0));
 
         var candidates = Candidates(machine.LogicalProcessors, includeGpu);
         log?.Report($"Sweeping {candidates.Count} configurations on {machine.LogicalProcessors} logical processors " +
@@ -269,7 +272,7 @@ internal static class ThreadSweep
                 "Close every SAPI client (readers, dictionaries, the browser) and re-extract the release " +
                 "so the engine is replaced too, then re-run for a tighter answer.");
 
-        var pick = BenchmarkSweep.Pick(rows, machine.LogicalProcessors);
+        var pick = BenchmarkSweep.PickAcross(rows, machine.LogicalProcessors);
         if (pick is null)
         {
             notes.Add("Nothing could be measured, so there is nothing to pick and nothing was saved.");
@@ -333,10 +336,13 @@ internal static class ThreadSweep
         var settings = EngineSettingsRegistry.Load();
         settings.OnnxThreads = candidate.Threads;
         settings.UseDirectML = candidate.IsGpu;
+        if (settings.PerVoice.TryGetValue(voiceId, out var pv))
+            pv.OnnxThreads = null;
         EngineSettingsRegistry.Save(settings);
 
         var metrics = new Benchmark.Metrics();
         bool dmlAppended = false;
+        bool dmlFellBack = false;
         string? dmlFailure = null;
 
         void OnLine(string line)
@@ -352,6 +358,12 @@ internal static class ThreadSweep
                 dmlAppended = true;
             else if (line.Contains("DirectML init failed", StringComparison.OrdinalIgnoreCase))
                 dmlFailure = line.Trim();
+            else if (line.Contains("DirectML device-loss", StringComparison.OrdinalIgnoreCase)
+                     || line.Contains("falling back to CPU", StringComparison.OrdinalIgnoreCase))
+            {
+                dmlFellBack = true;
+                dmlFailure ??= line.Trim();
+            }
         }
 
         try
@@ -403,8 +415,8 @@ internal static class ThreadSweep
         var unpacedReports = metrics.GetAll("unpaced");
         bool? unpaced = unpacedReports.Count == 0 ? null : unpacedReports.All(v => v > 0);
 
-        if (candidate.IsGpu && !dmlAppended)
-            return (Failed(candidate, dmlFailure ?? "DirectML did not initialise on this machine, so the run fell back to the CPU. Nothing was measured about the GPU."), 0, unpaced);
+        if (candidate.IsGpu && (!dmlAppended || dmlFellBack))
+            return (Failed(candidate, dmlFailure ?? "DirectML did not stay active on this machine, so the run fell back to the CPU. Nothing was measured about the GPU."), 0, unpaced);
 
         var rtfs = metrics.GetAll("engineRtf").Where(v => v > 0).ToList();
         var cpuSeconds = metrics.GetAll("cpuSeconds").ToList();

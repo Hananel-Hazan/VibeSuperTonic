@@ -1,6 +1,4 @@
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
-using System.Text;
 using Microsoft.Win32;
 using VibeSuperTonic.Core.Synthesis;
 
@@ -67,24 +65,33 @@ internal static class MachineFacts
     /// travels when it should not — which is still better than re-benchmarking on
     /// every launch because the identity keeps changing.</para>
     /// </summary>
+    private static string? _cachedMachineId;
+    private static string? _cachedCpuName;
+
     public static string MachineId()
     {
+        if (_cachedMachineId is { } cached) return cached;
+
         string? raw = ReadRegistry(RegistryHive.LocalMachine, RegistryView.Registry64,
                           @"SOFTWARE\Microsoft\Cryptography", "MachineGuid")
                       ?? SafeMachineName();
 
-        if (string.IsNullOrWhiteSpace(raw)) return "unknown-machine";
-
-        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes("vibesupertonic-benchmark\n" + raw.Trim()));
-        return Convert.ToHexString(hash, 0, 8).ToLowerInvariant();
+        string id = BenchmarkMachine.HashMachineId(raw);
+        _cachedMachineId = id;
+        return id;
     }
 
     /// <summary>Processor model name, for a human reading the profile.</summary>
-    public static string CpuName() =>
-        ReadRegistry(RegistryHive.LocalMachine, RegistryView.Registry64,
-            @"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString")?.Trim() is { Length: > 0 } name
-            ? name
+    public static string CpuName()
+    {
+        if (_cachedCpuName is { } cached) return cached;
+        string name = ReadRegistry(RegistryHive.LocalMachine, RegistryView.Registry64,
+            @"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString")?.Trim() is { Length: > 0 } found
+            ? found
             : "unknown";
+        _cachedCpuName = name;
+        return name;
+    }
 
     /// <summary>
     /// "ac", "battery" or "unknown".

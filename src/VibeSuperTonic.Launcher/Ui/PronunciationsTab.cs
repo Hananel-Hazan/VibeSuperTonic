@@ -272,6 +272,7 @@ internal sealed class PronunciationsTab : UserControl
     {
         try
         {
+            _grid.EndEdit();
             var cfg = SnapshotGrid();
             PronunciationsRegistry.Save(cfg);
             LoadIntoGrid(); // re-load so dropped empty rows disappear from the view

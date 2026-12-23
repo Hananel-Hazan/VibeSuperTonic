@@ -68,7 +68,7 @@ public static class FfmpegDetector
     /// </summary>
     public static FfmpegTools? Detect()
     {
-        string? path = Locate(Environment.GetEnvironmentVariable, File.Exists, BundledPath());
+        string? path = Locate(Environment.GetEnvironmentVariable, IsExecutableFile, BundledPath());
         if (path is null) return null;
 
         try
@@ -87,14 +87,19 @@ public static class FfmpegDetector
             if (process is null) return null;
 
             process.StandardInput.Close();
-            var stderr = process.StandardError.ReadToEndAsync();
-            string stdout = process.StandardOutput.ReadToEnd();
+            var stdoutTask = process.StandardOutput.ReadToEndAsync();
+            var stderrTask = process.StandardError.ReadToEndAsync();
             if (!process.WaitForExit(10_000))
             {
-                try { process.Kill(); } catch (InvalidOperationException) { }
+                try { process.Kill(entireProcessTree: true); }
+                catch (Exception ex) when (ex is InvalidOperationException or UnauthorizedAccessException or IOException)
+                {
+                    try { process.Kill(); } catch { }
+                }
                 return null;
             }
-            stderr.Wait();
+            string stdout = stdoutTask.Wait(2000) ? stdoutTask.Result : "";
+            stderrTask.Wait(2000);
 
             return process.ExitCode == 0 ? new FfmpegTools(path, FfmpegTools.ParseEncoders(stdout)) : null;
         }
@@ -102,6 +107,18 @@ public static class FfmpegDetector
         {
             return null;
         }
+    }
+
+    private static bool IsExecutableFile(string path)
+    {
+        if (!File.Exists(path)) return false;
+        if (OperatingSystem.IsWindows()) return true;
+        try
+        {
+            var mode = File.GetUnixFileMode(path);
+            return (mode & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) != 0;
+        }
+        catch { return true; }
     }
 
     /// <summary>

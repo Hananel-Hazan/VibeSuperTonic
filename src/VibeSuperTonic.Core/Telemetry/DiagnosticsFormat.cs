@@ -31,7 +31,7 @@ public static class DiagnosticsFormat
             new("State", s.IsActive ? "speaking" : "idle"),
         };
 
-        if (s.VoiceId.Length > 0) rows.Add(new("Voice", s.VoiceId));
+        if (!string.IsNullOrEmpty(s.VoiceId)) rows.Add(new("Voice", s.VoiceId));
 
         rows.Add(new("Inference", Inference(s)));
 
@@ -56,10 +56,10 @@ public static class DiagnosticsFormat
         string text = s.TextLength > 0
             ? $"{s.TextLength.ToString("N0", inv)} characters ({(s.IsActive ? "being read" : "last read")})"
             : "nothing read yet";
-        if (s.CurrentText.Length > 0) text += $": {s.CurrentText}";
+        if (!string.IsNullOrEmpty(s.CurrentText)) text += $": {s.CurrentText}";
         rows.Add(new("Text", text));
 
-        rows.Add(new("Last error", s.LastError.Length == 0
+        rows.Add(new("Last error", string.IsNullOrEmpty(s.LastError)
             ? "none"
             : s.LastErrorUtc is { } at
                 ? $"{s.LastError} ({Ago(nowUtc - at)})"
@@ -83,7 +83,7 @@ public static class DiagnosticsFormat
 
     private static string Inference(SessionSnapshot s)
     {
-        if (s.Provider.Length == 0) return "not reported";
+        if (string.IsNullOrEmpty(s.Provider)) return "not reported";
 
         var inv = CultureInfo.InvariantCulture;
         string intra = s.OnnxThreads == 0 ? "ORT's own pick of intra-op threads" : $"{s.OnnxThreads.ToString(inv)} intra-op threads";
@@ -94,12 +94,13 @@ public static class DiagnosticsFormat
     /// <summary>"3 s", "4 min", "2 h 5 min", "1 d 3 h" — coarse on purpose; this is an uptime, not a stopwatch.</summary>
     public static string Duration(double seconds)
     {
-        if (!(seconds >= 0)) return "0 s";
-        long total = (long)seconds;
-        if (total < 60) return $"{total} s";
-        if (total < 3600) return $"{total / 60} min";
-        if (total < 86400) return $"{total / 3600} h {total % 3600 / 60} min";
-        return $"{total / 86400} d {total % 86400 / 3600} h";
+        if (!double.IsFinite(seconds) || seconds < 0) return "0 s";
+        var inv = CultureInfo.InvariantCulture;
+        long total = seconds >= long.MaxValue ? long.MaxValue : (long)seconds;
+        if (total < 60) return $"{total.ToString(inv)} s";
+        if (total < 3600) return $"{(total / 60).ToString(inv)} min";
+        if (total < 86400) return $"{(total / 3600).ToString(inv)} h {(total % 3600 / 60).ToString(inv)} min";
+        return $"{(total / 86400).ToString(inv)} d {(total % 86400 / 3600).ToString(inv)} h";
     }
 
     private static string Ago(TimeSpan age) =>

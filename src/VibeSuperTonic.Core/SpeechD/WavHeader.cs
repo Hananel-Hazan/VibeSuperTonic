@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+
 namespace VibeSuperTonic.Core.SpeechD;
 
 /// <summary>
@@ -28,9 +30,12 @@ public readonly record struct WavHeader(int SampleRate, int Channels, int Bits)
     /// <summary>Bytes in one frame — the unit a block must not be split inside.</summary>
     public int FrameBytes => Channels * Bits / 8;
 
+    /// <summary>Maximum non-data RIFF chunk size we will skip (guards against corrupt headers).</summary>
+    private const long MaxSkipChunkBytes = 64L * 1024 * 1024;
+
     /// <summary>
     /// Read the header, leaving <paramref name="input"/> positioned at the first
-    /// sample byte. Returns null when the stream is not a WAV at all — which is
+    /// sample byte. Returns null when the stream is not a PCM WAV at all — which is
     /// what a synthesiser that printed an error message to stdout looks like.
     /// </summary>
     public static WavHeader? Read(Stream input)
@@ -48,17 +53,13 @@ public readonly record struct WavHeader(int SampleRate, int Channels, int Bits)
         // required to be second: espeak-ng and .NET both happen to write them in
         // the obvious order, and depending on that would be a silent break the
         // day one of them adds a LIST chunk.
-        // Both buffers outside the loop (CA2014). The loop runs for as long as
-        // the stream supplies chunks, and a stackalloc inside it is released only
-        // when this method returns: a pipe repeating 'fmt ' took sixteen bytes of
-        // stack per chunk until the process died of a stack overflow.
         Span<byte> head = stackalloc byte[8];
         Span<byte> fmt = stackalloc byte[16];
         while (true)
         {
             if (!ReadExactly(input, head)) return null;
 
-            uint size = BitConverter.ToUInt32(head[4..8]);
+            uint size = BinaryPrimitives.ReadUInt32LittleEndian(head[4..8]);
 
             if (head[..4].SequenceEqual("fmt "u8))
             {
@@ -66,12 +67,16 @@ public readonly record struct WavHeader(int SampleRate, int Channels, int Bits)
 
                 if (!ReadExactly(input, fmt)) return null;
 
-                channels = BitConverter.ToInt16(fmt[2..4]);
-                rate = BitConverter.ToInt32(fmt[4..8]);
-                bits = BitConverter.ToInt16(fmt[14..16]);
+                ushort formatTag = BinaryPrimitives.ReadUInt16LittleEndian(fmt[0..2]);
+                if (formatTag != 1) return null; // PCM only
+
+                channels = BinaryPrimitives.ReadInt16LittleEndian(fmt[2..4]);
+                rate = BinaryPrimitives.ReadInt32LittleEndian(fmt[4..8]);
+                bits = BinaryPrimitives.ReadInt16LittleEndian(fmt[14..16]);
                 haveFormat = true;
 
-                if (!Skip(input, size - 16)) return null;
+                long extra = (long)(size - 16) + (size & 1L);
+                if (extra > MaxSkipChunkBytes || !Skip(input, extra)) return null;
             }
             else if (head[..4].SequenceEqual("data"u8))
             {
@@ -84,7 +89,9 @@ public readonly record struct WavHeader(int SampleRate, int Channels, int Bits)
             else
             {
                 // An unknown chunk, padded to an even length by the spec.
-                if (!Skip(input, size + (size & 1))) return null;
+                // Promote to long before adding pad so size == uint.MaxValue cannot wrap to 0.
+                long skip = (long)size + (size & 1L);
+                if (skip > MaxSkipChunkBytes || !Skip(input, skip)) return null;
             }
         }
     }

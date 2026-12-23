@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Controls;
@@ -33,6 +34,8 @@ namespace VibeSuperTonic.Ui;
 /// </summary>
 public sealed class PronunciationsTab : UserControl
 {
+    private const long MaxImportBytes = 2 * 1024 * 1024;
+
     private readonly DaemonClient _client;
 
     private readonly ListBox _list = new() { Height = 220 };
@@ -81,6 +84,10 @@ public sealed class PronunciationsTab : UserControl
     private int _statusSeq;
     private bool _loading;
     private bool _rebuilding;
+    private PronunciationsConfig? _cachedPreviewConfig;
+    private List<Regex?>? _cachedCompiledRules;
+    private string? _cachedCompileError;
+    private bool _previewDirty = true;
 
     public PronunciationsTab(DaemonClient client)
     {
@@ -155,6 +162,7 @@ public sealed class PronunciationsTab : UserControl
         {
             if (_loading) return;
             _edits.Edited();
+            _previewDirty = true;
             Preview();
         };
         _sample.TextChanged += (_, _) => Preview();
@@ -202,7 +210,7 @@ public sealed class PronunciationsTab : UserControl
                     Spacing = 8,
                     Children = { add, remove, save, revert, import, export },
                 },
-                Field("Match", _match, "The text to look for. A regular expression unless Whole word is set."),
+                Field("Match", _match, "Always a regular expression; Whole word wraps it in word boundaries."),
                 Field("Replace with", _replace, "What the model should say instead."),
                 Field("Language", _ruleLanguage, "All languages by default, or limit this rule to one language."),
                 Field("Notes", _notes, "For you, not for the model."),
@@ -322,6 +330,7 @@ public sealed class PronunciationsTab : UserControl
                 _enabledAll.IsChecked = _root.Bool("Enabled") ?? true;
                 EnsureLanguageOptionsForLoadedRules();
                 RebuildList(selectRule: _rules.Count > 0 ? 0 : -1);
+                _previewDirty = true;
             }
             finally
             {
@@ -509,7 +518,29 @@ public sealed class PronunciationsTab : UserControl
 
     private async Task ImportFromStreamCoreAsync(Stream stream, string displayName, int seq)
     {
-        using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true);
+        if (stream.CanSeek && stream.Length > MaxImportBytes)
+        {
+            _status.Text = $"{displayName} could not be read: file is larger than {MaxImportBytes / (1024 * 1024)} MB.";
+            return;
+        }
+        using var bounded = new MemoryStream();
+        byte[] buffer = new byte[16 * 1024];
+        long total = 0;
+        int read;
+        while ((read = await stream.ReadAsync(buffer)) > 0)
+        {
+            total += read;
+            if (total > MaxImportBytes)
+            {
+                if (seq == _refreshSeq)
+                    _status.Text = $"{displayName} could not be read: file is larger than {MaxImportBytes / (1024 * 1024)} MB.";
+                return;
+            }
+            bounded.Write(buffer, 0, read);
+        }
+        if (seq != _refreshSeq) return;
+        bounded.Position = 0;
+        using var reader = new StreamReader(bounded, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
         string text = await reader.ReadToEndAsync();
         if (seq != _refreshSeq) return;
         ImportFromJsonText(text, displayName);
@@ -522,6 +553,12 @@ public sealed class PronunciationsTab : UserControl
         _pendingForceSeq = 0;
         try
         {
+            var info = new FileInfo(path);
+            if (info.Exists && info.Length > MaxImportBytes)
+            {
+                _status.Text = $"{path} could not be read: file is larger than {MaxImportBytes / (1024 * 1024)} MB.";
+                return;
+            }
             string text = File.ReadAllText(path);
             ImportFromJsonText(text, path);
         }
@@ -562,6 +599,7 @@ public sealed class PronunciationsTab : UserControl
             _loading = true;
             try { EnsureLanguageOptionsForLoadedRules(); }
             finally { _loading = false; }
+            _previewDirty = true;
             RebuildList(selectRule: _rules.Count - fresh.Count);
             Preview();
         }
@@ -685,6 +723,7 @@ public sealed class PronunciationsTab : UserControl
         _rules.Add(newRule);
 
         _edits.Edited();
+        _previewDirty = true;
         RebuildList(selectRule: _rules.Count - 1);
         _match.Focus();
     }
@@ -698,6 +737,7 @@ public sealed class PronunciationsTab : UserControl
         int visPos = _visibleRuleIndices.IndexOf(ruleIndex);
         _edits.Edited();
         _rules.RemoveAt(ruleIndex);
+        _previewDirty = true;
         RebuildList(selectVisibleFallback: visPos);
         Preview();
     }
@@ -845,13 +885,16 @@ public sealed class PronunciationsTab : UserControl
         bool wholeWord = _wholeWord.IsChecked != false;
         bool caseSensitive = _caseSensitive.IsChecked != false;
 
-        if (match == PronunciationRuleImport.SafeString(rule, "Match")
-            && replace == PronunciationRuleImport.SafeString(rule, "Replace")
-            && notes == PronunciationRuleImport.SafeString(rule, "Notes")
-            && string.Equals(ruleLang, PronunciationRuleImport.SafeLanguage(rule), StringComparison.OrdinalIgnoreCase)
-            && enabled == PronunciationRuleImport.SafeBool(rule, "Enabled", true)
-            && wholeWord == PronunciationRuleImport.SafeBool(rule, "WholeWord", true)
-            && caseSensitive == PronunciationRuleImport.SafeBool(rule, "CaseSensitive", true))
+        bool speechFieldsChanged =
+            match != PronunciationRuleImport.SafeString(rule, "Match")
+            || replace != PronunciationRuleImport.SafeString(rule, "Replace")
+            || !string.Equals(ruleLang, PronunciationRuleImport.SafeLanguage(rule), StringComparison.OrdinalIgnoreCase)
+            || enabled != PronunciationRuleImport.SafeBool(rule, "Enabled", true)
+            || wholeWord != PronunciationRuleImport.SafeBool(rule, "WholeWord", true)
+            || caseSensitive != PronunciationRuleImport.SafeBool(rule, "CaseSensitive", true);
+        bool notesChanged = notes != PronunciationRuleImport.SafeString(rule, "Notes");
+
+        if (!speechFieldsChanged && !notesChanged)
             return;
 
         _edits.Edited();
@@ -869,33 +912,57 @@ public sealed class PronunciationsTab : UserControl
         // ItemsSource resets SelectedIndex to -1 on the way through, which fires
         // SelectionChanged, which clears and disables the very box being typed
         // into — so a rebuild per keystroke ate every keystroke after the first.
-        Preview();
+        if (speechFieldsChanged)
+        {
+            _previewDirty = true;
+            Preview();
+        }
     }
 
     private void Preview()
     {
-        var config = new PronunciationsConfig
+        if (_previewDirty || _cachedPreviewConfig is null)
         {
-            Enabled = _enabledAll.IsChecked == true,
-            Rules = [.. _rules.Select(ToRule)],
-        };
+            _previewDirty = false;
+            var config = new PronunciationsConfig
+            {
+                Enabled = _enabledAll.IsChecked == true,
+                Rules = [.. _rules.Select(ToRule)],
+            };
+            _cachedPreviewConfig = config;
+            try
+            {
+                _cachedCompiledRules = config.Rules.Select(PronunciationsConfig.Compile).ToList();
+                _cachedCompileError = null;
+            }
+            catch (Exception ex)
+            {
+                _cachedCompiledRules = null;
+                _cachedCompileError = ex.Message;
+            }
+        }
+
+        if (_cachedCompileError is not null || _cachedCompiledRules is null)
+        {
+            // A half-typed regular expression is the ordinary state of this
+            // control, not an error worth a dialog.
+            _preview.Text = $"cannot apply yet: {_cachedCompileError}";
+            return;
+        }
 
         try
         {
-            var compiled = config.Rules.Select(PronunciationsConfig.Compile).ToList();
             string before = _sample.Text ?? "";
             string? previewLang = (_previewLanguage.SelectedItem as PickerRow)?.Value is { Length: > 0 } pl ? pl : null;
             string cleaned = _textCleanup is { Enabled: true }
                 ? SpeechTextCleaner.Clean(before, _textCleanup, out _)
                 : before;
-            string after = config.Apply(cleaned, compiled, previewLang, out _);
+            string after = _cachedPreviewConfig.Apply(cleaned, _cachedCompiledRules, previewLang, out _);
 
             _preview.Text = before == after ? "no rule changes this text." : after;
         }
         catch (Exception ex)
         {
-            // A half-typed regular expression is the ordinary state of this
-            // control, not an error worth a dialog.
             _preview.Text = $"cannot apply yet: {ex.Message}";
         }
     }

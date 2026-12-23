@@ -46,10 +46,10 @@ public sealed class ShortcutsTab : UserControl
     private readonly StackPanel _bindingsList = new() { Spacing = 6 };
     private readonly TextBox _setupCommandBox = new() { IsReadOnly = true, IsVisible = false };
     private readonly Button _copyCommand = new() { Content = "Copy setup command", IsVisible = false };
-    private readonly Dictionary<string, TextBox> _cinnamonEditors = new(StringComparer.OrdinalIgnoreCase);
 
     private string? _settingsPath;
     private ShortcutsPayload? _lastPayload;
+    private int _refreshSeq;
     private bool _loading;
 
     public ShortcutsTab(DaemonClient client)
@@ -128,11 +128,23 @@ public sealed class ShortcutsTab : UserControl
 
     public async Task RefreshAsync()
     {
+        int seq = ++_refreshSeq;
         var cfg = await _client.SendAsync(new Request { Verb = RequestVerb.Config });
-        if (cfg?.Config is { DataDir: { Length: > 0 } dir })
+        if (seq != _refreshSeq) return;
+        if (cfg is null)
+        {
+            _summary.Text = "No daemon is running — connect or press a hotkey to view shortcuts.";
+            _actionBar.Children.Clear();
+            _bindingsList.Children.Clear();
+            _setupCommandBox.IsVisible = false;
+            _copyCommand.IsVisible = false;
+            return;
+        }
+        if (cfg.Config is { DataDir: { Length: > 0 } dir })
             _settingsPath = Path.Combine(dir, "settings.json");
 
         var reply = await _client.SendAsync(new Request { Verb = RequestVerb.Shortcuts });
+        if (seq != _refreshSeq) return;
         if (reply?.Shortcuts is not { } payload)
         {
             _summary.Text = reply?.Error ?? "No daemon is running — connect or press a hotkey to view shortcuts.";
@@ -215,7 +227,6 @@ public sealed class ShortcutsTab : UserControl
         }
 
         _bindingsList.Children.Clear();
-        _cinnamonEditors.Clear();
         foreach (var entry in payload.Bindings)
         {
             var row = new DockPanel { LastChildFill = true };
@@ -233,7 +244,6 @@ public sealed class ShortcutsTab : UserControl
                 var box = new TextBox { Width = 190, Text = entry.Trigger, Margin = new Thickness(8, 0) };
                 AutomationProperties.SetName(box, $"Shortcut for {entry.Label}");
                 box.SetValue(DockPanel.DockProperty, Dock.Left);
-                _cinnamonEditors[entry.Id] = box;
 
                 var apply = new Button { Content = "Set" };
                 apply.SetValue(DockPanel.DockProperty, Dock.Left);
@@ -305,10 +315,22 @@ public sealed class ShortcutsTab : UserControl
     private async Task ToggleAutostartAsync(bool enable)
     {
         _status.Text = enable ? "Enabling autostart…" : "Disabling autostart…";
-        await SendConfigureCommandAsync(enable ? "autostart:on" : "autostart:off");
+        bool ok = await SendConfigureCommandAsync(enable ? "autostart:on" : "autostart:off");
+        if (!ok)
+        {
+            _loading = true;
+            try
+            {
+                _autostart.IsChecked = _lastPayload?.AutostartEnabled ?? !enable;
+            }
+            finally
+            {
+                _loading = false;
+            }
+        }
     }
 
-    private async Task SendConfigureCommandAsync(string command)
+    private async Task<bool> SendConfigureCommandAsync(string command)
     {
         var reply = await _client.SendAsync(new Request
         {
@@ -318,13 +340,14 @@ public sealed class ShortcutsTab : UserControl
         if (reply is null)
         {
             _status.Text = "No daemon is running.";
-            return;
+            return false;
         }
         if (reply.Shortcuts is { } updated)
             ApplyPayload(updated);
         _status.Text = reply.Ok
             ? (reply.Notice ?? "Updated.")
             : (reply.Error ?? "Shortcut configuration failed.");
+        return reply.Ok;
     }
 
     private void LaunchKdeShortcuts()
@@ -357,7 +380,14 @@ public sealed class ShortcutsTab : UserControl
             _status.Text = "Copy the command from the text box above.";
             return;
         }
-        await clipboard.SetTextAsync(text);
-        _status.Text = "Copied setup command to clipboard.";
+        try
+        {
+            await clipboard.SetTextAsync(text);
+            _status.Text = "Copied setup command to clipboard.";
+        }
+        catch (Exception ex)
+        {
+            _status.Text = $"Could not copy setup command: {ex.Message}";
+        }
     }
 }

@@ -1,6 +1,6 @@
-using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
+using VibeSuperTonic.Core.Diagnostics;
 using VibeSuperTonic.Daemon.Interop;
 using VibeSuperTonic.Daemon.Tray;
 using VibeSuperTonic.Core.Audio;
@@ -53,11 +53,7 @@ bool preload = false;
 // whose parts disagree, so this is not merely informational — it is the guard
 // against a stale binary surviving in an output folder and shipping a UI that
 // disagrees with its daemon.
-string version = Assembly.GetEntryAssembly()
-    ?.GetCustomAttribute<AssemblyInformationalVersionAttribute>()
-    ?.InformationalVersion
-    ?.Split('+')[0]
-    ?? "unknown";
+string version = AppVersion.Current();
 
 for (int i = 0; i < args.Length; i++)
 {
@@ -449,12 +445,14 @@ using var server = serverRef = new DaemonServer(
     selectionSource, sink,
     synthesizerFor, switcher, engines, installCheck, diagnostics);
 
-var earconGate = new SemaphoreSlim(1, 1);
+using var earconGate = new SemaphoreSlim(1, 1);
 server.EarconPlayer = kind => _ = Task.Run(() =>
 {
-    if (!earconGate.Wait(0)) return;
+    bool entered = false;
     try
     {
+        entered = earconGate.Wait(0);
+        if (!entered) return;
         short[] pcm = Earcons.Generate(kind, 22050);
         using var cueSink = new PulseAudioSink(22050, "VibeSuperTonic Cue");
         cueSink.Write(pcm);
@@ -462,11 +460,12 @@ server.EarconPlayer = kind => _ = Task.Run(() =>
     }
     catch
     {
-        // Audio cues are purely optional; never surface cue errors.
+        // Audio cues are purely optional; never surface cue errors or shutdown races.
     }
     finally
     {
-        earconGate.Release();
+        if (entered)
+            try { earconGate.Release(); } catch (ObjectDisposedException) { }
     }
 });
 
@@ -567,7 +566,7 @@ server.ConfigReloaded += mpris.OnConfigChanged;
 await mpris.StartAsync();
 
 // GlobalShortcuts portal (v1/v2) + background autostart (Background portal / XDG .desktop).
-var background = new PortalBackground(DaemonLog.Write);
+var background = new PortalBackground(DaemonLog.Write, dataDir: dataDir);
 using var shortcuts = new PortalShortcuts(
     server.Invoke,
     () => config.Settings.ShortcutsMode,
@@ -578,46 +577,44 @@ server.ShortcutsConfigureHandler = shortcuts.ConfigureAsync;
 server.ConfigReloaded += shortcuts.OnConfigChanged;
 await shortcuts.StartAsync();
 
-if (preload)
-{
-    await startupSelection;
-    await server.PreloadAsync(lifetime.Token);
-}
-
+int exitCode = 0;
 try
 {
+    if (preload)
+    {
+        await startupSelection;
+        await server.PreloadAsync(lifetime.Token);
+    }
+
     await server.RunAsync(lifetime.Token);
 }
 catch (IOException ex)
 {
     DaemonLog.Write(ex.Message);
-    return 1;
+    exitCode = 1;
+}
+finally
+{
+    session.Stop();
+    try { await session.Completion.WaitAsync(TimeSpan.FromSeconds(5)); } catch { /* going away */ }
+    // A Piper build still running must not outlive the router it is building into.
+    try { await startupSelection.WaitAsync(TimeSpan.FromSeconds(5)); } catch { /* going away */ }
+
+    // Unsubscribe before TrayIcon/MprisController/PortalShortcuts using-scopes dispose ahead of DaemonServer (#164).
+    server.ConfigReloaded -= shortcuts.OnConfigChanged;
+    server.ShortcutsStatus = null;
+    server.ShortcutsConfigureHandler = null;
+    server.ConfigReloaded -= mpris.OnConfigChanged;
+    session.Emitted -= mpris.OnSessionEvent;
+    server.UpdatePending -= tray.OnUpdatePending;
+    session.Emitted -= tray.OnSessionEvent;
+    server.UiAttachedChanged -= tray.OnUiAttachedChanged;
+    server.TrayStatus = null;
+
+    foreach (var registration in signals) registration.Dispose();
+
+    switcher?.FlushUsage();
 }
 
-session.Stop();
-try { await session.Completion.WaitAsync(TimeSpan.FromSeconds(5)); } catch { /* going away */ }
-// A Piper build still running must not outlive the router it is building into.
-try { await startupSelection.WaitAsync(TimeSpan.FromSeconds(5)); } catch { /* going away */ }
-
-// Unsubscribe before TrayIcon/MprisController/PortalShortcuts using-scopes dispose ahead of DaemonServer (#164).
-server.ConfigReloaded -= shortcuts.OnConfigChanged;
-server.ShortcutsStatus = null;
-server.ShortcutsConfigureHandler = null;
-server.ConfigReloaded -= mpris.OnConfigChanged;
-session.Emitted -= mpris.OnSessionEvent;
-server.UpdatePending -= tray.OnUpdatePending;
-session.Emitted -= tray.OnSessionEvent;
-server.UiAttachedChanged -= tray.OnUiAttachedChanged;
-server.TrayStatus = null;
-
-foreach (var registration in signals) registration.Dispose();
-
-// The renders measured since the last flush. Batched during the run so a page of
-// text is not a dozen file writes inside the press-to-speech budget, which leaves
-// a handful owed at exit — and this is the only place they can be paid. SIGKILL
-// and a hard logout skip it and lose them, which is the right trade for a
-// measurement that reproduces by using the program again.
-switcher?.FlushUsage();
-
 DaemonLog.Write("stopped");
-return 0;
+return exitCode;

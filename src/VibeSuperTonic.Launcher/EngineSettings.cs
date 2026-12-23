@@ -70,7 +70,7 @@ internal sealed class EngineSettings : IWindowsMigratableSettings
     /// </summary>
     public int SchemaVersion { get; set; } = 0;
 
-    public Dictionary<string, VoiceOverride> PerVoice { get; set; } = new();
+    public Dictionary<string, VoiceOverride> PerVoice { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     [JsonIgnore]
     IEnumerable<IWindowsMigratableVoiceOverride> IWindowsMigratableSettings.VoiceOverrides => PerVoice.Values;
@@ -110,7 +110,7 @@ internal sealed class EngineSettings : IWindowsMigratableSettings
     public EngineSettings Clone()
     {
         var c = (EngineSettings)MemberwiseClone();
-        c.PerVoice = PerVoice.ToDictionary(kv => kv.Key, kv => kv.Value.Clone());
+        c.PerVoice = PerVoice.ToDictionary(kv => kv.Key, kv => kv.Value.Clone(), StringComparer.OrdinalIgnoreCase);
         c.LanguageVoices = LanguageVoices is null ? null : new Dictionary<string, string>(LanguageVoices, StringComparer.OrdinalIgnoreCase);
         c.ScriptLanguages = ScriptLanguages is null ? null : new Dictionary<string, string>(ScriptLanguages, StringComparer.OrdinalIgnoreCase);
         c.TextCleanup = TextCleanup?.Clone();
@@ -250,6 +250,7 @@ internal static class EngineSettingsRegistry
                 error = $"settings.json deserialized to null: {path}";
                 return false;
             }
+            NormalizePerVoiceComparer(parsed);
             settings = parsed;
             error = null;
             return true;
@@ -262,6 +263,13 @@ internal static class EngineSettingsRegistry
         }
     }
 
+    private static void NormalizePerVoiceComparer(EngineSettings parsed)
+    {
+        parsed.PerVoice = parsed.PerVoice is null
+            ? new Dictionary<string, VoiceOverride>(StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, VoiceOverride>(parsed.PerVoice, StringComparer.OrdinalIgnoreCase);
+    }
+
     /// <summary>The parsed file, or null when it is absent or does not parse.</summary>
     private static EngineSettings? TryLoadFile(string path)
     {
@@ -270,7 +278,9 @@ internal static class EngineSettingsRegistry
         {
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read,
                 FileShare.ReadWrite | FileShare.Delete);
-            return JsonSerializer.Deserialize(fs, EngineSettingsJsonContext.Default.EngineSettings);
+            var parsed = JsonSerializer.Deserialize(fs, EngineSettingsJsonContext.Default.EngineSettings);
+            if (parsed is not null) NormalizePerVoiceComparer(parsed);
+            return parsed;
         }
         catch { return null; }
     }
@@ -307,7 +317,7 @@ internal static class EngineSettingsRegistry
         // change (e.g. DspRate 1.0 → 1.4) gets shadowed by that voice's stale 1.0
         // override, with no visible cause. Auto-cleaning keeps "no override" the
         // default state.
-        var prunedPerVoice = new Dictionary<string, VoiceOverride>();
+        var prunedPerVoice = new Dictionary<string, VoiceOverride>(StringComparer.OrdinalIgnoreCase);
         foreach (var kv in s.PerVoice)
         {
             if (!IsEffectivelyGlobal(kv.Value, s)) prunedPerVoice[kv.Key] = kv.Value;
@@ -435,6 +445,7 @@ internal static class EngineSettingsRegistry
         catch { /* unreadable — treated as nothing to recover, and cleaned up below */ }
 
         if (snapshot is null) { DisarmRestore(); return false; }
+        NormalizePerVoiceComparer(snapshot);
 
         var current = Load();
         // Nothing to say if the finally already put things back; the sidecar is
@@ -448,8 +459,10 @@ internal static class EngineSettingsRegistry
                     || current.UseDirectML != snapshot.UseDirectML
                     || current.DefaultVoice != snapshot.DefaultVoice;
 
+        // Only disarm after Save succeeds so a transient I/O lock preserves the
+        // recovery sidecar for the next launch.
         try { Save(snapshot); }
-        catch (Exception ex) { detail = $"failed: {ex.Message}"; DisarmRestore(); return true; }
+        catch (Exception ex) { detail = $"failed: {ex.Message}"; return true; }
         DisarmRestore();
 
         if (!changed) return false;

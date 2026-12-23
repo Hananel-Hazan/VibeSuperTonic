@@ -1,4 +1,6 @@
+using System.Text;
 using Tmds.DBus.Protocol;
+using VibeSuperTonic.Core.IO;
 
 namespace VibeSuperTonic.Daemon;
 
@@ -13,32 +15,34 @@ namespace VibeSuperTonic.Daemon;
 /// </summary>
 internal sealed class PortalBackground
 {
-    private const string PortalService = "org.freedesktop.portal.Desktop";
-    private const string PortalPath = "/org/freedesktop/portal/desktop";
     private const string BackgroundInterface = "org.freedesktop.portal.Background";
-    private const string RequestInterface = "org.freedesktop.portal.Request";
     public const string AutostartFileName = "vibesupertonic-daemon.desktop";
+    private const string PortalStateFileName = "autostart.portal";
 
     private readonly Func<LinuxDataPaths.SandboxPick?> _sandbox;
     private readonly Func<string> _homeDir;
     private readonly Func<string> _execCommand;
     private readonly Action<string> _log;
     private readonly string? _busAddressOverride;
-    private int _requestCounter;
-    private bool _portalAutostartGranted;
+    private readonly string? _portalStatePath;
+    private volatile bool _portalAutostartGranted;
 
     public PortalBackground(
         Action<string> log,
         Func<LinuxDataPaths.SandboxPick?>? sandbox = null,
         Func<string>? homeDir = null,
         Func<string>? execCommand = null,
-        string? busAddress = null)
+        string? busAddress = null,
+        string? dataDir = null)
     {
         _log = log;
         _sandbox = sandbox ?? (() => LinuxDataPaths.Sandbox);
         _homeDir = homeDir ?? (() => LinuxDataPaths.RealHome);
         _execCommand = execCommand ?? DefaultExecCommand;
         _busAddressOverride = busAddress;
+        _portalStatePath = string.IsNullOrWhiteSpace(dataDir) ? null : Path.Combine(dataDir, PortalStateFileName);
+        if (_portalStatePath is not null)
+            _portalAutostartGranted = File.Exists(_portalStatePath);
     }
 
     public string BackendName => _sandbox() is not null ? "portal" : "xdg-desktop";
@@ -83,9 +87,7 @@ internal sealed class PortalBackground
         {
             if (enable)
             {
-                string? dir = Path.GetDirectoryName(path);
-                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-                File.WriteAllText(path, BuildDesktopEntry(execCommand) + "\n");
+                AtomicFile.WriteAllText(path, BuildDesktopEntry(execCommand) + "\n");
                 return (true, true, $"autostart enabled ({path}).");
             }
 
@@ -98,14 +100,50 @@ internal sealed class PortalBackground
         }
     }
 
-    private static string DefaultExecCommand()
+    /// <summary>
+    /// Escapes a single argument for a desktop entry <c>Exec=</c> line per the
+    /// XDG Desktop Entry Specification (field codes, quoted-arg specials, and
+    /// string-level backslash escaping), matching <c>build/check-autostart.sh</c>.
+    /// </summary>
+    internal static string EscapeDesktopExecArg(string raw)
     {
-        if (LinuxDataPaths.AppImageFile is { Length: > 0 } img)
-            return $"\"{img}\" --daemon --preload";
-
-        string exe = Path.Combine(LinuxDataPaths.StableBaseDir, "vibesupertonicd");
-        return $"\"{exe}\" --preload";
+        var sb = new StringBuilder(raw.Length + 8);
+        sb.Append('"');
+        foreach (char c in raw)
+        {
+            switch (c)
+            {
+                case '%': sb.Append("%%"); break;
+                case '\\': sb.Append(@"\\\\"); break;
+                case '"': sb.Append(@"\\"""); break;
+                case '`': sb.Append(@"\\`"); break;
+                case '$': sb.Append(@"\\$"); break;
+                case '\n': sb.Append(@"\n"); break;
+                case '\r': sb.Append(@"\r"); break;
+                case '\t': sb.Append(@"\t"); break;
+                default: sb.Append(c); break;
+            }
+        }
+        sb.Append('"');
+        return sb.ToString();
     }
+
+    internal static string BuildExecCommand(string? appImageFile, string stableBaseDir)
+    {
+        if (appImageFile is { Length: > 0 } img)
+            return $"{EscapeDesktopExecArg(img)} daemon --preload";
+
+        string exe = Path.Combine(stableBaseDir, "vibesupertonicd");
+        return $"{EscapeDesktopExecArg(exe)} --preload";
+    }
+
+    private static string DefaultExecCommand() =>
+        BuildExecCommand(LinuxDataPaths.AppImageFile, LinuxDataPaths.StableBaseDir);
+
+    internal static string[] PortalCommandLineFor(LinuxDataPaths.SandboxPick? sandbox) =>
+        sandbox is { Kind: LinuxDataPaths.SandboxKind.Flatpak }
+            ? ["/app/lib/vibesupertonic/vibesupertonicd", "--preload"]
+            : ["vibesupertonicd", "--preload"];
 
     private async Task<(bool Ok, bool Enabled, string Message)> SetPortalAutostartAsync(bool enable, CancellationToken ct)
     {
@@ -117,35 +155,15 @@ internal sealed class PortalBackground
         {
             using var connection = new Connection(address);
             await connection.ConnectAsync().ConfigureAwait(false);
-            string sender = connection.UniqueName![1..].Replace('.', '_');
-            string token = $"vstbg{Environment.ProcessId}_{Interlocked.Increment(ref _requestCounter)}";
-            string requestPath = $"/org/freedesktop/portal/desktop/request/{sender}/{token}";
+            var sandbox = _sandbox();
 
-            var tcs = new TaskCompletionSource<(uint Code, Dictionary<string, VariantValue> Results)>(
-                TaskCreationOptions.RunContinuationsAsynchronously);
-
-            using var sub = await connection.AddMatchAsync(
-                new MatchRule { Type = MessageType.Signal, Interface = RequestInterface, Member = "Response", Path = requestPath },
-                (Message m, object? _) =>
-                {
-                    var r = m.GetBodyReader();
-                    uint code = r.ReadUInt32();
-                    var results = r.ReadDictionaryOfStringToVariantValue();
-                    return (code, results);
-                },
-                (Exception? ex, (uint Code, Dictionary<string, VariantValue> Results) e, object? _, object? _) =>
-                {
-                    if (ex is not null) tcs.TrySetException(ex);
-                    else tcs.TrySetResult(e);
-                },
-                flags: ObserverFlags.None,
-                emitOnCapturedContext: false).ConfigureAwait(false);
-
-            await connection.CallMethodAsync(BuildRequestBackground(connection, token, enable)).ConfigureAwait(false);
-
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(TimeSpan.FromSeconds(30));
-            var (code, results) = await tcs.Task.WaitAsync(timeout.Token).ConfigureAwait(false);
+            var (code, results) = await PortalDbus.RequestAsync(
+                connection,
+                "vstbg",
+                "RequestBackground",
+                token => BuildRequestBackground(connection, token, enable, PortalCommandLineFor(sandbox)),
+                TimeSpan.FromSeconds(30),
+                ct).ConfigureAwait(false);
 
             if (code == 1)
                 return (false, _portalAutostartGranted, "autostart permission was cancelled by the user.");
@@ -156,6 +174,7 @@ internal sealed class PortalBackground
                 ? v.GetBool()
                 : enable;
             _portalAutostartGranted = granted;
+            PersistPortalState(granted);
             string msg = granted ? "autostart enabled via desktop Background portal." : "autostart disabled via desktop Background portal.";
             _log($"autostart: {msg}");
             return (true, granted, msg);
@@ -167,20 +186,35 @@ internal sealed class PortalBackground
         }
     }
 
-    private static MessageBuffer BuildRequestBackground(Connection connection, string token, bool enable)
+    private void PersistPortalState(bool granted)
+    {
+        if (_portalStatePath is null) return;
+        try
+        {
+            if (granted) AtomicFile.WriteAllText(_portalStatePath, "1\n");
+            else if (File.Exists(_portalStatePath)) File.Delete(_portalStatePath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Non-fatal: the desktop portal itself still holds the grant.
+        }
+    }
+
+    private static MessageBuffer BuildRequestBackground(
+        Connection connection, string token, bool enable, string[] commandLine)
     {
         var options = new Dictionary<string, VariantValue>
         {
             ["handle_token"] = token,
             ["reason"] = "Keep VibeSuperTonic ready for instant global speech hotkeys",
             ["autostart"] = enable,
-            ["commandline"] = new Array<string>(["vibesupertonicd", "--preload"]).AsVariantValue(),
+            ["commandline"] = new Array<string>(commandLine).AsVariantValue(),
         };
 
         using var writer = connection.GetMessageWriter();
         writer.WriteMethodCallHeader(
-            destination: PortalService,
-            path: PortalPath,
+            destination: PortalDbus.PortalService,
+            path: PortalDbus.PortalPath,
             @interface: BackgroundInterface,
             member: "RequestBackground",
             signature: "sa{sv}");

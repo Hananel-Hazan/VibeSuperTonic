@@ -124,6 +124,11 @@ public sealed record SnapWindow(IReadOnlyList<string> Argv, IReadOnlyDictionary<
         var argv = new List<string>();
         foreach (string link in chain) argv.Add(InSnap(Expand(link, Lookup), snapRoot));
         string[] words = Expand(command, Lookup).Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (words.Length == 0)
+        {
+            why = $"meta/snap.yaml '{WindowApp}' command expanded to empty";
+            return null;
+        }
         argv.Add(InSnap(words[0], snapRoot));
         argv.AddRange(words.Skip(1));
 

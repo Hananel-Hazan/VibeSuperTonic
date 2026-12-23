@@ -51,7 +51,10 @@ public sealed record PiperLicence(
     /// <summary>True when reuse requires crediting the dataset.</summary>
     [JsonIgnore]
     public bool RequiresAttribution =>
-        Class is "by" or "by-sa" or "apache" or "nc";
+        string.Equals(Class, "by", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(Class, "by-sa", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(Class, "apache", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(Class, "nc", StringComparison.OrdinalIgnoreCase);
 }
 
 /// <summary>The language a voice speaks. A Piper voice is exactly one.</summary>
@@ -169,20 +172,6 @@ public sealed class PiperCatalog
     [JsonPropertyName("source")]  public PiperCatalogSource? Source { get; set; }
     [JsonPropertyName("voices")]  public List<PiperCatalogVoice> Voices { get; set; } = new();
 
-    private static readonly JsonSerializerOptions ReadOptions = new()
-    {
-        PropertyNameCaseInsensitive = true,
-        ReadCommentHandling = JsonCommentHandling.Skip,
-        AllowTrailingCommas = true,
-    };
-
-    /// <summary>
-    /// Load the catalog from a directory, or null when it is absent or
-    /// unreadable — the same contract <see cref="Manifest.TryLoad"/> has, and for
-    /// the same reason: a missing catalog means the Voices tab can list what is
-    /// installed and offer nothing new, which is a degraded product rather than a
-    /// broken one.
-    /// </summary>
     public static PiperCatalog? TryLoad(string baseDir)
     {
         if (string.IsNullOrWhiteSpace(baseDir)) return null;
@@ -191,7 +180,7 @@ public sealed class PiperCatalog
         try
         {
             using var fs = File.OpenRead(path);
-            var loaded = JsonSerializer.Deserialize<PiperCatalog>(fs, ReadOptions);
+            var loaded = JsonSerializer.Deserialize(fs, PiperCatalogJsonContext.Default.PiperCatalog);
             return loaded is null ? null : Sanitised(loaded);
         }
         catch { return null; }
@@ -203,7 +192,7 @@ public sealed class PiperCatalog
         if (string.IsNullOrWhiteSpace(json)) return null;
         try
         {
-            var loaded = JsonSerializer.Deserialize<PiperCatalog>(json, ReadOptions);
+            var loaded = JsonSerializer.Deserialize(json, PiperCatalogJsonContext.Default.PiperCatalog);
             return loaded is null ? null : Sanitised(loaded);
         }
         catch { return null; }
@@ -211,16 +200,16 @@ public sealed class PiperCatalog
 
     /// <summary>
     /// Drop entries that cannot be acted on, rather than carrying them to the UI
-    /// to fail there. A voice with no id, no files, or a file with no source is
-    /// not a thing that can be downloaded, and a hand-edited catalog is the
-    /// likely author of all three.
+    /// to fail there. A voice with no id, no files, an unsafe file name, or a
+    /// file with no source is not a thing that can be downloaded, and a
+    /// hand-edited catalog is the likely author of all four.
     /// </summary>
     private static PiperCatalog Sanitised(PiperCatalog c)
     {
         c.Voices = c.Voices
             .Where(v => !string.IsNullOrWhiteSpace(v.Id)
                         && v.Files.Count > 0
-                        && v.Files.All(f => !string.IsNullOrWhiteSpace(f.Name)
+                        && v.Files.All(f => StorePath.IsSafeFileName(f.Name)
                                             && Uri.TryCreate(f.Url, UriKind.Absolute, out _)))
             .ToList();
         return c;
@@ -283,6 +272,15 @@ public sealed class PiperCatalog
     {
         ArgumentNullException.ThrowIfNull(voice);
         ArgumentException.ThrowIfNullOrWhiteSpace(storeFolder);
+        if (!StorePath.IsSafeVoiceId(voice.Id))
+            throw new ArgumentException($"'{voice.Id}' is not a safe voice id", nameof(voice));
+
+        string id = voice.Id.Trim();
+        foreach (var f in voice.Files)
+        {
+            if (!StorePath.IsSafeFileName(f.Name))
+                throw new ArgumentException($"'{f.Name}' is not a safe catalog file name", nameof(voice));
+        }
 
         var files = voice.Files
             .OrderBy(f => f.Name.EndsWith(".onnx", StringComparison.OrdinalIgnoreCase) ? 0 : 1)
@@ -290,7 +288,7 @@ public sealed class PiperCatalog
             {
                 // Forward slashes: Path.Combine on the far side handles both, and
                 // a manifest path is a relative locator rather than a native path.
-                Path = $"{storeFolder}/{voice.Id}/{f.Name}",
+                Path = $"{storeFolder}/{id}/{f.Name}",
                 Url = f.Url,
                 Mirrors = new List<string>(f.Mirrors),
                 Sha256 = f.Sha256,
@@ -301,6 +299,13 @@ public sealed class PiperCatalog
         return new Manifest { Version = "1", Files = files };
     }
 }
+
+[JsonSourceGenerationOptions(
+    PropertyNameCaseInsensitive = true,
+    ReadCommentHandling = JsonCommentHandling.Skip,
+    AllowTrailingCommas = true)]
+[JsonSerializable(typeof(PiperCatalog))]
+internal partial class PiperCatalogJsonContext : JsonSerializerContext { }
 
 /// <summary>Where the catalog came from, so a stale one is diagnosable.</summary>
 public sealed class PiperCatalogSource

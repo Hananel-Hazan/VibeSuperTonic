@@ -28,13 +28,21 @@ public sealed record DiagBundleInput(
 /// <c>SessionSnapshot.TextSnippet</c>, and any log line carrying quoted spoken
 /// payloads are scrubbed before writing.</para>
 /// </summary>
-public static class DiagBundle
+public static partial class DiagBundle
 {
     public const string RedactedMarker = "[REDACTED]";
 
-    private static readonly Regex LogSnippetPattern = new(
-        @"(?i)(\b(?:text|snippet|speaking|spoken|utterance)\s*[:=]\s*)(.+)$",
-        RegexOptions.Compiled);
+    private static readonly JsonSerializerOptions IndentedJson = new() { WriteIndented = true };
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
+    [GeneratedRegex(@"(?i)(\b(?:text|snippet|speaking|spoken|utterance|preview)\s*[:=]\s*)(.*)$")]
+    private static partial Regex LogSnippetPattern();
+
+    [GeneratedRegex(@"(?i)(\b(?:for\s+'|first\s+\d+\s+with\s+escapes:\s*\[))(.+)$")]
+    private static partial Regex EngineDumpPattern();
+
+    [GeneratedRegex(@"^\s*(\[\d{2}:\d{2}|\d{4}-\d{2}-\d{2}|\d{2}:\d{2}:\d{2})")]
+    private static partial Regex NewEntryPattern();
 
     /// <summary>Return a copy of <paramref name="status"/> with spoken text removed.</summary>
     public static StatusPayload RedactStatus(StatusPayload status) =>
@@ -53,7 +61,9 @@ public static class DiagBundle
     public static string RedactLogLine(string line)
     {
         if (string.IsNullOrEmpty(line)) return line;
-        return LogSnippetPattern.Replace(line, m => m.Groups[1].Value + RedactedMarker);
+        string result = LogSnippetPattern().Replace(line, m => m.Groups[1].Value + RedactedMarker);
+        result = EngineDumpPattern().Replace(result, m => m.Groups[1].Value + RedactedMarker);
+        return result;
     }
 
     /// <summary>Scrub any text-snippet keys from a JSON object tree (best effort).</summary>
@@ -65,11 +75,11 @@ public static class DiagBundle
             var node = JsonNode.Parse(json);
             if (node is null) return json;
             ScrubNode(node);
-            return node.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) + "\n";
+            return node.ToJsonString(IndentedJson) + "\n";
         }
         catch (JsonException)
         {
-            return json;
+            return RedactLogContent(json);
         }
     }
 
@@ -161,7 +171,7 @@ public static class DiagBundle
 
                 if (!string.IsNullOrWhiteSpace(input.DataDir) && Directory.Exists(input.DataDir))
                 {
-                    foreach (string name in new[] { "settings.json", "benchmark.json", "usage.json" })
+                    foreach (string name in new[] { "settings.json", "benchmark.json", "usage-stats.json", "usage.json" })
                     {
                         string file = Path.Combine(input.DataDir, name);
                         if (!File.Exists(file)) continue;
@@ -179,18 +189,28 @@ public static class DiagBundle
                     string logsDir = Path.Combine(input.DataDir, "logs");
                     if (Directory.Exists(logsDir))
                     {
-                        foreach (string logFile in Directory.EnumerateFiles(logsDir, "*.log").OrderBy(p => p, StringComparer.Ordinal))
+                        try
                         {
-                            string entryName = $"logs/{Path.GetFileName(logFile)}";
-                            try
+                            var logFiles = Directory.EnumerateFiles(logsDir, "*.log")
+                                .Concat(Directory.EnumerateFiles(logsDir, "*.log.1"))
+                                .OrderBy(p => p, StringComparer.Ordinal);
+                            foreach (string logFile in logFiles)
                             {
-                                string tail = ReadTailText(logFile, input.MaxLogBytesPerFile);
-                                WriteTextEntry(zip, entryName, RedactLogContent(tail), entries);
+                                string entryName = $"logs/{Path.GetFileName(logFile)}";
+                                try
+                                {
+                                    string tail = ReadTailText(logFile, input.MaxLogBytesPerFile);
+                                    WriteTextEntry(zip, entryName, RedactLogContent(tail), entries);
+                                }
+                                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                                {
+                                    WriteTextEntry(zip, $"{entryName}.error.txt", $"could not read log: {ex.Message}\n", entries);
+                                }
                             }
-                            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                            {
-                                WriteTextEntry(zip, $"{entryName}.error.txt", $"could not read log: {ex.Message}\n", entries);
-                            }
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                        {
+                            WriteTextEntry(zip, "logs.error.txt", $"could not enumerate logs: {ex.Message}\n", entries);
                         }
                     }
                 }
@@ -232,26 +252,48 @@ public static class DiagBundle
         return sb.ToString();
     }
 
-    private static readonly Regex NewEntryPattern = new(
-        @"^\s*(\[\d{2}:\d{2}|\d{4}-\d{2}-\d{2}|\d{2}:\d{2}:\d{2})", RegexOptions.Compiled);
-
-    private static bool StartsNewEntry(string line) => NewEntryPattern.IsMatch(line);
+    private static bool StartsNewEntry(string line) => NewEntryPattern().IsMatch(line);
 
     private static string ReadTailText(string path, int maxBytes)
     {
-        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        if (maxBytes <= 0) return "";
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete);
         long len = fs.Length;
         bool truncated = len > maxBytes;
         if (truncated) fs.Seek(len - maxBytes, SeekOrigin.Begin);
         using var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
         string content = sr.ReadToEnd();
-        return truncated ? $"[truncated to last {maxBytes:N0} bytes]\n" + content : content;
+        if (!truncated) return content;
+
+        // Drop partial line from mid-line seek and any orphan continuation lines
+        // before the first timestamped log entry so truncated multi-line utterances
+        // cannot leak past RedactLogContent.
+        int firstNl = content.IndexOf('\n');
+        if (firstNl >= 0 && firstNl + 1 < content.Length)
+        {
+            content = content[(firstNl + 1)..];
+            int pos = 0;
+            while (pos < content.Length)
+            {
+                int nl = content.IndexOf('\n', pos);
+                string line = nl >= 0 ? content[pos..nl] : content[pos..];
+                if (StartsNewEntry(line))
+                {
+                    if (pos > 0) content = content[pos..];
+                    break;
+                }
+                if (nl < 0) break;
+                pos = nl + 1;
+            }
+        }
+        return $"[truncated to last {maxBytes:N0} bytes]\n" + content;
     }
 
     private static void WriteTextEntry(ZipArchive zip, string name, string content, List<string> entries)
     {
         var entry = zip.CreateEntry(name, CompressionLevel.Optimal);
-        using var writer = new StreamWriter(entry.Open(), new UTF8Encoding(false));
+        using var writer = new StreamWriter(entry.Open(), Utf8NoBom);
         writer.Write(content);
         entries.Add(name);
     }

@@ -1,5 +1,3 @@
-using System.Security.Cryptography;
-using System.Text;
 using Microsoft.Win32;
 using VibeSuperTonic.Core.Synthesis;
 
@@ -29,6 +27,7 @@ internal static class BenchmarkProfileCache
     private static string? _cachedPath;
     private static DateTime _cachedMtimeUtc;
     private static BenchmarkProfile? _cached;
+    private static string? _machineId;
 
     /// <summary>
     /// The stored profile if it still describes this machine, else null.
@@ -110,6 +109,8 @@ internal static class BenchmarkProfileCache
     /// </summary>
     private static string MachineId()
     {
+        if (_machineId is { } cached) return cached;
+
         string? raw = null;
         try
         {
@@ -123,9 +124,9 @@ internal static class BenchmarkProfileCache
         {
             try { raw = Environment.MachineName; } catch { raw = null; }
         }
-        if (string.IsNullOrWhiteSpace(raw)) return "unknown-machine";
 
-        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes("vibesupertonic-benchmark\n" + raw.Trim()));
-        return Convert.ToHexString(hash, 0, 8).ToLowerInvariant();
+        string id = BenchmarkMachine.HashMachineId(raw);
+        _machineId = id;
+        return id;
     }
 }

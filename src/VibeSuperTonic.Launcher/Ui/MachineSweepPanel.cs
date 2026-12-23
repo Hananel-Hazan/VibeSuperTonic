@@ -163,6 +163,12 @@ internal sealed class MachineSweepPanel : UserControl
         Controls.Add(top);
 
         ShowStoredProfile();
+        Disposed += (_, _) =>
+        {
+            try { _cts?.Cancel(); } catch { }
+            _cts?.Dispose();
+            _cts = null;
+        };
     }
 
     /// <summary>
@@ -228,27 +234,34 @@ internal sealed class MachineSweepPanel : UserControl
         _stop.Enabled = true;
         _progress.Text = "Checking how busy this machine is…";
 
-        var log = new Progress<string>(msg => _log.AppendText(msg + Environment.NewLine));
+        var log = new Progress<string>(msg =>
+        {
+            if (!IsDisposed && !Disposing) _log.AppendText(msg + Environment.NewLine);
+        });
         int total = 0;
         var onRow = new Progress<BenchmarkProgress>(p =>
         {
+            if (IsDisposed || Disposing) return;
             total = p.Total;
             AddRow(p.Row);
             _progress.Text = $"Measured {p.Index} of {p.Total}…";
         });
 
-        // Snapshot the user's settings so they are restored even on cancel, error,
-        // or a crash that never reaches the finally — the scope also writes the
-        // snapshot to disk and the next launch puts it back. A sweep applies a
-        // thread count to EVERY SAPI client on this machine while it runs, so this
-        // is not a nicety.
-        var restore = EngineSettingsRegistry.BeginTemporaryChange(log);
+        SettingsRestoreScope? restore = null;
         var started = DateTime.UtcNow;
 
         try
         {
+            // Snapshot the user's settings so they are restored even on cancel, error,
+            // or a crash that never reaches the finally — the scope also writes the
+            // snapshot to disk and the next launch puts it back. A sweep applies a
+            // thread count to EVERY SAPI client on this machine while it runs, so this
+            // is not a nicety.
+            restore = EngineSettingsRegistry.BeginTemporaryChange(log);
+
             var outcome = await ThreadSweep.RunAsync(
                 VoiceId(), _includeGpu.Checked, _force.Checked, log, onRow, ct);
+            if (IsDisposed || Disposing) return;
 
             var elapsed = DateTime.UtcNow - started;
 
@@ -278,21 +291,30 @@ internal sealed class MachineSweepPanel : UserControl
         }
         catch (OperationCanceledException)
         {
-            _progress.Text = "Cancelled.";
-            _notes.Text = "Cancelled — nothing was saved, and your settings have been put back.";
+            if (!IsDisposed && !Disposing)
+            {
+                _progress.Text = "Cancelled.";
+                _notes.Text = "Cancelled — nothing was saved, and your settings have been put back.";
+            }
         }
         catch (Exception ex)
         {
-            _progress.Text = "Failed.";
-            _notes.Text = $"The sweep failed: {ex.Message}";
-            _log.AppendText($"Sweep failed: {ex}{Environment.NewLine}");
+            if (!IsDisposed && !Disposing)
+            {
+                _progress.Text = "Failed.";
+                _notes.Text = $"The sweep failed: {ex.Message}";
+                _log.AppendText($"Sweep failed: {ex}{Environment.NewLine}");
+            }
         }
         finally
         {
-            restore.Dispose();
-            _run.Enabled = true;
-            _stop.Enabled = false;
-            ShowStoredProfile();
+            restore?.Dispose();
+            if (!IsDisposed && !Disposing)
+            {
+                _run.Enabled = true;
+                _stop.Enabled = false;
+                ShowStoredProfile();
+            }
         }
     }
 

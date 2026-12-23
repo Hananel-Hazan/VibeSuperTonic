@@ -28,6 +28,8 @@ internal sealed class LineReader
     internal const short PollHup = 0x010;
     internal const short PollNval = 0x020;
     private const int Eintr = 4;
+    /// <summary>Hard cap on a single unterminated protocol line so a hostile/corrupt client cannot OOM the module.</summary>
+    private const int MaxLineBytes = 16 * 1024 * 1024;
 
     /// <summary>
     /// The descriptor readiness is asked about, which must be the one
@@ -175,7 +177,13 @@ internal sealed class LineReader
             }
             else
             {
-                int newCap = Math.Max(_buf.Length * 2, unread + data.Length);
+                long needed = (long)unread + data.Length;
+                if (needed > MaxLineBytes)
+                {
+                    _eof = true;
+                    return;
+                }
+                int newCap = (int)Math.Min(MaxLineBytes, Math.Max((long)_buf.Length * 2, needed));
                 var grown = new byte[newCap];
                 if (unread > 0)
                     Buffer.BlockCopy(_buf, _start, grown, 0, unread);

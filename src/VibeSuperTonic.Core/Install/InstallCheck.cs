@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using VibeSuperTonic.Core.IO;
 
 namespace VibeSuperTonic.Core.Install;
 
@@ -47,14 +48,16 @@ public sealed record InstallCheck(
         new(Array.Empty<InstallChange>(), Array.Empty<string>(), Array.Empty<string>());
 
     /// <summary>Everything that changed, or-ed together.</summary>
+    [JsonIgnore]
     public InstallImpact Impact =>
-        Changes.Aggregate(InstallImpact.None, (all, c) => all | c.Impact)
-        | (BenchmarkStale.Count > 0 ? InstallImpact.Benchmark : InstallImpact.None)
-        | (BrokenLaunchers.Count > 0 ? InstallImpact.Bindings : InstallImpact.None);
+        (Changes ?? []).Aggregate(InstallImpact.None, (all, c) => all | c.Impact)
+        | ((BenchmarkStale?.Count ?? 0) > 0 ? InstallImpact.Benchmark : InstallImpact.None)
+        | ((BrokenLaunchers?.Count ?? 0) > 0 ? InstallImpact.Bindings : InstallImpact.None);
 
     /// <summary>Is there anything to tell the user about?</summary>
+    [JsonIgnore]
     public bool NeedsAttention =>
-        Changes.Count > 0 || BenchmarkStale.Count > 0 || BrokenLaunchers.Count > 0;
+        (Changes?.Count ?? 0) > 0 || (BenchmarkStale?.Count ?? 0) > 0 || (BrokenLaunchers?.Count ?? 0) > 0;
 
     /// <summary>
     /// One line for the top of a banner, or null when there is nothing to say.
@@ -143,13 +146,15 @@ public static class InstallStore
         try
         {
             if (!File.Exists(path)) return null;
-            using var stream = File.OpenRead(path);
-            return JsonSerializer.Deserialize(stream, InstallJsonContext.Default.InstallFingerprint);
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
+            var loaded = JsonSerializer.Deserialize(stream, InstallJsonContext.Default.InstallFingerprint);
+            return loaded?.Identity is not null ? loaded : null;
         }
         catch (Exception) { return null; }
     }
 
-    /// <summary>Record where we are now. False when it could not be written.</summary>
+    /// <summary>Record where we are now atomically. False when it could not be written.</summary>
     public static bool Save(string path, InstallFingerprint fingerprint)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
@@ -157,11 +162,8 @@ public static class InstallStore
 
         try
         {
-            string? dir = Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-
-            using var stream = File.Create(path);
-            JsonSerializer.Serialize(stream, fingerprint, InstallJsonContext.Default.InstallFingerprint);
+            AtomicFile.Write(path,
+                stream => JsonSerializer.Serialize(stream, fingerprint, InstallJsonContext.Default.InstallFingerprint));
             return true;
         }
         catch (Exception) { return false; }

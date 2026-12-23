@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -74,42 +73,37 @@ public sealed partial class EspeakPhonemizer : IPhonemizer, IDisposable
     private static partial IntPtr espeak_TextToPhonemesWithTerminator(
         ref IntPtr textPtr, int textMode, int phonemeMode, out int terminator);
 
-    [LibraryImport(Lib)]
-    private static partial int espeak_Terminate();
-
-    private static readonly object InitGate = new();
+    // espeak-ng keeps its selected voice and phonemiser state in process-global
+    // C variables, so BOTH initialisation and every Phonemize call across all
+    // instances must share one process-wide lock and one tracked active voice.
+    private static readonly object NativeGate = new();
     private static bool _initialised;
     private static string? _initialisedWith;
+    private static string? _activeVoice;
+    private static readonly string[] SingleCharCache = BuildSingleCharCache();
 
-    private readonly object _gate = new();
-    private string? _voice;
     private bool _disposed;
 
-    /// <summary>
-    /// Bind and initialise, once per process.
-    /// </summary>
-    /// <param name="resolution">
-    /// From <see cref="EspeakLibrary.Probe"/>. The caller does the probing so it
-    /// can log which library answered — the difference between our build and a
-    /// distro one is inaudible right up until it is a report about prosody.
-    /// </param>
+    private static string[] BuildSingleCharCache()
+    {
+        var table = new string[128];
+        for (int i = 0; i < table.Length; i++) table[i] = ((char)i).ToString();
+        return table;
+    }
+
     public EspeakPhonemizer(EspeakLibrary.Resolution resolution)
     {
-        EspeakLibrary.Bind(resolution);
-
-        // Before anything is initialised, because the alternative is an
-        // EntryPointNotFoundException out of a P/Invoke on the render thread —
-        // which reaches the user as a press that produced no sound.
+        // Probe BEFORE binding the process-global DllImportResolver so a broken
+        // resolution never consumes the one-shot resolver slot.
         if (EspeakLibrary.MissingTerminatorExport(resolution) is { } why)
             throw new InvalidOperationException(why);
 
-        lock (InitGate)
+        EspeakLibrary.Bind(resolution);
+
+        lock (NativeGate)
         {
             if (_initialised)
             {
-                // A second data directory would silently rebind the first
-                // caller's — espeak_Initialize is process-global — so this is
-                // refused rather than allowed to half work.
                 if (_initialisedWith != resolution.DataDir)
                     throw new InvalidOperationException(
                         $"espeak-ng is already initialised with data directory " +
@@ -135,7 +129,7 @@ public sealed partial class EspeakPhonemizer : IPhonemizer, IDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(voice);
         ArgumentNullException.ThrowIfNull(text);
 
-        lock (_gate)
+        lock (NativeGate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             SetVoiceLocked(voice);
@@ -143,13 +137,13 @@ public sealed partial class EspeakPhonemizer : IPhonemizer, IDisposable
         }
     }
 
-    private void SetVoiceLocked(string voice)
+    private static void SetVoiceLocked(string voice)
     {
-        if (voice == _voice) return;
+        if (string.Equals(voice, _activeVoice, StringComparison.Ordinal)) return;
         int rc = espeak_SetVoiceByName(voice);
         if (rc != 0)
             throw new InvalidOperationException($"espeak_SetVoiceByName(\"{voice}\") failed ({rc})");
-        _voice = voice;
+        _activeVoice = voice;
     }
 
     private List<IReadOnlyList<string>> PhonemizeLocked(string text)
@@ -166,6 +160,7 @@ public sealed partial class EspeakPhonemizer : IPhonemizer, IDisposable
         {
             while (cursor != IntPtr.Zero)
             {
+                IntPtr before = cursor;
                 IntPtr result = espeak_TextToPhonemesWithTerminator(
                     ref cursor, EspeakCharsAuto, EspeakPhonemesIpa, out int terminator);
 
@@ -187,29 +182,36 @@ public sealed partial class EspeakPhonemizer : IPhonemizer, IDisposable
                 };
 
                 // (lang) markers surround words espeak switched language for.
-                phonemes = LanguageSwitch().Replace(phonemes, "");
+                if (phonemes.Contains('('))
+                    phonemes = LanguageSwitch().Replace(phonemes, "");
 
                 // The terminator is fed to the model as a phoneme. A comma,
                 // colon or semicolon also gets a trailing space and does NOT end
                 // the sentence — that distinction is the whole reason the
                 // WithTerminator variant is required.
-                phonemes += terminatorStr;
-                if (terminatorStr is "," or ":" or ";")
-                    phonemes += " ";
+                if (terminatorStr.Length > 0)
+                {
+                    phonemes = terminatorStr is "," or ":" or ";"
+                        ? phonemes + terminatorStr + " "
+                        : phonemes + terminatorStr;
+                }
 
-                // NFD, then one "phoneme" per Unicode code point — so an accented
-                // character becomes its base plus its combining mark, each looked
-                // up separately. Runes rather than chars: a char is a UTF-16 code
-                // unit and would split anything above the BMP where Python never
-                // splits it.
+                // NFD, then one "phoneme" per Unicode code point.
                 foreach (var rune in phonemes.Normalize(NormalizationForm.FormD).EnumerateRunes())
-                    sentence.Add(rune.ToString());
+                {
+                    int v = rune.Value;
+                    sentence.Add((uint)v < (uint)SingleCharCache.Length ? SingleCharCache[v] : rune.ToString());
+                }
 
                 if ((terminator & ClauseTypeSentence) == ClauseTypeSentence)
                 {
                     all.Add(sentence);
                     sentence = [];
                 }
+
+                // Defensive progress guard: if native espeak ever fails to advance
+                // cursor on malformed input, break instead of spinning forever.
+                if (cursor == before) break;
             }
         }
         finally
@@ -238,10 +240,9 @@ public sealed partial class EspeakPhonemizer : IPhonemizer, IDisposable
     /// </summary>
     public void Dispose()
     {
-        lock (_gate)
+        lock (NativeGate)
         {
             _disposed = true;
-            _voice = null;
         }
     }
 }

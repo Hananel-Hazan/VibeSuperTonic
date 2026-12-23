@@ -50,36 +50,27 @@ public sealed class LazyAudioSink : IAudioSink
     private readonly ManualResetEventSlim _drained = new(initialState: true);
 
     private IAudioSink? _inner;
+    private IAudioSink? _deferredDispose;
+    private int _sampleRate;
+    private string? _lastLoss;
     private int _inFlight;
     private string? _pendingLoss;
     private bool _disposed;
     private int _reconnects;
 
-    /// <param name="sampleRate">
-    /// What the sink will first be opened with — see <see cref="Retune"/> for
-    /// what changes it. Declared up front because
-    /// <see cref="SpeechSession"/> builds its playback clock from
-    /// <see cref="SampleRate"/> before the first write, and a clock that had to
-    /// wait for the device would be a device that had to open before the clock —
-    /// which is the ordering this class exists to break. Checked against the real
-    /// sink on open.
-    /// </param>
-    /// <param name="open">
-    /// Creates the real sink at the rate it is given. Called at most once per
-    /// successful open, under a lock, and allowed to throw —
-    /// <see cref="TryOpen"/> turns that into a message. It takes the rate rather
-    /// than closing over one so that <see cref="Retune"/> has something to
-    /// reopen with.
-    /// </param>
     public LazyAudioSink(int sampleRate, Func<int, IAudioSink> open)
     {
         if (sampleRate <= 0) throw new ArgumentOutOfRangeException(nameof(sampleRate));
         _open = open ?? throw new ArgumentNullException(nameof(open));
-        SampleRate = sampleRate;
+        _sampleRate = sampleRate;
     }
 
     /// <inheritdoc/>
-    public int SampleRate { get; private set; }
+    public int SampleRate
+    {
+        get => Volatile.Read(ref _sampleRate);
+        private set => Volatile.Write(ref _sampleRate, value);
+    }
 
     /// <summary>
     /// Open at a different rate from now on, because the engine speaking changed.
@@ -163,7 +154,11 @@ public sealed class LazyAudioSink : IAudioSink
     /// successful reopen — the interesting question is what happened, not whether
     /// it is happening right now.
     /// </summary>
-    public string? LastLoss { get; private set; }
+    public string? LastLoss
+    {
+        get { lock (_gate) return _lastLoss; }
+        private set { _lastLoss = value; }
+    }
 
     /// <inheritdoc/>
     /// <remarks>
@@ -287,6 +282,7 @@ public sealed class LazyAudioSink : IAudioSink
 
     private void ReleaseInFlight(IAudioSink sink, bool lost, string? lossReason)
     {
+        IAudioSink? toDispose = null;
         lock (_gate)
         {
             if (lost && ReferenceEquals(_inner, sink))
@@ -296,8 +292,17 @@ public sealed class LazyAudioSink : IAudioSink
             {
                 if (_pendingLoss is { } reason)
                     DropLocked(reason);
+                if (_disposed && _deferredDispose is not null)
+                {
+                    toDispose = _deferredDispose;
+                    _deferredDispose = null;
+                }
                 _drained.Set();
             }
+        }
+        if (toDispose is not null)
+        {
+            try { toDispose.Dispose(); } catch { /* best effort */ }
         }
     }
 
@@ -344,7 +349,23 @@ public sealed class LazyAudioSink : IAudioSink
     }
 
     /// <inheritdoc/>
-    public void Flush() { lock (_gate) _inner?.Flush(); }
+    public void Flush()
+    {
+        lock (_gate)
+        {
+            if (_inner is null) return;
+            try
+            {
+                _inner.Flush();
+            }
+            catch (AudioDeviceLostException ex)
+            {
+                if (_inFlight > 0) _pendingLoss ??= ex.Message;
+                else DropLocked(ex.Message);
+                throw;
+            }
+        }
+    }
 
     /// <inheritdoc/>
     public void RequestFlush() { lock (_gate) _inner?.RequestFlush(); }
@@ -386,34 +407,43 @@ public sealed class LazyAudioSink : IAudioSink
 
     public void Dispose()
     {
+        IAudioSink? active;
         lock (_gate)
         {
             if (_disposed) return;
             _disposed = true;
+            active = _inner;
         }
+
+        // Unblock any Write/Drain waiting on the device before waiting to drain.
+        try { active?.RequestFlush(); } catch { /* going away */ }
 
         bool drained = _drained.Wait(DisposeDrainTimeout);
 
-        IAudioSink? inner;
+        IAudioSink? inner = null;
         lock (_gate)
         {
-            inner = _inner;
-            _inner = null;
+            if (drained || _inFlight == 0)
+            {
+                inner = _inner;
+                _inner = null;
+                _deferredDispose = null;
+            }
+            else
+            {
+                // Still in flight after timeout: defer disposal to ReleaseInFlight
+                // so the native handle is released as soon as the blocked call unwinds.
+                _deferredDispose = _inner;
+                _inner = null;
+            }
             _pendingLoss = null;
         }
 
-        // Guarded, because shutdown and the audio server going away are the same
-        // event more often than not: a logout tears down pipewire and every
-        // client at once, so closing a stream whose server has already gone is
-        // the ORDINARY path out, not an exotic one. An exception here escapes
-        // Main's using-declarations after everything else has been torn down,
-        // which this codebase has already paid for twice — exit 134 and a core
-        // file, read by journald as a crash and by a restart policy as a reason
-        // to act.
-        if (drained)
+        if (inner is not null)
         {
-            try { inner?.Dispose(); } catch { /* it is going away; that was the goal */ }
-            _drained.Dispose();
+            try { inner.Dispose(); } catch { /* it is going away; that was the goal */ }
         }
+        if (drained)
+            _drained.Dispose();
     }
 }

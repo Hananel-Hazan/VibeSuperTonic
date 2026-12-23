@@ -226,9 +226,15 @@ internal sealed class AdvancedTab : UserControl
                     "Unregister VibeSuperTonic",
                     MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
             unregister.Enabled = false;
-            try { await Task.Run(() => Registration.Unregister()); }
+            int rc;
+            try { rc = await Task.Run(() => Registration.Unregister()); }
             finally { unregister.Enabled = true; }
-            MessageBox.Show(this, "Unregister complete.", "VibeSuperTonic", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            if (rc == 0)
+                MessageBox.Show(this, "Unregister complete.", "VibeSuperTonic", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            else if (rc == 5)
+                MessageBox.Show(this, "Unregister cancelled (administrator prompt was declined). HKLM voice tokens remain registered.", "VibeSuperTonic", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            else
+                MessageBox.Show(this, $"Unregister did not complete cleanly (exit code {rc}).", "VibeSuperTonic", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         };
         dangerBox.Controls.Add(unregister);
 

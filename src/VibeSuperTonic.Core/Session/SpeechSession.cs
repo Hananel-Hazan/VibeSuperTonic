@@ -157,6 +157,11 @@ public sealed class SpeechSession : IDisposable
     private SpeechState _state = SpeechState.Idle;
     private bool _disposed;
     private bool _unpausedDisposed;
+    private volatile bool _paused;
+    private string? _currentText;
+    private int _currentStartOffset;
+    private string? _lastText;
+    private BoundaryEvent? _lastBoundary;
 
     // Pause is a modifier on Preparing and Speaking rather than a state of its
     // own: the hotkey contract has four states and adding a fifth would change
@@ -224,44 +229,15 @@ public sealed class SpeechSession : IDisposable
     /// and <see cref="SpeechState.Speaking"/>; false whenever the session is
     /// <see cref="SpeechState.Idle"/>.
     /// </summary>
-    public bool IsPaused => !_unpaused.IsSet;
+    public bool IsPaused => _paused;
 
-    /// <summary>
-    /// The text currently being spoken, or null when idle.
-    ///
-    /// <para>Exists for subscribers that arrive mid-utterance. The event stream
-    /// only carries what happens after you connect, so a UI opened while speech
-    /// is already running would have a position and no idea what it indexes
-    /// into. That is Phase 6's "open the window mid-read and the highlight snaps
-    /// to the correct word", and without this the answer is that it cannot.</para>
-    /// </summary>
-    public string? CurrentText { get; private set; }
+    public string? CurrentText { get { lock (_gate) return _currentText; } }
 
-    /// <summary>
-    /// The <c>startOffset</c> passed to <see cref="Speak"/> for the active
-    /// utterance, or 0 when idle.
-    /// </summary>
-    public int CurrentStartOffset { get; private set; }
+    public int CurrentStartOffset { get { lock (_gate) return _currentStartOffset; } }
 
-    /// <summary>
-    /// The most recent utterance, <em>retained after it ends</em> — unlike
-    /// <see cref="CurrentText"/>, which is cleared on the terminal event.
-    ///
-    /// <para>Exists so a client can seek into a reading that has already
-    /// finished, which is the ordinary Reader-tab gesture: the text is still on
-    /// screen, the user clicks a word, and expects to hear it. Kept here rather
-    /// than in the daemon because the session is what owns pipeline state — a
-    /// second copy anywhere else is a thing that can disagree.</para>
-    /// </summary>
-    public string? LastText { get; private set; }
+    public string? LastText { get { lock (_gate) return _lastText; } }
 
-    /// <summary>
-    /// The last boundary released, or null if none yet. With
-    /// <see cref="CurrentText"/> this is a complete answer to "where are we",
-    /// which is what a late subscriber needs and what no stream of future events
-    /// can supply.
-    /// </summary>
-    public BoundaryEvent? LastBoundary { get; private set; }
+    public BoundaryEvent? LastBoundary { get { lock (_gate) return _lastBoundary; } }
 
     private int _underruns;
 
@@ -328,19 +304,13 @@ public sealed class SpeechSession : IDisposable
                 // paused before making a sound, with nothing anywhere saying why.
                 if (startPaused) _unpaused.Reset();
                 else _unpaused.Set();
-            }
+                _paused = startPaused;
 
-            // Set BEFORE the event, not after. A subscriber's natural reaction to
-            // Preparing is to ask what is being spoken, and with the assignment
-            // after the emit that question was answered with the PREVIOUS
-            // utterance's text — or null on the first one. The event now carries the
-            // text itself, which is the real fix, but the snapshot has to agree with
-            // it or a client that uses both sees two different answers for one
-            // utterance.
-            CurrentText = text;
-            CurrentStartOffset = startOffset;
-            LastText = text;
-            LastBoundary = null;
+                _currentText = text;
+                _currentStartOffset = startOffset;
+                _lastText = text;
+                _lastBoundary = null;
+            }
 
             // Under _emitGate, so a Stop() racing this cannot announce Stopping
             // before the Preparing it is stopping.
@@ -376,14 +346,18 @@ public sealed class SpeechSession : IDisposable
     /// teardown and the session reaches <see cref="SpeechState.Idle"/> shortly
     /// after. Safe to call from any thread, and safe to call when already idle.
     /// </summary>
-    public void Stop()
+    public void Stop() => StopInternal();
+
+    private Task StopInternal()
     {
         CancellationTokenSource? cts;
+        Task worker;
         lock (_emitGate)
         {
             lock (_gate)
             {
-                if (_state is SpeechState.Idle or SpeechState.Stopping) return;
+                worker = _worker;
+                if (_state is SpeechState.Idle or SpeechState.Stopping) return worker;
                 cts = _cts;
                 _state = SpeechState.Stopping;
             }
@@ -392,25 +366,9 @@ public sealed class SpeechSession : IDisposable
             Emit(SessionEvent.Of(SpeechState.Stopping));
         }
 
-        // THE FLUSH MUST BELONG TO THE UTTERANCE THAT WAS STOPPED. Everything
-        // below used to run unconditionally, after the lock and after a
-        // subscriber callback of arbitrary length — long enough for the
-        // utterance to finish on its own (nothing had cancelled it yet), the
-        // session to go Idle, and the next one to start and do the initial
-        // Flush in Run(). The stale request then landed on the new utterance,
-        // its first write threw, and it died silently with "should not be
-        // reachable" in the log: the stale-flush defect, by a third route.
-        //
-        // So: only if _cts is still the one this call captured — checked and
-        // acted on under _flushGate, which Run() also holds for its initial
-        // Flush. If the check passes the next utterance has not started, and its
-        // Flush will wait for this request and clear it; if it fails, there is
-        // nothing of ours left to stop. Not under _gate: RequestFlush is a call
-        // into the sink, and holding the state lock across it would let a slow
-        // sink block every State read and the worker's own teardown.
         lock (_flushGate)
         {
-            lock (_gate) { if (cts is null || !ReferenceEquals(_cts, cts)) return; }
+            lock (_gate) { if (cts is null || !ReferenceEquals(_cts, cts)) return worker; }
 
             // Order matters. Cancel first so the renderer stops producing work that
             // is about to be thrown away, then release the writer — which may be
@@ -420,10 +378,14 @@ public sealed class SpeechSession : IDisposable
             lock (_gate)
             {
                 if (!_unpausedDisposed && ReferenceEquals(_cts, cts))
+                {
                     _unpaused.Set();         // a paused writer must wake to see the flush
+                    _paused = false;
+                }
             }
             try { _sink.RequestFlush(); } catch { /* the worker's teardown covers it */ }
         }
+        return worker;
     }
 
     /// <summary>Stop feeding the device. Buffered audio plays out, then silence.</summary>
@@ -440,6 +402,7 @@ public sealed class SpeechSession : IDisposable
                 if (!_unpaused.IsSet) return;
                 AfterPauseCheck?.Invoke();
                 _unpaused.Reset();
+                _paused = true;
             }
             Emit(SessionEvent.Of(SessionEventKind.Paused));
         }
@@ -483,6 +446,7 @@ public sealed class SpeechSession : IDisposable
                 if (_disposed || _state is not (SpeechState.Preparing or SpeechState.Speaking)) return;
                 if (_unpaused.IsSet) return;
                 _unpaused.Set();
+                _paused = false;
             }
             Emit(SessionEvent.Of(SessionEventKind.Resumed));
         }
@@ -513,14 +477,14 @@ public sealed class SpeechSession : IDisposable
         ArgumentNullException.ThrowIfNull(text);
         ArgumentNullException.ThrowIfNull(synthesisOptions);
 
-        Task worker;
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            worker = _worker;
         }
 
-        Stop();                                   // returns immediately if already Idle
+        // Capture the worker of the utterance StopInternal actually cancels so
+        // a racing Speak() cannot leave us waiting on an already-finished task.
+        Task worker = StopInternal();
         try { worker.Wait(timeoutMs); } catch { /* faulted or cancelled: either way it is done */ }
 
         return Speak(text, synthesisOptions, startOffset, notice, sessionOptions, startPaused);
@@ -555,8 +519,9 @@ public sealed class SpeechSession : IDisposable
     {
         var token = cts.Token;
 
+        int sinkRate = _sink.SampleRate;
         var scheduler = new BoundaryScheduler();
-        var clock = new PlaybackClock(_sink.SampleRate, options.PrimeMs);
+        var clock = new PlaybackClock(sinkRate, options.PrimeMs);
         bool started = false;
         bool cancelled = false;
 
@@ -660,6 +625,7 @@ public sealed class SpeechSession : IDisposable
 
             if (chunks.Count == 0)
             {
+                token.ThrowIfCancellationRequested();
                 // Said, not just finished. A selection of icon-font glyphs or
                 // zero-width characters sanitises to nothing, and this used to go
                 // Preparing, Finished, Idle with no word anywhere: the key did
@@ -704,15 +670,15 @@ public sealed class SpeechSession : IDisposable
                         int keepTrail = i + 1 == chunks.Count
                             ? -1
                             : (current.Run.TrimChunkEdges ? (midAfter ? EdgeSilence.ClauseKeepMs : EdgeSilence.SentenceKeepMs) : -1);
-                        if (keepLead >= 0 || keepTrail >= 0)
-                            pcm = EdgeSilence.Trim(pcm, synthRate, keepLead, keepTrail);
-
-                        double pitchFactor = PitchShift.SemitonesToFactor(
-                            Math.Clamp(current.Run.PitchSemitones, PitchShift.MinSemitones, PitchShift.MaxSemitones));
-                        pcm = PitchShift.Apply(pcm, current.Run.StretchFactor, pitchFactor, synthRate);
-                        if (synthRate != _sink.SampleRate)
-                            pcm = PitchShift.ResampleToRate(pcm, synthRate, _sink.SampleRate);
-                        SpeechRate.ApplyGain(pcm, current.Run.VolumeScale);
+                        pcm = ChunkPostProcessor.Process(
+                            pcm,
+                            sourceRate: synthRate,
+                            targetRate: sinkRate,
+                            stretchFactor: current.Run.StretchFactor,
+                            pitchSemitones: current.Run.PitchSemitones,
+                            gain: current.Run.VolumeScale,
+                            keepLeadMs: keepLead,
+                            keepTrailMs: keepTrail);
 
                         rendered.Add((i, pcm), token);
                     }
@@ -732,7 +698,7 @@ public sealed class SpeechSession : IDisposable
             // In long: SampleRate * ms in int wraps past ~48 s at 44.1 kHz, and
             // the Math.Max(1, ...) that followed turned the negative result into
             // a ONE-SAMPLE gap — a long pause setting that produced no pause.
-            int blockFrames = (int)Math.Clamp((long)_sink.SampleRate * options.WriteBlockMs / 1000, 1, 1 << 20);
+            int blockFrames = (int)Math.Clamp((long)sinkRate * options.WriteBlockMs / 1000, 1, 1 << 20);
             var planned = new List<BoundaryEvent>();
 
             short[]? silence = null;
@@ -742,7 +708,7 @@ public sealed class SpeechSession : IDisposable
                 silence ??= new short[(int)Math.Min(blockFrames, frames)];
                 short[] block = silence;
                 for (long left = frames; left > 0; left -= block.Length)
-                    WriteFrames(left >= block.Length ? block : block[..(int)left]);
+                    WriteFrames(left >= block.Length ? block.AsSpan() : block.AsSpan(0, (int)left));
             }
 
             // Chunk audio and inter-chunk silence both go through here, which is
@@ -750,7 +716,7 @@ public sealed class SpeechSession : IDisposable
             // stop, held by a pause and counted by the playback clock exactly as
             // speech is. Silence written any other way would be audio the clock
             // never saw, and every boundary after it would fire early.
-            void WriteFrames(short[] buffer)
+            void WriteFrames(ReadOnlySpan<short> buffer)
             {
                 for (int offset = 0; offset < buffer.Length; offset += blockFrames)
                 {
@@ -759,14 +725,13 @@ public sealed class SpeechSession : IDisposable
 
                     int count = Math.Min(blockFrames, buffer.Length - offset);
                     long before = _sink.WrittenFrames;
-                    _sink.Write(buffer.AsSpan(offset, count));
+                    _sink.Write(buffer.Slice(offset, count));
                     clock.AddWritten(_sink.WrittenFrames - before);
 
                     if (!started)
                     {
                         started = true;
-                        if (PromoteToSpeaking())
-                            Emit(SessionEvent.Of(SessionEventKind.Started));
+                        PromoteToSpeaking();
                     }
 
                     if (clock.Update(_sink.LatencyUsec))
@@ -797,7 +762,7 @@ public sealed class SpeechSession : IDisposable
                 WriteFrames(pcm);
 
                 long gapFrames = current.Run.InterChunkSilenceMs > 0
-                    ? Math.Max(1, (long)_sink.SampleRate * current.Run.InterChunkSilenceMs / 1000)
+                    ? Math.Max(1, (long)sinkRate * current.Run.InterChunkSilenceMs / 1000)
                     : 0;
                 if (gapFrames > 0 && index + 1 < chunks.Count
                     && !(current.Run.TrimChunkEdges && !SentenceChunker.EndsSentence(current.Text)))
@@ -810,11 +775,12 @@ public sealed class SpeechSession : IDisposable
             // Before drain, not after: draining blocks until the device has
             // played everything, and there is nothing to play if rendering died.
             if (renderError is not null) throw renderError;
+            token.ThrowIfCancellationRequested();
 
             _sink.Drain();
             clock.Drained();
             Release(scheduler, clock);
-            Finish(SessionEventKind.Finished, (double)clock.WrittenFrames / _sink.SampleRate);
+            Finish(SessionEventKind.Finished, (double)clock.WrittenFrames / sinkRate);
         }
         catch (OperationCanceledException)
         {
@@ -919,7 +885,7 @@ public sealed class SpeechSession : IDisposable
     {
         foreach (var e in scheduler.Advance(clock.PlayedFrames))
         {
-            LastBoundary = e;
+            lock (_gate) _lastBoundary = e;
             Emit(new SessionEvent
             {
                 Kind = e.Kind == BoundaryKind.Word
@@ -934,69 +900,54 @@ public sealed class SpeechSession : IDisposable
 
     private void Finish(SessionEventKind kind, double? audioSeconds)
     {
-        Emit(new SessionEvent { Kind = kind, AudioSeconds = audioSeconds });
-
-        // Cleared after the terminal event, not before: a subscriber reacting to
-        // Finished may want to know what finished.
-        CurrentText = null;
-        CurrentStartOffset = 0;
-        LastBoundary = null;
-
-        SetStateLocked(SpeechState.Idle);
-    }
-
-    /// <summary>
-    /// Transition and announce it, with the announcement made <em>outside</em>
-    /// the lock. Subscribers run arbitrary code — in the daemon, a socket write
-    /// to a client that may have wandered off — and holding the state lock
-    /// across that would let one slow subscriber block every other thread that
-    /// merely wanted to read <see cref="State"/>.
-    /// </summary>
-    private void SetStateLocked(SpeechState state)
-    {
-        // _emitGate (not _gate) is held across the emit: it orders this
-        // announcement against Stop's and Speak's without blocking State readers.
+        // Keep terminal event + property clearing + Idle transition atomic under
+        // _emitGate so a racing Stop() cannot announce Stopping after Finished.
         lock (_emitGate)
         {
+            Emit(new SessionEvent { Kind = kind, AudioSeconds = audioSeconds });
+
+            bool emitIdle;
             lock (_gate)
             {
-                if (_state == state) return;
-                _state = state;
+                _currentText = null;
+                _currentStartOffset = 0;
+                _lastBoundary = null;
 
-                // An utterance can end while paused — Pause is honoured in
-                // Preparing, so one with nothing to read, or whose renderer
-                // failed, never reaches a write that would wait on it. Under the
-                // same lock Pause checks the state in, so no pause can land
-                // between this and Idle and survive it. Not once Dispose has
-                // begun: it disposes the event after a bounded wait for this
-                // worker, and _disposed is set under this lock before that.
-                if (state == SpeechState.Idle && !_disposed) _unpaused.Set();
+                emitIdle = _state != SpeechState.Idle;
+                _state = SpeechState.Idle;
+                if (!_disposed && !_unpausedDisposed) _unpaused.Set();
+                _paused = false;
             }
-            Emit(SessionEvent.Of(state));
+            if (emitIdle)
+                Emit(SessionEvent.Of(SpeechState.Idle));
         }
     }
 
     /// <summary>Preparing to Speaking, and nothing else to Speaking — see the write loop.</summary>
-    private bool PromoteToSpeaking()
+    private void PromoteToSpeaking()
     {
         lock (_emitGate)
         {
             lock (_gate)
             {
-                if (_state != SpeechState.Preparing) return false;
+                if (_state != SpeechState.Preparing) return;
                 _state = SpeechState.Speaking;
             }
             Emit(SessionEvent.Of(SpeechState.Speaking));
-            return true;
+            Emit(SessionEvent.Of(SessionEventKind.Started));
         }
     }
 
     private void Emit(SessionEvent e)
     {
-        // A subscriber that throws must not take the audio thread with it. The
-        // daemon's subscriber list is a socket write, and a client that
-        // disconnects mid-utterance is routine rather than exceptional.
-        try { Emitted?.Invoke(e); } catch { /* swallow */ }
+        // Invoke each subscriber independently so one throwing handler cannot
+        // starve other subscribers (e.g., TrayIcon or another IPC listener).
+        var handlers = Emitted;
+        if (handlers is null) return;
+        foreach (Action<SessionEvent> sub in handlers.GetInvocationList())
+        {
+            try { sub(e); } catch { /* swallow */ }
+        }
     }
 
     public void Dispose()
@@ -1007,9 +958,7 @@ public sealed class SpeechSession : IDisposable
             _disposed = true;
         }
 
-        Stop();
-        Task worker;
-        lock (_gate) worker = _worker;
+        Task worker = StopInternal();
         bool completed = false;
         try { completed = worker.Wait(DisposeTimeout); } catch { completed = true; }
         if (completed)
@@ -1017,6 +966,7 @@ public sealed class SpeechSession : IDisposable
             lock (_gate)
             {
                 _unpausedDisposed = true;
+                _paused = false;
                 _unpaused.Dispose();
             }
         }

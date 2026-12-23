@@ -24,12 +24,15 @@ internal partial class PronunciationsJsonContext : JsonSerializerContext { }
 /// </summary>
 internal static class PronunciationsCache
 {
+    private sealed record CachedState(
+        string Path,
+        long MtimeTicks,
+        bool LoadedFromFile,
+        PronunciationsConfig Config,
+        Regex?[] Compiled);
+
     private static readonly object _gate = new();
-    private static long _cachedMtimeTicks = DateTime.MinValue.Ticks;
-    private static PronunciationsConfig _cached = new();
-    private static Regex?[] _compiled = Array.Empty<Regex?>();
-    private static bool _everLoaded;
-    private static bool _loadedFromFile;
+    private static CachedState? _state;
 
     public static (PronunciationsConfig config, Regex?[] compiled) Resolve()
     {
@@ -38,41 +41,57 @@ internal static class PronunciationsCache
         try { mtimeTicks = File.Exists(path) ? File.GetLastWriteTimeUtc(path).Ticks : DateTime.MinValue.Ticks; }
         catch { mtimeTicks = DateTime.MinValue.Ticks; }
 
-        if (Volatile.Read(ref _everLoaded) && Volatile.Read(ref _cachedMtimeTicks) == mtimeTicks)
-            return (_cached, _compiled);
+        var snap = Volatile.Read(ref _state);
+        if (snap is not null
+            && snap.MtimeTicks == mtimeTicks
+            && string.Equals(snap.Path, path, StringComparison.OrdinalIgnoreCase))
+            return (snap.Config, snap.Compiled);
+
         lock (_gate)
         {
-            if (_everLoaded && _cachedMtimeTicks == mtimeTicks) return (_cached, _compiled);
+            snap = _state;
+            if (snap is not null
+                && snap.MtimeTicks == mtimeTicks
+                && string.Equals(snap.Path, path, StringComparison.OrdinalIgnoreCase))
+                return (snap.Config, snap.Compiled);
+
             var loaded = TryLoadFromFile(path, out bool transientIoError);
+            bool loadedFromFile;
             if (loaded is null)
             {
                 if (transientIoError)
                 {
                     // Transient I/O error: keep last-known-good rules and do not
                     // advance mtime so the next Speak retries (#144).
-                    return (_cached, _compiled);
+                    return snap is not null
+                        ? (snap.Config, snap.Compiled)
+                        : (new PronunciationsConfig(), Array.Empty<Regex?>());
                 }
-                if (_everLoaded && _loadedFromFile && File.Exists(path))
+                if (snap is { LoadedFromFile: true }
+                    && string.Equals(snap.Path, path, StringComparison.OrdinalIgnoreCase)
+                    && File.Exists(path))
                 {
                     // File exists but failed to parse: keep last-known-good rules
                     // until the file is edited again (#144).
-                    _cachedMtimeTicks = mtimeTicks;
-                    return (_cached, _compiled);
+                    var kept = snap with { MtimeTicks = mtimeTicks };
+                    Volatile.Write(ref _state, kept);
+                    return (kept.Config, kept.Compiled);
                 }
                 loaded = new PronunciationsConfig();
-                _loadedFromFile = false;
+                loadedFromFile = false;
             }
             else
             {
-                _loadedFromFile = true;
+                loadedFromFile = true;
             }
-            _cached = loaded;
-            _compiled = new Regex?[_cached.Rules.Count];
-            for (int i = 0; i < _cached.Rules.Count; i++)
-                _compiled[i] = PronunciationsConfig.Compile(_cached.Rules[i]);
-            _cachedMtimeTicks = mtimeTicks;
-            _everLoaded = true;
-            return (_cached, _compiled);
+
+            var compiled = new Regex?[loaded.Rules.Count];
+            for (int i = 0; i < loaded.Rules.Count; i++)
+                compiled[i] = PronunciationsConfig.Compile(loaded.Rules[i]);
+
+            var next = new CachedState(path, mtimeTicks, loadedFromFile, loaded, compiled);
+            Volatile.Write(ref _state, next);
+            return (next.Config, next.Compiled);
         }
     }
 

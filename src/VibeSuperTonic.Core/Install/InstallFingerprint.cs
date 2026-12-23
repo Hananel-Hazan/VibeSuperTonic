@@ -90,6 +90,7 @@ public sealed record InstallFingerprint(InstallIdentity Identity, string Recorde
     {
         ArgumentNullException.ThrowIfNull(now);
         var changes = new List<InstallChange>();
+        if (Identity is null) return changes;
 
         // A DIFFERENT MACHINE IS REPORTED ALONE. A portable folder carried to
         // another machine changes its paths too, and listing "the program moved"
@@ -110,14 +111,9 @@ public sealed record InstallFingerprint(InstallIdentity Identity, string Recorde
         // EVERY TIME the program starts. The AppImage check below is the durable
         // question, and it was written knowing this; what was missing is that
         // knowing it must also suppress the BaseDir comparison.
-        //
-        // Found on 2026-08-28 on a real install rather than by a test: the window
-        // opened with a banner saying the program had moved and the hotkeys would
-        // do nothing until re-bound — advice that was false, and frightening, and
-        // arrived on every launch. The test beside it asserted the RENAMED case
-        // with Assert.Contains, which passes just as happily with a spurious
-        // second change in the list.
-        bool appImage = Identity.AppImageFile.Length > 0 || now.AppImageFile.Length > 0;
+        string oldAppImage = Identity.AppImageFile ?? "";
+        string newAppImage = now.AppImageFile ?? "";
+        bool appImage = oldAppImage.Length > 0 || newAppImage.Length > 0;
 
         if (!appImage && !string.Equals(Identity.BaseDir, now.BaseDir, StringComparison.Ordinal))
         {
@@ -129,13 +125,14 @@ public sealed record InstallFingerprint(InstallIdentity Identity, string Recorde
         // Separately from BaseDir, because an AppImage's BaseDir is a temporary
         // mount that is SUPPOSED to change every run: the file is the durable
         // thing, and renaming it is the move that breaks a shortcut.
-        if (!string.Equals(Identity.AppImageFile, now.AppImageFile, StringComparison.Ordinal))
+        if (!string.Equals(oldAppImage, newAppImage, StringComparison.Ordinal))
         {
-            changes.Add(new InstallChange(
-                Identity.AppImageFile.Length == 0
-                    ? "this is now running as an AppImage"
-                    : $"the AppImage moved or was renamed — it was {Identity.AppImageFile}",
-                InstallImpact.Bindings));
+            string message = oldAppImage.Length == 0
+                ? "this is now running as an AppImage"
+                : newAppImage.Length == 0
+                    ? "this is no longer running as an AppImage"
+                    : $"the AppImage moved or was renamed — it was {oldAppImage}";
+            changes.Add(new InstallChange(message, InstallImpact.Bindings));
         }
 
         if (!string.Equals(Identity.Home, now.Home, StringComparison.Ordinal))

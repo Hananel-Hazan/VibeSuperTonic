@@ -57,7 +57,7 @@ internal sealed class PortalShortcuts : IDisposable
     private int _portalVersion;
     private ShortcutsBackend _activeBackend = ShortcutsBackend.Desktop;
     private string _statusNote = "not started";
-    private int _requestCounter;
+    private int _sessionCounter;
     private bool _disposed;
 
     public PortalShortcuts(
@@ -221,11 +221,33 @@ internal sealed class PortalShortcuts : IDisposable
             bool hasDesktop = !sandboxed && HasDesktopBindings(_homeDir());
             string mode = NormalizeMode(_getMode());
 
-            int portalVer = await ProbePortalVersionAsync().ConfigureAwait(false);
+            // Only probe D-Bus when the portal could actually be chosen; when
+            // mode is off/desktop (or auto with existing desktop bindings) skip
+            // opening a throwaway bus connection. Also reuse the cached version
+            // if a portal session is already live.
+            bool mayUsePortal = mode == "portal" || (mode == "auto" && (sandboxed || !hasDesktop));
+            int portalVer;
+            if (!mayUsePortal)
+            {
+                lock (_lock) portalVer = _portalVersion;
+            }
+            else
+            {
+                bool hasLiveSession;
+                lock (_lock)
+                {
+                    hasLiveSession = _connection is not null && _sessionHandle is not null && _portalVersion >= 1;
+                    portalVer = _portalVersion;
+                }
+                if (!hasLiveSession)
+                    portalVer = await ProbePortalVersionAsync().ConfigureAwait(false);
+            }
+
             var decided = DecideBackend(mode, portalVer, hasDesktop, sandboxed);
 
             lock (_lock)
             {
+                if (_disposed) return;
                 _portalVersion = portalVer;
                 _activeBackend = decided;
             }
@@ -376,9 +398,8 @@ internal sealed class PortalShortcuts : IDisposable
             }
 
             // Portal v1: re-invoke BindShortcuts.
-            string sender = conn.UniqueName![1..].Replace('.', '_');
             var bound = await PortalRequestAsync(
-                conn, sender, "BindShortcuts",
+                conn, "BindShortcuts",
                 token => BuildBindShortcuts(conn, session, token),
                 TimeSpan.FromMinutes(2)).ConfigureAwait(false);
             ApplyShortcutsVariant(bound);
@@ -482,13 +503,18 @@ internal sealed class PortalShortcuts : IDisposable
             foreach (string a in args) psi.ArgumentList.Add(a);
             using var proc = Process.Start(psi);
             if (proc is null) return (-1, "failed to launch process");
-            string stdout = proc.StandardOutput.ReadToEnd();
-            string stderr = proc.StandardError.ReadToEnd();
+            // Drain both pipes concurrently BEFORE waiting so a child that
+            // writes >64 KB to stderr while we wait on stdout cannot deadlock.
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+            var stderrTask = proc.StandardError.ReadToEndAsync();
             if (!proc.WaitForExit(10_000))
             {
                 try { proc.Kill(entireProcessTree: true); } catch { }
+                try { proc.WaitForExit(2_000); } catch { }
                 return (-1, "timed out");
             }
+            string stdout = stdoutTask.Wait(2_000) ? stdoutTask.Result : "";
+            string stderr = stderrTask.Wait(2_000) ? stderrTask.Result : "";
             string combined = (stderr.Length > 0 ? stderr : stdout).Trim();
             return (proc.ExitCode, combined);
         }
@@ -542,6 +568,8 @@ internal sealed class PortalShortcuts : IDisposable
         if (string.IsNullOrEmpty(address)) return;
 
         Connection? conn = null;
+        IDisposable? activatedSub = null;
+        IDisposable? changedSub = null;
         try
         {
             conn = new Connection(address);
@@ -560,17 +588,17 @@ internal sealed class PortalShortcuts : IDisposable
                 }
             }
 
-            string sender = conn.UniqueName![1..].Replace('.', '_');
+            string sessionToken = $"vstgs_{Environment.ProcessId}_{Interlocked.Increment(ref _sessionCounter)}";
             var created = await PortalRequestAsync(
-                conn, sender, "CreateSession",
-                token => BuildCreateSession(conn, token),
+                conn, "CreateSession",
+                token => BuildCreateSession(conn, token, sessionToken),
                 TimeSpan.FromSeconds(10)).ConfigureAwait(false);
 
             if (!created.TryGetValue("session_handle", out var handleVal))
                 throw new InvalidOperationException("CreateSession returned no session_handle.");
             string session = handleVal.GetString();
 
-            var activatedSub = await conn.AddMatchAsync(
+            activatedSub = await conn.AddMatchAsync(
                 new MatchRule
                 {
                     Type = MessageType.Signal,
@@ -593,7 +621,7 @@ internal sealed class PortalShortcuts : IDisposable
                 flags: ObserverFlags.None,
                 emitOnCapturedContext: false).ConfigureAwait(false);
 
-            var changedSub = await conn.AddMatchAsync(
+            changedSub = await conn.AddMatchAsync(
                 new MatchRule
                 {
                     Type = MessageType.Signal,
@@ -613,7 +641,9 @@ internal sealed class PortalShortcuts : IDisposable
                     if (ex is not null || evt.Session != session) return;
                     lock (_lock)
                     {
-                        foreach (var (k, v) in evt.Map) _activeTriggers[k] = v;
+                        _activeTriggers.Clear();
+                        foreach (var (k, v) in evt.Map)
+                            if (k.Length > 0 && v.Length > 0) _activeTriggers[k] = v;
                     }
                 },
                 flags: ObserverFlags.None,
@@ -626,7 +656,7 @@ internal sealed class PortalShortcuts : IDisposable
             if (needsBind)
             {
                 var bound = await PortalRequestAsync(
-                    conn, sender, "BindShortcuts",
+                    conn, "BindShortcuts",
                     token => BuildBindShortcuts(conn, session, token),
                     TimeSpan.FromSeconds(15)).ConfigureAwait(false);
                 ApplyShortcutsVariant(bound);
@@ -634,6 +664,7 @@ internal sealed class PortalShortcuts : IDisposable
 
             lock (_lock)
             {
+                if (_disposed) return;
                 _connection = conn;
                 _sessionHandle = session;
                 _activatedSub = activatedSub;
@@ -641,10 +672,14 @@ internal sealed class PortalShortcuts : IDisposable
                 _statusNote = $"Active via XDG GlobalShortcuts portal v{_portalVersion}.";
             }
             conn = null;
+            activatedSub = null;
+            changedSub = null;
             _log($"shortcuts: active via GlobalShortcuts portal v{_portalVersion}");
         }
         finally
         {
+            try { activatedSub?.Dispose(); } catch { }
+            try { changedSub?.Dispose(); } catch { }
             conn?.Dispose();
         }
     }
@@ -668,9 +703,8 @@ internal sealed class PortalShortcuts : IDisposable
 
     private async Task RefreshPortalListAsync(Connection conn, string session)
     {
-        string sender = conn.UniqueName![1..].Replace('.', '_');
         var listed = await PortalRequestAsync(
-            conn, sender, "ListShortcuts",
+            conn, "ListShortcuts",
             token => BuildListShortcuts(conn, session, token),
             TimeSpan.FromSeconds(10)).ConfigureAwait(false);
         ApplyShortcutsVariant(listed);
@@ -683,6 +717,7 @@ internal sealed class PortalShortcuts : IDisposable
 
         lock (_lock)
         {
+            _activeTriggers.Clear();
             for (int i = 0; i < shortcutsVal.Count; i++)
             {
                 var pair = shortcutsVal.GetItem(i);
@@ -729,38 +764,11 @@ internal sealed class PortalShortcuts : IDisposable
     }
 
     private async Task<Dictionary<string, VariantValue>> PortalRequestAsync(
-        Connection connection, string sender, string member,
+        Connection connection, string member,
         Func<string, MessageBuffer> build, TimeSpan patience)
     {
-        string token = $"vstgs{Environment.ProcessId}_{Interlocked.Increment(ref _requestCounter)}";
-        string requestPath = $"/org/freedesktop/portal/desktop/request/{sender}/{token}";
-        var answer = new TaskCompletionSource<(uint Code, Dictionary<string, VariantValue> Results)>(
-            TaskCreationOptions.RunContinuationsAsynchronously);
-
-        using var sub = await connection.AddMatchAsync(
-            new MatchRule { Type = MessageType.Signal, Interface = RequestInterface, Member = "Response", Path = requestPath },
-            (Message m, object? _) =>
-            {
-                var r = m.GetBodyReader();
-                uint code = r.ReadUInt32();
-                var results = r.ReadDictionaryOfStringToVariantValue();
-                return (code, results);
-            },
-            (Exception? ex, (uint Code, Dictionary<string, VariantValue> Results) e, object? _, object? _) =>
-            {
-                if (ex is not null) answer.TrySetException(ex);
-                else answer.TrySetResult(e);
-            },
-            flags: ObserverFlags.None,
-            emitOnCapturedContext: false).ConfigureAwait(false);
-
-        await connection.CallMethodAsync(build(token)).ConfigureAwait(false);
-
-        var finished = await Task.WhenAny(answer.Task, Task.Delay(patience, _stopping.Token)).ConfigureAwait(false);
-        if (finished != answer.Task)
-            throw new TimeoutException($"{member}: no answer within {patience.TotalSeconds:0} s");
-
-        var (code, results) = await answer.Task.ConfigureAwait(false);
+        var (code, results) = await PortalDbus.RequestAsync(
+            connection, "vstgs", member, build, patience, _stopping.Token).ConfigureAwait(false);
         if (code != 0)
             throw new InvalidOperationException($"{member}: portal returned code {code}");
         return results;
@@ -775,14 +783,14 @@ internal sealed class PortalShortcuts : IDisposable
         return w.CreateMessage();
     }
 
-    private static MessageBuffer BuildCreateSession(Connection conn, string token)
+    private static MessageBuffer BuildCreateSession(Connection conn, string token, string sessionToken)
     {
         using var w = conn.GetMessageWriter();
         w.WriteMethodCallHeader(PortalService, PortalPath, GlobalShortcutsInterface, "CreateSession", "a{sv}");
         w.WriteDictionary(new Dictionary<string, VariantValue>
         {
             ["handle_token"] = token,
-            ["session_handle_token"] = $"vstgs_{Environment.ProcessId}",
+            ["session_handle_token"] = sessionToken,
         });
         return w.CreateMessage();
     }
@@ -852,11 +860,20 @@ internal sealed class PortalShortcuts : IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        lock (_lock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+        }
         try { _stopping.Cancel(); } catch (ObjectDisposedException) { }
         ClosePortalSession();
-        _stopping.Dispose();
-        _syncGate.Dispose();
+        // Wait briefly for any in-flight SyncAsync to exit before releasing the
+        // synchronization primitives so it never hits ObjectDisposedException on
+        // _stopping.Token while mid-call.
+        if (_syncGate.Wait(TimeSpan.FromMilliseconds(500)))
+        {
+            _stopping.Dispose();
+            _syncGate.Dispose();
+        }
     }
 }

@@ -84,6 +84,12 @@ internal static class Program
             return Usage($"unknown --format '{format}' (expected wav, mp3, or aac)");
         if (!TryReadText(textPath!, out string text, out int code)) return code;
 
+        // Offline file export has no hardware speaker draining at 44.1 kHz, so
+        // real-time write pacing would force every export to take 1.0x real time
+        // instead of rendering at hardware speed.
+        Environment.SetEnvironmentVariable(
+            BenchSwitches.UnpacedVariable, BenchSwitches.TokenFor(Environment.ProcessId));
+
         // For wav we render straight to the final path; otherwise to a temp WAV
         // that we then encode to the requested format.
         bool encode = format is "mp3" or "aac";
@@ -128,6 +134,11 @@ internal static class Program
         if (!TryReadText(textPath!, out string text, out int code)) return code;
 
         var t = Synthesize(voiceId!, text, wavPath: null, GetArg(args, "--control"));
+        if (t.Stopped)
+        {
+            Console.Error.WriteLine("RenderHost: speak stopped by control signal.");
+            return 1;
+        }
         Console.Out.WriteLine($"RenderHost: spoke in {t.SpeakSeconds:F2}s (startup {t.StartupSeconds:F2}s).");
         return 0;
     }
@@ -223,7 +234,12 @@ internal static class Program
             for (int i = 1; i <= warmups; i++)
             {
                 Console.Out.WriteLine($"RenderHost: settling run {i} of {warmups} (untimed)…");
-                Synthesize(voiceId!, text, wavPath, controlPath: null, reportProgress: false);
+                var settle = Synthesize(voiceId!, text, wavPath, GetArg(args, "--control"), reportProgress: false);
+                if (settle.Stopped)
+                {
+                    Console.Error.WriteLine("RenderHost: benchmark stopped by control signal.");
+                    return 1;
+                }
             }
 
             string? telemetryDir = GetArg(args, "--telemetry");
@@ -240,6 +256,11 @@ internal static class Program
                 var probe = new TelemetryProbe(telemetryDir);
                 var t = Synthesize(voiceId!, text, wavPath, GetArg(args, "--control"),
                     reportProgress: runs == 1, probe: probe);
+                if (t.Stopped)
+                {
+                    Console.Error.WriteLine("RenderHost: benchmark stopped by control signal.");
+                    return 1;
+                }
 
                 using var proc = Process.GetCurrentProcess();
                 proc.Refresh();
@@ -328,7 +349,16 @@ internal static class Program
                 if (streamType is null)
                     throw new InvalidOperationException("SAPI.SpFileStream ProgID missing — SAPI runtime is incomplete.");
                 stream = Activator.CreateInstance(streamType)!;
-                stream.Format.Type = SpeechAudioFormatType44kHz16BitMono;
+                dynamic? fmt = null;
+                try
+                {
+                    fmt = stream.Format;
+                    fmt.Type = SpeechAudioFormatType44kHz16BitMono;
+                }
+                finally
+                {
+                    if (fmt is not null) { try { Marshal.FinalReleaseComObject(fmt); } catch { } }
+                }
                 Console.Out.WriteLine($"RenderHost: opening file stream → {wavPath}");
                 stream.Open(wavPath, SSFMCreateForWrite, false);
                 voice.AudioOutputStream = stream;
@@ -370,15 +400,21 @@ internal static class Program
 
                 if (reportProgress)
                 {
+                    dynamic? status = null;
                     try
                     {
-                        int pos = (int)voice.Status.InputWordPosition;
+                        status = voice.Status;
+                        int pos = (int)status.InputWordPosition;
                         // Reserve the top 2% for the encode phase so the bar doesn't
                         // sit at 100% during transcode.
                         int pct = Math.Clamp(pos * 98 / total, 0, 98);
                         if (pct != lastPct) { lastPct = pct; Console.Out.WriteLine($"PROGRESS {pct}"); }
                     }
                     catch { /* Status unavailable this tick */ }
+                    finally
+                    {
+                        if (status is not null) { try { Marshal.FinalReleaseComObject(status); } catch { } }
+                    }
                 }
 
                 // Sample BEFORE waiting: the engine zeroes its live figures when it
@@ -395,8 +431,17 @@ internal static class Program
                     // Guard against pause arriving after Speak already finished (#140):
                     // if SAPI reports SRSEDone, resume and exit instead of spinning forever.
                     bool alreadyFinished = false;
-                    try { alreadyFinished = (int)voice.Status.RunningState == SpeechRunStateDone; }
+                    dynamic? status = null;
+                    try
+                    {
+                        status = voice.Status;
+                        alreadyFinished = (int)status.RunningState == SpeechRunStateDone;
+                    }
                     catch { alreadyFinished = true; }
+                    finally
+                    {
+                        if (status is not null) { try { Marshal.FinalReleaseComObject(status); } catch { } }
+                    }
                     if (alreadyFinished)
                     {
                         try { voice.Resume(); } catch { }
@@ -442,20 +487,40 @@ internal static class Program
 
     private static void BindVoice(dynamic voice, string voiceId)
     {
-        string tokenSubstr = $"VibeSuperTonic_{voiceId}";
+        string tokenSuffix = $"\\VibeSuperTonic_{voiceId}";
+        string tokenName = $"VibeSuperTonic_{voiceId}";
+        dynamic? tokens = null;
         try
         {
-            dynamic tokens = voice.GetVoices(string.Empty, string.Empty);
+            tokens = voice.GetVoices(string.Empty, string.Empty);
             int n = tokens.Count;
             for (int i = 0; i < n; i++)
             {
                 dynamic tok = tokens.Item(i);
-                if (((string)tok.Id).IndexOf(tokenSubstr, StringComparison.OrdinalIgnoreCase) >= 0)
-                { voice.Voice = tok; Console.Out.WriteLine($"RenderHost: bound voice token {voiceId}."); return; }
+                bool matched = false;
+                try
+                {
+                    string id = (string)tok.Id;
+                    if (id.EndsWith(tokenSuffix, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(id, tokenName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        voice.Voice = tok;
+                        matched = true;
+                        Console.Out.WriteLine($"RenderHost: bound voice token {voiceId}.");
+                        return;
+                    }
+                }
+                finally
+                {
+                    if (!matched) { try { Marshal.FinalReleaseComObject(tok); } catch { } }
+                }
             }
-            Console.Out.WriteLine($"RenderHost: voice token {voiceId} not found — using the SAPI default voice.");
+            throw new InvalidOperationException($"SAPI voice token '{tokenName}' was not found. Re-register voices on the Status tab.");
         }
-        catch (Exception ex) { Console.Out.WriteLine($"RenderHost: voice bind warning: {ex.Message}"); }
+        finally
+        {
+            if (tokens is not null) { try { Marshal.FinalReleaseComObject(tokens); } catch { } }
+        }
     }
 
     /// <summary>
@@ -662,7 +727,7 @@ internal static class Program
                 string id = ReadFourCc(br);
                 uint len = br.ReadUInt32();
                 long body = fs.Position;
-                long next = body + len + (len % 2); // chunks are word-aligned
+                long next = body + (long)len + (len & 1u); // chunks are word-aligned
 
                 if (id == "fmt " && len >= 16)
                 {
@@ -677,7 +742,7 @@ internal static class Program
                     dataStart = body;
                 }
 
-                if (next <= body || next > fs.Length) break;
+                if (next < body || next > fs.Length) break;
                 fs.Position = next;
             }
 

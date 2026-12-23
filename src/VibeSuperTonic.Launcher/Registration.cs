@@ -103,11 +103,26 @@ internal static class Registration
             AllVoiceTokensCurrent(includeX86: x86Avail),
             ClsidPathMatches(RegistryView.Registry64, x64),
             !x86Avail || ClsidPathMatches(RegistryView.Registry32, x86),
-            BaseDirRecorded() == baseDir,
+            PathsEqual(BaseDirRecorded(), baseDir),
             // Both asked unconditionally, so the Status tab can report what a
             // 32-bit client actually sees rather than what we intended it to see.
             VoiceTokensCurrentInView(RegistryView.Registry32),
             ClsidPathMatches(RegistryView.Registry32, x86));
+    }
+
+    private static bool PathsEqual(string? a, string? b)
+    {
+        if (string.IsNullOrWhiteSpace(a) || string.IsNullOrWhiteSpace(b)) return false;
+        try
+        {
+            string na = Path.GetFullPath(a.Trim()).TrimEnd('\\', '/');
+            string nb = Path.GetFullPath(b.Trim()).TrimEnd('\\', '/');
+            return string.Equals(na, nb, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return string.Equals(a.Trim().TrimEnd('\\', '/'), b.Trim().TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase);
+        }
     }
 
     /// <summary>
@@ -202,8 +217,8 @@ internal static class Registration
             if (s.X86Available) WriteClsid(RegistryHive.LocalMachine, RegistryView.Registry32, s.X86ComHostPath);
             foreach (var view in new[] { RegistryView.Registry64, RegistryView.Registry32 })
             {
-                using var k = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view)
-                    .CreateSubKey(@"SOFTWARE\VibeSuperTonic", writable: true);
+                using var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view);
+                using var k = baseKey.CreateSubKey(@"SOFTWARE\VibeSuperTonic", writable: true);
                 k.SetValue("BaseDir", s.BaseDir, RegistryValueKind.String);
             }
             log($"Engine class and BaseDir written to HKLM: every account on this PC can use the voices.");
@@ -292,7 +307,13 @@ internal static class Registration
             Verb = "runas",
             Arguments = string.Join(' ', args.Select(a => $"\"{a}\"")),
         };
-        try { using var p = Process.Start(psi)!; p.WaitForExit(); return p.ExitCode; }
+        try
+        {
+            using var p = Process.Start(psi);
+            if (p is null) return 1;
+            p.WaitForExit();
+            return p.ExitCode;
+        }
         catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223)
         { return 5; }
     }

@@ -144,7 +144,11 @@ public sealed class CtlArgs
                 case "--split-chapters": r.SplitChapters = true; break;
                 case "--bundle":
                     r.DiagnosticsBundle = true;
-                    if (inline is { Length: > 0 }) r.BundleOutPath = inline;
+                    if (inline is not null)
+                    {
+                        if (inline.Length == 0) return Fail("--bundle= needs a path, e.g. `--bundle=report.zip`");
+                        r.BundleOutPath = inline;
+                    }
                     else if (i + 1 < optionCount && !args[i + 1].StartsWith("--", StringComparison.Ordinal)
                              && args[i + 1].EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
                         r.BundleOutPath = args[++i];
@@ -326,19 +330,36 @@ public sealed class CtlArgs
 
     /// <summary>
     /// A verb by name, case-insensitively, and only by name: <c>Enum.TryParse</c>
-    /// also takes "7" and "Speak,Read". Walks the values, which the NativeAOT
-    /// binary can do without reflection over names.
+    /// also takes "7" and "Speak,Read". Explicit switch for zero allocation on
+    /// the NativeAOT hotkey hot path.
     /// </summary>
     public static bool TryParseVerb(string word, out RequestVerb verb)
     {
-        foreach (var v in Enum.GetValues<RequestVerb>())
-        {
-            if (string.Equals(v.ToString(), word, StringComparison.OrdinalIgnoreCase))
-            {
-                verb = v;
-                return true;
-            }
-        }
+        if (string.IsNullOrEmpty(word)) { verb = default; return false; }
+
+        if (word.Equals("toggle", StringComparison.OrdinalIgnoreCase)) { verb = RequestVerb.Toggle; return true; }
+        if (word.Equals("speak", StringComparison.OrdinalIgnoreCase)) { verb = RequestVerb.Speak; return true; }
+        if (word.Equals("read", StringComparison.OrdinalIgnoreCase)) { verb = RequestVerb.Read; return true; }
+        if (word.Equals("seek", StringComparison.OrdinalIgnoreCase)) { verb = RequestVerb.Seek; return true; }
+        if (word.Equals("stop", StringComparison.OrdinalIgnoreCase)) { verb = RequestVerb.Stop; return true; }
+        if (word.Equals("pause", StringComparison.OrdinalIgnoreCase)) { verb = RequestVerb.Pause; return true; }
+        if (word.Equals("resume", StringComparison.OrdinalIgnoreCase)) { verb = RequestVerb.Resume; return true; }
+        if (word.Equals("status", StringComparison.OrdinalIgnoreCase)) { verb = RequestVerb.Status; return true; }
+        if (word.Equals("subscribe", StringComparison.OrdinalIgnoreCase)) { verb = RequestVerb.Subscribe; return true; }
+        if (word.Equals("reload", StringComparison.OrdinalIgnoreCase)) { verb = RequestVerb.Reload; return true; }
+        if (word.Equals("config", StringComparison.OrdinalIgnoreCase)) { verb = RequestVerb.Config; return true; }
+        if (word.Equals("benchmark", StringComparison.OrdinalIgnoreCase)) { verb = RequestVerb.Benchmark; return true; }
+        if (word.Equals("voices", StringComparison.OrdinalIgnoreCase)) { verb = RequestVerb.Voices; return true; }
+        if (word.Equals("voiceinstall", StringComparison.OrdinalIgnoreCase)) { verb = RequestVerb.VoiceInstall; return true; }
+        if (word.Equals("voiceremove", StringComparison.OrdinalIgnoreCase)) { verb = RequestVerb.VoiceRemove; return true; }
+        if (word.Equals("render", StringComparison.OrdinalIgnoreCase)) { verb = RequestVerb.Render; return true; }
+        if (word.Equals("diagnostics", StringComparison.OrdinalIgnoreCase)) { verb = RequestVerb.Diagnostics; return true; }
+        if (word.Equals("shutdown", StringComparison.OrdinalIgnoreCase)) { verb = RequestVerb.Shutdown; return true; }
+        if (word.Equals("pausetoggle", StringComparison.OrdinalIgnoreCase)) { verb = RequestVerb.PauseToggle; return true; }
+        if (word.Equals("rate", StringComparison.OrdinalIgnoreCase)) { verb = RequestVerb.Rate; return true; }
+        if (word.Equals("shortcuts", StringComparison.OrdinalIgnoreCase)) { verb = RequestVerb.Shortcuts; return true; }
+        if (word.Equals("shortcutsconfigure", StringComparison.OrdinalIgnoreCase)) { verb = RequestVerb.ShortcutsConfigure; return true; }
+
         verb = default;
         return false;
     }

@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using VibeSuperTonic.Core.Audio;
 using VibeSuperTonic.Core.Ipc;
 using VibeSuperTonic.Core.Session;
@@ -35,6 +36,7 @@ public sealed partial class DaemonServer
     /// promptly, large enough that the base64 and JSON overheads are noise.</para>
     /// </summary>
     private const int RenderChunkSamples = 32768;
+    private static readonly short[] ZeroChunk = new short[RenderChunkSamples];
 
     /// <summary>
     /// A cap on silence across one render, in milliseconds. A guard: nothing a
@@ -103,10 +105,12 @@ public sealed partial class DaemonServer
         string? refusal = null;
         string? fallbackNotice = null;
         bool noEngines = false;
+        bool configReloaded = false;
+        int fallbackRate = TimeStretch.SupertonicSampleRate;
 
         lock (_utteranceGate)
         {
-            RefreshConfig(force: false);
+            RefreshConfigLocked(force: false, out configReloaded);
 
             string? requestedVoice = NonBlank(request.Voice) ?? NonBlank(_options.VoiceOverride);
             string? requestedLanguage = NonBlank(request.Language) ?? NonBlank(_options.LanguageOverride);
@@ -121,6 +125,12 @@ public sealed partial class DaemonServer
                     request with { Voice = requestedVoice, Language = requestedLanguage },
                     out fallbackNotice);
                 renderVoice = FirstStepVoice(steps) ?? requestedVoice ?? _config.ConfiguredVoice;
+                if (VibeSuperTonic.Core.Synthesis.VoiceId.TryParse(renderVoice, out var parsedVoice)
+                    && parsedVoice.MayBePiper
+                    && _config.PiperVoices.Config(parsedVoice.Bare) is { } pv)
+                {
+                    fallbackRate = pv.SampleRate;
+                }
             }
 
             chunkCount = steps.Count(x => x.Text is not null);
@@ -135,19 +145,19 @@ public sealed partial class DaemonServer
                     _utteranceStarted = true;
                     _switch?.ReevaluateWhenIdle();
                     var selection = engines.Select(renderVoice, out lease);
-                    // The whole admission policy, decided rather than emergent — trap 12 and
-                    // trap 14. It lives in Core because it is otherwise reachable only
-                    // through a fully built DaemonServer, which is to say not testable at
-                    // all; see RenderAdmission for why the press wins and what that costs.
                     refusal = RenderAdmission.Refuse(_session.State, selection.NeedsIdle, selection.Error);
                 }
             }
         }
         using var engine = lease;
+        if (configReloaded) ConfigReloaded?.Invoke();
         if (fallbackNotice is { Length: > 0 })
             Log($"render: {fallbackNotice}");
 
-        if (chunkCount == 0)
+        bool wantMarks = request.Marks == true;
+        bool hasSilenceOrMarks = steps.Any(s => s.SilenceMs > 0 || (wantMarks && s.Mark is not null));
+
+        if (chunkCount == 0 && !hasSilenceOrMarks)
         {
             // Not an error. A screen reader sends whatever the focused widget
             // held, and an empty label is a real thing that happens dozens of
@@ -160,27 +170,28 @@ public sealed partial class DaemonServer
             return;
         }
 
-        if (noEngines)
+        if (chunkCount > 0)
         {
-            await WriteAsync(writer, Response.Fail("this daemon has no engine"));
-            return;
+            if (noEngines)
+            {
+                await WriteAsync(writer, Response.Fail("this daemon has no engine"));
+                return;
+            }
+
+            if (refusal is not null)
+            {
+                await WriteAsync(writer, Response.Fail(refusal));
+                return;
+            }
+
+            if (engine is null)
+            {
+                await WriteAsync(writer, Response.Fail("the engine could not be held for this render"));
+                return;
+            }
         }
 
-        if (refusal is not null)
-        {
-            await WriteAsync(writer, Response.Fail(refusal));
-            return;
-        }
-
-        // Unreachable — a selection with no error and no NeedsIdle always pins —
-        // but a null here would be a NullReferenceException on the socket thread.
-        if (engine is null)
-        {
-            await WriteAsync(writer, Response.Fail("the engine could not be held for this render"));
-            return;
-        }
-
-        int rate = engine.SampleRate;
+        int rate = engine?.SampleRate ?? fallbackRate;
 
         // The format, before any audio. A caller writing a WAV header needs the
         // rate and cannot wait for the first samples to guess it.
@@ -199,21 +210,18 @@ public sealed partial class DaemonServer
         bool isSpeechdClient = string.Equals(
             request.ClientKind, Request.ClientKindSpeechd, StringComparison.OrdinalIgnoreCase);
 
-        bool wantMarks = request.Marks == true;
         var pendingMarks = new List<RenderMark>();
         long emitted = 0;                              // samples written so far, silence included
         int silenceBudgetMs = MaxRenderSilenceMs;
+        int renderedChunks = 0;
 
-        // Streams samples in bounded replies. A bookmark waiting rides on the
-        // FIRST reply written after it was reached, so its position and the audio
-        // that follows it arrive together.
-        async Task WriteSamplesAsync(short[] pcm)
+        // Streams samples in bounded replies without intermediate byte[] copies.
+        async Task WriteSamplesAsync(ReadOnlyMemory<short> pcm)
         {
             for (int at = 0; at < pcm.Length; at += RenderChunkSamples)
             {
                 int count = Math.Min(RenderChunkSamples, pcm.Length - at);
-                var bytes = new byte[count * 2];
-                Buffer.BlockCopy(pcm, at * 2, bytes, 0, bytes.Length);
+                string b64 = Convert.ToBase64String(MemoryMarshal.AsBytes(pcm.Span.Slice(at, count)));
 
                 IReadOnlyList<RenderMark>? marks = null;
                 if (pendingMarks.Count > 0)
@@ -225,7 +233,7 @@ public sealed partial class DaemonServer
                 await WriteAsync(writer, new Response
                 {
                     Ok = true,
-                    Audio = new AudioChunk(rate, 1, Convert.ToBase64String(bytes), Final: false, marks),
+                    Audio = new AudioChunk(rate, 1, b64, Final: false, marks),
                 });
 
                 emitted += count;
@@ -248,8 +256,13 @@ public sealed partial class DaemonServer
                 {
                     int ms = Math.Min(step.SilenceMs, silenceBudgetMs);
                     silenceBudgetMs -= ms;
-                    long samples = (long)rate * ms / 1000;
-                    if (samples > 0) await WriteSamplesAsync(new short[samples]);
+                    long remaining = (long)rate * ms / 1000;
+                    while (remaining > 0)
+                    {
+                        int n = (int)Math.Min(RenderChunkSamples, remaining);
+                        await WriteSamplesAsync(ZeroChunk.AsMemory(0, n));
+                        remaining -= n;
+                    }
                     continue;
                 }
 
@@ -259,7 +272,7 @@ public sealed partial class DaemonServer
                 var plan = step.Plan;
                 int stepRate = rate;
                 short[] pcm = await Task.Run(
-                    () => engine.Synthesize(chunk, plan.Synthesis, out stepRate, token), token);
+                    () => engine!.Synthesize(chunk, plan.Synthesis, out stepRate, token), token);
 
                 var scoped = step.ScopedSettings;
                 bool trimEdges = scoped?.TrimChunkEdges ?? renderOptions.TrimChunkEdges;
@@ -275,26 +288,28 @@ public sealed partial class DaemonServer
                 int keepTrail = step.HasAdjacentNextText && trimEdges
                     ? (step.MidSentenceAfter ? EdgeSilence.ClauseKeepMs : EdgeSilence.SentenceKeepMs)
                     : -1;
-                if (keepLead >= 0 || keepTrail >= 0)
-                    pcm = EdgeSilence.Trim(pcm, stepRate, keepLead, keepTrail);
 
                 double basePitchSemitones = scoped?.PitchSemitones ?? renderOptions.PitchSemitones;
                 double pitchSemitones = Math.Clamp(
                     basePitchSemitones + speechdPitchSemitones,
                     PitchShift.MinSemitones,
                     PitchShift.MaxSemitones);
-                double pitchFactor = PitchShift.SemitonesToFactor(pitchSemitones);
-                pcm = PitchShift.Apply(pcm, plan.StretchFactor, pitchFactor, stepRate);
-
-                if (stepRate != rate)
-                    pcm = PitchShift.ResampleToRate(pcm, stepRate, rate);
-
                 float baseGain = scoped is not null
                     ? SpeechRate.VolumeScale(scoped.VolumeTrimDb)
                     : renderOptions.VolumeScale;
-                SpeechRate.ApplyGain(pcm, baseGain * speechdGain);
+
+                pcm = ChunkPostProcessor.Process(
+                    pcm,
+                    sourceRate: stepRate,
+                    targetRate: rate,
+                    stretchFactor: plan.StretchFactor,
+                    pitchSemitones: pitchSemitones,
+                    gain: baseGain * speechdGain,
+                    keepLeadMs: keepLead,
+                    keepTrailMs: keepTrail);
 
                 await WriteSamplesAsync(pcm);
+                renderedChunks++;
             }
         }
         catch (OperationCanceledException)
@@ -305,22 +320,12 @@ public sealed partial class DaemonServer
         }
         catch (IOException)
         {
-            // THE CLIENT WENT AWAY MID-RENDER, WHICH IS A STOP AND NOT A FAULT.
-            // Under route B speechd terminates the module's child process on
-            // STOP, and Orca sends STOP on very nearly every keystroke — so this
-            // is the single most common way a render ends. It reached the
-            // catch-all below until 2026-08-28 and logged "render: failed" every
-            // time, which would have made the daemon log unreadable on the one
-            // machine where reading it matters most.
-            //
-            // Returning here also stops the synthesis: the loop is per chunk, so
-            // the utterance the user cancelled does not carry on being computed.
             return;
         }
         catch (Exception ex)
         {
             string why = $"{ex.GetType().Name}: {ex.Message.Split('\n')[0].Trim()}";
-            Log($"render: failed after {chunkCount} chunk(s): {why}");
+            Log($"render: failed after {renderedChunks}/{chunkCount} chunk(s): {why}");
             try { await WriteAsync(writer, Response.Fail($"render failed — {why}")); }
             catch (IOException) { /* the client went away first */ }
             return;
@@ -380,6 +385,7 @@ public sealed partial class DaemonServer
         var steps = new List<RenderStep>();
         var notices = new List<string>();
         double speechdScale = request.Rate is { } r ? SpeechRate.SpeechdRateScale(r) : 1.0;
+        bool hasTextChunk = false;
 
         foreach (var fragment in fragments)
         {
@@ -409,14 +415,19 @@ public sealed partial class DaemonServer
                             slice, options.Pronunciations, options.CompiledPronunciations, out _, sr.Language, options.TextCleanup);
                         if (string.IsNullOrWhiteSpace(spoken)) continue;
 
-                        bool first = !steps.Any(s => s.Text is not null);
+                        bool first = !hasTextChunk;
+                        bool isScopedOverride = !ReferenceEquals(sr.ScopedSettings, config.Settings);
+                        int maxChars = isScopedOverride ? sr.ScopedSettings.MaxChunkChars : options.MaxChunkChars;
+                        int minChars = isScopedOverride ? sr.ScopedSettings.MinChunkChars : options.MinChunkChars;
+
                         foreach (string chunk in SentenceChunker.Chunk(
-                                     spoken, options.MaxChunkChars, options.MinChunkChars,
+                                     spoken, maxChars, minChars,
                                      first ? options.LeadChunkChars : 0,
                                      first && options.CutSecondAtClause))
                         {
                             if (!string.IsNullOrWhiteSpace(chunk))
                             {
+                                hasTextChunk = true;
                                 steps.Add(new RenderStep(
                                     chunk,
                                     sr.Plan,

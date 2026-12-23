@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Text;
 using VibeSuperTonic.Core.Diagnostics;
 
@@ -66,7 +67,7 @@ internal static class DaemonLog
             // folder the way settings.json does.
             try
             {
-                string fallback = Path.Combine(Path.GetTempPath(), "vibesupertonicd.log");
+                string fallback = Path.Combine(Path.GetTempPath(), $"vibesupertonicd-{geteuid()}.log");
                 File.AppendAllText(fallback, "");
                 lock (Gate) _path = fallback;
                 Write($"data directory is not writable; logging to {fallback}");
@@ -74,6 +75,9 @@ internal static class DaemonLog
             catch { /* stderr only, then */ }
         }
     }
+
+    [DllImport("libc")]
+    private static extern uint geteuid();
 
     /// <summary>The file being written, or null when only stderr is available.</summary>
     public static string? LogPath { get { lock (Gate) return _path; } }

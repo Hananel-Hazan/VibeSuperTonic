@@ -66,7 +66,6 @@ public sealed class EngineRoutingSynthesizer : ISynthesizer
     private readonly HashSet<string> _calibrationAttempted = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, CancellationTokenSource> _calibrationTokens = new(StringComparer.OrdinalIgnoreCase);
     private bool _disposed;
-    private Task _calibration = Task.CompletedTask;
 
     /// <param name="supertonic">
     /// The provider-switching Supertonic synthesizer. Owned by the caller's
@@ -227,6 +226,15 @@ public sealed class EngineRoutingSynthesizer : ISynthesizer
         string? voiceId = requested?.Bare;
         string? modelPath = requested is { MayBePiper: true } ? _store.ModelPath(voiceId) : null;
 
+        // An explicitly piper-qualified voice that is not installed must fail
+        // honestly rather than silently falling through to Supertonic.
+        if (requested is { Engine: VoiceEngine.Piper } && modelPath is null)
+        {
+            string msg = $"Piper voice '{voiceId}' is not installed.";
+            _log($"engine: {msg}");
+            return new Selection(false, 0, msg);
+        }
+
         lock (_gate)
         {
             try
@@ -365,7 +373,7 @@ public sealed class EngineRoutingSynthesizer : ISynthesizer
 
         string path = _store.CalibrationPath(voiceId);
 
-        _calibration = Task.Run(() =>
+        _ = Task.Run(() =>
         {
             ISynthesizer? built = null;
             try
@@ -385,7 +393,7 @@ public sealed class EngineRoutingSynthesizer : ISynthesizer
                     DateTimeOffset.UtcNow,
                     voice.LengthScale);
 
-                if (!MaySaveCalibration(voiceId, modelPath, cts))
+                if (!MaySaveCalibration(voiceId, modelPath, path, cts))
                 {
                     _log($"calibrate: '{voiceId}' cancelled before save — voice was removed");
                     return;
@@ -508,7 +516,11 @@ public sealed class EngineRoutingSynthesizer : ISynthesizer
         _calibrationTokens[voiceId] = cts;
 
         string path = _store.CalibrationPath(voiceId);
-        _calibration = Task.Run(() =>
+        // Pin synth (without marking _pinnedVoices as an active render) so a
+        // concurrent voice switch defers disposal until calibration exits.
+        _pins[synth] = _pins.GetValueOrDefault(synth) + 1;
+
+        _ = Task.Run(() =>
         {
             try
             {
@@ -523,7 +535,7 @@ public sealed class EngineRoutingSynthesizer : ISynthesizer
                     // en_GB-vctk-medium ships 1.4 and the difference is 16%.
                     voice.LengthScale);
 
-                if (!MaySaveCalibration(voiceId, modelPath, cts))
+                if (!MaySaveCalibration(voiceId, modelPath, path, cts))
                 {
                     _log($"calibrate: '{voiceId}' cancelled before save — voice was removed");
                     return;
@@ -542,9 +554,6 @@ public sealed class EngineRoutingSynthesizer : ISynthesizer
             }
             catch (ObjectDisposedException)
             {
-                // The daemon is shutting down, or the voice changed under it.
-                // Neither is a fault, and a stack-shaped line in the log for an
-                // ordinary exit is how a clean shutdown gets read as a crash.
                 _log($"calibrate: '{voiceId}' abandoned — the voice is no longer loaded");
             }
             catch (Exception ex)
@@ -554,20 +563,25 @@ public sealed class EngineRoutingSynthesizer : ISynthesizer
             }
             finally
             {
+                Release(synth, voice: null);
                 ReleaseCalibrationToken(voiceId, cts);
             }
         });
     }
 
-    private bool MaySaveCalibration(string voiceId, string modelPath, CancellationTokenSource cts)
+    private bool MaySaveCalibration(string voiceId, string modelPath, string calibrationPath, CancellationTokenSource cts)
     {
-        if (cts.IsCancellationRequested || !File.Exists(modelPath)) return false;
+        string? dir = Path.GetDirectoryName(calibrationPath);
+        if (cts.IsCancellationRequested || !File.Exists(modelPath)
+            || (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)))
+            return false;
         lock (_gate)
         {
             return !_disposed
                    && _calibrationTokens.TryGetValue(voiceId, out var active)
                    && ReferenceEquals(active, cts)
-                   && File.Exists(modelPath);
+                   && File.Exists(modelPath)
+                   && (string.IsNullOrEmpty(dir) || Directory.Exists(dir));
         }
     }
 

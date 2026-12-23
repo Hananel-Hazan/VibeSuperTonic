@@ -44,10 +44,11 @@ internal static class DotNetRuntime
     public enum Arch { X64, X86 }
 
     /// <summary>
-    /// True when a <c>Microsoft.NETCore.App</c> of at least
-    /// <see cref="RequiredMajor"/> is installed for <paramref name="arch"/>.
+    /// True when a <c>Microsoft.NETCore.App</c> of <see cref="RequiredMajor"/>
+    /// is installed for <paramref name="arch"/>. A framework-dependent COM host
+    /// rolls forward across minor versions only, not major versions.
     /// </summary>
-    public static bool IsInstalled(Arch arch) => InstalledMajors(arch).Any(m => m >= RequiredMajor);
+    public static bool IsInstalled(Arch arch) => InstalledMajors(arch).Any(m => m == RequiredMajor);
 
     /// <summary>
     /// Human-readable summary for the Status tab — the installed majors, so a
@@ -58,7 +59,7 @@ internal static class DotNetRuntime
     {
         var majors = InstalledMajors(arch).Distinct().OrderBy(m => m).ToArray();
         if (majors.Length == 0) return "no .NET runtime found";
-        if (majors.Any(m => m >= RequiredMajor)) return $"installed (.NET {string.Join(", ", majors)})";
+        if (majors.Any(m => m == RequiredMajor)) return $"installed (.NET {string.Join(", ", majors)})";
         return $"found .NET {string.Join(", ", majors)}, but {RequiredMajor} is required";
     }
 

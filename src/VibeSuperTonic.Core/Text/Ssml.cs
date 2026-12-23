@@ -97,6 +97,7 @@ public static class Ssml
         var sb = new System.Text.StringBuilder(text.Length);
         var tags = new TagScanner(text);
         bool noMoreComments = false;
+        bool noMoreCdata = false;
 
         for (int i = SkipProlog(text, 0); i < text.Length;)
         {
@@ -109,6 +110,24 @@ public static class Ssml
                 continue;
             }
 
+            if (text[i] == '<' && string.CompareOrdinal(text, i, "<![CDATA[", 0, 9) == 0)
+            {
+                int close = noMoreCdata ? -1 : text.IndexOf("]]>", i + 9, StringComparison.Ordinal);
+                if (close >= 0)
+                {
+                    // CDATA carries literal text (never entity-decoded); flush decoded
+                    // segments cleanly by appending raw CDATA directly here? Since Strip
+                    // decodes at the end, escape '&' inside CDATA? Even cleaner: decode
+                    // non-CDATA chunks directly into sb as we go!
+                    sb.Append(text, i + 9, close - (i + 9));
+                    i = close + 3;
+                    continue;
+                }
+                noMoreCdata = true;
+                sb.Append(text[i++]);
+                continue;
+            }
+
             if (text[i] == '<' && tags.TagEnd(i) is { } end)
             {
                 sb.Append(' ');
@@ -116,11 +135,13 @@ public static class Ssml
                 continue;
             }
 
-            sb.Append(text[i]);
+            int start = i;
             i++;
+            while (i < text.Length && text[i] != '<') i++;
+            sb.Append(Entities.Decode(text[start..i]));
         }
 
-        return CollapseWhitespace(Entities.Decode(sb.ToString()));
+        return CollapseWhitespace(sb.ToString());
     }
 
     /// <summary>
@@ -266,15 +287,14 @@ public static class Ssml
 
             if (!int.TryParse(
                     digits,
-                    hex ? System.Globalization.NumberStyles.HexNumber
+                    hex ? System.Globalization.NumberStyles.AllowHexSpecifier
                         : System.Globalization.NumberStyles.None,
                     System.Globalization.CultureInfo.InvariantCulture,
                     out int code))
                 return null;
 
-            // Surrogates and out-of-range values are not characters. Left as
-            // written rather than replaced, so nothing is invented.
-            if (code < 0 || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF))
+            // NUL, surrogates and out-of-range values are not valid XML characters.
+            if (code <= 0 || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF))
                 return null;
 
             return char.ConvertFromUtf32(code);

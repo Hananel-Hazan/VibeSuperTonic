@@ -58,6 +58,7 @@ public sealed class ProviderSwitchingSynthesizer : ISynthesizer
 
     private BenchmarkProfile? _profile;
     private long _profileMtime = long.MinValue;
+    private string? _lastBadProvider;
 
     /// <summary>
     /// Where render timings go. Created lazily on the first render so a daemon
@@ -259,12 +260,18 @@ public sealed class ProviderSwitchingSynthesizer : ISynthesizer
         string preference = settings.Provider?.Trim().ToLowerInvariant() ?? ProviderPreference.Auto;
         if (!ProviderPreference.IsKnown(preference))
         {
-            // A typo in settings.json must not silently mean "auto" — that is a
-            // setting the user believes they have set. Say it once per change and
-            // carry on with the default.
-            _log($"inference: settings.json Provider is '{settings.Provider}', which is not " +
-                 $"auto, cpu or gpu — using auto");
+            // A typo in settings.json must not silently mean "auto" — say it once per change.
+            if (!string.Equals(_lastBadProvider, settings.Provider, StringComparison.Ordinal))
+            {
+                _lastBadProvider = settings.Provider;
+                _log($"inference: settings.json Provider is '{settings.Provider}', which is not " +
+                     $"auto, cpu or gpu — using auto");
+            }
             preference = ProviderPreference.Auto;
+        }
+        else
+        {
+            _lastBadProvider = null;
         }
 
         // The facts a stored profile is compared against, built exactly as
@@ -460,11 +467,13 @@ public sealed class ProviderSwitchingSynthesizer : ISynthesizer
         // ObjectDisposedException case below. The mid-render swap replaces
         // _current only after the call it is recovering from has thrown.
         ISynthesizer current;
+        ExecutionDecision previous;
         string provider;
         lock (_gate)
         {
             current = _current;
-            provider = _decision.Provider;
+            previous = _decision;
+            provider = previous.Provider;
         }
 
         try
@@ -474,10 +483,7 @@ public sealed class ProviderSwitchingSynthesizer : ISynthesizer
         catch (ObjectDisposedException) when (Replaced(current) is { } replacement)
         {
             // Not the GPU: an idle-time swap disposed the session between the
-            // capture above and the call. The session reads Idle while the speechd
-            // module's render is mid-utterance, and Dispose waits only for renders
-            // already inside Synthesize. Latching the GPU off for this would throw
-            // away the GPU session the swap just built; take that one instead.
+            // capture above and the call.
             return call(replacement);
         }
         catch (Exception ex) when (
@@ -486,7 +492,6 @@ public sealed class ProviderSwitchingSynthesizer : ISynthesizer
             !cancellationToken.IsCancellationRequested &&
             CouldBeTheProvider(ex))
         {
-            var previous = _decision;
             var cpu = FallBackToCpu(ex, provider);
             if (cpu is null) throw;
             onFallback?.Invoke();
@@ -497,11 +502,6 @@ public sealed class ProviderSwitchingSynthesizer : ISynthesizer
             }
             catch (Exception again) when (again.GetType() == ex.GetType())
             {
-                // THE CPU FAILED THE SAME WAY, WHICH IS PROOF THE GPU WAS NOT AT
-                // FAULT. Latching it off for the life of the process on that
-                // evidence is how a broken voice id cost a user their GPU until
-                // they next restarted the daemon. Put it back and let the real
-                // error travel.
                 Unlatch(previous, again);
                 throw;
             }
@@ -678,11 +678,13 @@ public sealed class ProviderSwitchingSynthesizer : ISynthesizer
     public async Task PreloadAsync(CancellationToken cancellationToken = default)
     {
         ISynthesizer current;
+        ExecutionDecision previous;
         string provider;
         lock (_gate)
         {
             current = _current;
-            provider = _decision.Provider;
+            previous = _decision;
+            provider = previous.Provider;
         }
 
         try
@@ -692,11 +694,20 @@ public sealed class ProviderSwitchingSynthesizer : ISynthesizer
         catch (Exception ex) when (
             provider != ExecutionProviders.Cpu &&
             ex is not OperationCanceledException &&
-            !cancellationToken.IsCancellationRequested)
+            !cancellationToken.IsCancellationRequested &&
+            CouldBeTheProvider(ex))
         {
             var cpu = FallBackToCpu(ex, provider);
             if (cpu is null) throw;
-            await cpu.PreloadAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await cpu.PreloadAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception again) when (again.GetType() == ex.GetType())
+            {
+                Unlatch(previous, again);
+                throw;
+            }
         }
     }
 

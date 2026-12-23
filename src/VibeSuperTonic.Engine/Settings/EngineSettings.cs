@@ -66,7 +66,7 @@ internal sealed class EngineSettings
     public bool?  TrimLeadingSilence  { get; set; }
     public TextCleanupOptions? TextCleanup { get; set; }
 
-    public Dictionary<string, VoiceOverride> PerVoice { get; set; } = new();
+    public Dictionary<string, VoiceOverride> PerVoice { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// Keys this build does not know about, carried through a read/write cycle
@@ -88,8 +88,8 @@ internal sealed class EngineSettings
     /// <summary>Per-voice resolution: <c>PerVoice[id].Knob</c> if set, else <c>this.Knob</c>.</summary>
     public EngineSettings ResolveFor(string voiceId)
     {
-        if (string.IsNullOrEmpty(voiceId)) return this;
-        if (!PerVoice.TryGetValue(voiceId, out var pv)) return this;
+        if (string.IsNullOrEmpty(voiceId) || PerVoice is null || PerVoice.Count == 0) return this;
+        if (!TryGetVoiceOverride(voiceId, out var pv)) return this;
         return new EngineSettings
         {
             TotalStep           = pv.TotalStep != 0 ? pv.TotalStep : TotalStep,
@@ -97,7 +97,7 @@ internal sealed class EngineSettings
             EngineSpeed         = pv.EngineSpeed > 0 ? pv.EngineSpeed : EngineSpeed,
             DspRate             = pv.DspRate > 0 ? pv.DspRate : DspRate,
             DefaultVoice        = pv.DefaultVoice ?? DefaultVoice,
-            VolumeTrimDb        = pv.VolumeTrimDb,
+            VolumeTrimDb        = pv.VolumeTrimDb ?? VolumeTrimDb,
             // Tier B: the voice's value only when it names one. A voice entry
             // used to be a whole EngineSettings, whose initialisers supplied
             // MaxChunkChars = 200 for a key the file did not have — so every
@@ -110,6 +110,9 @@ internal sealed class EngineSettings
             RateClampCeiling    = pv.RateClampCeiling is > 0 and var rc ? rc : RateClampCeiling,
             OnnxThreads         = pv.OnnxThreads ?? OnnxThreads,
             OnnxInterOpThreads  = pv.OnnxInterOpThreads is > 0 and var io ? io : OnnxInterOpThreads,
+            UseDirectML         = UseDirectML,
+            GpuOnBattery        = GpuOnBattery,
+            DirectMLDeviceId    = DirectMLDeviceId,
             TailSilenceMs       = TailSilenceMs,
             AutoDetectLanguage  = AutoDetectLanguage,
             LanguageVoices      = LanguageVoices,
@@ -119,6 +122,21 @@ internal sealed class EngineSettings
             TrimLeadingSilence  = pv.TrimLeadingSilence ?? TrimLeadingSilence,
             TextCleanup         = TextCleanup,
         };
+    }
+
+    private bool TryGetVoiceOverride(string voiceId, out VoiceOverride pv)
+    {
+        if (PerVoice.TryGetValue(voiceId, out pv!)) return true;
+        foreach (var kv in PerVoice)
+        {
+            if (string.Equals(kv.Key, voiceId, StringComparison.OrdinalIgnoreCase))
+            {
+                pv = kv.Value;
+                return true;
+            }
+        }
+        pv = null!;
+        return false;
     }
 }
 
@@ -135,7 +153,7 @@ internal sealed class VoiceOverride
     public float   EngineSpeed         { get; set; }
     public float   DspRate             { get; set; }
     public string? DefaultVoice        { get; set; }
-    public float   VolumeTrimDb        { get; set; }
+    public float?  VolumeTrimDb        { get; set; }
 
     public int?    MaxChunkChars       { get; set; }
     public int?    MinChunkChars       { get; set; }
@@ -175,20 +193,18 @@ internal static class EngineSettingsCache
     private const string DefaultSub    = "Default";
     private const string PerVoiceSub   = "PerVoice";
 
+    private sealed record CachedState(
+        string Path,
+        long MtimeTicks,
+        bool LoadedFromFile,
+        EngineSettings Settings);
+
     private static readonly object _gate = new();
-    // Stored as Ticks (long, 8 bytes) instead of DateTime to avoid torn reads
-    // on x86 — DateTime is a struct of two 4-byte fields and isn't atomic on
-    // 32-bit hosts. Engine x86 build runs inside 32-bit SAPI clients (Lingoes,
-    // Balabolka 32-bit, …); a torn read would compare bogus halves and produce
-    // either spurious reloads or stale cache. <c>Volatile.Read</c> + 64-bit
-    // value gives us atomic semantics on both bitnesses.
-    private static long _cachedMtimeTicks = DateTime.MinValue.Ticks;
-    private static EngineSettings _cached = new();
-    private static bool _everLoaded;
+    private static CachedState? _state;
 
     /// <summary>
     /// Returns the latest settings, reloading only when <c>settings.json</c>'s
-    /// mtime has moved (or on first call).
+    /// path or mtime has moved (or on first call).
     /// </summary>
     public static EngineSettings Resolve()
     {
@@ -197,49 +213,54 @@ internal static class EngineSettingsCache
         try { mtimeTicks = File.Exists(path) ? File.GetLastWriteTimeUtc(path).Ticks : DateTime.MinValue.Ticks; }
         catch { mtimeTicks = DateTime.MinValue.Ticks; }
 
-        // Volatile.Read so the JIT can't hoist the comparison above a concurrent
-        // write inside the lock. Once everLoaded flips to true under lock, every
-        // subsequent reader sees a coherent (mtime, cached) pair.
-        if (Volatile.Read(ref _everLoaded) && Volatile.Read(ref _cachedMtimeTicks) == mtimeTicks)
-            return _cached;
+        // Single atomic immutable snapshot read: prevents torn (path, mtime, settings)
+        // observations across both x86 and x64 hosts.
+        var snap = Volatile.Read(ref _state);
+        if (snap is not null
+            && snap.MtimeTicks == mtimeTicks
+            && string.Equals(snap.Path, path, StringComparison.OrdinalIgnoreCase))
+            return snap.Settings;
+
         lock (_gate)
         {
-            if (_everLoaded && _cachedMtimeTicks == mtimeTicks) return _cached;
+            snap = _state;
+            if (snap is not null
+                && snap.MtimeTicks == mtimeTicks
+                && string.Equals(snap.Path, path, StringComparison.OrdinalIgnoreCase))
+                return snap.Settings;
+
             var loaded = TryLoadFile(path, out bool transientIoError);
             if (loaded is null)
             {
                 if (transientIoError)
                 {
                     // Transient I/O lock (e.g. anti-virus scan or concurrent replace):
-                    // keep current settings AND do NOT advance _cachedMtimeTicks so the
-                    // next Speak retries once the lock clears (#144).
-                    if (!_everLoaded)
-                    {
-                        _cached = ReadFromLegacyRegistry();
-                        _loadedFromFile = false;
-                    }
-                    return _cached;
+                    // keep current settings AND do NOT advance mtime so the next Speak
+                    // retries once the lock clears (#144).
+                    if (snap is not null) return snap.Settings;
+                    var fallback = ReadFromLegacyRegistry();
+                    Volatile.Write(ref _state, new CachedState(path, DateTime.MinValue.Ticks, false, fallback));
+                    return fallback;
                 }
-                if (_everLoaded && _loadedFromFile)
+                if (snap is { LoadedFromFile: true }
+                    && string.Equals(snap.Path, path, StringComparison.OrdinalIgnoreCase))
                 {
                     // A file this process read successfully is now missing or
                     // malformed JSON. Keep the settings in force rather than dropping
                     // every voice to built-in defaults mid-session (review item 66).
                     // Remember the mtime so the broken file is not re-parsed on every Speak.
-                    _cachedMtimeTicks = mtimeTicks;
-                    return _cached;
+                    var kept = snap with { MtimeTicks = mtimeTicks };
+                    Volatile.Write(ref _state, kept);
+                    return kept.Settings;
                 }
             }
-            _cached = loaded ?? ReadFromLegacyRegistry();
-            _loadedFromFile = loaded is not null;
-            _cachedMtimeTicks = mtimeTicks;
-            _everLoaded = true;
-            return _cached;
+
+            var resolved = loaded ?? ReadFromLegacyRegistry();
+            var next = new CachedState(path, mtimeTicks, loaded is not null, resolved);
+            Volatile.Write(ref _state, next);
+            return resolved;
         }
     }
-
-    /// <summary>Whether <see cref="_cached"/> came from settings.json rather than the legacy registry or defaults.</summary>
-    private static bool _loadedFromFile;
 
     /// <summary>The parsed file, or null when it is absent or does not parse.</summary>
     private static EngineSettings? TryLoadFile(string path, out bool transientIoError)
@@ -251,7 +272,13 @@ internal static class EngineSettingsCache
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read,
                 FileShare.ReadWrite | FileShare.Delete);
             var parsed = JsonSerializer.Deserialize(fs, EngineSettingsJsonContext.Default.EngineSettings);
-            if (parsed is not null) return parsed;
+            if (parsed is not null)
+            {
+                parsed.PerVoice = parsed.PerVoice is null
+                    ? new Dictionary<string, VoiceOverride>(StringComparer.OrdinalIgnoreCase)
+                    : new Dictionary<string, VoiceOverride>(parsed.PerVoice, StringComparer.OrdinalIgnoreCase);
+                return parsed;
+            }
         }
         catch (IOException) { transientIoError = true; }
         catch (UnauthorizedAccessException) { transientIoError = true; }

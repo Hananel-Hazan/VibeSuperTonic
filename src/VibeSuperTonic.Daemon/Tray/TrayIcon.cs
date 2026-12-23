@@ -45,6 +45,7 @@ internal sealed class TrayIcon : IDisposable
     private readonly Func<bool> _uiAttached;
     private readonly Action<string> _log;
 
+    private readonly object _stateLock = new();
     private readonly CancellationTokenSource _stopping = new();
     private CancellationTokenSource? _watcherStopping;
     private bool _disposed;
@@ -54,6 +55,7 @@ internal sealed class TrayIcon : IDisposable
     private string? _watcher;
     private string? _busName;
     private string? _watcherOwner;
+    private string _status = "not started";
 
     private TrayState _state = TrayState.Idle;
     private bool _paused;
@@ -100,7 +102,11 @@ internal sealed class TrayIcon : IDisposable
     /// so, because "there is no tray icon and nothing said why" is precisely the
     /// failure this field exists to prevent.
     /// </summary>
-    public string Status { get; private set; } = "not started";
+    public string Status
+    {
+        get { lock (_stateLock) return _status; }
+        private set { lock (_stateLock) _status = value; }
+    }
 
     public async Task StartAsync()
     {
@@ -113,11 +119,11 @@ internal sealed class TrayIcon : IDisposable
             return;
         }
 
+        Connection? connection = null;
         try
         {
-            var connection = new Connection(address);
-            await connection.ConnectAsync();
-            _connection = connection;
+            connection = new Connection(address);
+            await connection.ConnectAsync().ConfigureAwait(false);
 
             // A well-known name of the shape the specification suggests. Hosts
             // accept the unique name too, but some log a complaint about it, and
@@ -126,66 +132,97 @@ internal sealed class TrayIcon : IDisposable
             string busName = $"org.kde.StatusNotifierItem-{Environment.ProcessId}-1";
             try
             {
-                await RequestNameAsync(connection, busName);
+                await PortalDbus.RequestNameAsync(connection, busName).ConfigureAwait(false);
             }
             catch (DBusException ex) when (connection.UniqueName is { Length: > 0 } unique)
             {
                 // A Flatpak may not own names it was not granted, and its proxy
                 // refuses with ServiceUnknown. The specification accepts the
-                // unique name, and KDE's watcher takes any name on the bus. Until
-                // 2026-10-16 this exception left the Flatpak with no tray icon,
-                // unnoticed because the snap's icon sat in the same tray.
+                // unique name, and KDE's watcher takes any name on the bus.
                 _log($"tray: cannot own {busName} ({ex.ErrorName}); registering as {unique}");
                 busName = unique;
             }
 
-            _menu = new TrayMenu(Rows(), _log);
+            var menu = new TrayMenu(Rows(), _log);
             connection.AddMethodHandler(new StatusNotifierItem(
-                view: () => new TrayView(_state, _uiAttached(), ToolTip()),
-                activate: OpenWindow,
+                view: SnapshotView,
+                activate: () => _ = Task.Run(OpenWindow),
                 secondaryActivate: () => Invoke(RequestVerb.Toggle),
                 log: _log));
-            connection.AddMethodHandler(_menu);
+            connection.AddMethodHandler(menu);
 
-            string? watcher = await RegisterAsync(connection, busName);
+            string? watcher = await RegisterAsync(connection, busName).ConfigureAwait(false);
             if (watcher is null)
             {
+                connection.Dispose();
+                connection = null;
                 Status = "no tray icon: nothing on the session bus implements "
                        + $"{WellKnownKde} or {WellKnownX}";
                 _log(Status);
                 return;
             }
 
-            Registered(watcher, busName, await OwnerOfAsync(connection, watcher));
-            _log($"tray icon {Status}");
-            var watcherStopping = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token);
-            _watcherStopping = watcherStopping;
-            _ = Task.Run(() => FollowWatcherAsync(connection, watcherStopping.Token));
+            string? owner = await PortalDbus.OwnerOfAsync(connection, watcher).ConfigureAwait(false);
+            CancellationTokenSource watcherStopping;
+            lock (_stateLock)
+            {
+                if (_disposed)
+                {
+                    connection.Dispose();
+                    connection = null;
+                    return;
+                }
+                _connection = connection;
+                _menu = menu;
+                _watcher = watcher;
+                _busName = busName;
+                _watcherOwner = owner;
+                _status = $"registered with {watcher} as {busName}";
+                watcherStopping = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token);
+                _watcherStopping = watcherStopping;
+            }
 
-            // A tray whose bus connection dies looks exactly like a tray that was
-            // never built — the icon disappears and nothing anywhere says why.
-            // This is the same lesson the audio-device loss taught in a louder
-            // register: the failure has to reach somewhere a person will look.
+            var liveConn = connection;
+            connection = null;
+            _log($"tray icon {Status}");
+            _ = Task.Run(() => FollowWatcherAsync(liveConn, watcherStopping.Token));
+
             // Stop FollowWatcherAsync first (#137) so a dead bus does not poll
             // every 15 s forever or overwrite LostBusStatus.
-            _ = connection.DisconnectedAsync().ContinueWith(t =>
+            _ = liveConn.DisconnectedAsync().ContinueWith(t =>
             {
                 try { watcherStopping.Cancel(); } catch (ObjectDisposedException) { }
-                if (!_disposed)
+                bool disposed;
+                lock (_stateLock) disposed = _disposed;
+                if (!disposed)
                 {
-                    Status = LostBusStatus(t);
-                    _log(Status);
+                    string lost = LostBusStatus(t);
+                    Status = lost;
+                    _log(lost);
                 }
             }, TaskScheduler.Default);
         }
         catch (Exception ex)
         {
+            connection?.Dispose();
             // A tray that cannot be built is a cosmetic loss; a daemon that
             // cannot start is a hotkey that silently does nothing. This is the
             // whole reason the failure is caught rather than thrown.
             Status = $"no tray icon: {ex.GetType().Name}: {ex.Message}";
             _log(Status);
         }
+    }
+
+    private TrayView SnapshotView()
+    {
+        TrayState state;
+        string tip;
+        lock (_stateLock)
+        {
+            state = _state;
+            tip = FormatToolTipLocked();
+        }
+        return new TrayView(state, _uiAttached(), tip);
     }
 
     // ------------------------------------------------------------- the stream
@@ -196,60 +233,66 @@ internal sealed class TrayIcon : IDisposable
     /// </summary>
     public void OnSessionEvent(SessionEvent evt)
     {
-        var before = (_state, _paused, _notice, _sentences);
-
-        switch (evt.Kind)
+        bool changed;
+        lock (_stateLock)
         {
-            case SessionEventKind.StateChanged when evt.State == SpeechState.Preparing:
-                _state = TrayState.Preparing;
-                _paused = false;
+            var before = (_state, _paused, _notice, _sentences);
 
-                // Text and Notice ride on the Preparing transition and only
-                // there — which is exactly why the tooltip can say how much
-                // there is to read 28 ms after the press, rather than when the
-                // first audio arrives ~750 ms later.
-                _notice = evt.Notice ?? "";
-                _sentences = evt.Text is { } text ? CountSentences(text) : 0;
-                break;
-
-            case SessionEventKind.StateChanged when evt.State is { } state:
-                _state = state switch
-                {
-                    SpeechState.Speaking => TrayState.Speaking,
-                    SpeechState.Preparing => TrayState.Preparing,
-                    _ => TrayState.Idle,
-                };
-                // The notice is NOT cleared here. A Notice (item 42: nothing
-                // speakable) or an Error arrives just before the Idle that ends
-                // the utterance, so clearing it on Idle meant the hotkey user,
-                // who has only this tooltip, never saw either. It lasts until the
-                // next press, whose Preparing replaces it.
-                if (_state == TrayState.Idle)
-                {
-                    _sentences = 0;
+            switch (evt.Kind)
+            {
+                case SessionEventKind.StateChanged when evt.State == SpeechState.Preparing:
+                    _state = TrayState.Preparing;
                     _paused = false;
-                }
-                break;
 
-            case SessionEventKind.Paused:
-                _paused = true;
-                break;
+                    // Text and Notice ride on the Preparing transition and only
+                    // there — which is exactly why the tooltip can say how much
+                    // there is to read 28 ms after the press, rather than when the
+                    // first audio arrives ~750 ms later.
+                    _notice = evt.Notice ?? "";
+                    _sentences = evt.Text is { } text ? CountSentences(text) : 0;
+                    break;
 
-            case SessionEventKind.Resumed:
-                _paused = false;
-                break;
+                case SessionEventKind.StateChanged when evt.State is { } state:
+                    _state = state switch
+                    {
+                        SpeechState.Speaking => TrayState.Speaking,
+                        SpeechState.Preparing => TrayState.Preparing,
+                        _ => TrayState.Idle,
+                    };
+                    // The notice is NOT cleared here. A Notice (item 42: nothing
+                    // speakable) or an Error arrives just before the Idle that ends
+                    // the utterance, so clearing it on Idle meant the hotkey user,
+                    // who has only this tooltip, never saw either. It lasts until the
+                    // next press, whose Preparing replaces it.
+                    if (_state == TrayState.Idle)
+                    {
+                        _sentences = 0;
+                        _paused = false;
+                    }
+                    break;
 
-            case SessionEventKind.Error:
-                _notice = evt.Message ?? "";
-                break;
+                case SessionEventKind.Paused:
+                    _paused = true;
+                    break;
 
-            // Item 42. Like an Error, it stays until the next Preparing.
-            case SessionEventKind.Notice:
-                _notice = evt.Notice ?? "";
-                break;
+                case SessionEventKind.Resumed:
+                    _paused = false;
+                    break;
+
+                case SessionEventKind.Error:
+                    _notice = evt.Message ?? "";
+                    break;
+
+                // Item 42. Like an Error, it stays until the next Preparing.
+                case SessionEventKind.Notice:
+                    _notice = evt.Notice ?? "";
+                    break;
+            }
+
+            changed = before != (_state, _paused, _notice, _sentences);
         }
 
-        if (before != (_state, _paused, _notice, _sentences)) Refresh();
+        if (changed) Refresh();
     }
 
     /// <summary>Called when a window attaches or detaches: the icon carries that too.</summary>
@@ -257,17 +300,29 @@ internal sealed class TrayIcon : IDisposable
 
     private void Refresh()
     {
-        if (_connection is null || _menu is null) return;
+        Connection? connection;
+        TrayMenu? menu;
+        lock (_stateLock)
+        {
+            connection = _connection;
+            menu = _menu;
+        }
+        if (connection is null || menu is null) return;
 
-        EmitSignal(StatusNotifierItem.ItemPath, ItemInterface, "NewIcon");
-        EmitSignal(StatusNotifierItem.ItemPath, ItemInterface, "NewToolTip");
+        EmitSignal(connection, StatusNotifierItem.ItemPath, ItemInterface, "NewIcon");
+        EmitSignal(connection, StatusNotifierItem.ItemPath, ItemInterface, "NewToolTip");
 
         // Two of the four rows change with state, and a host that has already
         // read the layout will not read it again unless told.
-        EmitLayoutUpdated(_menu.NextRevision());
+        EmitLayoutUpdated(connection, menu.NextRevision());
     }
 
     internal string ToolTip()
+    {
+        lock (_stateLock) return FormatToolTipLocked();
+    }
+
+    private string FormatToolTipLocked()
     {
         string head = _state switch
         {
@@ -279,10 +334,6 @@ internal sealed class TrayIcon : IDisposable
             _ => "idle — press the hotkey to read the selection",
         };
 
-        // The notice is the reason this tooltip was worth building: an R-9
-        // truncation and a selection that never changed both reach the user
-        // here or nowhere. Before SessionEvent.Notice existed they went only to
-        // vst-ctl's stderr, which in the hotkey path is nobody.
         return _notice.Length == 0 ? head : $"{head}\n{_notice}";
     }
 
@@ -313,16 +364,16 @@ internal sealed class TrayIcon : IDisposable
         // vst-ctl is, which is what keeps the hotkey and this menu item
         // behaving identically.
         new MenuRow(1,
-            () => _state == TrayState.Idle ? "Read the selection" : "Stop reading",
+            () => { lock (_stateLock) return _state == TrayState.Idle ? "Read the selection" : "Stop reading"; },
             () => Invoke(RequestVerb.Toggle)),
 
         // Item 92 + Batch 0 Paused/Resumed events: show exact next action.
         new MenuRow(6,
-            () => _paused ? "Resume reading" : "Pause reading",
+            () => { lock (_stateLock) return _paused ? "Resume reading" : "Pause reading"; },
             () => Invoke(RequestVerb.PauseToggle))
-        { Visible = () => _state != TrayState.Idle },
+        { Visible = () => { lock (_stateLock) return _state != TrayState.Idle; } },
 
-        new MenuRow(2, () => "Open the window", OpenWindow),
+        new MenuRow(2, () => "Open the window", () => _ = Task.Run(OpenWindow)),
 
         new MenuRow(3, () => "", () => { }, IsSeparator: true),
 
@@ -337,9 +388,9 @@ internal sealed class TrayIcon : IDisposable
         // Only while snapd holds an update back because we are running. Never
         // applied without this click or the notification's; see SnapUpdateWatch.
         new MenuRow(5,
-            () => $"Update now (revision {_pendingUpdate} is ready)",
-            _updateNow)
-        { Visible = () => _pendingUpdate != 0 },
+            () => $"Update now (revision {Volatile.Read(ref _pendingUpdate)} is ready)",
+            () => _ = Task.Run(_updateNow))
+        { Visible = () => Volatile.Read(ref _pendingUpdate) != 0 },
     ];
 
     private int _pendingUpdate;
@@ -351,13 +402,16 @@ internal sealed class TrayIcon : IDisposable
     /// </summary>
     public void OnUpdatePending(int revision)
     {
-        _pendingUpdate = revision;
+        Volatile.Write(ref _pendingUpdate, revision);
         Refresh();
-        if (_connection is { } connection)
+        UpdatePrompt? prompt = null;
+        lock (_stateLock)
         {
-            _prompt ??= new UpdatePrompt(connection, _updateNow, _log);
-            _ = _prompt.ShowAsync(revision);
+            if (!_disposed && _connection is { } connection)
+                prompt = _prompt ??= new UpdatePrompt(connection, _updateNow, _log);
         }
+        if (prompt is not null)
+            _ = prompt.ShowAsync(revision);
     }
 
     /// <summary>
@@ -515,12 +569,20 @@ internal sealed class TrayIcon : IDisposable
         {
             try
             {
-                await Task.Delay(TimeSpan.FromSeconds(15), token);
+                await Task.Delay(TimeSpan.FromSeconds(15), token).ConfigureAwait(false);
                 if (token.IsCancellationRequested) return;
+                string? watcher;
+                string? busName;
+                lock (_stateLock)
+                {
+                    watcher = _watcher;
+                    busName = _busName;
+                }
+                if (watcher is null || busName is null) return;
                 await FollowOnceAsync(
-                    () => OwnerOfAsync(connection, _watcher!),
-                    () => RegisterAsync(connection, _busName!),
-                    token);
+                    () => PortalDbus.OwnerOfAsync(connection, watcher),
+                    () => RegisterAsync(connection, busName),
+                    token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) { return; }
             catch (Exception ex)
@@ -536,44 +598,57 @@ internal sealed class TrayIcon : IDisposable
     /// <summary>A registration that the watcher accepted, and what status reports for it.</summary>
     internal void Registered(string watcher, string busName, string? watcherOwner)
     {
-        _watcher = watcher;
-        _busName = busName;
-        _watcherOwner = watcherOwner;
-        Status = $"registered with {watcher} as {busName}";
+        lock (_stateLock)
+        {
+            _watcher = watcher;
+            _busName = busName;
+            _watcherOwner = watcherOwner;
+            _status = $"registered with {watcher} as {busName}";
+        }
     }
 
-    /// <summary>
-    /// One look at the watcher, and <see cref="Status"/> kept true to it (review
-    /// item 60). It used to stay "registered" for as long as the watcher was gone,
-    /// so <c>status</c> described an icon nobody could see, which is the failure
-    /// the field exists to report. A re-registration the watcher refuses is tried
-    /// again on the next look rather than taken as done.
-    /// </summary>
     internal async Task FollowOnceAsync(Func<Task<string?>> ownerOf, Func<Task<string?>> register, CancellationToken token = default)
     {
         if (token.IsCancellationRequested) return;
-        string? owner = await ownerOf();
-        if (token.IsCancellationRequested || owner == _watcherOwner) return;
+        string? owner = await ownerOf().ConfigureAwait(false);
+        string? currentOwner;
+        string? currentWatcher;
+        string? currentBusName;
+        lock (_stateLock)
+        {
+            currentOwner = _watcherOwner;
+            currentWatcher = _watcher;
+            currentBusName = _busName;
+        }
+        if (token.IsCancellationRequested || owner == currentOwner) return;
 
         if (owner is null)
         {
-            _watcherOwner = null;
-            Status = $"no tray icon: the status watcher {_watcher} left the session bus; "
-                   + "registering again when it returns";
-            _log(Status);
+            string msg = $"no tray icon: the status watcher {currentWatcher} left the session bus; "
+                       + "registering again when it returns";
+            lock (_stateLock)
+            {
+                _watcherOwner = null;
+                _status = msg;
+            }
+            _log(msg);
             return;
         }
 
-        string? watcher = await register();
+        string? watcher = await register().ConfigureAwait(false);
         if (watcher is null)
         {
-            _watcherOwner = null;                              // so the next look tries again
-            Status = $"no tray icon: the status watcher returned and refused {_busName}; trying again";
-            _log(Status);
+            string msg = $"no tray icon: the status watcher returned and refused {currentBusName}; trying again";
+            lock (_stateLock)
+            {
+                _watcherOwner = null;                          // so the next look tries again
+                _status = msg;
+            }
+            _log(msg);
             return;
         }
 
-        Registered(watcher, _busName!, owner);
+        Registered(watcher, currentBusName!, owner);
         _log("tray icon re-registered: the status watcher restarted");
     }
 
@@ -594,55 +669,6 @@ internal sealed class TrayIcon : IDisposable
     }
 
     // ---------------------------------------------------------------- the bus
-
-    /// <summary>Who owns a bus name, or null when nobody does.</summary>
-    private static async Task<string?> OwnerOfAsync(Connection connection, string name)
-    {
-        MessageBuffer Build()
-        {
-            using var writer = connection.GetMessageWriter();
-            writer.WriteMethodCallHeader(
-                destination: "org.freedesktop.DBus",
-                path: "/org/freedesktop/DBus",
-                @interface: "org.freedesktop.DBus",
-                member: "GetNameOwner",
-                signature: "s");
-            writer.WriteString(name);
-            return writer.CreateMessage();
-        }
-
-        try
-        {
-            return await connection.CallMethodAsync(Build(), (Message m, object? _) => m.GetBodyReader().ReadString());
-        }
-        catch (DBusException)
-        {
-            return null;                                       // NameHasNoOwner
-        }
-    }
-
-    // MessageWriter is a ref struct, so composing a message and awaiting the call
-    // cannot happen in the same scope. Each of these builds in a local function
-    // and awaits outside it — the reason for the shape, so it does not get
-    // "simplified" back into a compiler error.
-    private static Task RequestNameAsync(Connection connection, string name)
-    {
-        return connection.CallMethodAsync(Build());
-
-        MessageBuffer Build()
-        {
-            using var writer = connection.GetMessageWriter();
-            writer.WriteMethodCallHeader(
-                destination: "org.freedesktop.DBus",
-                path: "/org/freedesktop/DBus",
-                @interface: "org.freedesktop.DBus",
-                member: "RequestName",
-                signature: "su");
-            writer.WriteString(name);
-            writer.WriteUInt32(0);
-            return writer.CreateMessage();
-        }
-    }
 
     /// <summary>
     /// Register with whichever watcher is there. Both names are live on Mint —
@@ -669,7 +695,7 @@ internal sealed class TrayIcon : IDisposable
 
             try
             {
-                await connection.CallMethodAsync(Build());
+                await connection.CallMethodAsync(Build()).ConfigureAwait(false);
                 return watcher;
             }
             catch (DBusException)
@@ -683,62 +709,74 @@ internal sealed class TrayIcon : IDisposable
     }
 
     /// <summary>A signal with no arguments — NewIcon, NewToolTip.</summary>
-    private void EmitSignal(string path, string @interface, string member)
+    private static void EmitSignal(Connection connection, string path, string @interface, string member)
     {
-        if (_connection is not { } connection) return;
+        try
+        {
+            using var writer = connection.GetMessageWriter();
+            writer.WriteSignalHeader(
+                destination: null,
+                path: path,
+                @interface: @interface,
+                member: member,
+                signature: "");
 
-        using var writer = connection.GetMessageWriter();
-        writer.WriteSignalHeader(
-            destination: null,
-            path: path,
-            @interface: @interface,
-            member: member,
-            signature: "");
-
-        connection.TrySendMessage(writer.CreateMessage());
+            connection.TrySendMessage(writer.CreateMessage());
+        }
+        catch (ObjectDisposedException)
+        {
+            // Disposing concurrently with a late session event.
+        }
     }
 
     /// <summary>
     /// <c>LayoutUpdated(u revision, i parent)</c>, written inline rather than
     /// through a body callback.
-    ///
-    /// <para><b>Deliberate, and the second time this bit.</b> A
-    /// <c>MessageWriter</c> handed to an <c>Action&lt;MessageWriter&gt;</c> is
-    /// <em>copied</em>, so the arguments land in the copy and the signal goes out
-    /// declaring <c>ui</c> over an empty body. The bus answers a malformed
-    /// message by disconnecting the sender, so the symptom is not "the menu
-    /// failed to update" — it is the icon disappearing the first time the daemon
-    /// starts speaking. See <c>StatusNotifierItem.WriteProperties</c> for the
-    /// same mistake caught the same way.</para>
     /// </summary>
-    private void EmitLayoutUpdated(uint revision)
+    private static void EmitLayoutUpdated(Connection connection, uint revision)
     {
-        if (_connection is not { } connection) return;
+        try
+        {
+            using var writer = connection.GetMessageWriter();
+            writer.WriteSignalHeader(
+                destination: null,
+                path: TrayMenu.MenuPath,
+                @interface: "com.canonical.dbusmenu",
+                member: "LayoutUpdated",
+                signature: "ui");
 
-        using var writer = connection.GetMessageWriter();
-        writer.WriteSignalHeader(
-            destination: null,
-            path: TrayMenu.MenuPath,
-            @interface: "com.canonical.dbusmenu",
-            member: "LayoutUpdated",
-            signature: "ui");
+            writer.WriteUInt32(revision);
+            writer.WriteInt32(0);
 
-        writer.WriteUInt32(revision);
-        writer.WriteInt32(0);
-
-        connection.TrySendMessage(writer.CreateMessage());
+            connection.TrySendMessage(writer.CreateMessage());
+        }
+        catch (ObjectDisposedException)
+        {
+            // Disposing concurrently with a late session event.
+        }
     }
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        try { _watcherStopping?.Cancel(); } catch (ObjectDisposedException) { }
+        Connection? conn;
+        UpdatePrompt? prompt;
+        CancellationTokenSource? watcherStopping;
+        lock (_stateLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            conn = _connection;
+            _connection = null;
+            prompt = _prompt;
+            _prompt = null;
+            watcherStopping = _watcherStopping;
+            _watcherStopping = null;
+        }
+        try { watcherStopping?.Cancel(); } catch (ObjectDisposedException) { }
         try { _stopping.Cancel(); } catch (ObjectDisposedException) { }
-        _prompt?.Dispose();
-        var conn = Interlocked.Exchange(ref _connection, null);
+        prompt?.Dispose();
         conn?.Dispose();
-        _watcherStopping?.Dispose();
+        watcherStopping?.Dispose();
         _stopping.Dispose();
         _clicks.Dispose();
     }

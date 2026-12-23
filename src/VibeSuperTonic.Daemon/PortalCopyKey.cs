@@ -1,4 +1,5 @@
 using Tmds.DBus.Protocol;
+using VibeSuperTonic.Core.IO;
 
 namespace VibeSuperTonic.Daemon;
 
@@ -44,10 +45,7 @@ internal interface ICopyKey
 /// </summary>
 internal sealed class PortalCopyKey : ICopyKey, IDisposable
 {
-    private const string Service = "org.freedesktop.portal.Desktop";
-    private const string ObjectPath = "/org/freedesktop/portal/desktop";
     private const string RemoteDesktop = "org.freedesktop.portal.RemoteDesktop";
-    private const string Request = "org.freedesktop.portal.Request";
 
     private const uint KeyboardDevice = 1;
     /// <summary>"Persist until revoked" in the portal's vocabulary.</summary>
@@ -67,12 +65,13 @@ internal sealed class PortalCopyKey : ICopyKey, IDisposable
     private readonly Action<string> _log;
     private readonly Func<Task>? _setUpOverride;
     private readonly object _lock = new();
+    private readonly CancellationTokenSource _stopping = new();
     private Task? _setup;
     private Connection? _connection;
     private string? _session;
     private string? _setupFailure;
     private bool _disposed;
-    private int _requestCounter;
+    private int _sessionCounter;
 
     public PortalCopyKey(string dataDir, Action<string> log, Func<Task>? setUpOverride = null)
     {
@@ -97,6 +96,7 @@ internal sealed class PortalCopyKey : ICopyKey, IDisposable
             _connection = null;
             _session = null;
         }
+        try { _stopping.Cancel(); } catch (ObjectDisposedException) { }
         conn?.Dispose();
     }
 
@@ -168,19 +168,19 @@ internal sealed class PortalCopyKey : ICopyKey, IDisposable
                 throw new InvalidOperationException("no session bus, so the daemon was started outside the desktop session");
 
             connection = new Connection(address);
-            await connection.ConnectAsync();
-            string sender = connection.UniqueName![1..].Replace('.', '_');
+            await connection.ConnectAsync().ConfigureAwait(false);
+            string sessionToken = $"vst_{Environment.ProcessId}_{Interlocked.Increment(ref _sessionCounter)}";
 
-            var created = await RequestAsync(connection, sender, "CreateSession",
-                token => BuildCreateSession(connection, token), TimeSpan.FromSeconds(10));
+            var created = await RequestAsync(connection, "CreateSession",
+                token => BuildCreateSession(connection, token, sessionToken), TimeSpan.FromSeconds(10)).ConfigureAwait(false);
             string session = created["session_handle"].GetString();
 
             string? saved = ReadToken();
-            await RequestAsync(connection, sender, "SelectDevices",
-                token => BuildSelectDevices(connection, session, token, saved), TimeSpan.FromSeconds(10));
+            await RequestAsync(connection, "SelectDevices",
+                token => BuildSelectDevices(connection, session, token, saved), TimeSpan.FromSeconds(10)).ConfigureAwait(false);
 
-            var started = await RequestAsync(connection, sender, "Start",
-                token => BuildStart(connection, session, token), DialogPatience);
+            var started = await RequestAsync(connection, "Start",
+                token => BuildStart(connection, session, token), DialogPatience).ConfigureAwait(false);
 
             if (started.TryGetValue("restore_token", out var fresh))
                 WriteToken(fresh.GetString());
@@ -207,6 +207,10 @@ internal sealed class PortalCopyKey : ICopyKey, IDisposable
             connection = null;
             _log("auto-copy: the desktop granted keyboard access");
         }
+        catch (OperationCanceledException) when (_disposed)
+        {
+            connection?.Dispose();
+        }
         catch (Exception ex)
         {
             connection?.Dispose();
@@ -221,44 +225,14 @@ internal sealed class PortalCopyKey : ICopyKey, IDisposable
     private sealed class PortalDeniedException() : Exception("denied");
 
     /// <summary>
-    /// One portal call that answers later, on a <c>Request</c> object. The reply
-    /// signal is subscribed to <b>before</b> the call: the portal may answer
-    /// before the method call returns, and a subscription made afterwards would
-    /// wait for ever for a signal that had already gone.
+    /// One portal call that answers later, on a <c>Request</c> object.
     /// </summary>
     private async Task<Dictionary<string, VariantValue>> RequestAsync(
-        Connection connection, string sender, string member,
+        Connection connection, string member,
         Func<string, MessageBuffer> build, TimeSpan patience)
     {
-        string token = $"vstreq{Environment.ProcessId}_{Interlocked.Increment(ref _requestCounter)}";
-        string requestPath = $"/org/freedesktop/portal/desktop/request/{sender}/{token}";
-        var answer = new TaskCompletionSource<(uint Code, Dictionary<string, VariantValue> Results)>(
-            TaskCreationOptions.RunContinuationsAsynchronously);
-
-        using var subscription = await connection.AddMatchAsync(
-            new MatchRule { Type = MessageType.Signal, Interface = Request, Member = "Response", Path = requestPath },
-            (Message m, object? _) =>
-            {
-                var r = m.GetBodyReader();
-                uint code = r.ReadUInt32();
-                var results = r.ReadDictionaryOfStringToVariantValue();
-                return (code, results);
-            },
-            (Exception? ex, (uint Code, Dictionary<string, VariantValue> Results) e, object? _, object? _) =>
-            {
-                if (ex is not null) answer.TrySetException(ex);
-                else answer.TrySetResult(e);
-            },
-            flags: ObserverFlags.None,
-            emitOnCapturedContext: false);
-
-        await connection.CallMethodAsync(build(token));
-
-        var finished = await Task.WhenAny(answer.Task, Task.Delay(patience));
-        if (finished != answer.Task)
-            throw new TimeoutException($"{member}: no answer within {patience.TotalSeconds:0} s");
-
-        var (code, results) = await answer.Task;
+        var (code, results) = await PortalDbus.RequestAsync(
+            connection, "vstreq", member, build, patience, _stopping.Token).ConfigureAwait(false);
         // 0 success, 1 the user cancelled, 2 anything else.
         if (code == 1) throw new PortalDeniedException();
         if (code != 0) throw new InvalidOperationException($"{member}: the portal answered {code}");
@@ -268,16 +242,16 @@ internal sealed class PortalCopyKey : ICopyKey, IDisposable
     // MessageWriter is built and used in one method and never handed to a callback:
     // passing it on copies it, and the copy's writes are lost, which the bus answers
     // by closing the connection ("Connection closed by peer", found 2026-10-30).
-    private static MessageBuffer BuildCreateSession(Connection connection, string token)
+    private static MessageBuffer BuildCreateSession(Connection connection, string token, string sessionToken)
     {
         using var writer = connection.GetMessageWriter();
         writer.WriteMethodCallHeader(
-            destination: Service, path: ObjectPath, @interface: RemoteDesktop,
+            destination: PortalDbus.PortalService, path: PortalDbus.PortalPath, @interface: RemoteDesktop,
             member: "CreateSession", signature: "a{sv}");
         writer.WriteDictionary(new Dictionary<string, VariantValue>
         {
             ["handle_token"] = token,
-            ["session_handle_token"] = "vst" + Environment.ProcessId,
+            ["session_handle_token"] = sessionToken,
         });
         return writer.CreateMessage();
     }
@@ -294,7 +268,7 @@ internal sealed class PortalCopyKey : ICopyKey, IDisposable
 
         using var writer = connection.GetMessageWriter();
         writer.WriteMethodCallHeader(
-            destination: Service, path: ObjectPath, @interface: RemoteDesktop,
+            destination: PortalDbus.PortalService, path: PortalDbus.PortalPath, @interface: RemoteDesktop,
             member: "SelectDevices", signature: "oa{sv}");
         writer.WriteObjectPath(session);
         writer.WriteDictionary(options);
@@ -305,7 +279,7 @@ internal sealed class PortalCopyKey : ICopyKey, IDisposable
     {
         using var writer = connection.GetMessageWriter();
         writer.WriteMethodCallHeader(
-            destination: Service, path: ObjectPath, @interface: RemoteDesktop,
+            destination: PortalDbus.PortalService, path: PortalDbus.PortalPath, @interface: RemoteDesktop,
             member: "Start", signature: "osa{sv}");
         writer.WriteObjectPath(session);
         writer.WriteString("");                                   // parent window
@@ -317,7 +291,7 @@ internal sealed class PortalCopyKey : ICopyKey, IDisposable
     {
         using var writer = connection.GetMessageWriter();
         writer.WriteMethodCallHeader(
-            destination: Service, path: ObjectPath, @interface: RemoteDesktop,
+            destination: PortalDbus.PortalService, path: PortalDbus.PortalPath, @interface: RemoteDesktop,
             member: "NotifyKeyboardKeycode", signature: "oa{sv}iu");
         writer.WriteObjectPath(session);
         writer.WriteDictionary(new Dictionary<string, VariantValue>());
@@ -334,7 +308,7 @@ internal sealed class PortalCopyKey : ICopyKey, IDisposable
 
     private void WriteToken(string token)
     {
-        try { File.WriteAllText(_tokenFile, token); }
+        try { AtomicFile.WriteAllText(_tokenFile, token, privatePermissions: true); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             _log($"auto-copy: could not remember the permission ({ex.Message}); the desktop will ask again next start");

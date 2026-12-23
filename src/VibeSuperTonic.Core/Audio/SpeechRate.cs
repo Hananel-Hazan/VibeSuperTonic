@@ -186,7 +186,9 @@ public static class SpeechRate
     /// under what dB arithmetic would otherwise permit.
     /// </summary>
     public static float VolumeScale(float volumeTrimDb) =>
-        (float)Math.Pow(10.0, Math.Clamp(volumeTrimDb, -12f, 6f) / 20.0);
+        !float.IsFinite(volumeTrimDb)
+            ? 1f
+            : (float)Math.Pow(10.0, Math.Clamp(volumeTrimDb, -12f, 6f) / 20.0);
 
     /// <summary>
     /// Scale PCM in place, saturating rather than wrapping. A wrap turns a loud
@@ -194,13 +196,15 @@ public static class SpeechRate
     /// </summary>
     public static void ApplyGain(short[] pcm, float scale)
     {
-        if (Math.Abs(scale - 1f) < 0.001f) return;
+        ArgumentNullException.ThrowIfNull(pcm);
+        if (!float.IsFinite(scale) || Math.Abs(scale - 1f) < 0.001f) return;
+        double gain = scale;
         for (int i = 0; i < pcm.Length; i++)
         {
-            int v = (int)(pcm[i] * scale);
-            if (v > short.MaxValue) v = short.MaxValue;
-            else if (v < short.MinValue) v = short.MinValue;
-            pcm[i] = (short)v;
+            double v = pcm[i] * gain;
+            if (v >= short.MaxValue) pcm[i] = short.MaxValue;
+            else if (v <= short.MinValue) pcm[i] = short.MinValue;
+            else pcm[i] = (short)(int)v;
         }
     }
 }

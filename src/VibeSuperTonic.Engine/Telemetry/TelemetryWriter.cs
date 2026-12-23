@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json;
+using VibeSuperTonic.Core.Diagnostics;
+using VibeSuperTonic.Core.IO;
 using VibeSuperTonic.Core.Telemetry;
 using VibeSuperTonic.Engine.Settings;
 using VibeSuperTonic.Engine.Synth;
@@ -39,6 +41,7 @@ internal static class TelemetryWriter
     public const int SchemaVersion = 3;
 
     private static readonly object _gate = new();
+    private static readonly object _logGate = new();
     private static readonly int _pid = Environment.ProcessId;
     private static readonly Process _self = Process.GetCurrentProcess();
     private static readonly string _processName = SafeProcessName();
@@ -95,17 +98,18 @@ internal static class TelemetryWriter
             // snapshot, so the snapshot reflects post-reset state on the next tick.
             CheckResetMarker(resetMarker);
 
-            // If the caller has no synthesis exception to report, surface the
-            // adapter's most recent DML event instead — that's how silent
-            // GPU→CPU fallbacks become visible to the user. A real synth error
-            // always wins because it's the more actionable signal.
-            string errToReport = lastError ?? "";
-            if (errToReport.Length == 0) errToReport = SupertonicAdapter.LastDeviceEvent;
-
             // #118: hold _gate before _self.Refresh() and across all mutable CPU/latch
             // state so concurrent Speak() threads never race on shared Process _self.
             lock (_gate)
             {
+                // Latch any non-empty synth error so MarkIdle() preserves it until
+                // BeginUtterance() starts a new utterance. If there is no latched
+                // error, surface the adapter's most recent DML event instead.
+                if (!string.IsNullOrEmpty(lastError)) _lastError = lastError;
+                string errToReport = !string.IsNullOrEmpty(lastError)
+                    ? lastError
+                    : (_lastError.Length > 0 ? _lastError : SupertonicAdapter.LastDeviceEvent);
+
                 // One Process for the life of the host, refreshed per tick. A fresh
                 // GetCurrentProcess() each tick allocated a Process (and a handle)
                 // per update that nothing disposed (review item 68).
@@ -144,6 +148,7 @@ internal static class TelemetryWriter
                     VoiceId = voiceId ?? "",
                     CurrentText = textSnippet ?? "",
                     LastError = errToReport,
+                    Provider = SupertonicAdapter.EffectiveProvider,
                     TotalStep = totalStep,
                     EngineSpeed = engineSpeed,
                     DspRate = dspRate,
@@ -178,7 +183,7 @@ internal static class TelemetryWriter
 
             // Successful write — clear the failure signature so a future
             // recurrence will log again.
-            _lastFailureSignature = null;
+            lock (_logGate) _lastFailureSignature = null;
         }
         catch (Exception ex)
         {
@@ -195,6 +200,7 @@ internal static class TelemetryWriter
     private static double _lastRollingRtf;
     private static double _lastFirstByteMs;
     private static int _lastOnnxThreads;
+    private static string _lastError = "";
 
     /// <summary>
     /// Start of a new utterance: forget the previous one's figures.
@@ -212,6 +218,7 @@ internal static class TelemetryWriter
             _lastRollingRtf = 0;
             _lastFirstByteMs = 0;
             _lastOnnxThreads = 0;
+            _lastError = "";
         }
     }
 
@@ -311,12 +318,12 @@ internal static class TelemetryWriter
         try
         {
             if (!File.Exists(resetMarker)) return;
-            // Tell the adapter to drop its shared session at the next Synthesize.
-            // We delete the marker first so a slow filesystem can't double-trigger.
-            try { File.Delete(resetMarker); } catch { /* will retry next tick */ }
+            // Delete the marker first so a slow or locked filesystem cannot
+            // double-trigger RequestReset on every 1 Hz tick.
+            File.Delete(resetMarker);
             SupertonicAdapter.RequestReset();
         }
-        catch { /* never let a marker check break telemetry */ }
+        catch { /* never let a marker check break telemetry; will retry next tick */ }
     }
 
     /// <summary>Collapse NaN/±Infinity to 0 so JSON serialization can't throw.</summary>
@@ -324,18 +331,8 @@ internal static class TelemetryWriter
 
     private static void WriteAtomic(string filePath, SessionSnapshot snap)
     {
-        // Write to a sibling temp file then rename — readers either see the old
-        // contents or the new contents, never a half-written file.
-        string tmp = filePath + ".tmp";
         var bytes = JsonSerializer.SerializeToUtf8Bytes(snap, SnapshotJsonContext.Default.SessionSnapshot);
-        File.WriteAllBytes(tmp, bytes);
-        try { File.Move(tmp, filePath, overwrite: true); }
-        catch
-        {
-            // File.Move with overwrite can fail under AV scans; fall back to delete+move.
-            try { if (File.Exists(filePath)) File.Delete(filePath); } catch { }
-            File.Move(tmp, filePath);
-        }
+        AtomicFile.WriteAllBytes(filePath, bytes);
     }
 
     /// <summary>
@@ -345,8 +342,11 @@ internal static class TelemetryWriter
     /// </summary>
     private static void Heartbeat(string filePath)
     {
-        if (!File.Exists(filePath)) return;
-        try { File.SetLastWriteTimeUtc(filePath, DateTime.UtcNow); } catch { }
+        lock (_gate)
+        {
+            if (!File.Exists(filePath)) return;
+            try { File.SetLastWriteTimeUtc(filePath, DateTime.UtcNow); } catch { }
+        }
     }
 
     private static void RemoveOwnedFiles()
@@ -370,30 +370,35 @@ internal static class TelemetryWriter
     private static void LogFailure(string where, Exception ex)
     {
         string sig = where + "|" + ex.GetType().Name + "|" + ex.Message;
-        if (sig == _lastFailureSignature) return;
-        _lastFailureSignature = sig;
-        try
+        lock (_logGate)
         {
-            string logDir = DataPaths.LogsDir;
-            // If LogsDir itself isn't writable, the catch below swallows it —
-            // we tried our best to surface the problem.
-            Directory.CreateDirectory(logDir);
-            string logPath = Path.Combine(logDir, "engine.log");
-            File.AppendAllText(logPath,
-                $"[{DateTime.Now:HH:mm:ss.fff}] TelemetryWriter.{where} EXCEPTION: " +
-                $"{ex.GetType().Name}: {ex.Message}{Environment.NewLine}");
-        }
-        catch
-        {
-            // Last-ditch: try the user's TEMP. If even that fails, give up.
+            if (sig == _lastFailureSignature) return;
+            _lastFailureSignature = sig;
             try
             {
-                string fallback = Path.Combine(Path.GetTempPath(), "VibeSuperTonic-engine.log");
-                File.AppendAllText(fallback,
+                string logDir = DataPaths.LogsDir;
+                // If LogsDir itself isn't writable, the catch below swallows it —
+                // we tried our best to surface the problem.
+                Directory.CreateDirectory(logDir);
+                string logPath = Path.Combine(logDir, "engine.log");
+                LogRotation.RollIfNeeded(logPath);
+                File.AppendAllText(logPath,
                     $"[{DateTime.Now:HH:mm:ss.fff}] TelemetryWriter.{where} EXCEPTION: " +
                     $"{ex.GetType().Name}: {ex.Message}{Environment.NewLine}");
             }
-            catch { }
+            catch
+            {
+                // Last-ditch: try the user's TEMP. If even that fails, give up.
+                try
+                {
+                    string fallback = Path.Combine(Path.GetTempPath(), "VibeSuperTonic-engine.log");
+                    LogRotation.RollIfNeeded(fallback);
+                    File.AppendAllText(fallback,
+                        $"[{DateTime.Now:HH:mm:ss.fff}] TelemetryWriter.{where} EXCEPTION: " +
+                        $"{ex.GetType().Name}: {ex.Message}{Environment.NewLine}");
+                }
+                catch { }
+            }
         }
     }
 

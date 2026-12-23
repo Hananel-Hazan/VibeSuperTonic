@@ -1,5 +1,3 @@
-using System.Security.Cryptography;
-using System.Text;
 using VibeSuperTonic.Core.Synthesis;
 
 namespace VibeSuperTonic.Daemon;
@@ -65,20 +63,24 @@ internal static class MachineFacts
     /// travels when it should not — which is strictly better than a daemon that
     /// re-benchmarks on every start because its identity keeps changing.</para>
     /// </summary>
-    public static string MachineId()
+    private static readonly Lazy<string> CachedMachineId = new(ComputeMachineId);
+    private static readonly Lazy<string> CachedCpuName = new(ComputeCpuName);
+
+    public static string MachineId() => CachedMachineId.Value;
+
+    private static string ComputeMachineId()
     {
         string? raw = ReadFirstLine("/etc/machine-id")
                       ?? ReadFirstLine("/var/lib/dbus/machine-id")
                       ?? SafeHostName();
 
-        if (string.IsNullOrWhiteSpace(raw)) return "unknown-machine";
-
-        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes("vibesupertonic-benchmark\n" + raw.Trim()));
-        return Convert.ToHexString(hash, 0, 8).ToLowerInvariant();
+        return BenchmarkMachine.HashMachineId(raw);
     }
 
     /// <summary>Model name from <c>/proc/cpuinfo</c>, for a human reading the profile.</summary>
-    public static string CpuName()
+    public static string CpuName() => CachedCpuName.Value;
+
+    private static string ComputeCpuName()
     {
         try
         {

@@ -53,13 +53,13 @@ public sealed record FlatpakPeer(string AppId, bool Inside)
     {
         get
         {
-            if (!_resolved)
+            if (!Volatile.Read(ref _resolved))
             {
-                _current = Detect(Environment.GetEnvironmentVariable, AppContext.BaseDirectory,
-                                  File.Exists, TryReadAllText);
-                _resolved = true;
+                Volatile.Write(ref _current, Detect(Environment.GetEnvironmentVariable, AppContext.BaseDirectory,
+                                                    File.Exists, TryReadAllText));
+                Volatile.Write(ref _resolved, true);
             }
-            return _current;
+            return Volatile.Read(ref _current);
         }
     }
 

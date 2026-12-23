@@ -57,7 +57,10 @@ public sealed class PiperVoiceInstaller
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(modelsRoot);
         _modelsRoot = modelsRoot;
-        _downloaders = downloaders ?? (m => new ModelDownloader(modelsRoot, m));
+        // Concurrency 1 guarantees the .onnx weights always finish and move into
+        // place before the .onnx.json config, preserving the store's "both or
+        // neither" invariant on interrupted downloads.
+        _downloaders = downloaders ?? (m => new ModelDownloader(modelsRoot, m, maxConcurrency: 1));
     }
 
     /// <summary>Where voices live, whether or not the directory exists.</summary>
@@ -159,6 +162,10 @@ public sealed class PiperVoiceInstaller
                 $"the catalog entry '{voice.Id}' is not a voice id — it names a directory, " +
                 "and this is a path. Nothing was downloaded.");
 
+        if (voice.Files.Count == 0 || voice.Files.Any(f => !StorePath.IsSafeFileName(f.Name)))
+            return new VoiceInstallResult(false, voice.Id,
+                $"the catalog entry '{voice.Id}' names an unsafe file path. Nothing was downloaded.");
+
         string dir = DirectoryFor(voice.Id);
 
         try
@@ -194,6 +201,7 @@ public sealed class PiperVoiceInstaller
 
         if (!IsInstalled(voice.Id))
         {
+            await PruneAsync(voice, manifest, CancellationToken.None);
             // Belt and braces: the downloader said yes and the store's own rule
             // says no. That can only mean the manifest and the store disagree
             // about where a file lands, which is a wiring bug worth naming
@@ -275,13 +283,17 @@ public sealed class PiperVoiceInstaller
     {
         try
         {
+            string dir = DirectoryFor(voice.Id);
+            string dirPrefix = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+
             foreach (var entry in manifest.Files)
             {
-                // Resolved rather than combined: this loop DELETES, so a manifest
-                // path that escapes the store would delete a file outside it —
-                // and an entry whose hash cannot match is precisely how a crafted
-                // catalog would reach this line. See StorePath.
-                if (StorePath.Under(_modelsRoot, entry.Path) is not { } full) continue;
+                // Resolved rather than combined, AND constrained strictly under
+                // this voice's own directory: this loop DELETES, so a crafted
+                // entry must never touch another voice or the shared ONNX store.
+                if (StorePath.Under(_modelsRoot, entry.Path) is not { } full
+                    || !full.StartsWith(dirPrefix, StringComparison.Ordinal))
+                    continue;
                 if (!File.Exists(full)) continue;
                 if (await ModelDownloader.VerifyAsync(full, entry, ct)) continue;
                 try { File.Delete(full); } catch { }
@@ -293,11 +305,12 @@ public sealed class PiperVoiceInstaller
             // while preserving *.part files so the next install can resume.
             foreach (var entry in manifest.Files)
             {
-                if (StorePath.Under(_modelsRoot, entry.Path) is not { } full) continue;
+                if (StorePath.Under(_modelsRoot, entry.Path) is not { } full
+                    || !full.StartsWith(dirPrefix, StringComparison.Ordinal))
+                    continue;
                 if (File.Exists(full)) try { File.Delete(full); } catch { }
             }
 
-            string dir = DirectoryFor(voice.Id);
             string cal = Path.Combine(dir, CalibrationFileName);
             if (File.Exists(cal)) try { File.Delete(cal); } catch { }
             if (Directory.Exists(dir) && !Directory.EnumerateFileSystemEntries(dir).Any())

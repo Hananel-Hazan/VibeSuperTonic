@@ -38,12 +38,12 @@ public sealed record SnapPeer(string Instance, string Uid)
     {
         get
         {
-            if (!_resolved)
+            if (!Volatile.Read(ref _resolved))
             {
-                _current = Detect(Environment.GetEnvironmentVariable, AppContext.BaseDirectory);
-                _resolved = true;
+                Volatile.Write(ref _current, Detect(Environment.GetEnvironmentVariable, AppContext.BaseDirectory));
+                Volatile.Write(ref _resolved, true);
             }
-            return _current;
+            return Volatile.Read(ref _current);
         }
     }
 

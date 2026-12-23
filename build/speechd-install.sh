@@ -553,7 +553,7 @@ fi
 already="$(active_declarations "$conf" || true)"
 for name in "${offered[@]}"; do
     [[ "$name" == "$MODULE_NAME" ]] && continue
-    grep -qx "$name" <<< "$already" && continue
+    grep -qxF -- "$name" <<< "$already" && continue
     printf '%s\n' "$(declaration_for "$name")" >> "$conf"
 done
 

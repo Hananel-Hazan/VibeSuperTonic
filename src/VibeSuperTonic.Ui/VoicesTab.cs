@@ -79,6 +79,7 @@ public sealed class VoicesTab : UserControl
     private int _statusSeq;
     private int _installSeq;
     private bool _loading;
+    private bool _removing;
     internal Func<VoiceEntry, Task<bool>>? ConfirmLicenceForTest { get; set; }
 
     public VoicesTab(DaemonClient client)
@@ -120,9 +121,9 @@ public sealed class VoicesTab : UserControl
         var refresh = new Button { Content = "Refresh" };
         refresh.Click += async (_, _) => await RefreshAsync(null, force: true);
 
-        _search.TextChanged += (_, _) => Render();
-        _language.SelectionChanged += (_, _) => { if (!_loading) Render(); };
-        _quality.SelectionChanged += (_, _) => Render();
+        _search.TextChanged += (_, _) => RenderAvailable();
+        _language.SelectionChanged += (_, _) => { if (!_loading) RenderAvailable(); };
+        _quality.SelectionChanged += (_, _) => RenderAvailable();
 
         refresh.SetValue(DockPanel.DockProperty, Dock.Left);
         refresh.Margin = new Thickness(0, 0, 8, 0);
@@ -213,7 +214,13 @@ public sealed class VoicesTab : UserControl
 
         try
         {
-            var reply = await _client.SendAsync(new Request { Verb = RequestVerb.Voices });
+            // Ask voices and config concurrently so refreshing the tab takes one
+            // IPC round trip instead of two.
+            var voicesTask = _client.SendAsync(new Request { Verb = RequestVerb.Voices });
+            var configTask = _client.SendAsync(new Request { Verb = RequestVerb.Config });
+            await Task.WhenAll(voicesTask, configTask);
+            var reply = voicesTask.Result;
+            var config = configTask.Result;
             if (seq != _refreshSeq) return;
 
             if (reply?.Voices is not { } payload)
@@ -230,12 +237,6 @@ public sealed class VoicesTab : UserControl
                 _languageMappings.Children.Clear();
                 return;
             }
-
-            // Where to write a choice. Asked once per refresh rather than cached for
-            // the life of the window: an AppImage's data directory is decided at
-            // start and a user can move the store between runs.
-            var config = await _client.SendAsync(new Request { Verb = RequestVerb.Config });
-            if (seq != _refreshSeq) return;
 
             _payload = payload;
             _settingsPath = config?.Config is { } c ? Path.Combine(c.DataDir, "settings.json") : null;
@@ -279,13 +280,31 @@ public sealed class VoicesTab : UserControl
 
     private void Render()
     {
+        RenderInstalled();
+        RenderAvailable();
+    }
+
+    private void RenderInstalled()
+    {
         _installed.Children.Clear();
+        if (_payload is not { } payload)
+        {
+            _notes.Text = "";
+            return;
+        }
+
+        foreach (var v in payload.Installed) _installed.Children.Add(InstalledRow(v));
+
+        _notes.Text = string.Join("\n", (payload.Notes ?? Array.Empty<string>())
+            .Prepend($"store: {payload.StoreRoot}"));
+    }
+
+    private void RenderAvailable()
+    {
         _available.Children.Clear();
         _activeRow = null;
 
         if (_payload is not { } payload) return;
-
-        foreach (var v in payload.Installed) _installed.Children.Add(InstalledRow(v));
 
         string search = _search.Text?.Trim() ?? "";
         string language = _language.SelectedItem as string ?? "all languages";
@@ -302,9 +321,6 @@ public sealed class VoicesTab : UserControl
 
         if (_available.Children.Count == 0 && payload.Available.Count > 0)
             _available.Children.Add(Ui.Label("nothing matches that filter."));
-
-        _notes.Text = string.Join("\n", (payload.Notes ?? Array.Empty<string>())
-            .Prepend($"store: {payload.StoreRoot}"));
     }
 
     // --------------------------------------------------------------------- rows
@@ -464,7 +480,11 @@ public sealed class VoicesTab : UserControl
         // Download landed somewhere different, which is the first thing the
         // store screenshot showed (2026-09-26). The id and the details are
         // trimmed to their column, with the whole text on hover.
-        var details = $"{v.Quality} · {v.SampleRate / 1000} kHz · {v.Bytes / (1024 * 1024)} MB";
+        var detailBits = new List<string>();
+        if (!string.IsNullOrWhiteSpace(v.Quality)) detailBits.Add(v.Quality);
+        if (v.SampleRate is > 0) detailBits.Add($"{v.SampleRate.Value / 1000} kHz");
+        if (v.Bytes is > 0) detailBits.Add($"{v.Bytes.Value / (1024 * 1024)} MB");
+        var details = string.Join(" · ", detailBits);
         return new StackPanel
         {
             Orientation = Orientation.Horizontal,
@@ -756,17 +776,26 @@ public sealed class VoicesTab : UserControl
 
     private async Task RemoveAsync(VoiceEntry v)
     {
-        var reply = await _client.SendAsync(new Request
+        if (_removing) return;
+        _removing = true;
+        try
         {
-            Verb = RequestVerb.VoiceRemove,
-            Voice = v.Id,
-        });
+            var reply = await _client.SendAsync(new Request
+            {
+                Verb = RequestVerb.VoiceRemove,
+                Voice = v.Id,
+            });
 
-        // The daemon refuses to remove the configured default, and that refusal
-        // is the useful one — it is shown rather than swallowed, and the fix is
-        // to click Use on another row first.
-        string status = reply?.Voice?.Message ?? reply?.Error ?? "no daemon answered.";
-        await RefreshAsync(status, force: true);
+            // The daemon refuses to remove the configured default, and that refusal
+            // is the useful one — it is shown rather than swallowed, and the fix is
+            // to click Use on another row first.
+            string status = reply?.Voice?.Message ?? reply?.Error ?? "no daemon answered.";
+            await RefreshAsync(status, force: true);
+        }
+        finally
+        {
+            _removing = false;
+        }
     }
 
     private async Task InstallAsync(VoiceEntry v)
@@ -791,7 +820,7 @@ public sealed class VoicesTab : UserControl
         }
 
         int installSeq = ++_installSeq;
-        Render();
+        RenderAvailable();
         string? status = null;
 
         try
@@ -879,6 +908,13 @@ public sealed class VoicesTab : UserControl
         };
         if (v.LicenceClass == "nc") licenceNote.Foreground = Brushes.OrangeRed;
 
+        var summaryBits = new List<string>();
+        if (!string.IsNullOrWhiteSpace(v.Language)) summaryBits.Add(v.Language);
+        if (!string.IsNullOrWhiteSpace(v.Quality)) summaryBits.Add(v.Quality);
+        if (v.Bytes is > 0) summaryBits.Add($"{v.Bytes.Value / (1024 * 1024)} MB");
+        if (v.SampleRate is > 0) summaryBits.Add($"at {v.SampleRate.Value / 1000} kHz");
+        string headerSummary = summaryBits.Count > 0 ? $"{v.Id} — {string.Join(", ", summaryBits)}" : v.Id;
+
         var body = new StackPanel
         {
             Margin = new Thickness(16),
@@ -887,8 +923,7 @@ public sealed class VoicesTab : UserControl
             {
                 new TextBlock
                 {
-                    Text = $"{v.Id} — {v.Language}, {v.Quality}, " +
-                           $"{v.Bytes / (1024 * 1024)} MB at {v.SampleRate / 1000} kHz",
+                    Text = headerSummary,
                     TextWrapping = TextWrapping.Wrap,
                 },
                 new TextBlock

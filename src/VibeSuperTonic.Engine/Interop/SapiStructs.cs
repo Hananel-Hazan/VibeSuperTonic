@@ -33,7 +33,7 @@ internal struct SPVSTATE
     public SPVPITCH PitchAdj;
     public uint SilenceMSecs;
     public IntPtr pPhoneIds;
-    public byte ePartOfSpeech;
+    public int ePartOfSpeech;
     public SPVCONTEXT Context;
 }
 

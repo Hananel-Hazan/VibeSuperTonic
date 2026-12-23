@@ -113,9 +113,11 @@ public sealed class PlaybackClock
         // way back past the monotonic guard.
         if (latencyUsec <= 0) return _primed;
 
-        long latencyFrames = latencyUsec * SampleRate / 1_000_000L;
-
+        // Bound check BEFORE multiplying by SampleRate so huge sensor garbage
+        // cannot overflow Int64.
         if (latencyUsec > (long)MaxPlausibleLatencyMs * 1000L) return _primed;
+
+        long latencyFrames = latencyUsec * SampleRate / 1_000_000L;
 
         if (!_primed)
         {

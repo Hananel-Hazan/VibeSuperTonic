@@ -42,6 +42,7 @@ internal static class MfAudioEncoder
     {
         IMFSourceReader? reader = null;
         IMFSinkWriter? writer = null;
+        bool cancelled = false;
 
         try
         {
@@ -54,7 +55,6 @@ internal static class MfAudioEncoder
             Check(writer.BeginWriting(), "SinkWriter.BeginWriting");
 
             long lastReportTicks = 0;
-            long totalBytes = 0;
             // Source-reader stream selection 0 == the first (only) audio stream
             // for a WAV; ReadSample's anyStream output goes ignored.
             while (!ct.IsCancellationRequested)
@@ -90,17 +90,30 @@ internal static class MfAudioEncoder
                     lastReportTicks = nowTicks;
                     double sec = timestamp / 1e7; // hns → seconds
                     log?.Report($"Encoded {sec:F1}s of audio…");
-                    totalBytes += 1; // counter ticks; full byte total available via GetStatistics if ever needed
                 }
             }
 
-            Check(writer.Finalize_(), "SinkWriter.Finalize");
-            log?.Report(ct.IsCancellationRequested ? "Transcode cancelled (output may be truncated)." : "Transcode complete.");
+            if (ct.IsCancellationRequested)
+            {
+                cancelled = true;
+                log?.Report("Transcode cancelled.");
+            }
+            else
+            {
+                Check(writer.Finalize_(), "SinkWriter.Finalize");
+                log?.Report("Transcode complete.");
+            }
         }
         finally
         {
             if (writer is not null) Marshal.FinalReleaseComObject(writer);
             if (reader is not null) Marshal.FinalReleaseComObject(reader);
+        }
+
+        if (cancelled)
+        {
+            try { if (File.Exists(outputPath)) File.Delete(outputPath); } catch { }
+            ct.ThrowIfCancellationRequested();
         }
     }
 
@@ -170,17 +183,25 @@ internal static class MfAudioEncoder
     private static IMFMediaType BuildAacOutputType(int bitrateBps, IProgress<string>? log)
     {
         Check(MfApi.MFCreateMediaType(out var t), "MFCreateMediaType(AAC out)");
-        int effectiveBps = ClampAacBitrate(bitrateBps);
-        SetMajor(t, MfApi.MFMediaType_Audio);
-        SetSubtype(t, MfApi.MFAudioFormat_AAC);
-        SetU32(t, MfApi.MF_MT_AUDIO_NUM_CHANNELS, 1);
-        SetU32(t, MfApi.MF_MT_AUDIO_SAMPLES_PER_SECOND, 44100);
-        SetU32(t, MfApi.MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
-        SetU32(t, MfApi.MF_MT_AUDIO_AVG_BYTES_PER_SECOND, (uint)(effectiveBps / 8));
-        SetU32(t, MfApi.MF_MT_AAC_PAYLOAD_TYPE, 0);                       // raw AAC
-        SetU32(t, MfApi.MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29);  // AAC LC
-        if (effectiveBps != bitrateBps) log?.Report($"Bitrate clamped to {effectiveBps / 1000} kbps for AAC encoder.");
-        return t;
+        try
+        {
+            int effectiveBps = ClampAacBitrate(bitrateBps);
+            SetMajor(t, MfApi.MFMediaType_Audio);
+            SetSubtype(t, MfApi.MFAudioFormat_AAC);
+            SetU32(t, MfApi.MF_MT_AUDIO_NUM_CHANNELS, 1);
+            SetU32(t, MfApi.MF_MT_AUDIO_SAMPLES_PER_SECOND, 44100);
+            SetU32(t, MfApi.MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+            SetU32(t, MfApi.MF_MT_AUDIO_AVG_BYTES_PER_SECOND, (uint)(effectiveBps / 8));
+            SetU32(t, MfApi.MF_MT_AAC_PAYLOAD_TYPE, 0);                       // raw AAC
+            SetU32(t, MfApi.MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29);  // AAC LC
+            if (effectiveBps != bitrateBps) log?.Report($"Bitrate clamped to {effectiveBps / 1000} kbps for AAC encoder.");
+            return t;
+        }
+        catch
+        {
+            Marshal.FinalReleaseComObject(t);
+            throw;
+        }
     }
 
     /// <summary>
@@ -194,37 +215,49 @@ internal static class MfAudioEncoder
         Check(MfApi.MFTranscodeGetAudioOutputAvailableTypes(
                 MfApi.MFAudioFormat_MP3, MfApi.MFT_ENUM_FLAG_ALL, IntPtr.Zero, out var coll),
             "MFTranscodeGetAudioOutputAvailableTypes(MP3)");
+        IMFMediaType? best = null;
+        bool returned = false;
         try
         {
             Check(coll.GetElementCount(out uint count), "IMFCollection.GetElementCount");
-            IMFMediaType? best = null;
             int bestDelta = int.MaxValue, chosenBps = 0;
             for (uint i = 0; i < count; i++)
             {
                 Check(coll.GetElement(i, out object elem), "IMFCollection.GetElement");
                 var mt = (IMFMediaType)elem;
                 bool kept = false;
-                if (mt.GetUINT32(MfApi.MF_MT_AUDIO_SAMPLES_PER_SECOND, out uint sr) == 0 && sr == 44100 &&
-                    mt.GetUINT32(MfApi.MF_MT_AUDIO_NUM_CHANNELS, out uint ch) == 0 && ch == 1 &&
-                    mt.GetUINT32(MfApi.MF_MT_AUDIO_AVG_BYTES_PER_SECOND, out uint abps) == 0)
+                try
                 {
-                    int bps = (int)abps * 8;
-                    int d = Math.Abs(bps - bitrateBps);
-                    if (d < bestDelta)
+                    if (mt.GetUINT32(MfApi.MF_MT_AUDIO_SAMPLES_PER_SECOND, out uint sr) == 0 && sr == 44100 &&
+                        mt.GetUINT32(MfApi.MF_MT_AUDIO_NUM_CHANNELS, out uint ch) == 0 && ch == 1 &&
+                        mt.GetUINT32(MfApi.MF_MT_AUDIO_AVG_BYTES_PER_SECOND, out uint abps) == 0)
                     {
-                        bestDelta = d; chosenBps = bps;
-                        if (best is not null) Marshal.FinalReleaseComObject(best);
-                        best = mt; kept = true;
+                        int bps = (int)abps * 8;
+                        int d = Math.Abs(bps - bitrateBps);
+                        if (d < bestDelta)
+                        {
+                            bestDelta = d; chosenBps = bps;
+                            if (best is not null) Marshal.FinalReleaseComObject(best);
+                            best = mt; kept = true;
+                        }
                     }
                 }
-                if (!kept) Marshal.FinalReleaseComObject(mt);
+                finally
+                {
+                    if (!kept) Marshal.FinalReleaseComObject(mt);
+                }
             }
             if (best is null)
                 throw new InvalidOperationException("MP3 encoder advertised no mono 44.1 kHz output type.");
             log?.Report($"MP3 encoder output: {chosenBps / 1000} kbps (mono 44.1 kHz).");
+            returned = true;
             return best;
         }
-        finally { Marshal.FinalReleaseComObject(coll); }
+        finally
+        {
+            if (!returned && best is not null) Marshal.FinalReleaseComObject(best);
+            Marshal.FinalReleaseComObject(coll);
+        }
     }
 
     private static int ClampAacBitrate(int bps)

@@ -46,17 +46,19 @@ public sealed class PulseAudioSink : IAudioSink
     /// </summary>
     public const int WriteBlockMs = 20;
 
+    private static readonly Lazy<bool> PulseAvailable = new(() =>
+    {
+        if (!NativeLibrary.TryLoad(PulseNative.LibSimple, out IntPtr handle)) return false;
+        NativeLibrary.Free(handle);
+        return true;
+    });
+
     private readonly int _blockFrames;
     private IntPtr _handle;
     private long _written;
     private volatile bool _flushRequested;
     private volatile bool _lost;
 
-    /// <param name="sampleRate">Frames per second; 44100 for this model.</param>
-    /// <param name="streamName">What shows up in a volume mixer next to the level slider.</param>
-    /// <param name="targetBufferMs">Override for <see cref="DefaultTargetBufferMs"/>.</param>
-    /// <exception cref="PlatformNotSupportedException">libpulse is not installed.</exception>
-    /// <exception cref="InvalidOperationException">The stream could not be opened.</exception>
     public unsafe PulseAudioSink(
         int sampleRate = 44100,
         string streamName = "VibeSuperTonic",
@@ -65,10 +67,7 @@ public sealed class PulseAudioSink : IAudioSink
         if (sampleRate <= 0) throw new ArgumentOutOfRangeException(nameof(sampleRate));
         if (targetBufferMs <= 0) throw new ArgumentOutOfRangeException(nameof(targetBufferMs));
 
-        // Probe before the first P/Invoke so a missing package produces one
-        // actionable sentence instead of a DllNotFoundException naming a file
-        // the user has never heard of.
-        if (!NativeLibrary.TryLoad(PulseNative.LibSimple, out _))
+        if (!PulseAvailable.Value)
         {
             throw new PlatformNotSupportedException(
                 $"{PulseNative.LibSimple} could not be loaded. It ships in the 'libpulse0' " +
@@ -77,7 +76,7 @@ public sealed class PulseAudioSink : IAudioSink
         }
 
         SampleRate = sampleRate;
-        _blockFrames = Math.Max(1, sampleRate * WriteBlockMs / 1000);
+        _blockFrames = (int)Math.Clamp((long)sampleRate * WriteBlockMs / 1000L, 1L, int.MaxValue / 4);
 
         var spec = new PulseNative.SampleSpec
         {
@@ -86,14 +85,11 @@ public sealed class PulseAudioSink : IAudioSink
             Channels = 1,
         };
 
-        // Only TLength is set; the rest take libpulse's defaults, which are
-        // derived from it. Setting PreBuf explicitly is tempting and wrong —
-        // the default ("start when TLength is buffered") is what the playback
-        // clock's priming window is sized against.
+        long tLengthBytes = Math.Clamp((long)sampleRate * targetBufferMs / 1000L * sizeof(short), sizeof(short), uint.MaxValue - 1);
         var attr = new PulseNative.BufferAttr
         {
             MaxLength = PulseNative.Default,
-            TLength = (uint)(sampleRate * targetBufferMs / 1000 * sizeof(short)),
+            TLength = (uint)tLengthBytes,
             PreBuf = PulseNative.Default,
             MinReq = PulseNative.Default,
             FragSize = PulseNative.Default,
@@ -118,34 +114,21 @@ public sealed class PulseAudioSink : IAudioSink
 
     public int SampleRate { get; }
 
-    public long WrittenFrames => _written;
+    public long WrittenFrames => Volatile.Read(ref _written);
 
-    /// <inheritdoc/>
-    /// <remarks>
-    /// <para>Two sources, and the cheap one first. Once a native call has failed
-    /// the answer is remembered, because a stream whose server has gone does not
-    /// come back — <c>pa_simple</c> has no reconnect and the handle is only good
-    /// for <c>pa_simple_free</c> afterwards.</para>
-    ///
-    /// <para>Otherwise it asks, with <c>pa_simple_get_latency</c>. That is the
-    /// least invasive call in the API — it writes nothing, blocks on nothing,
-    /// and is already made several times a second by the playback clock — and on
-    /// a terminated connection it fails, which is exactly the signal wanted.
-    /// <see cref="LatencyUsec"/> deliberately swallows that failure because a
-    /// missed clock sample must not end an utterance; this asks the same question
-    /// and keeps the answer.</para>
-    /// </remarks>
     public unsafe bool IsAlive
     {
         get
         {
-            if (_lost || _handle == IntPtr.Zero) return false;
+            IntPtr h = Volatile.Read(ref _handle);
+            if (_lost || h == IntPtr.Zero) return false;
 
             int error = 0;
-            ulong usec = PulseNative.pa_simple_get_latency(_handle, &error);
+            ulong usec = PulseNative.pa_simple_get_latency(h, &error);
             if (error == 0 && usec != ulong.MaxValue) return true;
 
             _lost = true;
+            LostReason ??= PulseNative.Describe(error);
             return false;
         }
     }
@@ -162,37 +145,24 @@ public sealed class PulseAudioSink : IAudioSink
     {
         get
         {
-            if (_handle == IntPtr.Zero) return 0;
+            IntPtr h = Volatile.Read(ref _handle);
+            if (_lost || h == IntPtr.Zero) return 0;
 
             int error = 0;
-            ulong usec = PulseNative.pa_simple_get_latency(_handle, &error);
+            ulong usec = PulseNative.pa_simple_get_latency(h, &error);
 
-            // (pa_usec_t)-1 is the documented failure return. Reporting zero
-            // rather than throwing is deliberate: a failed latency read is a
-            // missing sample, and PlaybackClock is built to ignore those. A
-            // throw here would take down a speak over a poll that a later poll
-            // would have answered.
             if (error != 0 || usec == ulong.MaxValue) return 0;
 
             return usec > long.MaxValue ? 0 : (long)usec;
         }
     }
 
-    /// <summary>
-    /// Ask the writer thread to drop buffered audio at its next opportunity.
-    /// The one member safe to call from another thread — see the class remarks
-    /// for why the flush cannot simply happen here.
-    /// </summary>
     public void RequestFlush() => _flushRequested = true;
 
-    /// <inheritdoc/>
-    /// <exception cref="OperationCanceledException">
-    /// A flush was requested part-way through. The samples not yet written are
-    /// dropped along with everything already buffered, which is what stop means.
-    /// </exception>
     public unsafe void Write(ReadOnlySpan<short> pcm)
     {
-        ObjectDisposedException.ThrowIf(_handle == IntPtr.Zero, this);
+        IntPtr h = Volatile.Read(ref _handle);
+        ObjectDisposedException.ThrowIf(h == IntPtr.Zero, this);
 
         int offset = 0;
         while (offset < pcm.Length)
@@ -203,23 +173,22 @@ public sealed class PulseAudioSink : IAudioSink
                 throw new OperationCanceledException("playback flushed");
             }
 
+            h = Volatile.Read(ref _handle);
+            ObjectDisposedException.ThrowIf(h == IntPtr.Zero, this);
+
             int count = Math.Min(_blockFrames, pcm.Length - offset);
             int error = 0;
             int rc;
 
             fixed (short* p = pcm.Slice(offset, count))
             {
-                rc = PulseNative.pa_simple_write(_handle, p, (nuint)(count * sizeof(short)), &error);
+                rc = PulseNative.pa_simple_write(h, p, (nuint)(count * sizeof(short)), &error);
             }
 
             if (rc < 0) throw Lost("pa_simple_write", error);
 
-            // Counted only after the write is accepted. A partial or failed
-            // write that still advanced this would make the clock believe the
-            // user heard audio the device never received, and the highlight
-            // would run permanently ahead of the speech.
             offset += count;
-            _written += count;
+            Volatile.Write(ref _written, _written + count);
         }
     }
 
@@ -227,33 +196,41 @@ public sealed class PulseAudioSink : IAudioSink
     public unsafe void Flush()
     {
         _flushRequested = false;
-        if (_handle == IntPtr.Zero) return;
+        IntPtr h = Volatile.Read(ref _handle);
+        if (h == IntPtr.Zero) return;
 
         int error = 0;
-        if (PulseNative.pa_simple_flush(_handle, &error) < 0)
+        if (PulseNative.pa_simple_flush(h, &error) < 0)
         {
-            // Not fatal: the stream stays usable and the audio drains on its
-            // own. Worth knowing about, but not worth failing a stop over —
-            // stop's job is to be reliable above all else.
-            FlushFailed = PulseNative.Describe(error);
+            string reason = PulseNative.Describe(error);
+            FlushFailed = reason;
+            _lost = true;
+            LostReason ??= reason;
+        }
+        else
+        {
+            FlushFailed = null;
         }
 
-        _written = 0;
+        Volatile.Write(ref _written, 0);
     }
 
-    /// <summary>
-    /// Why the last <see cref="Flush"/> did not take effect, or null if it did.
-    /// Read by the daemon's log rather than thrown — see <see cref="Flush"/>.
-    /// </summary>
     public string? FlushFailed { get; private set; }
 
     /// <inheritdoc/>
     public unsafe void Drain()
     {
-        if (_handle == IntPtr.Zero) return;
+        IntPtr h = Volatile.Read(ref _handle);
+        if (h == IntPtr.Zero) return;
+
+        if (_flushRequested)
+        {
+            Flush();
+            throw new OperationCanceledException("playback flushed");
+        }
 
         int error = 0;
-        if (PulseNative.pa_simple_drain(_handle, &error) < 0) throw Lost("pa_simple_drain", error);
+        if (PulseNative.pa_simple_drain(h, &error) < 0) throw Lost("pa_simple_drain", error);
     }
 
     /// <summary>

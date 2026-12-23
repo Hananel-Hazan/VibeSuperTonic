@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Net.Sockets;
-using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using VibeSuperTonic.Core.Diagnostics;
@@ -91,12 +90,7 @@ switch (parsed.Outcome)
 // SHIPPED ELF and refuses an archive whose three binaries disagree.
 if (parsed.Outcome == CtlOutcome.Version)
 {
-    Console.WriteLine(
-        Assembly.GetEntryAssembly()
-            ?.GetCustomAttribute<AssemblyInformationalVersionAttribute>()
-            ?.InformationalVersion
-            ?.Split('+')[0]
-            ?? "unknown");
+    Console.WriteLine(AppVersion.Current());
     return 0;
 }
 
@@ -147,14 +141,27 @@ string? voiceSubject = parsed.VoiceSubject;
 RequestVerb verb = parsed.Verb;
 int? seekOffset = parsed.SeekOffset;
 
+const int MaxStdinChars = 16 * 1024 * 1024;
 string? stdinText = null;
 if (textFromStdin)
 {
-    // UTF-8 whatever the locale, and no BOM sniffing: the module writes plain
-    // UTF-8, and a text that really begins with U+FEFF should not lose it.
+    // UTF-8 whatever the locale, no BOM sniffing, and bounded to the daemon's
+    // 16 MB request limit so huge piped input fails cleanly instead of OOMing.
     using var stdin = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false),
                                        detectEncodingFromByteOrderMarks: false);
-    stdinText = stdin.ReadToEnd();
+    var sb = new StringBuilder();
+    char[] chunk = new char[8192];
+    int n;
+    while ((n = stdin.Read(chunk, 0, chunk.Length)) > 0)
+    {
+        if (sb.Length + n > MaxStdinChars)
+        {
+            Console.Error.WriteLine($"input exceeds the {MaxStdinChars:N0}-character limit");
+            return 2;
+        }
+        sb.Append(chunk, 0, n);
+    }
+    stdinText = sb.ToString();
 }
 
 var request = new Request
@@ -294,7 +301,8 @@ if (socket is null)
         return 1;
     }
 
-    socket = WaitForDaemon(path, started, out string waitOutcome);
+    using var startedProcess = started;
+    socket = WaitForDaemon(path, startedProcess, out string waitOutcome);
     if (socket is null)
     {
         Console.Error.WriteLine($"started a daemon but it never accepted a connection: {waitOutcome}");
@@ -307,11 +315,40 @@ if (socket is null)
     }
 }
 
+// Check multi-chapter splitting BEFORE sending the full-text request so we
+// never waste a daemon render or shut down an in-flight connection.
+if (verb == RequestVerb.Render)
+{
+    int renderBitrate = parsed.Bitrate ?? ExportFormats.DefaultBitrateKbps;
+    bool shouldSplit = outPath != "-"
+                       && !string.IsNullOrWhiteSpace(request.Text)
+                       && (parsed.SplitChapters || ChapterSplitter.ShouldAutoSplit(request.Text));
+    if (shouldSplit)
+    {
+        var chapters = ChapterSplitter.Split(
+            request.Text!,
+            forceSplitOnHeadings: parsed.SplitChapters);
+        if (chapters.Count > 1)
+        {
+            socket.Dispose();
+            return RunChapterRender(path, request, chapters, outPath, exportFormat, renderBitrate, precheckedFfmpeg);
+        }
+    }
+}
+
+socket.SendTimeout = 10_000;
+if (verb is RequestVerb.Status or RequestVerb.Config or RequestVerb.Reload
+    or RequestVerb.Stop or RequestVerb.Pause or RequestVerb.Resume or RequestVerb.PauseToggle
+    or RequestVerb.Rate or RequestVerb.Voices or RequestVerb.Shutdown or RequestVerb.Shortcuts)
+{
+    socket.ReceiveTimeout = 30_000;
+}
+
 using (socket)
 using (var stream = new NetworkStream(socket, ownsSocket: false))
 using (var reader = new StreamReader(stream, Encoding.UTF8))
+using (var writer = new StreamWriter(stream, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true })
 {
-    var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
     writer.WriteLine(Protocol.Encode(request));
 
     // The one verb whose reply is a stream of replies. Handled before the
@@ -328,23 +365,7 @@ using (var reader = new StreamReader(stream, Encoding.UTF8))
     if (verb == RequestVerb.Render)
     {
         int renderBitrate = parsed.Bitrate ?? ExportFormats.DefaultBitrateKbps;
-        bool shouldSplit = outPath != "-"
-                           && !string.IsNullOrWhiteSpace(request.Text)
-                           && (parsed.SplitChapters || ChapterSplitter.ShouldAutoSplit(request.Text));
-        if (shouldSplit)
-        {
-            var chapters = ChapterSplitter.Split(
-                request.Text!,
-                forceSplitOnHeadings: parsed.SplitChapters);
-            if (chapters.Count > 1)
-            {
-                // First connection was already written with the full request; close it and
-                // render each chapter cleanly on its own connection.
-                socket.Shutdown(SocketShutdown.Both);
-                return RunChapterRender(path, request, chapters, outPath, exportFormat, renderBitrate, precheckedFfmpeg);
-            }
-        }
-        return RunRender(reader, socket, outPath, exportFormat, marks, precheckedFfmpeg, renderBitrate);
+        return RunRender(reader, socket, outPath, exportFormat, marks, precheckedFfmpeg, renderBitrate, out _);
     }
 
     if (verb == RequestVerb.Diagnostics && parsed.DiagnosticsBundle)
@@ -412,6 +433,13 @@ using (var reader = new StreamReader(stream, Encoding.UTF8))
         return 0;
     }
 
+    if (verb is RequestVerb.Shortcuts or RequestVerb.ShortcutsConfigure)
+    {
+        if (response.Shortcuts is { } shortcutsPayload)
+            Console.WriteLine(Protocol.Encode(shortcutsPayload));
+        return 0;
+    }
+
     if (verb == RequestVerb.Voices)
     {
         if (response.Voices is { } list) PrintVoices(list);
@@ -457,10 +485,10 @@ using (var reader = new StreamReader(stream, Encoding.UTF8))
     // Shut the socket down on Ctrl+C or SIGTERM: ReadLine() below blocks and
     // never looks at a token, so with an idle daemon a flag would go unnoticed
     // until the next event (item 20). RunRender does the same.
-    bool interrupted = false;
+    int interrupted = 0;
     void Interrupt()
     {
-        interrupted = true;
+        Volatile.Write(ref interrupted, 1);
         try { socket.Shutdown(SocketShutdown.Both); }
         catch (SocketException) { /* already gone */ }
         catch (ObjectDisposedException) { /* already gone */ }
@@ -473,7 +501,7 @@ using (var reader = new StreamReader(stream, Encoding.UTF8))
 
     try
     {
-        while (!interrupted)
+        while (Volatile.Read(ref interrupted) == 0)
         {
             string? evt = reader.ReadLine();
             if (evt is null) break;              // daemon went away, or we shut down
@@ -977,12 +1005,11 @@ static void PrintVoices(VoicesPayload list)
 /// dead child every time; handled, the render stops, whatever was already
 /// produced is flushed, and the exit is 0. docs/SPEECHD-PLAN.md, S1.</para>
 /// </summary>
-static int RunRender(StreamReader reader, Socket socket, string outPath, ExportFormat? format, bool reportMarks, FfmpegTools? precheckedFfmpeg = null, int bitrateKbps = ExportFormats.DefaultBitrateKbps)
+static int RunRender(
+    StreamReader reader, Socket socket, string outPath, ExportFormat? format, bool reportMarks,
+    FfmpegTools? precheckedFfmpeg, int bitrateKbps, out bool cancelled)
 {
-    // A FILE GOES THROUGH ExportRunner: written beside the target and renamed
-    // into place, so a SIGINT, a dead daemon or a full disk leaves either the
-    // complete file or no file, and WAV gets real sizes in its header. Stdout
-    // stays the streaming path a Speech Dispatcher module depends on.
+    cancelled = false;
     bool toFile = outPath != "-";
     ExportFormat fileFormat = format ?? ExportFormat.Wav;
     FfmpegTools? ffmpeg = precheckedFfmpeg;
@@ -1005,14 +1032,11 @@ static int RunRender(StreamReader reader, Socket socket, string outPath, ExportF
 
     using var _ = output;
 
-    bool stopping = false;
+    int stopping = 0;
 
-    // Shut the socket down rather than only setting a flag: the read below
-    // blocks, and a flag nothing wakes would go unnoticed until the daemon sent
-    // the next chunk — which, on a stop, is the one thing that will not happen.
     void Stop()
     {
-        stopping = true;
+        Volatile.Write(ref stopping, 1);
         try { socket.Shutdown(SocketShutdown.Both); }
         catch (SocketException) { /* already gone */ }
         catch (ObjectDisposedException) { /* already gone */ }
@@ -1032,13 +1056,16 @@ static int RunRender(StreamReader reader, Socket socket, string outPath, ExportF
 
     if (toFile)
     {
-        var outcome = ExportRunner.Run(ReadLine, fileFormat, outPath, ffmpeg, () => stopping, bitrateKbps: bitrateKbps);
+        var outcome = ExportRunner.Run(
+            ReadLine, fileFormat, outPath, ffmpeg,
+            () => Volatile.Read(ref stopping) != 0,
+            bitrateKbps: bitrateKbps);
         switch (outcome.Status)
         {
             case ExportStatus.Done:
                 return 0;
             case ExportStatus.Cancelled:
-                // A stop asked for by the person at the terminal; no file, no error.
+                cancelled = true;
                 Console.Error.WriteLine("cancelled; no file was written");
                 return 0;
             default:
@@ -1047,14 +1074,13 @@ static int RunRender(StreamReader reader, Socket socket, string outPath, ExportF
         }
     }
 
-
-    // Marks go to stderr as they arrive. Console.Error flushes every write, so a
-    // line is on the pipe before the samples that follow it are written.
     Action<RenderMark>? onMark = reportMarks
         ? mark => Console.Error.WriteLine(MarkLine.Format(mark))
         : null;
 
-    return RenderWav.Read(ReadLine, output!, Console.Error, () => stopping, null, onMark);
+    int rc = RenderWav.Read(ReadLine, output!, Console.Error, () => Volatile.Read(ref stopping) != 0, null, onMark);
+    cancelled = Volatile.Read(ref stopping) != 0;
+    return rc;
 }
 
 static int RunChapterRender(
@@ -1079,9 +1105,10 @@ static int RunChapterRender(
         }
         using var stream = new NetworkStream(sock, ownsSocket: false);
         using var reader = new StreamReader(stream, Encoding.UTF8);
-        var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
+        using var writer = new StreamWriter(stream, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
         writer.WriteLine(Protocol.Encode(baseRequest with { Text = ch.Text }));
-        int rc = RunRender(reader, sock, chapterPath, format, reportMarks: false, precheckedFfmpeg, bitrateKbps);
+        int rc = RunRender(reader, sock, chapterPath, format, reportMarks: false, precheckedFfmpeg, bitrateKbps, out bool cancelled);
+        if (cancelled) return 0;
         if (rc != 0) return rc;
     }
     return 0;
@@ -1103,25 +1130,30 @@ static int RunDiagnosticsBundle(StreamReader reader, StreamWriter writer, string
     writer.WriteLine(Protocol.Encode(new Request { Verb = RequestVerb.Config }));
     var configReply = reader.ReadLine() is { } cLine ? Protocol.TryDecode<Response>(cLine) : null;
 
-    string ver = Assembly.GetEntryAssembly()
-        ?.GetCustomAttribute<AssemblyInformationalVersionAttribute>()
-        ?.InformationalVersion
-        ?.Split('+')[0] ?? "unknown";
+    string ver = AppVersion.Current();
 
     string target = string.IsNullOrWhiteSpace(outPath)
         ? Path.Combine(Environment.CurrentDirectory, $"vibesupertonic-diag-{DateTime.UtcNow:yyyyMMdd-HHmmss}.zip")
         : outPath;
 
-    var entries = DiagBundle.Create(target, new DiagBundleInput(
-        AppVersion: ver,
-        DataDir: configReply?.Config?.DataDir,
-        Status: statusReply?.Status,
-        Config: configReply?.Config,
-        Diagnostics: diagReply.Diagnostics));
+    try
+    {
+        var entries = DiagBundle.Create(target, new DiagBundleInput(
+            AppVersion: ver,
+            DataDir: configReply?.Config?.DataDir,
+            Status: statusReply?.Status,
+            Config: configReply?.Config,
+            Diagnostics: diagReply.Diagnostics));
 
-    Console.WriteLine(Path.GetFullPath(target));
-    Console.Error.WriteLine($"wrote {entries.Count} redacted diagnostic entries to {Path.GetFullPath(target)}");
-    return 0;
+        Console.WriteLine(Path.GetFullPath(target));
+        Console.Error.WriteLine($"wrote {entries.Count} redacted diagnostic entries to {Path.GetFullPath(target)}");
+        return 0;
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"could not write diagnostics bundle to {target}: {ex.Message}");
+        return 1;
+    }
 }
 
 

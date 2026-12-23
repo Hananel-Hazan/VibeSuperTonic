@@ -50,9 +50,9 @@ internal sealed class TrayMenu : IMethodHandler
     /// host re-reads. A menu that is only correct when it happens to be rebuilt
     /// would show "Stop" over an idle daemon.
     /// </summary>
-    public uint Revision => _revision;
+    public uint Revision => Volatile.Read(ref _revision);
 
-    public uint NextRevision() => ++_revision;
+    public uint NextRevision() => Interlocked.Increment(ref _revision);
 
     // Menu work is a dictionary lookup and a string; a thread hop would cost
     // more than the work.
@@ -170,17 +170,31 @@ internal sealed class TrayMenu : IMethodHandler
     /// </summary>
     private void ReplyLayout(MethodContext context)
     {
+        int parentId = context.Request.GetBodyReader().ReadInt32();
+
         using var writer = context.CreateReplyWriter("u(ia{sv}av)");
-        writer.WriteUInt32(_revision);
+        writer.WriteUInt32(Volatile.Read(ref _revision));
 
-        writer.WriteStructureStart();
-        writer.WriteInt32(0);
-        writer.WriteDictionary(new Dictionary<string, VariantValue> { ["children-display"] = "submenu" });
+        if (parentId == 0)
+        {
+            writer.WriteStructureStart();
+            writer.WriteInt32(0);
+            writer.WriteDictionary(new Dictionary<string, VariantValue> { ["children-display"] = "submenu" });
 
-        var children = writer.WriteArrayStart(DBusType.Variant);
-        foreach (var row in _rows)
-            writer.WriteVariant(Node(row));
-        writer.WriteArrayEnd(children);
+            var children = writer.WriteArrayStart(DBusType.Variant);
+            foreach (var row in _rows)
+                writer.WriteVariant(Node(row));
+            writer.WriteArrayEnd(children);
+        }
+        else
+        {
+            var found = _rows.FirstOrDefault(r => r.Id == parentId);
+            writer.WriteStructureStart();
+            writer.WriteInt32(parentId);
+            writer.WriteDictionary(found is not null ? RowProperties(found) : new Dictionary<string, VariantValue>());
+            var empty = writer.WriteArrayStart(DBusType.Variant);
+            writer.WriteArrayEnd(empty);
+        }
 
         context.Reply(writer.CreateMessage());
     }

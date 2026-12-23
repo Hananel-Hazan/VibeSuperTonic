@@ -743,8 +743,15 @@ public sealed class TuneTab : UserControl
             {
                 if (_installedVoices.Count > 0 && !_voiceTouched)
                 {
-                    string fallbackVoice = root.String("VoiceId") ?? root.String("DefaultVoice") ?? _at.Voice;
-                    ApplyVoicePicker(fallbackVoice);
+                    string? rawVoice = root.String("VoiceId");
+                    string? rawDefault = root.String("DefaultVoice");
+                    string fallbackVoice = !string.IsNullOrWhiteSpace(rawVoice) ? rawVoice
+                        : !string.IsNullOrWhiteSpace(rawDefault) ? rawDefault
+                        : _at.Voice;
+                    if (!string.IsNullOrWhiteSpace(fallbackVoice))
+                        ApplyVoicePicker(fallbackVoice);
+                    else
+                        ApplyScope();
                 }
                 else
                 {
@@ -1377,7 +1384,8 @@ public sealed class TuneTab : UserControl
             string raw = _fields[key].Text?.Trim() ?? "";
             if (raw.Length == 0) { Offer(key, null); continue; }
 
-            if (!double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out double value))
+            if (!double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out double value)
+                || !double.IsFinite(value))
             {
                 _status.Text = $"{label}: \"{raw}\" is not a number. Nothing was saved.";
                 return false;
@@ -1394,7 +1402,8 @@ public sealed class TuneTab : UserControl
 
             // Integers stay integers on the wire. A TotalStep of 8.0 parses
             // everywhere but reads as a mistake in a file people open.
-            Offer(key, value == Math.Floor(value)
+            bool fitsLong = value == Math.Floor(value) && value >= -9_007_199_254_740_992.0 && value <= 9_007_199_254_740_992.0;
+            Offer(key, fitsLong
                 ? JsonValue.Create((long)value)
                 : JsonValue.Create(value));
         }

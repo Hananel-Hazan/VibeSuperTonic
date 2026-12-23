@@ -92,9 +92,13 @@ public sealed class ReaderTab : UserControl
     /// <summary>The whole utterance, in the coordinates every event uses.</summary>
     private string _document = "";
     private List<int> _sentenceStarts = [];
+    private List<int> _wordStarts = [];
     private SpeechState _currentState = SpeechState.Idle;
     private bool _paused;
     private int _sliceStart;
+    private int _sliceLength;
+    private string? _lastMeasuredSlice;
+    private double _lastMeasuredWidth = -1;
     private int _offset;
     private int _length;
     private int _caretAnchor;
@@ -290,7 +294,6 @@ public sealed class ReaderTab : UserControl
         top.RequestAnimationFrame(_ =>
         {
             LastPaintLatencyMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
-            Console.Error.WriteLine($"acknowledge → painted: {LastPaintLatencyMs:F1} ms");
         });
     }
 
@@ -299,7 +302,11 @@ public sealed class ReaderTab : UserControl
         // Not blank, and not pretending. The daemon owning the tray means killing
         // it takes the icon away; the window stays, says so, and comes back by
         // itself on the next press.
+        _currentState = SpeechState.Idle;
+        _paused = false;
         _state.Text = "not connected — the next hotkey press starts the engine again";
+        _progress.Text = "";
+        _progress.IsVisible = false;
         _text.SelectionStart = _text.SelectionEnd = 0;
         _programmaticSelection = (0, 0);
 
@@ -314,8 +321,10 @@ public sealed class ReaderTab : UserControl
     {
         _document = text;
         _sentenceStarts = ComputeSentenceStarts(text);
+        _wordStarts = ComputeWordStarts(text);
         ShowNotice(notice);
         _sliceStart = -1;                       // force a cut on the next move
+        _sliceLength = 0;
         _caretAnchor = 0;
         _caretActive = 0;
         MoveTo(0, 0);
@@ -329,11 +338,13 @@ public sealed class ReaderTab : UserControl
         if (_document.Length == 0)
         {
             _sliceStart = 0;
+            _sliceLength = 0;
             _offset = 0;
             _length = 0;
             _caretAnchor = 0;
             _caretActive = 0;
             _text.Text = "";
+            _lastMeasuredSlice = "";
             _text.SelectionStart = 0;
             _text.SelectionEnd = 0;
             _programmaticSelection = (0, 0);
@@ -368,29 +379,33 @@ public sealed class ReaderTab : UserControl
         UpdateProgress();
     }
 
-    /// <summary>
-    /// Re-cut the slice only when the offset is near an edge — or when there is
-    /// no slice yet.
-    /// </summary>
-    private void Reslice() => ResliceForOffset(_offset);
-
     private void ResliceForOffset(int offset)
     {
-        if (!ReaderSlice.NeedsReslice(_sliceStart, offset, _document.Length, WindowChars, ReslicMargin))
+        if (!ReaderSlice.NeedsReslice(_sliceStart, offset, _document.Length, WindowChars, ReslicMargin, _sliceLength))
             return;
 
         var (start, length) = ReaderSlice.ComputeSlice(_document, offset, WindowChars);
         _sliceStart = start;
+        _sliceLength = length;
         _text.Text = _document.Substring(start, length);
+        _lastMeasuredSlice = null;
     }
 
     private void BringIntoView(int localOffset)
     {
-        if (_scroller.Viewport.Width <= 0) return;
+        double viewportWidth = _scroller.Viewport.Width;
+        if (viewportWidth <= 0) return;
 
-        // The layout has to exist before it can be hit-tested; after a re-cut it
-        // does not yet.
-        _text.Measure(new Size(_scroller.Viewport.Width, double.PositiveInfinity));
+        // Only re-measure when the slice text or viewport width changed; calling
+        // Measure on every word highlight tick re-laid out 12,000 chars 4x/sec.
+        string sliceText = _text.Text ?? "";
+        if (!ReferenceEquals(sliceText, _lastMeasuredSlice)
+            || Math.Abs(viewportWidth - _lastMeasuredWidth) > 0.5)
+        {
+            _text.Measure(new Size(viewportWidth, double.PositiveInfinity));
+            _lastMeasuredSlice = sliceText;
+            _lastMeasuredWidth = viewportWidth;
+        }
 
         var rect = _text.TextLayout.HitTestTextPosition(localOffset);
         double target = rect.Y - _scroller.Viewport.Height / 2;
@@ -421,7 +436,7 @@ public sealed class ReaderTab : UserControl
 
     private void UpdateProgress()
     {
-        _progress.Text = FormatProgress(_document, _sentenceStarts, _offset, _currentState, _paused);
+        _progress.Text = FormatProgress(_document, _sentenceStarts, _offset, _currentState, _paused, wordStarts: _wordStarts);
         _progress.IsVisible = !string.IsNullOrEmpty(_progress.Text);
     }
 
@@ -455,20 +470,18 @@ public sealed class ReaderTab : UserControl
         int offset,
         SpeechState state,
         bool paused,
-        double wordsPerMinute = 165.0)
+        double wordsPerMinute = 165.0,
+        List<int>? wordStarts = null)
     {
         if (string.IsNullOrWhiteSpace(document) || sentenceStarts.Count == 0)
             return "";
 
         int clamped = Math.Clamp(offset, 0, document.Length);
-        int current = 1;
-        for (int i = 0; i < sentenceStarts.Count; i++)
-        {
-            if (clamped >= sentenceStarts[i]) current = i + 1;
-            else break;
-        }
+        int current = FindSentenceNumber(sentenceStarts, clamped);
 
-        int wordsLeft = CountWords(document.AsSpan(clamped));
+        int wordsLeft = wordStarts is not null
+            ? CountWordsFromPrecomputed(wordStarts, clamped)
+            : CountWords(document.AsSpan(clamped));
         int secondsLeft = wordsLeft == 0
             ? 0
             : Math.Max(1, (int)Math.Round(wordsLeft / (wordsPerMinute / 60.0)));
@@ -484,6 +497,44 @@ public sealed class ReaderTab : UserControl
                 : $" · {eta}";
 
         return $"Sentence {current}/{sentenceStarts.Count}{suffix}";
+    }
+
+    private static int FindSentenceNumber(IReadOnlyList<int> starts, int offset)
+    {
+        int lo = 0, hi = starts.Count - 1, ans = 0;
+        while (lo <= hi)
+        {
+            int mid = lo + ((hi - lo) >> 1);
+            if (starts[mid] <= offset) { ans = mid; lo = mid + 1; }
+            else hi = mid - 1;
+        }
+        return ans + 1;
+    }
+
+    private static List<int> ComputeWordStarts(string text)
+    {
+        var starts = new List<int>();
+        bool inWord = false;
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (char.IsLetterOrDigit(c))
+            {
+                if (!inWord) { starts.Add(i); inWord = true; }
+            }
+            else if (char.IsWhiteSpace(c))
+            {
+                inWord = false;
+            }
+        }
+        return starts;
+    }
+
+    private static int CountWordsFromPrecomputed(List<int> wordStarts, int offset)
+    {
+        int idx = wordStarts.BinarySearch(offset);
+        if (idx < 0) idx = ~idx;
+        return wordStarts.Count - idx;
     }
 
     private static int CountWords(ReadOnlySpan<char> span)
@@ -506,15 +557,27 @@ public sealed class ReaderTab : UserControl
 
     internal async Task PasteAndReadAsync()
     {
+        int seq = ++_seekSeq;
+        int noticeSeq = _noticeSeq;
         string? text = null;
-        if (ReadClipboardTextAsync is { } custom)
+        try
         {
-            text = await custom();
+            if (ReadClipboardTextAsync is { } custom)
+            {
+                text = await custom();
+            }
+            else if (TopLevel.GetTopLevel(this)?.Clipboard is { } clipboard)
+            {
+                text = await clipboard.TryGetTextAsync();
+            }
         }
-        else if (TopLevel.GetTopLevel(this)?.Clipboard is { } clipboard)
+        catch (Exception ex)
         {
-            text = await clipboard.TryGetTextAsync();
+            if (seq == _seekSeq && noticeSeq == _noticeSeq)
+                ShowNotice($"Could not read the clipboard: {ex.Message}");
+            return;
         }
+        if (seq != _seekSeq || noticeSeq != _noticeSeq) return;
 
         if (string.IsNullOrWhiteSpace(text))
         {
@@ -522,7 +585,8 @@ public sealed class ReaderTab : UserControl
             return;
         }
 
-        string? err = await SpeakTextAsync(text);
+        string? err = await SpeakTextCoreAsync(text.Trim());
+        if (seq != _seekSeq || noticeSeq != _noticeSeq) return;
         ShowNotice(err);
     }
 
@@ -530,7 +594,13 @@ public sealed class ReaderTab : UserControl
     {
         int seq = ++_seekSeq;
         int noticeSeq = _noticeSeq;
-        var reply = await _client.SendAsync(new Request { Verb = RequestVerb.Read, Clipboard = true });
+        var reply = await _client.SendAsync(new Request
+        {
+            Verb = RequestVerb.Read,
+            Clipboard = true,
+            Display = Environment.GetEnvironmentVariable("DISPLAY"),
+            XAuthority = Environment.GetEnvironmentVariable("XAUTHORITY"),
+        });
         if (seq != _seekSeq || noticeSeq != _noticeSeq) return;
         ShowNotice(reply is null ? "No daemon is running."
             : reply.Ok ? reply.Notice

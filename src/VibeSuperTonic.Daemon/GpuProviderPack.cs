@@ -97,8 +97,10 @@ internal static class GpuProviderPack
         // segment rather than a substring: "/opt/vst/runtime/cuda-old" contains
         // the one we want as a prefix and is not it.
         string existing = Environment.GetEnvironmentVariable("LD_LIBRARY_PATH") ?? "";
+        string targetDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(dir));
         if (Environment.GetEnvironmentVariable(Guard) == "1"
-            || existing.Split(':').Any(p => p.Length > 0 && Path.GetFullPath(p) == Path.GetFullPath(dir)))
+            || existing.Split(':').Any(p => p.Length > 0
+                && Path.TrimEndingDirectorySeparator(Path.GetFullPath(p)) == targetDir))
         {
             return;
         }

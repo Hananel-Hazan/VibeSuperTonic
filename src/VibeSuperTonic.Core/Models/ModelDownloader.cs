@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Security.Cryptography;
 
 namespace VibeSuperTonic.Core.Models;
@@ -69,24 +70,39 @@ public sealed class ModelDownloader
     /// <summary>How many files may be in flight at once (review item 89).</summary>
     internal const int MaxParallelFiles = 2;
 
+    /// <summary>Abort a stalled download stream if no bytes arrive within this window.</summary>
+    private static readonly TimeSpan ReadInactivityTimeout = TimeSpan.FromSeconds(60);
+
     private static HttpClient CreateClient()
     {
-        var c = new HttpClient { Timeout = TimeSpan.FromMinutes(20) };
+        var handler = new SocketsHttpHandler
+        {
+            PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+        };
+        var c = new HttpClient(handler) { Timeout = TimeSpan.FromMinutes(20) };
         c.DefaultRequestHeaders.UserAgent.ParseAdd("VibeSuperTonic/1.0");
         return c;
     }
     private readonly FileLockDescriber? _lockDescriber;
+    private readonly int _maxConcurrency;
 
     /// <param name="lockDescriber">
     /// Optional. When supplied, a locked target is reported and skipped instead
     /// of being overwritten. Omit on platforms where replacing an open file is
     /// safe.
     /// </param>
-    public ModelDownloader(string baseDir, Manifest manifest, FileLockDescriber? lockDescriber = null)
+    /// <param name="maxConcurrency">
+    /// Maximum files downloaded in parallel. Defaults to <see cref="MaxParallelFiles"/>;
+    /// callers whose file order is load-bearing (e.g. Piper <c>.onnx</c> before
+    /// <c>.onnx.json</c>) pass <c>1</c>.
+    /// </param>
+    public ModelDownloader(string baseDir, Manifest manifest, FileLockDescriber? lockDescriber = null,
+        int maxConcurrency = MaxParallelFiles)
     {
         _baseDir = baseDir;
         _manifest = manifest;
         _lockDescriber = lockDescriber;
+        _maxConcurrency = Math.Max(1, maxConcurrency);
     }
 
     /// <summary>
@@ -131,8 +147,8 @@ public sealed class ModelDownloader
                 fileReceived[index] = received;
                 overallReceived = 0;
                 for (int i = 0; i < fileReceived.Length; i++) overallReceived += fileReceived[i];
-                bytes.Report(new DownloadProgress(path, received, total, overallReceived, overallTotal));
             }
+            bytes.Report(new DownloadProgress(path, received, total, overallReceived, overallTotal));
         }
 
         void RecordVerified(int index, long len)
@@ -140,7 +156,7 @@ public sealed class ModelDownloader
             lock (progressGate) fileReceived[index] = len;
         }
 
-        using var gate = new SemaphoreSlim(MaxParallelFiles);
+        using var gate = new SemaphoreSlim(_maxConcurrency);
         var tasks = _manifest.Files.Select(async (f, index) =>
         {
             await gate.WaitAsync(ct);
@@ -244,10 +260,20 @@ public sealed class ModelDownloader
         string tmp = fullPath + ".part";
         try
         {
-            // A .part at least as long as the manifest says can never be completed
-            // by appending; start over.
+            // A .part that already holds the exact byte count may be a complete
+            // download whose final rename was interrupted; verify before discarding.
             long have = File.Exists(tmp) ? new FileInfo(tmp).Length : 0;
-            if (have > 0 && f.Bytes > 0 && have >= f.Bytes) { File.Delete(tmp); have = 0; }
+            if (have > 0 && f.Bytes > 0 && have >= f.Bytes)
+            {
+                if (have == f.Bytes && await VerifyAsync(tmp, f, ct))
+                {
+                    File.Move(tmp, fullPath, overwrite: true);
+                    reportProgress?.Invoke(have);
+                    return true;
+                }
+                File.Delete(tmp);
+                have = 0;
+            }
 
             for (int attempt = 0; attempt < 2; attempt++)
             {
@@ -311,33 +337,53 @@ public sealed class ModelDownloader
                 }
 
                 await using var src = await resp.Content.ReadAsStreamAsync(ct);
-                await using (var dst = new FileStream(tmp, resumed ? FileMode.Append : FileMode.Create,
-                                                      FileAccess.Write, FileShare.None))
+                bool overflowed = false;
+                var buffer = ArrayPool<byte>.Shared.Rent(81920);
+                try
                 {
-                    if (reportProgress is null)
+                    await using var dst = new FileStream(tmp, resumed ? FileMode.Append : FileMode.Create,
+                                                          FileAccess.Write, FileShare.None);
+                    reportProgress?.Invoke(have);
+                    long done = have;
+                    long lastReported = have;
+                    while (true)
                     {
-                        await src.CopyToAsync(dst, 81920, ct);
-                    }
-                    else
-                    {
-                        reportProgress(have);
-                        var buffer = new byte[81920];
-                        long done = have;
-                        long lastReported = have;
-                        int n;
-                        while ((n = await src.ReadAsync(buffer, ct)) > 0)
-                        {
-                            await dst.WriteAsync(buffer.AsMemory(0, n), ct);
-                            done += n;
+                        using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        readCts.CancelAfter(ReadInactivityTimeout);
+                        int n = await src.ReadAsync(buffer.AsMemory(0, 81920), readCts.Token);
+                        if (n <= 0) break;
 
-                            // Roughly every 512 KB rather than every 80 KB chunk; the
-                            // receiver is a UI thread marshal on the far side of a socket.
-                            if (done - lastReported < 512 * 1024 && (f.Bytes <= 0 || done != f.Bytes)) continue;
+                        if (f.Bytes > 0 && done + n > f.Bytes)
+                        {
+                            overflowed = true;
+                            break;
+                        }
+
+                        await dst.WriteAsync(buffer.AsMemory(0, n), ct);
+                        done += n;
+
+                        // Roughly every 512 KB rather than every 80 KB chunk; the
+                        // receiver is a UI thread marshal on the far side of a socket.
+                        if (reportProgress is not null
+                            && (done - lastReported >= 512 * 1024 || (f.Bytes > 0 && done == f.Bytes)))
+                        {
                             lastReported = done;
                             reportProgress(done);
                         }
-                        if (done != lastReported) reportProgress(done);
                     }
+                    if (!overflowed && reportProgress is not null && done != lastReported)
+                        reportProgress(done);
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(buffer);
+                }
+
+                if (overflowed)
+                {
+                    try { File.Delete(tmp); } catch { }
+                    log?.Report($"FAIL {f.Path}: server sent more than the expected {f.Bytes} bytes; aborted");
+                    return false;
                 }
 
                 if (!await VerifyAsync(tmp, f, ct))
@@ -390,18 +436,18 @@ public sealed class ModelDownloader
     /// </summary>
     public static async Task<bool> VerifyAsync(string fullPath, ManifestEntry f, CancellationToken ct)
     {
-        if (!File.Exists(fullPath)) return false;
-        if (f.Bytes > 0)
-        {
-            var info = new FileInfo(fullPath);
-            if (info.Length != f.Bytes) return false;
-        }
-        if (string.IsNullOrEmpty(f.Sha256)) return true;
         try
         {
-            using var sha = SHA256.Create();
+            if (!File.Exists(fullPath)) return false;
+            if (f.Bytes > 0)
+            {
+                var info = new FileInfo(fullPath);
+                if (info.Length != f.Bytes) return false;
+            }
+            if (string.IsNullOrEmpty(f.Sha256)) return true;
+
             await using var fs = File.OpenRead(fullPath);
-            var hash = await sha.ComputeHashAsync(fs, ct);
+            var hash = await SHA256.HashDataAsync(fs, ct);
             var hex = Convert.ToHexString(hash);
             return string.Equals(hex, f.Sha256, StringComparison.OrdinalIgnoreCase);
         }

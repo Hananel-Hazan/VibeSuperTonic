@@ -133,6 +133,9 @@ public sealed class TextOffsetMap
         ArgumentNullException.ThrowIfNull(second);
 
         if (first.IsIdentity && second.IsIdentity) return Identity(second._sourceLength);
+        if (second.IsIdentity && first._sourceLength == second._sourceLength) return first;
+        if (first.IsIdentity && first._sourceLength == second.RewrittenLength && first._end == second.RewrittenLength)
+            return second;
 
         int n = first.RewrittenLength;
         var origins = new int[n];

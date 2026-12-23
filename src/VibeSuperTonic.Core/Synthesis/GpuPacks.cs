@@ -46,7 +46,7 @@ public sealed record GpuPack(
 /// sentence that tells a person which installer to run, and nothing else; the
 /// CPU path never depends on it.</para>
 /// </summary>
-public static class GpuPacks
+public static partial class GpuPacks
 {
     public const int PciNvidia = 0x10de;
     public const int PciAmd = 0x1002;
@@ -86,7 +86,8 @@ public static class GpuPacks
 
     // ------------------------------------------------------------ hardware hint
 
-    private static readonly Regex CardName = new(@"^card\d+$", RegexOptions.CultureInvariant);
+    [GeneratedRegex(@"^card\d+$", RegexOptions.CultureInvariant)]
+    private static partial Regex CardName();
 
     /// <summary>
     /// Parses a <c>/sys/class/drm/cardN/device/vendor</c> file ("0x8086\n").
@@ -118,10 +119,17 @@ public static class GpuPacks
             if (!Directory.Exists(drmRoot)) return ids;
             foreach (string dir in Directory.EnumerateDirectories(drmRoot).Order(StringComparer.Ordinal))
             {
-                if (!CardName.IsMatch(Path.GetFileName(dir))) continue;
-                string file = Path.Combine(dir, "device", "vendor");
-                if (!File.Exists(file)) continue;
-                if (ParsePciVendorId(File.ReadAllText(file)) is { } id && !ids.Contains(id)) ids.Add(id);
+                try
+                {
+                    if (!CardName().IsMatch(Path.GetFileName(dir))) continue;
+                    string file = Path.Combine(dir, "device", "vendor");
+                    if (!File.Exists(file)) continue;
+                    if (ParsePciVendorId(File.ReadAllText(file)) is { } id && !ids.Contains(id)) ids.Add(id);
+                }
+                catch (Exception)
+                {
+                    // One unreadable or hot-unplugged card must not skip the rest.
+                }
             }
         }
         catch (Exception)
@@ -162,9 +170,10 @@ public static class GpuPacks
 
     // ----------------------------------------------------------- OpenVINO device
 
-    private static readonly Regex OpenVinoDevice = new(
+    [GeneratedRegex(
         @"^(CPU|GPU|NPU|GPU\.\d+|(AUTO|HETERO|MULTI):(CPU|GPU|NPU|GPU\.\d+)(,(CPU|GPU|NPU|GPU\.\d+))*)$",
-        RegexOptions.CultureInvariant);
+        RegexOptions.CultureInvariant)]
+    private static partial Regex OpenVinoDevice();
 
     /// <summary>
     /// The OpenVINO <c>device_type</c> to ask for. Default is the GPU (device 0
@@ -183,7 +192,7 @@ public static class GpuPacks
         if (string.IsNullOrWhiteSpace(overrideValue)) return fallback;
 
         string v = overrideValue.Trim();
-        if (OpenVinoDevice.IsMatch(v)) return v;
+        if (OpenVinoDevice().IsMatch(v)) return v;
 
         ignored = $"VST_OPENVINO_DEVICE='{v}' is not a device OpenVINO accepts (GPU, GPU.1, NPU, AUTO:GPU,CPU ...); using {fallback}";
         return fallback;

@@ -95,7 +95,7 @@ internal static class InstallWatch
 
         try
         {
-            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) ?? "";
+            string home = LinuxDataPaths.RealHome;
             string dataHome = Environment.GetEnvironmentVariable("XDG_DATA_HOME") is { Length: > 0 } x
                 ? x
                 : Path.Combine(home, ".local", "share");

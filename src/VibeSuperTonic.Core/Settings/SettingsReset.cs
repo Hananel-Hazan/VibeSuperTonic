@@ -36,7 +36,7 @@ public static class SettingsReset
     public static readonly string[] MachineKeys =
     [
         "MaxCpuPercent", "OnnxInterOpThreads", "Provider", "ClipboardFallback", "AutoCopy", "GpuOnBattery",
-        "AutoDetectLanguage", "ShortcutsMode", "MprisEnabled", "MprisShowTextSnippet", "TextCleanup",
+        "AutoDetectLanguage", "ShortcutsMode", "MprisEnabled", "MprisShowTextSnippet", "EarconsEnabled", "TextCleanup",
     ];
 
     /// <summary>Reset one scope.</summary>

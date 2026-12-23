@@ -103,10 +103,9 @@ public static class ExportRunner
                             ?? "no encoder for that format");
         }
 
-        // Hidden, unique, beside the target. Unique so two exports to one folder
-        // cannot share it; beside the target so File.Move is a rename(2).
-        // The name is bounded so a 255-byte target name cannot make its own temp name too long.
-        string name = $".part-{Guid.NewGuid():N}-{Truncate(Path.GetFileName(full), 100)}";
+        // Hidden, unique, beside the target. Fixed short ASCII name so a long
+        // multi-byte UTF-8 target filename can never exceed NAME_MAX (255 bytes).
+        string name = $".part-{Guid.NewGuid():N}";
         string temp = Path.Combine(dir, name);
         bool beside = (staging?.CreateBeside ?? TryCreate)(temp);
         if (!beside)
@@ -193,9 +192,10 @@ public static class ExportRunner
         const string Run = "/run/user/";
         if (!path.StartsWith(Run, StringComparison.Ordinal)) return false;
         int slash = path.IndexOf('/', Run.Length);
-        return slash > Run.Length
-               && path.AsSpan(Run.Length, slash - Run.Length).ToString().All(char.IsAsciiDigit)
-               && path.AsSpan(slash).StartsWith("/doc/", StringComparison.Ordinal);
+        if (slash <= Run.Length) return false;
+        for (int i = Run.Length; i < slash; i++)
+            if (!char.IsAsciiDigit(path[i])) return false;
+        return path.AsSpan(slash).StartsWith("/doc/", StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -259,7 +259,9 @@ public static class ExportRunner
         return Judge(code, guarded, samples, error, cancelled, () =>
         {
             guarded.Flush();
-            RenderWav.PatchSizes(file);
+            if (!RenderWav.PatchSizes(file))
+                throw new IOException("could not finalize WAV header sizes");
+            file.Flush(flushToDisk: true);
         });
     }
 
@@ -308,46 +310,56 @@ public static class ExportRunner
             var guarded = new FaultRecordingStream(process.StandardInput.BaseStream);
             long samples = 0;
             int code;
+            bool finishedCleanly = false;
             try
             {
-                code = RenderWav.Read(readLine, guarded, error, cancelled, n => { samples = n; progress?.Invoke(n); });
+                try
+                {
+                    code = RenderWav.Read(readLine, guarded, error, cancelled, n => { samples = n; progress?.Invoke(n); });
+                }
+                finally
+                {
+                    try { process.StandardInput.Close(); } catch (IOException) { /* ffmpeg went first */ }
+                }
+
+                bool stop = cancelled?.Invoke() == true;
+                if (stop || code != 0 || guarded.Fault is not null)
+                {
+                    TryKill(process);
+                }
+                else
+                {
+                    var waited = Stopwatch.StartNew();
+                    while (!process.WaitForExit(200))
+                    {
+                        if (cancelled?.Invoke() == true || waited.Elapsed > EncodeGrace)
+                        {
+                            TryKill(process);
+                            if (cancelled?.Invoke() != true) return Fail("ffmpeg did not finish encoding");
+                            break;
+                        }
+                    }
+                }
+
+                if (process.WaitForExit(5000))
+                    process.WaitForExit();              // flush async error/output readers once exited
+                finishedCleanly = true;
             }
             finally
             {
-                try { process.StandardInput.Close(); } catch (IOException) { /* ffmpeg went first */ }
-            }
-
-            bool stop = cancelled?.Invoke() == true;
-            if (stop || code != 0 || guarded.Fault is not null)
-            {
-                TryKill(process);
-            }
-            else
-            {
-                var waited = Stopwatch.StartNew();
-                while (!process.WaitForExit(200))
+                if (!finishedCleanly)
                 {
-                    if (cancelled?.Invoke() == true || waited.Elapsed > EncodeGrace)
-                    {
-                        TryKill(process);
-                        if (cancelled?.Invoke() != true) return Fail("ffmpeg did not finish encoding");
-                        break;
-                    }
+                    TryKill(process);
+                    try { process.WaitForExit(5000); } catch { }
                 }
             }
 
-            process.WaitForExit();                      // also drains the async readers
-
-            if (code == 0 && cancelled?.Invoke() != true && process.ExitCode != 0)
+            if (code == 0 && cancelled?.Invoke() != true && (!process.HasExited || process.ExitCode != 0))
             {
                 string? why;
                 lock (ffmpegErrors) why = ffmpegErrors.Count > 0 ? ffmpegErrors[^1] : null;
-                // An ffmpeg that exited early makes our write fail with "Broken
-                // pipe"; its own stderr is the reason, so it wins over the fault.
-                // With no stderr, a fault still reads as the write failure (we
-                // may have killed ffmpeg ourselves because of it).
                 if (why is not null || guarded.Fault is null)
-                    return Fail($"ffmpeg failed: {why ?? $"exit code {process.ExitCode}"}");
+                    return Fail($"ffmpeg failed: {why ?? (process.HasExited ? $"exit code {process.ExitCode}" : "did not exit")}");
             }
 
             return Judge(code, guarded, samples, error, cancelled, () =>
@@ -391,8 +403,6 @@ public static class ExportRunner
             if (line.Trim() is { Length: > 0 } trimmed) return trimmed;
         return fallback;
     }
-
-    private static string Truncate(string s, int max) => s.Length <= max ? s : s[..max];
 
     /// <summary>
     /// The process tree, because the "ffmpeg" found may be a wrapper script whose

@@ -1,7 +1,7 @@
-using System.Reflection;
 using Avalonia;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Themes.Fluent;
+using VibeSuperTonic.Core.Diagnostics;
 
 namespace VibeSuperTonic.Ui;
 
@@ -27,12 +27,7 @@ internal static class Program
         // server to check that would be useless on a build machine.
         if (args.Contains("--version"))
         {
-            Console.WriteLine(
-                Assembly.GetEntryAssembly()
-                    ?.GetCustomAttribute<AssemblyInformationalVersionAttribute>()
-                    ?.InformationalVersion
-                    ?.Split('+')[0]
-                    ?? "unknown");
+            Console.WriteLine(AppVersion.Current());
             return 0;
         }
 
@@ -128,6 +123,12 @@ internal sealed class App : Application
             // reconnect loop does not hold the process open after the window has
             // gone.
             desktop.ShutdownRequested += (_, _) => _stopping.Cancel();
+            desktop.Exit += (_, _) =>
+            {
+                _stopping.Cancel();
+                _stopping.Dispose();
+                _client.Dispose();
+            };
 
             _ = Task.Run(() => _client.RunAsync(_stopping.Token));
         }

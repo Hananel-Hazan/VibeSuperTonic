@@ -1,4 +1,6 @@
+using System.Buffers;
 using System.Globalization;
+using System.Text;
 
 namespace VibeSuperTonic.Core.SpeechD;
 
@@ -53,6 +55,8 @@ public static class AudioBlock
         int bits = 16,
         bool bigEndian = false)
     {
+        ArgumentNullException.ThrowIfNull(output);
+        if (sampleRate <= 0) throw new ArgumentOutOfRangeException(nameof(sampleRate));
         if (channels <= 0) throw new ArgumentOutOfRangeException(nameof(channels));
         if (bits <= 0 || bits % 8 != 0) throw new ArgumentOutOfRangeException(nameof(bits));
 
@@ -75,11 +79,24 @@ public static class AudioBlock
             $"705-big_endian={(bigEndian ? 1 : 0)}\n" +
             "705-AUDIO";
 
-        output.Write(System.Text.Encoding.ASCII.GetBytes(header));
-        output.WriteByte(0);                     // the NUL, not a newline
-        output.Write(Hdlc.Escape(pcm));
-        output.WriteByte(Hdlc.Newline);          // the unescaped newline that ends it
-        output.Write("705 AUDIO\n"u8);
-        output.Flush();
+        ReadOnlySpan<byte> trailer = "705 AUDIO\n"u8;
+        int maxTotal = Encoding.ASCII.GetByteCount(header) + 1 + pcm.Length * 2 + 1 + trailer.Length;
+        byte[] rented = ArrayPool<byte>.Shared.Rent(maxTotal);
+        try
+        {
+            int pos = Encoding.ASCII.GetBytes(header, rented);
+            rented[pos++] = 0;                     // the NUL, not a newline
+            pos += Hdlc.EscapeInto(pcm, rented.AsSpan(pos));
+            rented[pos++] = Hdlc.Newline;          // the unescaped newline that ends it
+            trailer.CopyTo(rented.AsSpan(pos));
+            pos += trailer.Length;
+
+            output.Write(rented, 0, pos);
+            output.Flush();
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
     }
 }

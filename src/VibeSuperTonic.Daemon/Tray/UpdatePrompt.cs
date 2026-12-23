@@ -27,8 +27,10 @@ internal sealed class UpdatePrompt : IDisposable
     private readonly Connection _connection;
     private readonly Action _updateNow;
     private readonly Action<string> _log;
+    private readonly object _lock = new();
     private IDisposable? _subscription;
     private uint _id;
+    private bool _disposed;
 
     public UpdatePrompt(Connection connection, Action updateNow, Action<string> log)
     {
@@ -51,36 +53,69 @@ internal sealed class UpdatePrompt : IDisposable
     {
         try
         {
-            _subscription ??= await _connection.AddMatchAsync(
-                new MatchRule
-                {
-                    Type = MessageType.Signal,
-                    Interface = Service,
-                    Member = "ActionInvoked",
-                    Path = ObjectPath,
-                },
-                (Message m, object? _) =>
-                {
-                    var r = m.GetBodyReader();
-                    return (r.ReadUInt32(), r.ReadString());
-                },
-                (Exception? ex, (uint Id, string Action) e, object? _, object? _) =>
-                {
-                    if (ex is not null || e.Id != _id || _id == 0) return;
-                    // Closed by us, whichever button: Plasma keeps a notification
-                    // on screen after an action unless the sender closes it, and
-                    // on 2026-09-27 "Later" was clicked thirteen times in four
-                    // seconds because nothing seemed to happen.
-                    uint answered = _id;
-                    _id = 0;
-                    _ = CloseAsync(answered);
-                    if (e.Action == ActionUpdate) _updateNow();
-                    else _log("update: the user chose Later");
-                },
-                flags: ObserverFlags.None,
-                emitOnCapturedContext: false);
+            bool needSub;
+            lock (_lock)
+            {
+                if (_disposed) return;
+                needSub = _subscription is null;
+            }
 
-            _id = await _connection.CallMethodAsync(Build(revision), (Message m, object? _) => m.GetBodyReader().ReadUInt32());
+            if (needSub)
+            {
+                var sub = await _connection.AddMatchAsync(
+                    new MatchRule
+                    {
+                        Type = MessageType.Signal,
+                        Interface = Service,
+                        Member = "ActionInvoked",
+                        Path = ObjectPath,
+                    },
+                    (Message m, object? _) =>
+                    {
+                        var r = m.GetBodyReader();
+                        return (r.ReadUInt32(), r.ReadString());
+                    },
+                    (Exception? ex, (uint Id, string Action) e, object? _, object? _) =>
+                    {
+                        if (ex is not null) return;
+                        uint answered;
+                        lock (_lock)
+                        {
+                            if (e.Id != _id || _id == 0) return;
+                            answered = _id;
+                            _id = 0;
+                        }
+                        // Closed by us, whichever button: Plasma keeps a notification
+                        // on screen after an action unless the sender closes it.
+                        _ = CloseAsync(answered);
+                        if (e.Action == ActionUpdate) _ = Task.Run(_updateNow);
+                        else _log("update: the user chose Later");
+                    },
+                    flags: ObserverFlags.None,
+                    emitOnCapturedContext: false).ConfigureAwait(false);
+
+                bool keep = false;
+                lock (_lock)
+                {
+                    if (!_disposed && _subscription is null)
+                    {
+                        _subscription = sub;
+                        keep = true;
+                    }
+                }
+                if (!keep) sub.Dispose();
+            }
+
+            uint replaceId;
+            lock (_lock)
+            {
+                if (_disposed) return;
+                replaceId = _id;
+            }
+            uint newId = await _connection.CallMethodAsync(
+                Build(revision, replaceId),
+                (Message m, object? _) => m.GetBodyReader().ReadUInt32()).ConfigureAwait(false);
+            lock (_lock) _id = newId;
         }
         catch (Exception ex)
         {
@@ -91,7 +126,7 @@ internal sealed class UpdatePrompt : IDisposable
     }
 
     // MessageWriter is a ref struct; see TrayIcon for why this is a separate method.
-    private MessageBuffer Build(int revision)
+    private MessageBuffer Build(int revision, uint replaceId)
     {
         var (summary, body) = Text(revision);
         using var writer = _connection.GetMessageWriter();
@@ -102,7 +137,7 @@ internal sealed class UpdatePrompt : IDisposable
             member: "Notify",
             signature: "susssasa{sv}i");
         writer.WriteString("VibeSuperTonic");
-        writer.WriteUInt32(_id);                         // replaces the last one, if any
+        writer.WriteUInt32(replaceId);                   // replaces the last one, if any
         writer.WriteString("audio-speakers");
         writer.WriteString(summary);
         writer.WriteString(body);
@@ -136,5 +171,16 @@ internal sealed class UpdatePrompt : IDisposable
         return writer.CreateMessage();
     }
 
-    public void Dispose() => _subscription?.Dispose();
+    public void Dispose()
+    {
+        IDisposable? sub;
+        lock (_lock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            sub = _subscription;
+            _subscription = null;
+        }
+        sub?.Dispose();
+    }
 }

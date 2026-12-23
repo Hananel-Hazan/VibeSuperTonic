@@ -31,6 +31,8 @@ internal sealed class MonitorTab : UserControl
     private readonly Button _copyErrorBtn;
 
     private readonly List<SessionSnapshot> _currentSessions = new();
+    private readonly Font _cellTitleFont = new(SystemFonts.DefaultFont, FontStyle.Regular);
+    private readonly Font _cellValueFont = new(SystemFonts.DefaultFont.FontFamily, 11f, FontStyle.Bold);
     private int _selectedPid = -1;
 
     public MonitorTab()
@@ -184,7 +186,13 @@ internal sealed class MonitorTab : UserControl
             if (Visible) _timer.Start(); else _timer.Stop();
         };
         HandleDestroyed += (_, _) => _timer.Stop();
-        Disposed += (_, _) => { _timer.Stop(); _timer.Dispose(); };
+        Disposed += (_, _) =>
+        {
+            _timer.Stop();
+            _timer.Dispose();
+            _cellTitleFont.Dispose();
+            _cellValueFont.Dispose();
+        };
     }
 
     // LockProbe walks Restart Manager to enumerate processes holding the engine
@@ -208,8 +216,8 @@ internal sealed class MonitorTab : UserControl
             _rtf.Text = _pipeline.Text = _gap.Text = _cpu.Text = "—";
             _rss.Text = _threads.Text = _device.Text = "—";
             _underruns.Text = "0";
-            _text.Text = "";
-            _error.Text = "";
+            if (_text.Text.Length != 0) _text.Text = "";
+            if (_error.Text.Length != 0) _error.Text = "";
             UpdateHolders();
             return;
         }
@@ -226,8 +234,10 @@ internal sealed class MonitorTab : UserControl
         _threads.Text  = snap.OnnxThreads.ToString();
         _underruns.Text= snap.UnderrunCount.ToString();
         _device.Text   = DeviceLabel(snap);
-        _text.Text     = snap.CurrentText ?? "";
-        _error.Text    = snap.LastError ?? "";
+        string nextText = snap.CurrentText ?? "";
+        if (_text.Text != nextText) _text.Text = nextText;
+        string nextErr = snap.LastError ?? "";
+        if (_error.Text != nextErr) _error.Text = nextErr;
         UpdateHolders();
     }
 
@@ -359,10 +369,12 @@ internal sealed class MonitorTab : UserControl
     private static string DeviceLabel(SessionSnapshot s)
     {
         if (s.DmlLatchedOff) return "CPU (latch)";
-        // We don't know the actual loaded backend without an extra field, but
-        // GPU-loss=0 + steady RTF suggests stable. Show a neutral label and let
-        // the per-session details pane reveal the loss counter.
-        return s.DeviceLossCount > 0 ? $"GPU ({s.DeviceLossCount} loss)" : "—";
+        if (s.DeviceLossCount > 0) return $"GPU ({s.DeviceLossCount} loss)";
+        if (!string.IsNullOrWhiteSpace(s.Provider))
+            return string.Equals(s.Provider, "directml", StringComparison.OrdinalIgnoreCase)
+                ? "DirectML"
+                : s.Provider.ToUpperInvariant();
+        return "—";
     }
 
     private static void CopyToClipboard(string text)
@@ -399,11 +411,11 @@ internal sealed class MonitorTab : UserControl
         return col;
     }
 
-    private static Label AddCell(TableLayoutPanel grid, int row, int col, string title, string initial)
+    private Label AddCell(TableLayoutPanel grid, int row, int col, string title, string initial)
     {
         var cell = new Panel { Dock = DockStyle.Fill, Padding = new Padding(6), Margin = new Padding(4), BorderStyle = BorderStyle.FixedSingle };
-        var titleLbl = new Label { Text = title, AutoSize = true, ForeColor = Color.Gray, Font = new Font(SystemFonts.DefaultFont, FontStyle.Regular) };
-        var value = new Label { Text = initial, AutoSize = true, Font = new Font(SystemFonts.DefaultFont.FontFamily, 11f, FontStyle.Bold), Top = 18 };
+        var titleLbl = new Label { Text = title, AutoSize = true, ForeColor = Color.Gray, Font = _cellTitleFont };
+        var value = new Label { Text = initial, AutoSize = true, Font = _cellValueFont, Top = 18 };
         cell.Controls.Add(value);
         cell.Controls.Add(titleLbl);
         grid.Controls.Add(cell, col, row);

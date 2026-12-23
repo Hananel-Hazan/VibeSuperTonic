@@ -185,19 +185,24 @@ public sealed class ExportTab : UserControl
     private async Task RefreshAsync()
     {
         int seq = ++_refreshSeq;
-        string? bundled = FfmpegDetector.BundledPath();
-        var ffmpeg = await Task.Run(FfmpegDetector.Detect);
-        if (seq != _refreshSeq || _exporting) return;
+        // Re-detect ffmpeg only while missing so installing it needs no restart,
+        // without spawning `ffmpeg -encoders` on every tab visit once found.
+        if (_ffmpeg is null)
+        {
+            string? bundled = FfmpegDetector.BundledPath();
+            var ffmpeg = await Task.Run(FfmpegDetector.Detect);
+            if (seq != _refreshSeq || _exporting) return;
 
-        _bundled = bundled;
-        _ffmpeg = ffmpeg;
+            _bundled = bundled;
+            _ffmpeg = ffmpeg;
 
-        // Rebuild the items so the "unavailable" suffixes re-render.
-        int keep = Math.Max(0, _format.SelectedIndex);
-        _format.ItemsSource = null;
-        _format.ItemsSource = Enum.GetValues<ExportFormat>().ToList();
-        _format.SelectedIndex = keep;
-        UpdateFormatNote();
+            // Rebuild the items so the "unavailable" suffixes re-render.
+            int keep = Math.Max(0, _format.SelectedIndex);
+            _format.ItemsSource = null;
+            _format.ItemsSource = Enum.GetValues<ExportFormat>().ToList();
+            _format.SelectedIndex = keep;
+            UpdateFormatNote();
+        }
 
         var reply = await _client.SendAsync(new Request { Verb = RequestVerb.Voices });
         if (seq != _refreshSeq || _exporting) return;
@@ -269,6 +274,7 @@ public sealed class ExportTab : UserControl
                 }
                 return;
             }
+            if (seq != _loadSeq || _exporting) return;
             await using var stream = await file.OpenReadAsync();
             if (seq != _loadSeq || _exporting) return;
             if (stream.CanSeek && stream.Length > MaxTextFileBytes)
@@ -466,10 +472,15 @@ public sealed class ExportTab : UserControl
             }
 
             // Before the save dialog, so nobody picks a file name for an export
-            // that is then refused. Asked of the daemon, not of the Reader's last
-            // event, which a dropped stream could leave stale.
+            // that is then refused or fails because the daemon is offline.
             var status = await _client.SendAsync(new Request { Verb = RequestVerb.Status });
-            if (status?.Status is { } s && _busy.Check(s.State) is { } busy)
+            if (status is null)
+            {
+                _statusSeq++;
+                _status.Text = "No daemon is running. Press the hotkey once, or start it from the banner.";
+                return;
+            }
+            if (status.Status is { } s && _busy.Check(s.State) is { } busy)
             {
                 _statusSeq++;
                 _status.Text = busy;
@@ -504,13 +515,19 @@ public sealed class ExportTab : UserControl
             IReadOnlyList<ExportChapter> chapters = split
                 ? ChapterSplitter.Split(text, forceSplitOnHeadings: _splitChapters.IsChecked == true)
                 : [new ExportChapter(1, null, text)];
+            if (chapters.Count == 0)
+            {
+                _statusSeq++;
+                _status.Text = "Nothing to export — no speakable chapters found.";
+                return;
+            }
 
             _cancelRequested = false;
             SetBusy(true);
             busySet = true;
             int renderStatusSeq = ++_statusSeq;
             var ffmpeg = _ffmpeg;
-            int rate = (_voices.FirstOrDefault(v => v.Id == voice) ?? _voices.FirstOrDefault(v => v.IsDefault))
+            int fallbackRate = (_voices.FirstOrDefault(v => v.Id == voice) ?? _voices.FirstOrDefault(v => v.IsDefault))
                 ?.SampleRate ?? 22050;
 
             ExportOutcome outcome = new(ExportStatus.Done, "");
@@ -545,17 +562,31 @@ public sealed class ExportTab : UserControl
                 }
 
                 _session = session;
+                int actualRate = 0;
                 outcome = await Task.Run(() =>
                 {
                     try
                     {
+                        string? ReadAndTrackRate()
+                        {
+                            string? line = session.ReadLine();
+                            if (line is not null && Volatile.Read(ref actualRate) == 0
+                                && Protocol.TryDecode<Response>(line)?.Audio is { SampleRate: > 0 } hdr)
+                            {
+                                Volatile.Write(ref actualRate, hdr.SampleRate);
+                            }
+                            return line;
+                        }
+
                         return ExportRunner.Run(
-                            session.ReadLine, format, chapterPath, ffmpeg,
+                            ReadAndTrackRate, format, chapterPath, ffmpeg,
                             () => _cancelRequested,
                             samples => Dispatcher.UIThread.Post(() =>
                             {
+                                int effectiveRate = Volatile.Read(ref actualRate);
+                                if (effectiveRate <= 0) effectiveRate = fallbackRate;
                                 if (_session == session && !_cancelRequested && _statusSeq == renderStatusSeq)
-                                    _status.Text = $"{chapterPrefix}{samples / (double)rate:F0} s of audio so far";
+                                    _status.Text = $"{chapterPrefix}{samples / (double)effectiveRate:F0} s of audio so far";
                             }),
                             bitrateKbps: bitrate);
                     }

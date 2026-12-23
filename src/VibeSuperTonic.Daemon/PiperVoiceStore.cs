@@ -158,6 +158,8 @@ public sealed class PiperVoiceStore
         {
             _everScanned = false;
             _mtime = long.MinValue;
+            _configs.Clear();
+            _calibrations.Clear();
         }
     }
 
@@ -176,8 +178,6 @@ public sealed class PiperVoiceStore
         lock (_gate)
         {
             if (_everScanned && mtime == _mtime) return;
-            _mtime = mtime;
-            _everScanned = true;
 
             var found = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             try
@@ -200,9 +200,14 @@ public sealed class PiperVoiceStore
             }
             catch
             {
-                // A store being replaced under a running daemon. Whatever was
-                // enumerated before this point is still true.
+                // A transient error scanning the store must not wipe the cached
+                // voice table; retry on the next query.
+                _everScanned = false;
+                return;
             }
+
+            _mtime = mtime;
+            _everScanned = true;
 
             // A voice that went away must not leave its config behind: the
             // directory can be replaced under a running daemon, and a stale

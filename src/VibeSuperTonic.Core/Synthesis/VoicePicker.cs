@@ -127,15 +127,15 @@ public static class VoicePicker
     /// The speakers of one voice, or empty when it has one — which is most of
     /// them. Index N is speaker id N; the name is a label and may repeat.
     /// </summary>
-    public static IReadOnlyList<PickerRow> Speakers(IReadOnlyList<VoiceEntry>? installed, string voice)
+    public static IReadOnlyList<PickerRow> Speakers(IReadOnlyList<VoiceEntry>? installed, string? voice)
     {
-        if (voice.Length == 0) return [];
+        if (string.IsNullOrWhiteSpace(voice)) return [];
 
         var wanted = VoiceId.Parse(voice).WithSpeaker(null).ToString();
         foreach (var entry in installed ?? [])
         {
             if (IsSupertonic(EngineOf(entry))) continue;
-            if (VoiceId.Parse(entry.Id).WithSpeaker(null).ToString() != wanted) continue;
+            if (!string.Equals(VoiceId.Parse(entry.Id).WithSpeaker(null).ToString(), wanted, StringComparison.OrdinalIgnoreCase)) continue;
             if (entry.SpeakerNames is not { Count: > 1 } names) return [];
 
             var rows = new List<PickerRow>(names.Count);
@@ -154,9 +154,12 @@ public static class VoicePicker
     /// <c>supertonic:M4</c>. Resolving it against what is installed is what stops
     /// the picker offering the same voice twice, once under each spelling.</para>
     /// </summary>
-    public static VoiceSelection Locate(IReadOnlyList<VoiceEntry>? installed, string inForce)
+    public static VoiceSelection Locate(IReadOnlyList<VoiceEntry>? installed, string? inForce)
     {
-        var wanted = VoiceId.Parse(inForce ?? "");
+        if (string.IsNullOrWhiteSpace(inForce))
+            return new VoiceSelection("supertonic", "", "", null);
+
+        var wanted = VoiceId.Parse(inForce);
         string engine = wanted.Engine switch
         {
             VoiceEngine.Piper => "piper",
@@ -166,14 +169,14 @@ public static class VoicePicker
 
         string voice = IsSupertonic(engine)
             ? VoiceId.ForSupertonic(wanted.Bare).ToString()
-            : wanted with { Engine = VoiceEngine.Piper, Speaker = null } is var id ? id.ToString() : "";
+            : (wanted with { Engine = VoiceEngine.Piper, Speaker = null }).ToString();
 
         string language = "";
         if (!IsSupertonic(engine))
         {
             foreach (var entry in installed ?? [])
             {
-                if (VoiceId.Parse(entry.Id).WithSpeaker(null).ToString() != voice) continue;
+                if (!string.Equals(VoiceId.Parse(entry.Id).WithSpeaker(null).ToString(), voice, StringComparison.OrdinalIgnoreCase)) continue;
                 language = entry.LanguageCode ?? LanguageFromId(entry.Id);
                 break;
             }
@@ -204,9 +207,9 @@ public static class VoicePicker
     }
 
     /// <summary>The id to save, from where the cascade stands.</summary>
-    public static string Compose(string voice, int? speaker)
+    public static string Compose(string? voice, int? speaker)
     {
-        if (voice.Length == 0) return "";
+        if (string.IsNullOrWhiteSpace(voice)) return "";
         var id = VoiceId.Parse(voice);
         return id.Engine == VoiceEngine.Supertonic
             ? id.WithSpeaker(null).ToString()

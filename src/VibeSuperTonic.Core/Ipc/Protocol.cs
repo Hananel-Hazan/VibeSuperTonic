@@ -926,17 +926,6 @@ public static class Protocol
         Math.Pow(RateStepFactor, Math.Clamp(steps, -MaxRateSteps, MaxRateSteps));
 
     /// <summary>
-    /// Kept for callers that want the options directly. The serializer itself
-    /// goes through <see cref="ProtocolJson"/> — see <see cref="Encode"/>.
-    /// </summary>
-    public static readonly JsonSerializerOptions Json = new()
-    {
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-        Converters = { new JsonStringEnumConverter() },
-        PropertyNameCaseInsensitive = true,
-    };
-
-    /// <summary>
     /// Resolve the control socket path, creating nothing.
     /// </summary>
     /// <remarks>

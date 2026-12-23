@@ -28,14 +28,14 @@ public static class LogRotation
     /// </summary>
     public static void RollIfNeeded(string path, long maxBytes = DefaultMaxBytes)
     {
+        if (string.IsNullOrWhiteSpace(path) || maxBytes <= 0) return;
         try
         {
             var info = new FileInfo(path);
             if (!info.Exists || info.Length < maxBytes) return;
 
             string rolled = path + ".1";
-            try { File.Delete(rolled); } catch { /* previous generation held open */ }
-            File.Move(path, rolled);
+            File.Move(path, rolled, overwrite: true);
         }
         catch { /* see summary — logging failures stay invisible */ }
     }

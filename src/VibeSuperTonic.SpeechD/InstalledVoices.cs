@@ -43,11 +43,14 @@ internal sealed class InstalledVoices
     /// that makes speech-dispatcher refuse to start at all, taking the user's
     /// working espeak-ng with it. An unreadable store is an empty list.</para>
     /// </summary>
+    private static readonly string[] AllSupertonicLanguageCodes =
+        SupertonicLanguages.All.Select(l => l.Code).ToArray();
+
     internal IReadOnlyList<SpeechdVoice> Read()
     {
         try
         {
-            var stamp = SnapshotStamp();
+            var (stamp, styles, piperVoices) = SnapshotStore();
             lock (_gate)
             {
                 if (_cached is not null && _cachedStamp is not null
@@ -57,10 +60,7 @@ internal sealed class InstalledVoices
                 }
 
                 RebuildCount++;
-                var built = VoiceList.Build(
-                    SupertonicStyles(),
-                    new PiperVoiceInstaller(_modelsRoot).Installed(),
-                    SupertonicLanguages.All.Select(l => l.Code).ToArray());
+                var built = VoiceList.Build(styles, piperVoices, AllSupertonicLanguageCodes);
                 _cachedStamp = stamp;
                 _cached = built;
                 return built;
@@ -72,56 +72,62 @@ internal sealed class InstalledVoices
         }
     }
 
-    private (string Path, long Ticks, long Length)[] SnapshotStamp()
+    private ((string Path, long Ticks, long Length)[] Stamp, IReadOnlyList<string> Styles, IReadOnlyList<string> PiperVoices)
+        SnapshotStore()
     {
         var entries = new List<(string Path, long Ticks, long Length)>();
+        var styles = new List<string>();
+        var piper = new List<string>();
 
-        var stylesDir = new DirectoryInfo(Path.Combine(_modelsRoot, "voice_styles"));
-        if (stylesDir.Exists)
-        {
-            entries.Add(("styles:", stylesDir.LastWriteTimeUtc.Ticks, 0));
-            foreach (var f in stylesDir.EnumerateFiles("*.json").OrderBy(x => x.Name, StringComparer.Ordinal))
-                entries.Add(("style:" + f.Name, f.LastWriteTimeUtc.Ticks, f.Length));
-        }
-
-        var piperDir = new DirectoryInfo(Path.Combine(_modelsRoot, "piper"));
-        if (piperDir.Exists)
-        {
-            entries.Add(("piper:", piperDir.LastWriteTimeUtc.Ticks, 0));
-            foreach (var sub in piperDir.EnumerateDirectories().OrderBy(x => x.Name, StringComparer.Ordinal))
-            {
-                entries.Add(("pdir:" + sub.Name, sub.LastWriteTimeUtc.Ticks, 0));
-                var onnx = new FileInfo(Path.Combine(sub.FullName, sub.Name + ".onnx"));
-                if (onnx.Exists)
-                    entries.Add(("ponnx:" + sub.Name, onnx.LastWriteTimeUtc.Ticks, onnx.Length));
-                var cfg = new FileInfo(Path.Combine(sub.FullName, sub.Name + ".onnx.json"));
-                if (cfg.Exists)
-                    entries.Add(("pcfg:" + sub.Name, cfg.LastWriteTimeUtc.Ticks, cfg.Length));
-            }
-        }
-
-        return entries.ToArray();
-    }
-
-    /// <summary>
-    /// Supertonic's styles, from the filenames in <c>voice_styles/</c> — the same
-    /// rule the daemon's own voice verb uses, because there is no manifest of them
-    /// and never has been: the engine resolves <c>&lt;style&gt;.json</c> by name,
-    /// so the directory is the list.
-    /// </summary>
-    private IReadOnlyList<string> SupertonicStyles()
-    {
         try
         {
-            string dir = Path.Combine(_modelsRoot, "voice_styles");
-            if (!Directory.Exists(dir)) return Array.Empty<string>();
-            return Directory.GetFiles(dir, "*.json")
-                .Select(Path.GetFileNameWithoutExtension)
-                .Where(s => !string.IsNullOrEmpty(s))
-                .Select(s => s!)
-                .OrderBy(s => s, StringComparer.Ordinal)
-                .ToArray();
+            var stylesDir = new DirectoryInfo(Path.Combine(_modelsRoot, SupertonicVoiceStore.StylesFolderName));
+            if (stylesDir.Exists)
+            {
+                entries.Add(("styles:", stylesDir.LastWriteTimeUtc.Ticks, 0));
+                foreach (var f in stylesDir.EnumerateFiles("*.json").OrderBy(x => x.Name, StringComparer.Ordinal))
+                {
+                    try
+                    {
+                        entries.Add(("style:" + f.Name, f.LastWriteTimeUtc.Ticks, f.Length));
+                        string stem = Path.GetFileNameWithoutExtension(f.Name);
+                        if (!string.IsNullOrEmpty(stem)) styles.Add(stem);
+                    }
+                    catch { /* vanished mid-scan */ }
+                }
+            }
         }
-        catch { return Array.Empty<string>(); }
+        catch { /* unreadable styles directory */ }
+
+        try
+        {
+            var piperDir = new DirectoryInfo(Path.Combine(_modelsRoot, PiperVoiceInstaller.StoreFolderName));
+            if (piperDir.Exists)
+            {
+                entries.Add(("piper:", piperDir.LastWriteTimeUtc.Ticks, 0));
+                foreach (var sub in piperDir.EnumerateDirectories().OrderBy(x => x.Name, StringComparer.Ordinal))
+                {
+                    try
+                    {
+                        if (!StorePath.IsSafeVoiceId(sub.Name)) continue;
+                        entries.Add(("pdir:" + sub.Name, sub.LastWriteTimeUtc.Ticks, 0));
+                        var onnx = new FileInfo(Path.Combine(sub.FullName, sub.Name + ".onnx"));
+                        bool hasOnnx = onnx.Exists;
+                        if (hasOnnx)
+                            entries.Add(("ponnx:" + sub.Name, onnx.LastWriteTimeUtc.Ticks, onnx.Length));
+                        var cfg = new FileInfo(Path.Combine(sub.FullName, sub.Name + ".onnx.json"));
+                        bool hasCfg = cfg.Exists;
+                        if (hasCfg)
+                            entries.Add(("pcfg:" + sub.Name, cfg.LastWriteTimeUtc.Ticks, cfg.Length));
+                        if (hasOnnx && hasCfg)
+                            piper.Add(sub.Name);
+                    }
+                    catch { /* vanished mid-scan */ }
+                }
+            }
+        }
+        catch { /* unreadable piper directory */ }
+
+        return (entries.ToArray(), styles, piper);
     }
 }

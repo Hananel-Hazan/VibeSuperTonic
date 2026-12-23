@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using VibeSuperTonic.Core.IO;
 
 namespace VibeSuperTonic.Core.Synthesis;
 
@@ -64,7 +65,8 @@ public static class BenchmarkStore
 
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read,
                 FileShare.ReadWrite | FileShare.Delete);
-            return JsonSerializer.Deserialize(fs, BenchmarkJsonContext.Default.BenchmarkProfile);
+            var loaded = JsonSerializer.Deserialize(fs, BenchmarkJsonContext.Default.BenchmarkProfile);
+            return loaded is { Machine: not null, Table: not null } ? loaded : null;
         }
         catch
         {
@@ -89,23 +91,16 @@ public static class BenchmarkStore
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
         ArgumentNullException.ThrowIfNull(profile);
 
-        string temp = path + ".tmp";
         try
         {
-            string? dir = Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-
-            using (var fs = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
-                JsonSerializer.Serialize(fs, profile, BenchmarkJsonContext.Default.BenchmarkProfile);
-
-            File.Move(temp, path, overwrite: true);
+            AtomicFile.Write(path,
+                fs => JsonSerializer.Serialize(fs, profile, BenchmarkJsonContext.Default.BenchmarkProfile));
             error = null;
             return true;
         }
         catch (Exception ex)
         {
             error = $"{ex.GetType().Name}: {ex.Message}";
-            try { if (File.Exists(temp)) File.Delete(temp); } catch { /* best effort */ }
             return false;
         }
     }

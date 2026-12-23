@@ -23,19 +23,21 @@ namespace VibeSuperTonic.Ui;
 /// undone a second later by this loop, and the one verb whose whole job is to
 /// release 830 MB would do nothing while a window was open.</para>
 /// </summary>
-public sealed class DaemonClient
+public sealed class DaemonClient : IDisposable
 {
     /// <summary>How long to wait before looking for a daemon again.</summary>
     private const int RetryMs = 1000;
+    private static readonly UTF8Encoding Utf8NoBom = new(false);
+    private static readonly TimeSpan SendTimeout = TimeSpan.FromSeconds(30);
 
     private readonly Func<Request, CancellationToken, Task<Response?>>? _send;
     private readonly Func<Request, Action<Response>, CancellationToken, Task<Response?>>? _stream;
     private readonly Func<Request, RenderSession?>? _openRender;
     private readonly bool _isFake;
     private readonly SemaphoreSlim _subWriteGate = new(1, 1);
-    private readonly object _subWriterLock = new();
     private StreamWriter? _subWriter;
     private volatile bool _uiFocused;
+    private volatile bool _disposed;
 
     public DaemonClient() { }
 
@@ -76,17 +78,31 @@ public sealed class DaemonClient
     public void SetWindowFocused(bool focused)
     {
         _uiFocused = focused;
-        if (_isFake) return;
+        if (_isFake || _disposed) return;
         _ = PushFocusUpdateAsync(focused);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        try { _subWriteGate.Dispose(); } catch (ObjectDisposedException) { }
     }
 
     private async Task PushFocusUpdateAsync(bool focused)
     {
-        await _subWriteGate.WaitAsync().ConfigureAwait(false);
+        if (_disposed) return;
         try
         {
-            StreamWriter? writer;
-            lock (_subWriterLock) writer = _subWriter;
+            await _subWriteGate.WaitAsync().ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+        try
+        {
+            StreamWriter? writer = _subWriter;
             if (writer is null) return;
 
             await writer.WriteLineAsync(Protocol.Encode(new Request
@@ -100,7 +116,7 @@ public sealed class DaemonClient
         }
         finally
         {
-            _subWriteGate.Release();
+            try { _subWriteGate.Release(); } catch (ObjectDisposedException) { }
         }
     }
 
@@ -153,8 +169,11 @@ public sealed class DaemonClient
             finally
             {
                 socket.Dispose();
-                reportedDisconnected = true;
-                ConnectedChanged?.Invoke(false);
+                if (!token.IsCancellationRequested)
+                {
+                    reportedDisconnected = true;
+                    ConnectedChanged?.Invoke(false);
+                }
             }
 
             if (!token.IsCancellationRequested)
@@ -165,8 +184,8 @@ public sealed class DaemonClient
     private async Task SubscribeAsync(Socket socket, Action onConnected, CancellationToken token)
     {
         await using var stream = new NetworkStream(socket, ownsSocket: false);
-        using var reader = new StreamReader(stream, Encoding.UTF8);
-        await using var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
+        using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true);
+        await using var writer = new StreamWriter(stream, Utf8NoBom, leaveOpen: true) { AutoFlush = true };
 
         try
         {
@@ -180,12 +199,12 @@ public sealed class DaemonClient
                     ClientKind = Request.ClientKindUi,
                     ClientPid = Environment.ProcessId,
                     UiFocused = _uiFocused,
-                })).ConfigureAwait(false);
-                lock (_subWriterLock) _subWriter = writer;
+                }).AsMemory(), token).ConfigureAwait(false);
+                _subWriter = writer;
             }
             finally
             {
-                _subWriteGate.Release();
+                try { _subWriteGate.Release(); } catch (ObjectDisposedException) { }
             }
 
             // The snapshot is the first line, not a second call. A client that
@@ -196,12 +215,11 @@ public sealed class DaemonClient
             if (first is null) return;
 
             var response = Protocol.TryDecode<Response>(first);
-            if (response?.Status is { } snapshot)
-            {
-                onConnected();
-                ConnectedChanged?.Invoke(true);
-                Snapshotted?.Invoke(snapshot);
-            }
+            if (response?.Status is not { } snapshot) return;
+
+            onConnected();
+            ConnectedChanged?.Invoke(true);
+            Snapshotted?.Invoke(snapshot);
 
             while (!token.IsCancellationRequested)
             {
@@ -214,10 +232,31 @@ public sealed class DaemonClient
         }
         finally
         {
-            lock (_subWriterLock)
+            // Clear _subWriter under _subWriteGate BEFORE writer.DisposeAsync() runs so
+            // PushFocusUpdateAsync can never race disposal of the writer.
+            if (!_disposed)
             {
-                if (ReferenceEquals(_subWriter, writer))
+                try
+                {
+                    await _subWriteGate.WaitAsync().ConfigureAwait(false);
+                    try
+                    {
+                        if (ReferenceEquals(_subWriter, writer))
+                            _subWriter = null;
+                    }
+                    finally
+                    {
+                        try { _subWriteGate.Release(); } catch (ObjectDisposedException) { }
+                    }
+                }
+                catch (ObjectDisposedException)
+                {
                     _subWriter = null;
+                }
+            }
+            else
+            {
+                _subWriter = null;
             }
         }
     }
@@ -240,16 +279,22 @@ public sealed class DaemonClient
         // A daemon that exits between the write and the read is "no daemon to
         // ask", as the contract above says. Callers are async-void handlers, where
         // an escaping IOException ends the process (review item 25).
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeoutCts.CancelAfter(SendTimeout);
         try
         {
             await using var stream = new NetworkStream(socket, ownsSocket: false);
-            using var reader = new StreamReader(stream, Encoding.UTF8);
-            await using var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
+            using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true);
+            await using var writer = new StreamWriter(stream, Utf8NoBom, leaveOpen: true) { AutoFlush = true };
 
-            await writer.WriteLineAsync(Protocol.Encode(request)).ConfigureAwait(false);
-            string? line = await reader.ReadLineAsync(token).ConfigureAwait(false);
+            await writer.WriteLineAsync(Protocol.Encode(request).AsMemory(), timeoutCts.Token).ConfigureAwait(false);
+            string? line = await reader.ReadLineAsync(timeoutCts.Token).ConfigureAwait(false);
 
             return line is null ? null : Protocol.TryDecode<Response>(line);
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        {
+            return null;
         }
         catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
         {
@@ -286,10 +331,10 @@ public sealed class DaemonClient
         try
         {
             await using var stream = new NetworkStream(socket, ownsSocket: false);
-            using var reader = new StreamReader(stream, Encoding.UTF8);
-            await using var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
+            using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true);
+            await using var writer = new StreamWriter(stream, Utf8NoBom, leaveOpen: true) { AutoFlush = true };
 
-            await writer.WriteLineAsync(Protocol.Encode(request)).ConfigureAwait(false);
+            await writer.WriteLineAsync(Protocol.Encode(request).AsMemory(), token).ConfigureAwait(false);
 
             while (await reader.ReadLineAsync(token).ConfigureAwait(false) is { } line)
             {
@@ -331,16 +376,20 @@ public sealed class DaemonClient
         Socket? socket = Connect();
         if (socket is null) return null;
 
+        NetworkStream? stream = null;
+        StreamReader? reader = null;
         try
         {
-            var stream = new NetworkStream(socket, ownsSocket: false);
-            var reader = new StreamReader(stream, Encoding.UTF8);
-            var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
+            stream = new NetworkStream(socket, ownsSocket: false);
+            reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true);
+            using var writer = new StreamWriter(stream, Utf8NoBom, leaveOpen: true) { AutoFlush = true };
             writer.WriteLine(Protocol.Encode(request));
             return new RenderSession(socket, stream, reader);
         }
-        catch (IOException)
+        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
         {
+            reader?.Dispose();
+            stream?.Dispose();
             socket.Dispose();
             return null;
         }
@@ -354,20 +403,25 @@ public sealed class DaemonClient
         // An abstract name (a snap's) is not a file; a refused connect says the same thing.
         if (!Protocol.IsAbstract(path) && !File.Exists(path)) return null;
 
-        var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
-        try
+        var endpoint = Protocol.EndPoint(path);
+        for (int attempt = 0; attempt < 3; attempt++)
         {
-            socket.Connect(Protocol.EndPoint(path));
-            return socket;
+            var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+            try
+            {
+                socket.Connect(endpoint);
+                return socket;
+            }
+            catch (SocketException ex)
+            {
+                socket.Dispose();
+                // Refused means no daemon is listening; retrying will not help here.
+                if (ex.SocketErrorCode == SocketError.ConnectionRefused || attempt == 2)
+                    return null;
+                Thread.Sleep((attempt + 1) * 10);
+            }
         }
-        catch (SocketException)
-        {
-            // Refused means the file outlived its daemon; anything else means
-            // busy. Neither is worth a message here — the window reports the
-            // state, and the retry loop is a second away.
-            socket.Dispose();
-            return null;
-        }
+        return null;
     }
 
     private static async Task<Socket?> WaitForDaemonAsync(TimeSpan budget, CancellationToken token)
@@ -395,8 +449,11 @@ public sealed class DaemonClient
 
     private static bool TryStartDaemon(out string error)
     {
-        string exe = Environment.GetEnvironmentVariable("VST_DAEMON")
-            ?? Path.Combine(AppContext.BaseDirectory, "vibesupertonicd");
+        string? overrideExe = Environment.GetEnvironmentVariable("VST_DAEMON");
+        bool hasOverride = !string.IsNullOrWhiteSpace(overrideExe);
+        string exe = hasOverride
+            ? overrideExe!.Trim()
+            : Path.Combine(AppContext.BaseDirectory, "vibesupertonicd");
 
         if (!File.Exists(exe))
         {
@@ -406,7 +463,7 @@ public sealed class DaemonClient
 
         // Inside a Flatpak a plain child dies with this window's sandbox, so the
         // daemon has to be started as an instance of its own. See DaemonLaunch.
-        var (fileName, arguments) = Environment.GetEnvironmentVariable("VST_DAEMON") is not null
+        var (fileName, arguments) = hasOverride
             ? (exe, (IReadOnlyList<string>)[])
             : DaemonLaunch.Plan(exe, [], FlatpakPeer.Current);
 

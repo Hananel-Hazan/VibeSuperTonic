@@ -56,6 +56,13 @@ public static class MarkLine
     /// </summary>
     public static string ForProtocolLine(string name)
     {
+        bool needsClean = false;
+        foreach (char c in name)
+        {
+            if (char.IsControl(c)) { needsClean = true; break; }
+        }
+        if (!needsClean) return name;
+
         var chars = name.ToCharArray();
         for (int i = 0; i < chars.Length; i++)
             if (char.IsControl(chars[i])) chars[i] = ' ';

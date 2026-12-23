@@ -1,5 +1,7 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using VibeSuperTonic.Core.IO;
 using VibeSuperTonic.Core.Settings;
 
 namespace VibeSuperTonic.Ui;
@@ -25,6 +27,8 @@ namespace VibeSuperTonic.Ui;
 /// </summary>
 internal static class SettingsFile
 {
+    private static readonly object WriteGate = new();
+
     internal static readonly JsonSerializerOptions Pretty = new()
     {
         WriteIndented = true,
@@ -57,24 +61,9 @@ internal static class SettingsFile
         if (stampSchema)
             SettingsSchema.StampSchemaVersion(root);
 
-        string directory = Path.GetDirectoryName(path) ?? "";
-        if (directory.Length > 0) Directory.CreateDirectory(directory);
-
-        // Same directory, so the rename cannot cross a filesystem boundary and
-        // degrade into a copy. Unique name avoids collisions across concurrent writers.
-        string temporary = Path.Combine(
-            directory,
-            $".{Path.GetFileName(path)}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp");
-        try
-        {
-            File.WriteAllText(temporary, root.ToJsonString(Pretty) + "\n");
-            File.Move(temporary, path, overwrite: true);
-        }
-        catch
-        {
-            try { File.Delete(temporary); } catch { }
-            throw;
-        }
+        string json = root.ToJsonString(Pretty) + "\n";
+        lock (WriteGate)
+            AtomicFile.WriteAllText(path, json);
     }
 
     /// <summary>
@@ -132,10 +121,17 @@ internal static class SettingsFile
         var node = root[key];
         if (node is null) return null;
 
-        try { return node.GetValue<double>(); }
+        try
+        {
+            double value = node.GetValue<double>();
+            return double.IsFinite(value) ? value : null;
+        }
         catch (Exception ex) when (ex is FormatException or InvalidOperationException)
         {
-            return double.TryParse(node.ToString(), out double parsed) ? parsed : null;
+            return double.TryParse(node.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out double parsed)
+                   && double.IsFinite(parsed)
+                ? parsed
+                : null;
         }
     }
 

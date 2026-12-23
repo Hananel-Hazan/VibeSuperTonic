@@ -1,4 +1,5 @@
 using System.Text.Json;
+using VibeSuperTonic.Core.IO;
 
 namespace VibeSuperTonic.Daemon;
 
@@ -35,7 +36,7 @@ internal sealed class UsageRecorder
 
     private UsageStats? _stats;
     private int _pending;
-    private DateTime _lastFlushUtc = DateTime.MinValue;
+    private DateTime _lastFlushUtc = DateTime.UtcNow;
     private bool _warned;
 
     public UsageRecorder(string path, Action<string> log)
@@ -104,16 +105,8 @@ internal sealed class UsageRecorder
 
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
-
-            // Write-and-rename: vst-autotune.sh reads this file on a timer and
-            // must never see a half-written one, which a plain truncate-and-write
-            // would hand it on any sufficiently long list of samples.
-            string tmp = _path + ".tmp";
-            using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
-                JsonSerializer.Serialize(fs, _stats, UsageStatsJsonContext.Default.UsageStats);
-
-            File.Move(tmp, _path, overwrite: true);
+            AtomicFile.Write(_path, fs =>
+                JsonSerializer.Serialize(fs, _stats, UsageStatsJsonContext.Default.UsageStats));
 
             _pending = 0;
             _lastFlushUtc = DateTime.UtcNow;

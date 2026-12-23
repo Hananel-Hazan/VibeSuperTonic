@@ -112,7 +112,7 @@ public static class SettingsScope
 
     /// <summary>The engine name a scope section uses.</summary>
     public static string EngineNameFor(VoiceId voice, bool isPiper) =>
-        isPiper || voice.Engine == VoiceEngine.Piper ? "piper" : "supertonic";
+        isPiper || voice.Engine == VoiceEngine.Piper ? PiperEngine : "supertonic";
 
     /// <summary>One override section, or null when it is not there.</summary>
     public static JsonObject? Section(JsonObject? root, string section, string name) =>
@@ -136,53 +136,63 @@ public static class SettingsScope
     {
         ArgumentNullException.ThrowIfNull(root);
 
-        var merged = new JsonObject();
-        foreach (var (name, value) in root)
-        {
-            if (name is PerVoice or PerEngine) continue;
-            merged[name] = value?.DeepClone();
-        }
-
+        var merged = CloneTopLevel(root);
         Overlay(merged, Section(root, PerEngine, engine), engine);
         Overlay(merged, Section(root, PerVoice, voiceKey), engine);
         return merged;
+    }
 
-        static void Overlay(JsonObject target, JsonObject? source, string engine)
+    private static JsonObject CloneTopLevel(JsonObject root)
+    {
+        var copy = new JsonObject();
+        foreach (var (name, value) in root)
         {
-            if (source is null) return;
-            foreach (var (name, value) in source)
-            {
-                // Only what may be scoped. An override section that carried a
-                // DefaultVoice or a Provider would be a voice quietly changing
-                // which voice speaks, or what the machine does.
-                if (!IsScoped(name)) continue;
+            if (name is PerVoice or PerEngine) continue;
+            copy[name] = value?.DeepClone();
+        }
+        return copy;
+    }
 
-                // And only what this engine can act on — see SupertonicOnlyKeys
-                // for the warning a Piper scope's TotalStep made unclearable.
-                if (!AppliesTo(name, engine)) continue;
+    private static void Overlay(JsonObject target, JsonObject? source, string engine)
+    {
+        if (source is null) return;
+        foreach (var (name, value) in source)
+        {
+            // Only what may be scoped. An override section that carried a
+            // DefaultVoice or a Provider would be a voice quietly changing
+            // which voice speaks, or what the machine does.
+            if (!IsScoped(name)) continue;
 
-                target[name] = value?.DeepClone();
-            }
+            // And only what this engine can act on — see SupertonicOnlyKeys
+            // for the warning a Piper scope's TotalStep made unclearable.
+            if (!AppliesTo(name, engine)) continue;
+
+            target[name] = value?.DeepClone();
         }
     }
 
     /// <summary>
     /// The object the Tune tab's boxes are FILLED FROM — the file itself for
-    /// <see cref="SettingsScopeKind.All"/>, the merged view for the others.
+    /// <see cref="SettingsScopeKind.All"/>, the engine overlay for
+    /// <see cref="SettingsScopeKind.Engine"/>, and the full merged view for
+    /// <see cref="SettingsScopeKind.Voice"/>.
     ///
-    /// <para><b>This exists so that no caller chooses a source.</b> The tab used
-    /// to fill its fields from two places — the file, on every refresh, and the
-    /// merged view, on every scope change — and the refresh ran second, so a
-    /// scoped value was replaced by the file's within the same repaint. Reported
-    /// 2026-08-30 as "the volume will not stick": the file held
-    /// <c>PerEngine.supertonic.VolumeTrimDb 5</c> and the box showed the top
-    /// level's 0, and the next save wrote that 0 back over the 5. One function
-    /// answering "which object" is what makes that unrepresentable.</para>
+    /// <para><b>Engine scope deliberately omits <see cref="PerVoice"/>.</b> Showing
+    /// one voice's private override when the user switched to "All voices of this
+    /// engine" made the next save silently promote that voice's override to the
+    /// whole engine.</para>
     /// </summary>
     public static JsonObject Resolve(JsonObject root, SettingsScopeKind kind, string engine, string voiceKey)
     {
         ArgumentNullException.ThrowIfNull(root);
-        return kind == SettingsScopeKind.All ? root : Merge(root, engine, voiceKey);
+        if (kind == SettingsScopeKind.All) return root;
+        if (kind == SettingsScopeKind.Engine)
+        {
+            var resolved = CloneTopLevel(root);
+            Overlay(resolved, Section(root, PerEngine, engine), engine);
+            return resolved;
+        }
+        return Merge(root, engine, voiceKey);
     }
 
     /// <summary>
@@ -253,21 +263,9 @@ public static class SettingsScope
     {
         ArgumentNullException.ThrowIfNull(root);
 
-        var inherited = new JsonObject();
-        foreach (var (name, value) in root)
-        {
-            if (name is PerVoice or PerEngine) continue;
-            inherited[name] = value?.DeepClone();
-        }
-
-        if (kind == SettingsScopeKind.Voice && Section(root, PerEngine, engine) is { } section)
-        {
-            foreach (var (name, value) in section)
-            {
-                if (!IsScoped(name) || !AppliesTo(name, engine)) continue;
-                inherited[name] = value?.DeepClone();
-            }
-        }
+        var inherited = CloneTopLevel(root);
+        if (kind == SettingsScopeKind.Voice)
+            Overlay(inherited, Section(root, PerEngine, engine), engine);
 
         return inherited;
     }

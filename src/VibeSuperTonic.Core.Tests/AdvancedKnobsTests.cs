@@ -131,7 +131,7 @@ public sealed class AdvancedKnobsTests
           "MaxCpuPercent": 50, "OnnxInterOpThreads": 3,
           "Provider": "cpu", "ClipboardFallback": true, "AutoCopy": true, "GpuOnBattery": true,
           "AutoDetectLanguage": true, "ShortcutsMode": "portal", "MprisEnabled": false, "MprisShowTextSnippet": true,
-          "TextCleanup": { "Enabled": false },
+          "EarconsEnabled": true, "TextCleanup": { "Enabled": false },
           "UseDirectML": true, "OnnxThreads": 6,
           "PerEngine": { "piper": { "EngineSpeed": 1.5 }, "supertonic": { "TotalStep": 4 } },
           "PerVoice": { "M1": { "VolumeTrimDb": 3 }, "M2": { "DspRate": 0.9 } }

@@ -54,6 +54,7 @@ public static class TimeStretch
     /// </param>
     public static short[] Stretch(short[] input, double factor, int sampleRate)
     {
+        ArgumentNullException.ThrowIfNull(input);
         ArgumentOutOfRangeException.ThrowIfLessThan(sampleRate, Sonic.MinSampleRate);
         float speed = (float)factor;
         if (!double.IsFinite(factor) || factor <= 0 || !float.IsFinite(speed) || speed <= 0)

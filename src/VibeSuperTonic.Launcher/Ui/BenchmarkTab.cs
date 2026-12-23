@@ -123,6 +123,13 @@ internal sealed class BenchmarkTab : UserControl
         Controls.Add(_text);
         Controls.Add(_progressLabel);
         Controls.Add(top);
+
+        Disposed += (_, _) =>
+        {
+            try { _cts?.Cancel(); } catch { }
+            _cts?.Dispose();
+            _cts = null;
+        };
     }
 
     private static string LoadSampleText()
@@ -157,15 +164,19 @@ internal sealed class BenchmarkTab : UserControl
             if (_presetPicker.GetItemChecked(i))
                 presets.Add(Enum.Parse<QualityPreset>((string)_presetPicker.Items[i]));
 
-        var progress = new Progress<string>(msg => _log.AppendText(msg + Environment.NewLine));
+        var progress = new Progress<string>(msg =>
+        {
+            if (!IsDisposed && !Disposing) _log.AppendText(msg + Environment.NewLine);
+        });
 
-        // Snapshot current settings so we always restore — even on cancel, error,
-        // or a crash that never reaches the finally (the scope also writes the
-        // snapshot to disk, and the next launch puts it back).
-        var restore = EngineSettingsRegistry.BeginTemporaryChange(progress);
-
+        SettingsRestoreScope? restore = null;
         try
         {
+            // Snapshot current settings so we always restore — even on cancel, error,
+            // or a crash that never reaches the finally (the scope also writes the
+            // snapshot to disk, and the next launch puts it back).
+            restore = EngineSettingsRegistry.BeginTemporaryChange(progress);
+
             int idx = 0;
             int benchWords = Bench.Benchmark.CountWords(Bench.Benchmark.TrimToWords(text, wordCap));
             foreach (var preset in presets)
@@ -174,19 +185,30 @@ internal sealed class BenchmarkTab : UserControl
                 if (ct.IsCancellationRequested) break;
                 string prefix = $"Running {preset} ({idx}/{presets.Count}) on {voiceId} — {benchWords} words";
                 _progressLabel.Text = prefix + "…";
-                var pct = new Progress<int>(p => _progressLabel.Text = $"{prefix} — {p}%");
+                var pct = new Progress<int>(p => { if (!IsDisposed && !Disposing) _progressLabel.Text = $"{prefix} — {p}%"; });
                 var r = await Benchmark.RunAsync(preset, voiceId, text, wordCap, progress, ct, pct);
+                if (IsDisposed || Disposing) return;
                 AddResultRow(r);
                 if (ct.IsCancellationRequested) { _progressLabel.Text = $"Cancelled at {preset} ({idx}/{presets.Count})."; break; }
             }
-            if (!ct.IsCancellationRequested) _progressLabel.Text = $"Done. {presets.Count} preset(s).";
+            if (!ct.IsCancellationRequested && !IsDisposed && !Disposing) _progressLabel.Text = $"Done. {presets.Count} preset(s).";
         }
-        catch (Exception ex) { _log.AppendText($"Benchmark failed: {ex.Message}{Environment.NewLine}"); _progressLabel.Text = "Failed."; }
+        catch (Exception ex)
+        {
+            if (!IsDisposed && !Disposing)
+            {
+                _log.AppendText($"Benchmark failed: {ex.Message}{Environment.NewLine}");
+                _progressLabel.Text = "Failed.";
+            }
+        }
         finally
         {
-            restore.Dispose();
-            _run.Enabled = true;
-            _stop.Enabled = false;
+            restore?.Dispose();
+            if (!IsDisposed && !Disposing)
+            {
+                _run.Enabled = true;
+                _stop.Enabled = false;
+            }
         }
     }
 

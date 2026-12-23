@@ -18,97 +18,104 @@ namespace VibeSuperTonic.Core.Text;
 /// </summary>
 public static partial class SpeechTextCleaner
 {
-    private readonly record struct SpanEdit(int Start, int Length, string Replacement, int[]? InnerOrigins = null);
+    private readonly record struct SpanEdit(
+        int Start,
+        int Length,
+        string Replacement,
+        int[]? InnerOrigins = null,
+        int LinearOriginStart = -1);
+
+    private static readonly TimeSpan RegexTimeout = TimeSpan.FromSeconds(1);
 
     // 1. Fenced code blocks: ```lang\n...\n``` or ~~~lang\n...\n~~~
     private static readonly Regex FencedCodeRegex = new(
         @"(?m)^[ \t]*(```|~~~)[ \t]*([A-Za-z0-9_+#.-]*)[ \t]*\r?\n[\s\S]*?^[ \t]*\1[ \t]*\r?$",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled, RegexTimeout);
 
     // 2a. Quoted email thread separator + trailing quoted block
     private static readonly Regex EmailReplyHeaderRegex = new(
         @"(?im)^[ \t]*-{2,}[ \t]*Original Message[ \t]*-{2,}[\s\S]*$",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled, RegexTimeout);
 
     private static readonly Regex EmailOnWroteRegex = new(
         @"(?im)^[ \t]*On [^\r\n]{4,120} wrote:[ \t]*(?:\r?\n[ \t]*>[^\r\n]*)*",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled, RegexTimeout);
 
     private static readonly Regex QuotedLinesRegex = new(
         @"(?m)(?:^[ \t]*>[^\r\n]*(?:\r?\n|$))+",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled, RegexTimeout);
 
     // 2b. ISO timestamps & bracketed chat timestamps
     private static readonly Regex TimestampRegex = new(
         @"(?:\[\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\]|\[\d{1,2}:\d{2}(?::\d{2})?(?:[ \t]*[AP]M)?\]|\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b|\b\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\b)",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled, RegexTimeout);
 
     // 3a. Markdown links: [label](url) (allowing one level of balanced parens in url)
     private static readonly Regex MarkdownLinkRegex = new(
         @"!?\[([^\[\]\r\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled, RegexTimeout);
 
     // 3b. Inline code `code`
     private static readonly Regex InlineCodeRegex = new(
         @"`([^`\r\n]+)`",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled, RegexTimeout);
 
     // 3c. Bold **text** or __text__, strikethrough ~~text~~, italic *text* or _text_
     // Math guard: never match `*` surrounded by spaces (`2 * 3 * 4`); never match `_` inside snake_case.
     private static readonly Regex MarkdownInlineRegex = new(
-        @"\*\*(?=\S)(.+?)(?<=\S)\*\*|(?<!\w)__(?=\S)(.+?)(?<=\S)__(?!\w)|~~(?=\S)(.+?)(?<=\S)~~|(?<!\*)\*(?=\S)([^*\r\n]+?)(?<=\S)\*(?!\*)|(?<!\w)_(?=\S)([^_\r\n]+?)(?<=\S)_(?!\w)",
-        RegexOptions.Compiled);
+        @"\*\*(?=\S)([^\r\n]+?)(?<=\S)\*\*|(?<!\w)__(?=\S)([^\r\n]+?)(?<=\S)__(?!\w)|~~(?=\S)([^\r\n]+?)(?<=\S)~~|(?<!\*)\*(?=\S)([^*\r\n]+?)(?<=\S)\*(?!\*)|(?<!\w)_(?=\S)([^_\r\n]+?)(?<=\S)_(?!\w)",
+        RegexOptions.Compiled, RegexTimeout);
 
     // 3d. Line-start Markdown headings (### ) and blockquotes (> )
     private static readonly Regex MarkdownLinePrefixRegex = new(
         @"(?m)^[ \t]*(?:#{1,6}[ \t]+|(?:>[ \t]?)+)",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled, RegexTimeout);
 
     // 4. URLs: http(s)://, ftp://, mailto:, bare www.<host>
     private static readonly Regex UrlRegex = new(
         @"(?i)\b(?:(?:https?|ftp)://[^\s<>""'`]+|mailto:[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,12}\b|www\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?:[/#?][^\s<>""'`]*)?)",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled, RegexTimeout);
 
     // 5. Email addresses (conservative TLD so @handles stay untouched)
     private static readonly Regex EmailRegex = new(
         @"(?<![\w.+-])([A-Za-z0-9._%+-]+)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,12})\b",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled, RegexTimeout);
 
     // 6a. Markdown table separator line |---|---|
     private static readonly Regex TableBorderRegex = new(
         @"(?m)^[ \t]*\|?(?:[ \t]*:?-{2,}:?[ \t]*\|)+[ \t]*:?-{2,}:?[ \t]*\|?[ \t]*$",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled, RegexTimeout);
 
     // 6b. 4+ repeated symbol runs (never touching --, ---, or ...)
     private static readonly Regex DividerRunRegex = new(
         @"([=\-*_~#])\1{3,}",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled, RegexTimeout);
 
     // 7a. UUID (8-4-4-4-12 hex)
     private static readonly Regex UuidRegex = new(
         @"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled, RegexTimeout);
 
-    // 7b. >=16-char pure hex hash OR >=24-char opaque token (must contain both letters and digits)
+    // 7b. >=16-char pure hex hash OR >=24-char opaque token (filtered further in code)
     private static readonly Regex HashOrTokenRegex = new(
-        @"\b(?:[0-9a-fA-F]{16,}|(?=[A-Za-z0-9_-]*[A-Za-z])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{24,})\b",
-        RegexOptions.Compiled);
+        @"\b(?:[0-9a-fA-F]{16,}|[A-Za-z0-9_-]{24,})\b",
+        RegexOptions.Compiled, RegexTimeout);
 
     // 7c. Deep Unix (>=3 segments) or Windows drive path (>=2 backslashes).
     // Negative lookbehind includes '/' so it never matches inside `https://host/a/b` when Urls == "literal".
     private static readonly Regex DeepPathRegex = new(
         @"(?:(?<![A-Za-z0-9_:/])/(?:[A-Za-z0-9._-]+/){2,}[A-Za-z0-9._-]+|(?<![A-Za-z0-9_:/])(?:[A-Za-z0-9._-]+/){3,}[A-Za-z0-9._-]+|\b[A-Za-z]:\\(?:[^\\\s:*?""<>|]+\\){2,}[^\\\s:*?""<>|]+)",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled, RegexTimeout);
 
     // 8. Wikipedia / academic citations
     private static readonly Regex CitationRegex = new(
         @"(?:\[\s*(?:\d+(?:\s*[-–,]\s*\d+)*|citation needed|note\s+\d+)\s*\]|\(\s*[A-Z][A-Za-z'-]+(?:\s+(?:et\s+al\.|&\s*[A-Z][A-Za-z'-]+))?,\s*\d{4}[a-z]?(?:\s*;\s*[A-Z][A-Za-z'-]+(?:\s+(?:et\s+al\.|&\s*[A-Z][A-Za-z'-]+))?,\s*\d{4}[a-z]?)*\s*\))",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled, RegexTimeout);
 
     // 10. Code identifiers (snake_case, camelCase, PascalCase incl. acronyms like HTMLParser)
     private static readonly Regex IdentifierTokenRegex = new(
         @"\b[A-Za-z][A-Za-z0-9_]*\b",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled, RegexTimeout);
 
     /// <summary>
     /// Clean <paramref name="text"/> according to <paramref name="options"/> and
@@ -137,9 +144,9 @@ public static partial class SpeechTextCleaner
             }
         }
 
-        // 1. Fenced code blocks
+        // 1. Fenced code blocks (require a matching closing fence before running regex)
         string codeMode = NormalizeMode(options.CodeBlocks, "label");
-        if (codeMode != "literal" && (current.Contains("```", StringComparison.Ordinal) || current.Contains("~~~", StringComparison.Ordinal)))
+        if (codeMode != "literal" && HasPairedFence(current))
         {
             string label = NonBlank(options.CodeBlockLabel, "code block");
             ApplyPass(s => ApplyRegexEdits(s, FencedCodeRegex, m =>
@@ -172,7 +179,7 @@ public static partial class SpeechTextCleaner
                 ApplyPass(s => ApplyRegexEdits(s, MarkdownLinkRegex, m =>
                 {
                     var labelGroup = m.Groups[1];
-                    return new SpanEdit(m.Index, m.Length, labelGroup.Value, BuildLinearOrigins(labelGroup.Index, labelGroup.Length));
+                    return new SpanEdit(m.Index, m.Length, labelGroup.Value, LinearOriginStart: labelGroup.Index);
                 }));
             }
             if (current.Contains('`'))
@@ -180,7 +187,7 @@ public static partial class SpeechTextCleaner
                 ApplyPass(s => ApplyRegexEdits(s, InlineCodeRegex, m =>
                 {
                     var g = m.Groups[1];
-                    return new SpanEdit(m.Index, m.Length, g.Value, BuildLinearOrigins(g.Index, g.Length));
+                    return new SpanEdit(m.Index, m.Length, g.Value, LinearOriginStart: g.Index);
                 }));
             }
             if (current.Contains('*') || current.Contains('_') || current.Contains('~'))
@@ -192,7 +199,7 @@ public static partial class SpeechTextCleaner
                             : m.Groups[3].Success ? m.Groups[3]
                             : m.Groups[4].Success ? m.Groups[4]
                             : m.Groups[5];
-                    return new SpanEdit(m.Index, m.Length, g.Value, BuildLinearOrigins(g.Index, g.Length));
+                    return new SpanEdit(m.Index, m.Length, g.Value, LinearOriginStart: g.Index);
                 }));
             }
             if (current.Contains('#') || current.Contains('>'))
@@ -247,12 +254,11 @@ public static partial class SpeechTextCleaner
                     new SpanEdit(m.Index, m.Length, hashMode == "skip" ? "" : uuidLabel)));
             }
 
-            if (current.Length >= 16)
+            if (current.Length >= 16 && ContainsDigit(current))
             {
                 ApplyPass(s => ApplyRegexEdits(s, HashOrTokenRegex, m =>
                 {
-                    // Guard: pure hex >=16 chars must contain at least one digit (not a 16-letter English word).
-                    if (!ContainsDigit(m.Value)) return null;
+                    if (!IsHashOrOpaqueToken(m.Value)) return null;
                     return new SpanEdit(m.Index, m.Length, hashMode == "skip" ? "" : hashLabel);
                 }));
             }
@@ -269,7 +275,7 @@ public static partial class SpeechTextCleaner
                     string fileName = raw[(lastSep + 1)..];
                     return new SpanEdit(
                         m.Index, m.Length, fileName,
-                        BuildLinearOrigins(m.Index + lastSep + 1, fileName.Length));
+                        LinearOriginStart: m.Index + lastSep + 1);
                 }));
             }
         }
@@ -301,20 +307,27 @@ public static partial class SpeechTextCleaner
     private static (string Next, TextOffsetMap PassMap) CleanUrls(string input, string mode, string urlLabel)
     {
         var edits = new List<SpanEdit>();
-        foreach (Match m in UrlRegex.Matches(input))
+        try
         {
-            int start = m.Index;
-            int len = TrimUrlLength(input, start, m.Length);
-            if (len <= 0) continue;
-
-            string url = input.Substring(start, len);
-            string replacement = mode switch
+            foreach (Match m in UrlRegex.Matches(input))
             {
-                "skip" => "",
-                "domain" => DescribeUrlDomain(url, urlLabel),
-                _ => urlLabel,
-            };
-            edits.Add(new SpanEdit(start, len, replacement));
+                int start = m.Index;
+                int len = TrimUrlLength(input, start, m.Length);
+                if (len <= 0) continue;
+
+                string url = input.Substring(start, len);
+                string replacement = mode switch
+                {
+                    "skip" => "",
+                    "domain" => DescribeUrlDomain(url, urlLabel),
+                    _ => urlLabel,
+                };
+                edits.Add(new SpanEdit(start, len, replacement));
+            }
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return (input, TextOffsetMap.Identity(input.Length));
         }
         return ApplySpanEdits(input, edits);
     }
@@ -588,12 +601,19 @@ public static partial class SpeechTextCleaner
         string input, Regex regex, Func<Match, SpanEdit?> selector)
     {
         List<SpanEdit>? edits = null;
-        foreach (Match m in regex.Matches(input))
+        try
         {
-            var edit = selector(m);
-            if (edit is null) continue;
-            edits ??= [];
-            edits.Add(edit.Value);
+            for (Match m = regex.Match(input); m.Success; m = m.NextMatch())
+            {
+                var edit = selector(m);
+                if (edit is null) continue;
+                edits ??= [];
+                edits.Add(edit.Value);
+            }
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return (input, TextOffsetMap.Identity(input.Length));
         }
         return edits is null ? (input, TextOffsetMap.Identity(input.Length)) : ApplySpanEdits(input, edits);
     }
@@ -611,52 +631,81 @@ public static partial class SpeechTextCleaner
         {
             if (edit.Start < cursor) continue; // skip overlapping match
 
-            // Copy unchanged prefix
-            for (int i = cursor; i < edit.Start; i++)
+            // Copy unchanged prefix in bulk
+            if (edit.Start > cursor)
             {
-                sb.Append(input[i]);
-                origins.Add(i);
+                sb.Append(input, cursor, edit.Start - cursor);
+                for (int i = cursor; i < edit.Start; i++) origins.Add(i);
             }
 
             // Emit replacement with exact origins
             if (edit.Replacement.Length > 0)
             {
-                if (edit.InnerOrigins is { Length: > 0 } inner && inner.Length == edit.Replacement.Length)
+                sb.Append(edit.Replacement);
+                if (edit.LinearOriginStart >= 0)
+                {
+                    int baseIdx = edit.LinearOriginStart;
+                    for (int k = 0; k < edit.Replacement.Length; k++)
+                        origins.Add(baseIdx + k);
+                }
+                else if (edit.InnerOrigins is { Length: > 0 } inner && inner.Length == edit.Replacement.Length)
                 {
                     for (int k = 0; k < edit.Replacement.Length; k++)
-                    {
-                        sb.Append(edit.Replacement[k]);
                         origins.Add(inner[k]);
-                    }
                 }
                 else
                 {
                     for (int k = 0; k < edit.Replacement.Length; k++)
-                    {
-                        sb.Append(edit.Replacement[k]);
                         origins.Add(edit.Start);
-                    }
                 }
             }
 
             cursor = edit.Start + edit.Length;
         }
 
-        // Copy unchanged tail
-        for (int i = cursor; i < input.Length; i++)
+        // Copy unchanged tail in bulk
+        if (cursor < input.Length)
         {
-            sb.Append(input[i]);
-            origins.Add(i);
+            sb.Append(input, cursor, input.Length - cursor);
+            for (int i = cursor; i < input.Length; i++) origins.Add(i);
         }
 
         return (sb.ToString(), TextOffsetMap.FromOrigins(origins.ToArray(), input.Length));
     }
 
-    private static int[] BuildLinearOrigins(int start, int length)
+    private static bool HasPairedFence(string s)
     {
-        var arr = new int[length];
-        for (int i = 0; i < length; i++) arr[i] = start + i;
-        return arr;
+        int back = s.IndexOf("```", StringComparison.Ordinal);
+        if (back >= 0 && s.IndexOf("```", back + 3, StringComparison.Ordinal) >= 0) return true;
+        int tilde = s.IndexOf("~~~", StringComparison.Ordinal);
+        return tilde >= 0 && s.IndexOf("~~~", tilde + 3, StringComparison.Ordinal) >= 0;
+    }
+
+    private static bool IsHashOrOpaqueToken(string token)
+    {
+        int digits = 0;
+        int letters = 0;
+        bool allHex = true;
+        foreach (char c in token)
+        {
+            if (char.IsAsciiDigit(c)) digits++;
+            else if (char.IsAsciiLetter(c))
+            {
+                letters++;
+                if (!char.IsAsciiHexDigit(c)) allHex = false;
+            }
+            else
+            {
+                allHex = false;
+            }
+        }
+        if (digits == 0) return false;
+        // Pure hex >=16 chars with at least one digit (git SHA, MD5, SHA-256).
+        if (allHex) return true;
+        // Non-hex opaque token (>=24 chars): require >=3 digits alongside letters
+        // so normal code identifiers like Http2ConnectionPoolManager or
+        // v2_authentication_middleware are never replaced with "hash".
+        return token.Length >= 24 && letters > 0 && digits >= 3;
     }
 
     private static void EnsureBuilder(string input, int copyUpTo, ref StringBuilder? sb, ref List<int>? origins)

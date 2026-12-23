@@ -299,6 +299,8 @@ internal sealed class Voices
 
     internal static int EspeakPitch(int pitch) => SpeechRate.SpeechdEspeakPitch(pitch);
 
+    private static readonly System.Text.UTF8Encoding Utf8NoBom = new(false);
+
     private static ProcessStartInfo Base(string file) => new()
     {
         FileName = file,
@@ -308,19 +310,15 @@ internal sealed class Voices
 
         // Explicit, because the default follows the console's encoding and the
         // text is read as UTF-8 at the other end. No BOM: it would be spoken.
-        StandardInputEncoding = new System.Text.UTF8Encoding(false),
+        StandardInputEncoding = Utf8NoBom,
         UseShellExecute = false,
     };
 
     /// <summary>
     /// Start the renderer and hand it <paramref name="text"/> on stdin.
-    ///
-    /// <para><b>Written aside, not inline.</b> A message larger than the pipe's
-    /// 64 KB buffer blocks the writer until the renderer reads it, and a renderer
-    /// that writes before it has read everything, or never reads at all, would
-    /// then deadlock with this process, which is not yet reading its stdout. A
-    /// renderer that exits without reading breaks the pipe. That is its own
-    /// failure, reported by the missing WAV, so the write's error is not.</para>
+    /// Small messages (well under Linux's 64 KB pipe buffer) write inline without
+    /// spawning a thread-pool task on every keystroke; larger texts write aside so
+    /// a full pipe can never deadlock with stdout.
     /// </summary>
     private static Process Start(ProcessStartInfo psi, string text)
     {
@@ -328,6 +326,17 @@ internal sealed class Voices
         p.Start();
 
         StreamWriter stdin = p.StandardInput;
+        if (Utf8NoBom.GetByteCount(text) <= 4096)
+        {
+            try
+            {
+                stdin.Write(text);
+                stdin.Close();
+            }
+            catch (Exception) { /* the renderer went away; its stdout says so */ }
+            return p;
+        }
+
         _ = Task.Run(() =>
         {
             try

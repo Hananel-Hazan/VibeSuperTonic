@@ -50,6 +50,22 @@ internal static class PronunciationRuleImport
         return true;
     }
 
+    private sealed class RuleKeyComparer : IEqualityComparer<(string Match, string Replace, string Lang)>
+    {
+        public static readonly RuleKeyComparer Instance = new();
+
+        public bool Equals((string Match, string Replace, string Lang) x, (string Match, string Replace, string Lang) y) =>
+            string.Equals(x.Match, y.Match, StringComparison.Ordinal)
+            && string.Equals(x.Replace, y.Replace, StringComparison.Ordinal)
+            && string.Equals(x.Lang, y.Lang, StringComparison.OrdinalIgnoreCase);
+
+        public int GetHashCode((string Match, string Replace, string Lang) obj) =>
+            HashCode.Combine(
+                StringComparer.Ordinal.GetHashCode(obj.Match),
+                StringComparer.Ordinal.GetHashCode(obj.Replace),
+                StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Lang));
+    }
+
     public static (List<JsonObject> Added, int InvalidCount) Merge(
         IReadOnlyList<JsonObject> existing,
         JsonArray incoming,
@@ -63,6 +79,10 @@ internal static class PronunciationRuleImport
             ? ""
             : ScriptDetector.NormalizeTag(defaultLanguage);
 
+        var seen = new HashSet<(string Match, string Replace, string Lang)>(existing.Count + incoming.Count, RuleKeyComparer.Instance);
+        foreach (var x in existing)
+            seen.Add((SafeString(x, "Match"), SafeString(x, "Replace"), SafeLanguage(x)));
+
         foreach (var node in incoming)
         {
             if (node is not JsonObject raw || !TryValidateRule(raw, out var normalized) || normalized is null)
@@ -74,15 +94,9 @@ internal static class PronunciationRuleImport
             if (SafeLanguage(normalized).Length == 0 && fallbackLang.Length > 0)
                 normalized["Language"] = fallbackLang;
 
-            string match = SafeString(normalized, "Match");
-            string replace = SafeString(normalized, "Replace");
-            string lang = SafeLanguage(normalized);
-            bool dup = existing.Concat(added).Any(x =>
-                SafeString(x, "Match") == match
-                && SafeString(x, "Replace") == replace
-                && string.Equals(SafeLanguage(x), lang, StringComparison.OrdinalIgnoreCase));
-
-            if (!dup) added.Add(normalized);
+            var key = (SafeString(normalized, "Match"), SafeString(normalized, "Replace"), SafeLanguage(normalized));
+            if (seen.Add(key))
+                added.Add(normalized);
         }
 
         return (added, invalid);

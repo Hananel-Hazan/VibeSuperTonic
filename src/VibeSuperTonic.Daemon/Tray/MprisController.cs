@@ -171,8 +171,6 @@ internal sealed class MprisController : IMethodHandler, IDisposable
 
     public void OnSessionEvent(SessionEvent evt)
     {
-        if (_disposed) return;
-
         bool syncNeeded = false;
         bool emitPlayback = false;
         bool emitMetadata = false;
@@ -180,6 +178,8 @@ internal sealed class MprisController : IMethodHandler, IDisposable
 
         lock (_stateLock)
         {
+            if (_disposed) return;
+
             switch (evt.Kind)
             {
                 case SessionEventKind.StateChanged when evt.State == SpeechState.Preparing:
@@ -231,8 +231,15 @@ internal sealed class MprisController : IMethodHandler, IDisposable
                     CancelIdleTimerLocked();
                     if (_desiredOwned || _currentlyOwned)
                     {
-                        timerToSchedule = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token);
-                        _idleReleaseCts = timerToSchedule;
+                        try
+                        {
+                            timerToSchedule = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token);
+                            _idleReleaseCts = timerToSchedule;
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                            // Shutting down concurrently.
+                        }
                     }
                     break;
             }
@@ -250,12 +257,11 @@ internal sealed class MprisController : IMethodHandler, IDisposable
     /// <summary>Re-evaluate <c>MprisEnabled</c> and <c>MprisShowTextSnippet</c> after settings reload.</summary>
     public void OnConfigChanged()
     {
-        if (_disposed) return;
-
         bool enabled = _isEnabled();
         bool active;
         lock (_stateLock)
         {
+            if (_disposed) return;
             active = _playbackStatus is "Playing" or "Paused";
             if (!enabled)
             {
@@ -274,11 +280,12 @@ internal sealed class MprisController : IMethodHandler, IDisposable
 
     private void CancelIdleTimerLocked()
     {
+        // Only cancel and detach here; ReleaseAfterIdleGraceAsync owns Dispose()
+        // so it can never touch a disposed CTS before or during Task.Delay.
         if (_idleReleaseCts is { } existing)
         {
             _idleReleaseCts = null;
             try { existing.Cancel(); } catch (ObjectDisposedException) { }
-            existing.Dispose();
         }
     }
 
@@ -288,30 +295,47 @@ internal sealed class MprisController : IMethodHandler, IDisposable
         {
             await Task.Delay(_idleReleaseDelay, cts.Token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException)
+        catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
         {
+            cts.Dispose();
             return;
         }
 
-        lock (_stateLock)
+        bool shouldSync = false;
+        try
         {
-            if (!ReferenceEquals(_idleReleaseCts, cts))
-                return;
-            _idleReleaseCts = null;
+            lock (_stateLock)
+            {
+                if (!ReferenceEquals(_idleReleaseCts, cts))
+                    return;
+                _idleReleaseCts = null;
+                if (_disposed || _playbackStatus != "Stopped")
+                    return;
+                _desiredOwned = false;
+                shouldSync = true;
+            }
+        }
+        finally
+        {
             cts.Dispose();
-            if (_playbackStatus != "Stopped")
-                return;
-            _desiredOwned = false;
         }
 
-        await SyncNameAsync().ConfigureAwait(false);
+        if (shouldSync)
+            await SyncNameAsync().ConfigureAwait(false);
     }
 
     private async Task SyncNameAndEmitAsync(bool emitPlayback, bool emitMetadata)
     {
-        await SyncNameAsync().ConfigureAwait(false);
-        if (emitPlayback || emitMetadata)
-            EmitPlayerPropertiesChanged(emitPlayback, emitMetadata, emitRate: false);
+        try
+        {
+            await SyncNameAsync().ConfigureAwait(false);
+            if (emitPlayback || emitMetadata)
+                EmitPlayerPropertiesChanged(emitPlayback, emitMetadata, emitRate: false);
+        }
+        catch (Exception ex) when (!_disposed)
+        {
+            _log($"mpris: sync failed: {ex.GetType().Name}: {ex.Message}");
+        }
     }
 
     internal async Task SyncNameAsync()
@@ -340,7 +364,7 @@ internal sealed class MprisController : IMethodHandler, IDisposable
 
             if (want && !owned)
             {
-                uint reply = await RequestNameAsync(conn, BusName).ConfigureAwait(false);
+                uint reply = await PortalDbus.RequestNameAsync(conn, BusName, flags: 4u).ConfigureAwait(false);
                 // 1 = PRIMARY_OWNER, 4 = ALREADY_OWNER
                 if (reply is 1u or 4u)
                 {
@@ -354,7 +378,7 @@ internal sealed class MprisController : IMethodHandler, IDisposable
             }
             else if (!want && owned)
             {
-                await ReleaseNameAsync(conn, BusName).ConfigureAwait(false);
+                await PortalDbus.ReleaseNameAsync(conn, BusName).ConfigureAwait(false);
                 lock (_stateLock) _currentlyOwned = false;
                 Status = $"ready (idle, bus name {BusName})";
             }
@@ -636,17 +660,24 @@ internal sealed class MprisController : IMethodHandler, IDisposable
         if (emitRate) changed["Rate"] = Math.Clamp(_getRate(), 0.5, 2.0);
         if (changed.Count == 0) return;
 
-        using var writer = conn.GetMessageWriter();
-        writer.WriteSignalHeader(
-            destination: null,
-            path: ObjectPath,
-            @interface: PropertiesInterface,
-            member: "PropertiesChanged",
-            signature: "sa{sv}as");
-        writer.WriteString(PlayerInterface);
-        writer.WriteDictionary(changed);
-        writer.WriteArray(Array.Empty<string>());
-        conn.TrySendMessage(writer.CreateMessage());
+        try
+        {
+            using var writer = conn.GetMessageWriter();
+            writer.WriteSignalHeader(
+                destination: null,
+                path: ObjectPath,
+                @interface: PropertiesInterface,
+                member: "PropertiesChanged",
+                signature: "sa{sv}as");
+            writer.WriteString(PlayerInterface);
+            writer.WriteDictionary(changed);
+            writer.WriteArray(Array.Empty<string>());
+            conn.TrySendMessage(writer.CreateMessage());
+        }
+        catch (ObjectDisposedException)
+        {
+            // Disposing concurrently with a late session event.
+        }
     }
 
     private void DispatchVerb(Request req) =>
@@ -680,49 +711,12 @@ internal sealed class MprisController : IMethodHandler, IDisposable
         }
     });
 
-    private static Task<uint> RequestNameAsync(Connection connection, string name)
-    {
-        return connection.CallMethodAsync(Build(), (Message m, object? _) => m.GetBodyReader().ReadUInt32());
-
-        MessageBuffer Build()
-        {
-            using var writer = connection.GetMessageWriter();
-            writer.WriteMethodCallHeader(
-                destination: "org.freedesktop.DBus",
-                path: "/org/freedesktop/DBus",
-                @interface: "org.freedesktop.DBus",
-                member: "RequestName",
-                signature: "su");
-            writer.WriteString(name);
-            writer.WriteUInt32(4u); // DBUS_NAME_FLAG_DO_NOT_QUEUE
-            return writer.CreateMessage();
-        }
-    }
-
-    private static Task<uint> ReleaseNameAsync(Connection connection, string name)
-    {
-        return connection.CallMethodAsync(Build(), (Message m, object? _) => m.GetBodyReader().ReadUInt32());
-
-        MessageBuffer Build()
-        {
-            using var writer = connection.GetMessageWriter();
-            writer.WriteMethodCallHeader(
-                destination: "org.freedesktop.DBus",
-                path: "/org/freedesktop/DBus",
-                @interface: "org.freedesktop.DBus",
-                member: "ReleaseName",
-                signature: "s");
-            writer.WriteString(name);
-            return writer.CreateMessage();
-        }
-    }
-
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
         lock (_stateLock)
         {
+            if (_disposed) return;
+            _disposed = true;
             CancelIdleTimerLocked();
             _desiredOwned = false;
         }
@@ -734,7 +728,12 @@ internal sealed class MprisController : IMethodHandler, IDisposable
             lock (_stateLock) { wasOwned = _currentlyOwned; _currentlyOwned = false; }
             if (wasOwned)
             {
-                try { ReleaseNameAsync(conn, BusName).Wait(TimeSpan.FromMilliseconds(250)); }
+                try
+                {
+                    var releaseTask = PortalDbus.ReleaseNameAsync(conn, BusName);
+                    _ = releaseTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                    releaseTask.Wait(TimeSpan.FromMilliseconds(250));
+                }
                 catch { /* best effort */ }
             }
             conn.Dispose();

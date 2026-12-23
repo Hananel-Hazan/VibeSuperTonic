@@ -88,8 +88,11 @@ public sealed class PiperVoiceConfig
         string where = source is null ? "" : $" in {source}";
 
         int sampleRate = root.TryGetProperty("audio", out var audio)
+                         && audio.ValueKind == JsonValueKind.Object
                          && audio.TryGetProperty("sample_rate", out var sr)
-            ? sr.GetInt32()
+                         && sr.ValueKind == JsonValueKind.Number
+                         && sr.TryGetInt32(out int parsedRate)
+            ? parsedRate
             : throw new InvalidDataException($"Piper voice config has no audio.sample_rate{where}");
 
         // A rate of zero or a negative one would reach the sink, the playback
@@ -131,7 +134,9 @@ public sealed class PiperVoiceConfig
         }
 
         string espeak = root.TryGetProperty("espeak", out var esp)
+                        && esp.ValueKind == JsonValueKind.Object
                         && esp.TryGetProperty("voice", out var v)
+                        && v.ValueKind == JsonValueKind.String
                         && v.GetString() is { Length: > 0 } voice
             ? voice
             // Not defaulted to en-us: phonemising the wrong language produces
@@ -141,14 +146,25 @@ public sealed class PiperVoiceConfig
         // Defaulted, unlike the two above: upstream's own values, and a voice
         // that omits the block renders correctly with them.
         float noiseScale = 0.667f, lengthScale = 1.0f, noiseW = 0.8f;
-        if (root.TryGetProperty("inference", out var inf))
+        if (root.TryGetProperty("inference", out var inf) && inf.ValueKind == JsonValueKind.Object)
         {
-            if (inf.TryGetProperty("noise_scale", out var ns)) noiseScale = ns.GetSingle();
-            if (inf.TryGetProperty("length_scale", out var ls)) lengthScale = ls.GetSingle();
-            if (inf.TryGetProperty("noise_w", out var nw)) noiseW = nw.GetSingle();
+            if (inf.TryGetProperty("noise_scale", out var ns) && ns.ValueKind == JsonValueKind.Number && ns.TryGetSingle(out float parsedNs))
+                noiseScale = parsedNs;
+            if (inf.TryGetProperty("length_scale", out var ls) && ls.ValueKind == JsonValueKind.Number && ls.TryGetSingle(out float parsedLs))
+                lengthScale = parsedLs;
+            if (inf.TryGetProperty("noise_w", out var nw) && nw.ValueKind == JsonValueKind.Number && nw.TryGetSingle(out float parsedNw))
+                noiseW = parsedNw;
         }
+        if (!float.IsFinite(lengthScale) || lengthScale <= 0)
+            throw new InvalidDataException($"Piper voice config has invalid inference.length_scale {lengthScale}{where}");
+        if (!float.IsFinite(noiseScale)) noiseScale = 0.667f;
+        if (!float.IsFinite(noiseW)) noiseW = 0.8f;
 
-        int numSpeakers = root.TryGetProperty("num_speakers", out var nsp) ? nsp.GetInt32() : 1;
+        int numSpeakers = 1;
+        if (root.TryGetProperty("num_speakers", out var nsp) && nsp.ValueKind == JsonValueKind.Number && nsp.TryGetInt32(out int parsedSp))
+            numSpeakers = parsedSp;
+        if (numSpeakers < 1)
+            throw new InvalidDataException($"Piper voice config has invalid num_speakers {numSpeakers}{where}");
 
         if (!root.TryGetProperty("phoneme_id_map", out var map) || map.ValueKind != JsonValueKind.Object)
             throw new InvalidDataException($"Piper voice config has no phoneme_id_map{where}");
@@ -156,8 +172,15 @@ public sealed class PiperVoiceConfig
         var ids = new Dictionary<string, int[]>(StringComparer.Ordinal);
         foreach (var entry in map.EnumerateObject())
         {
+            if (entry.Value.ValueKind != JsonValueKind.Array)
+                throw new InvalidDataException($"Piper voice config phoneme_id_map['{entry.Name}'] is not an array{where}");
             var list = new List<int>();
-            foreach (var id in entry.Value.EnumerateArray()) list.Add(id.GetInt32());
+            foreach (var id in entry.Value.EnumerateArray())
+            {
+                if (id.ValueKind != JsonValueKind.Number || !id.TryGetInt32(out int pid))
+                    throw new InvalidDataException($"Piper voice config phoneme_id_map['{entry.Name}'] has non-integer id{where}");
+                list.Add(pid);
+            }
             ids[entry.Name] = list.ToArray();
         }
 
@@ -170,7 +193,10 @@ public sealed class PiperVoiceConfig
                     $"Piper voice config's phoneme_id_map has no '{required}' entry{where}");
 
         string? quality = audio.ValueKind == JsonValueKind.Object
-                          && audio.TryGetProperty("quality", out var q) ? q.GetString() : null;
+                          && audio.TryGetProperty("quality", out var q)
+                          && q.ValueKind == JsonValueKind.String
+            ? q.GetString()
+            : null;
 
         return new PiperVoiceConfig(sampleRate, espeak, numSpeakers,
             noiseScale, lengthScale, noiseW, ids, quality);

@@ -42,8 +42,6 @@ internal sealed class WlCopyClipboardRestorer(Action<string> log) : IClipboardRe
                 var psi = new System.Diagnostics.ProcessStartInfo("wl-copy")
                 {
                     RedirectStandardInput = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
                     UseShellExecute = false,
                 };
                 psi.ArgumentList.Add("--type");
@@ -52,7 +50,10 @@ internal sealed class WlCopyClipboardRestorer(Action<string> log) : IClipboardRe
                 if (proc is null) return;
                 proc.StandardInput.Write(text);
                 proc.StandardInput.Close();
-                proc.WaitForExit(1500);
+                if (!proc.WaitForExit(1500))
+                {
+                    try { proc.Kill(); } catch { }
+                }
             }
             catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or IOException or InvalidOperationException)
             {
@@ -248,10 +249,17 @@ public sealed class WaylandSelectionSource : ISelectionSource, IClipboardCapture
                 return SelectionResult.None(CombineNote("nothing is selected.", emptyAutoCopyNote)!);
 
             var clip = reader.Read(false);
+            if (clip.TimedOut && string.IsNullOrEmpty(clip.Text))
+                return SelectionResult.None(CombineNote(
+                    $"nothing is selected, and the application holding the clipboard did not answer within {Budget.FirstByteMs / 1000.0:0.#} s.",
+                    emptyAutoCopyNote)!);
             if (!clip.HadOffer || string.IsNullOrEmpty(clip.Text))
                 return SelectionResult.None(CombineNote("nothing is selected, and the clipboard is empty.", emptyAutoCopyNote)!);
 
-            return Cap(clip.Text!, CombineNote("read from the clipboard, because nothing was selected", emptyAutoCopyNote));
+            string clipNotice = clip.TimedOut
+                ? $"read from the clipboard (partial: only the first {clip.Text!.Length} characters arrived before timeout)"
+                : "read from the clipboard, because nothing was selected";
+            return Cap(clip.Text!, CombineNote(clipNotice, emptyAutoCopyNote));
         }
 
         if (got.Error is { } why)

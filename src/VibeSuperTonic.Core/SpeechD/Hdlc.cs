@@ -37,6 +37,28 @@ public static class Hdlc
     public static bool NeedsEscape(byte b) => b == Newline || b == EscapeByte;
 
     /// <summary>
+    /// Escape <paramref name="pcm"/> into <paramref name="destination"/> (which must
+    /// be at least <c>pcm.Length * 2</c> bytes long) and return the number of bytes written.
+    /// </summary>
+    public static int EscapeInto(ReadOnlySpan<byte> pcm, Span<byte> destination)
+    {
+        int at = 0;
+        foreach (byte b in pcm)
+        {
+            if (NeedsEscape(b))
+            {
+                destination[at++] = EscapeByte;
+                destination[at++] = (byte)(b ^ Invert);
+            }
+            else
+            {
+                destination[at++] = b;
+            }
+        }
+        return at;
+    }
+
+    /// <summary>
     /// Escape <paramref name="pcm"/> for transport inside an audio block.
     /// </summary>
     public static byte[] Escape(ReadOnlySpan<byte> pcm)
@@ -45,23 +67,8 @@ public static class Hdlc
         foreach (byte b in pcm)
             if (NeedsEscape(b)) extra++;
 
-        // The common case: nothing to escape, so nothing is copied twice.
         var outBytes = new byte[pcm.Length + extra];
-        int at = 0;
-
-        foreach (byte b in pcm)
-        {
-            if (NeedsEscape(b))
-            {
-                outBytes[at++] = EscapeByte;
-                outBytes[at++] = (byte)(b ^ Invert);
-            }
-            else
-            {
-                outBytes[at++] = b;
-            }
-        }
-
+        EscapeInto(pcm, outBytes);
         return outBytes;
     }
 

@@ -2,6 +2,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Threading;
 
 namespace VibeSuperTonic.Ui;
 
@@ -24,6 +25,7 @@ internal sealed class EngineOfflineBar : Border
     };
 
     private readonly Button _start = new() { Content = "Start it now" };
+    private DispatcherTimer? _startTimer;
 
     internal EngineOfflineBar(Func<string?> start)
     {
@@ -37,10 +39,24 @@ internal sealed class EngineOfflineBar : Border
 
         _start.Click += (_, _) =>
         {
+            StopTimer();
             // The window reconnects by itself once the socket answers, and then
             // hides this. Only a failure to start is worth saying here.
             if (start() is { } error) _message.Text = $"The engine is not running, and starting it failed: {error}";
-            else { _message.Text = "Starting the engine…"; _start.IsEnabled = false; }
+            else
+            {
+                _message.Text = "Starting the engine…";
+                _start.IsEnabled = false;
+                _startTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
+                _startTimer.Tick += (_, _) =>
+                {
+                    StopTimer();
+                    if (!IsVisible) return;
+                    _message.Text = "The engine did not answer yet. You can try starting it again.";
+                    _start.IsEnabled = true;
+                };
+                _startTimer.Start();
+            }
         };
 
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, Children = { _start } };
@@ -50,9 +66,17 @@ internal sealed class EngineOfflineBar : Border
 
     internal void Show(bool offline)
     {
+        StopTimer();
         IsVisible = offline;
         if (!offline) return;
         _message.Text = "The engine is not running. The next hotkey press starts it again.";
         _start.IsEnabled = true;
+    }
+
+    private void StopTimer()
+    {
+        if (_startTimer is null) return;
+        _startTimer.Stop();
+        _startTimer = null;
     }
 }

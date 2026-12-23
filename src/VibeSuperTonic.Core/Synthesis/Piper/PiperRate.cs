@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using VibeSuperTonic.Core.Audio;
+using VibeSuperTonic.Core.IO;
 
 namespace VibeSuperTonic.Core.Synthesis.Piper;
 
@@ -160,19 +161,14 @@ public sealed class PiperRateCalibration
 
     // ------------------------------------------------------------------ storage
 
-    private sealed record Dto(
+    internal sealed record Dto(
         [property: JsonPropertyName("probe_text")] string ProbeText,
         [property: JsonPropertyName("measured_utc")] DateTimeOffset MeasuredUtc,
-        [property: JsonPropertyName("points")] IReadOnlyList<PointDto> Points);
+        [property: JsonPropertyName("points")] PointDto[] Points);
 
-    private sealed record PointDto(
+    internal sealed record PointDto(
         [property: JsonPropertyName("length_scale")] float LengthScale,
         [property: JsonPropertyName("delivered_rate")] double DeliveredRate);
-
-    private static readonly JsonSerializerOptions Json = new()
-    {
-        WriteIndented = true,
-    };
 
     /// <summary>
     /// Read a stored curve, or null if there is none or it cannot be read.
@@ -186,12 +182,14 @@ public sealed class PiperRateCalibration
         try
         {
             if (!File.Exists(path)) return null;
-            var dto = JsonSerializer.Deserialize<Dto>(File.ReadAllText(path), Json);
-            if (dto is null || dto.Points.Count < 2) return null;
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
+            var dto = JsonSerializer.Deserialize(fs, PiperRateJsonContext.Default.Dto);
+            if (dto is null || dto.Points is null || dto.Points.Length < 2) return null;
 
             return new PiperRateCalibration(
                 dto.Points.Select(p => new PiperRatePoint(p.LengthScale, p.DeliveredRate)).ToArray(),
-                dto.ProbeText, dto.MeasuredUtc);
+                dto.ProbeText ?? "", dto.MeasuredUtc);
         }
         catch
         {
@@ -199,17 +197,15 @@ public sealed class PiperRateCalibration
         }
     }
 
-    /// <summary>Write it, reporting failure rather than throwing.</summary>
+    /// <summary>Write it atomically, reporting failure rather than throwing.</summary>
     public bool TrySave(string path, out string? error)
     {
         try
         {
-            string? dir = Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-
             var dto = new Dto(ProbeText, MeasuredUtc,
                 Points.Select(p => new PointDto(p.LengthScale, p.DeliveredRate)).ToArray());
-            File.WriteAllText(path, JsonSerializer.Serialize(dto, Json));
+            AtomicFile.Write(path,
+                stream => JsonSerializer.Serialize(stream, dto, PiperRateJsonContext.Default.Dto));
             error = null;
             return true;
         }
@@ -220,6 +216,10 @@ public sealed class PiperRateCalibration
         }
     }
 }
+
+[JsonSourceGenerationOptions(WriteIndented = true)]
+[JsonSerializable(typeof(PiperRateCalibration.Dto))]
+internal partial class PiperRateJsonContext : JsonSerializerContext { }
 
 /// <summary>
 /// Measures a voice's curve, once, by rendering a probe at a ladder of
@@ -344,12 +344,12 @@ public static class PiperCalibrator
             double seconds = relative == 1.0f ? baseline : secondsAt(scale);
             if (seconds <= 0) continue;
 
-            // Nothing changed at this rung. Recording it would put a duplicate
-            // rate in a table that has to be strictly increasing to be
-            // invertible; skipping it leaves the last rung that DID change as the
-            // wall, which is what the wall is.
+            // Ladder descends in length_scale, so duration must strictly decrease
+            // (delivered rate strictly increase). Skipping any rung that did not
+            // get meaningfully shorter prevents both flat saturation duplicates
+            // and stochastic duration-predictor jitter from breaking monotonicity.
             if (!double.IsNaN(previousSeconds)
-                && Math.Abs(seconds - previousSeconds) / previousSeconds < SameRenderWithin)
+                && seconds >= previousSeconds * (1.0 - SameRenderWithin))
                 continue;
 
             previousSeconds = seconds;

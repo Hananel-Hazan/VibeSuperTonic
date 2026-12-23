@@ -29,13 +29,12 @@ namespace VibeSuperTonic.Core.Audio;
 /// </summary>
 public sealed class BoundaryScheduler
 {
-    private readonly List<BoundaryEvent> _queue = new();
+    private readonly Queue<BoundaryEvent> _queue = new();
     private readonly List<BoundaryEvent> _batch = new();
-    private int _next;
     private long _lastQueuedFrame = -1;
 
     /// <summary>Events queued but not yet heard.</summary>
-    public int PendingCount => _queue.Count - _next;
+    public int PendingCount => _queue.Count;
 
     /// <summary>
     /// The most recent event released by <see cref="Advance"/> — i.e. what the
@@ -52,7 +51,7 @@ public sealed class BoundaryScheduler
                 "events must be planned in stream order");
 
         _lastQueuedFrame = e.Frame;
-        _queue.Add(e);
+        _queue.Enqueue(e);
     }
 
     /// <summary>Queue a planned chunk's worth of events.</summary>
@@ -80,9 +79,9 @@ public sealed class BoundaryScheduler
     {
         _batch.Clear();
 
-        while (_next < _queue.Count && _queue[_next].Frame <= playedFrames)
+        while (_queue.TryPeek(out var e) && e.Frame <= playedFrames)
         {
-            var e = _queue[_next++];
+            _queue.Dequeue();
             _batch.Add(e);
             Current = e;
         }
@@ -99,7 +98,6 @@ public sealed class BoundaryScheduler
     {
         _queue.Clear();
         _batch.Clear();
-        _next = 0;
         _lastQueuedFrame = -1;
         Current = null;
     }

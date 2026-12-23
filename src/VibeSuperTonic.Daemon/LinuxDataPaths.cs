@@ -354,7 +354,7 @@ internal static class LinuxDataPaths
                 probe = Path.GetDirectoryName(probe);
             if (string.IsNullOrEmpty(probe)) return false;
 
-            string file = Path.Combine(probe, $".vst-write-probe-{Environment.ProcessId}");
+            string file = Path.Combine(probe, $".vst-write-probe-{Environment.ProcessId}-{Guid.NewGuid():N}");
             File.WriteAllText(file, "");
             File.Delete(file);
             return true;
@@ -476,7 +476,7 @@ internal static class LinuxDataPaths
         try
         {
             Directory.CreateDirectory(dataDir);
-            string probe = Path.Combine(dataDir, ".write-probe");
+            string probe = Path.Combine(dataDir, $".write-probe-{Environment.ProcessId}-{Guid.NewGuid():N}");
             File.WriteAllText(probe, "");
             File.Delete(probe);
             return true;

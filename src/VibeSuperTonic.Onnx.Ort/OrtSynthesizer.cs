@@ -35,28 +35,18 @@ public sealed class OrtSynthesizer : ISynthesizer
     private readonly int _intraOpThreads;
     private readonly int _interOpThreads;
 
-    private readonly object _gate = new();
+    private readonly OrtDrainGate _lifecycle = new();
     private readonly Dictionary<string, Style> _styles = new(StringComparer.OrdinalIgnoreCase);
     private TextToSpeech? _tts;
-    private int? _sampleRate;
-    private bool _disposed;
+    private int _sampleRate;
 
-    // Renders currently inside TextToSpeech.Call, and an event that is set while
-    // there are none. Dispose waits on it — see the Dispose remarks.
-    private int _inFlight;
-    private readonly ManualResetEventSlim _drained = new(initialState: true);
-
-    /// <summary>
-    /// How long <see cref="Dispose"/> waits for in-flight renders. Generous: one
-    /// chunk is 1–3 s on the Mint box, and a caller that cancels first (which it
-    /// should) drains in milliseconds. Bounded rather than infinite so a wedged
-    /// native call cannot hang process shutdown forever.
-    /// </summary>
-    private static readonly TimeSpan DefaultDrainTimeout = TimeSpan.FromSeconds(30);
-    internal TimeSpan DrainTimeout { get; set; } = DefaultDrainTimeout;
+    internal TimeSpan DrainTimeout
+    {
+        get => _lifecycle.DrainTimeout;
+        set => _lifecycle.DrainTimeout = value;
+    }
     internal Action? BeforeCallForTest { get; set; }
-    internal int NativeDisposals => Volatile.Read(ref _nativeDisposals);
-    private int _nativeDisposals;
+    internal int NativeDisposals => _lifecycle.NativeDisposals;
 
     /// <param name="modelsRoot">Directory containing <c>onnx/</c> and <c>voice_styles/</c>.</param>
     /// <param name="provider">
@@ -89,8 +79,8 @@ public sealed class OrtSynthesizer : ISynthesizer
         _onnxDir = Path.Combine(modelsRoot, "onnx");
         _voiceStylesDir = Path.Combine(modelsRoot, "voice_styles");
         _provider = provider;
-        _intraOpThreads = intraOpThreads;
-        _interOpThreads = interOpThreads;
+        _intraOpThreads = Math.Max(0, intraOpThreads);
+        _interOpThreads = Math.Max(0, interOpThreads);
     }
 
     /// <summary>Which provider this instance renders on.</summary>
@@ -125,18 +115,20 @@ public sealed class OrtSynthesizer : ISynthesizer
     {
         get
         {
-            lock (_gate)
-            {
-                ObjectDisposedException.ThrowIf(_disposed, this);
-                if (_tts is not null) return _tts.SampleRate;
-                if (_sampleRate is int cached) return cached;
-                if (!Directory.Exists(_onnxDir))
-                    throw new DirectoryNotFoundException(
-                        $"ONNX model directory not found: {_onnxDir}. Models download on first run.");
-                int rate = Helper.LoadCfgs(_onnxDir).AE.SampleRate;
-                _sampleRate = rate;
-                return rate;
-            }
+            ObjectDisposedException.ThrowIf(_lifecycle.IsDisposed, this);
+
+            // Fast path: once read from tts.json (or loaded into _tts), answer
+            // without contending on _lifecycle.SyncRoot during multi-second PreloadAsync.
+            int cached = Volatile.Read(ref _sampleRate);
+            if (cached > 0) return cached;
+
+            if (!Directory.Exists(_onnxDir))
+                throw new DirectoryNotFoundException(
+                    $"ONNX model directory not found: {_onnxDir}. Models download on first run.");
+
+            int rate = Helper.LoadCfgs(_onnxDir).AE.SampleRate;
+            Volatile.Write(ref _sampleRate, rate);
+            return rate;
         }
     }
 
@@ -145,34 +137,14 @@ public sealed class OrtSynthesizer : ISynthesizer
         ArgumentNullException.ThrowIfNull(options);
         var opts = options.Require<SupertonicOptions>("Supertonic");
         cancellationToken.ThrowIfCancellationRequested();
-        if (string.IsNullOrEmpty(text)) return [];
+        if (string.IsNullOrWhiteSpace(text)) return [];
 
-        // Both the session and the in-flight count are taken under one lock, so
-        // Dispose cannot observe a zero count while a caller is on its way in.
-        // Capturing the session outside the gate and using it after is the TOCTOU
-        // the Windows adapter documents having walked into once: another thread
-        // disposes it between the read and the Run, and ORT either throws
-        // ObjectDisposedException or access-violates in native code once the
-        // handle has been reclaimed.
-        TextToSpeech tts;
-        Style style;
-        lock (_gate)
-        {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            tts = EnsureLoadedLocked();
-            style = EnsureStyleLoadedLocked(opts.VoiceId);
-            if (_inFlight++ == 0) _drained.Reset();
-        }
+        var (tts, style) = _lifecycle.AcquireForCall(this, () =>
+            (EnsureLoadedLocked(), EnsureStyleLoadedLocked(opts.VoiceId)));
 
-        // Two layers of cancellation, because they cover different windows. The
-        // token alone is only observed between chunks inside Call; Terminate
-        // aborts the ONNX Run that is already executing, which is where the
-        // seconds actually are. Stop has to be able to interrupt that.
-        using var runOptions = new RunOptions();
-        using var registration = cancellationToken.Register(() =>
-        {
-            try { runOptions.Terminate = true; } catch { /* already disposed; nothing to stop */ }
-        });
+        var (runOptions, registration) = OrtDrainGate.CreateRunOptions(cancellationToken);
+        using var _1 = runOptions;
+        using var _2 = registration;
 
         try
         {
@@ -182,28 +154,17 @@ public sealed class OrtSynthesizer : ISynthesizer
                 opts.TotalStep, opts.Speed, opts.SilenceSeconds,
                 cancellationToken, runOptions);
 
-            // Cancellation between chunks leaves Call returning normally with a
-            // short buffer, so without this a cancelled utterance would surface as
-            // truncated audio rather than as a cancellation.
             cancellationToken.ThrowIfCancellationRequested();
             return AudioBuffer.FloatToPcm16(wav);
         }
         catch (OnnxRuntimeException) when (cancellationToken.IsCancellationRequested)
         {
-            // ORT reports a terminated Run as a generic failure —
-            // "[ErrorCode:Fail] Exiting due to terminate flag being set to true" —
-            // not as a cancellation. Letting that escape would make every stop
-            // look like an engine fault in the daemon's logs, and R-8's stop path
-            // is the most common code path there is once one key does both.
             throw new OperationCanceledException(
                 "Synthesis cancelled: ONNX Run terminated.", cancellationToken);
         }
         finally
         {
-            lock (_gate)
-            {
-                if (--_inFlight == 0) _drained.Set();
-            }
+            _lifecycle.ReleaseAfterCall();
         }
     }
 
@@ -216,9 +177,9 @@ public sealed class OrtSynthesizer : ISynthesizer
 
     private TextToSpeech EnsureLoaded()
     {
-        lock (_gate)
+        lock (_lifecycle.SyncRoot)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(_lifecycle.IsDisposedLocked, this);
             return EnsureLoadedLocked();
         }
     }
@@ -254,6 +215,7 @@ public sealed class OrtSynthesizer : ISynthesizer
             _onnxDir, out _, useGpu: ExecutionProviders.IsGpu(_provider),
             intraOpThreads: _intraOpThreads, interOpThreads: _interOpThreads,
             appendGpuProvider: (options, device) => OrtProviders.Append(options, _provider, device));
+        Volatile.Write(ref _sampleRate, _tts.SampleRate);
         return _tts;
     }
 
@@ -286,36 +248,12 @@ public sealed class OrtSynthesizer : ISynthesizer
     /// Cancel your renders before disposing and this returns immediately. The
     /// wait is the backstop, not the mechanism.
     /// </summary>
-    public void Dispose()
-    {
-        lock (_gate)
+    public void Dispose() =>
+        _lifecycle.Dispose(drained =>
         {
-            if (_disposed) return;
-            _disposed = true;
-        }
-
-        // Outside the lock: an in-flight render needs _gate to decrement.
-        bool drained = _drained.Wait(DrainTimeout);
-
-        TextToSpeech? tts;
-        lock (_gate)
-        {
-            tts = _tts;
+            TextToSpeech? tts = _tts;
             _tts = null;
             if (drained) _styles.Clear();
-        }
-
-        // Only safe to release once nothing can still run native inference or call
-        // Set() on _drained. On the timeout path a straggler may yet touch both,
-        // so they are deliberately leaked — leaking beats a native use-after-free.
-        if (drained)
-        {
-            if (tts is not null)
-            {
-                tts.Dispose();
-                Interlocked.Increment(ref _nativeDisposals);
-            }
-            _drained.Dispose();
-        }
-    }
+            return tts is null ? null : tts.Dispose;
+        });
 }

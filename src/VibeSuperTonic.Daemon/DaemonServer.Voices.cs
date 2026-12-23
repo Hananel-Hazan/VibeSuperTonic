@@ -29,43 +29,42 @@ public sealed partial class DaemonServer
     /// re-reading it per request would be a syscall in service of nothing —
     /// unlike <c>settings.json</c>, which a user edits while the daemon runs.
     /// </summary>
+    private readonly object _catalogGate = new();
     private PiperCatalog? _catalog;
     private bool _catalogLoaded;
 
-    /// <summary>One install at a time. Two concurrent fetches of the same voice would race on one directory.</summary>
+    /// <summary>One install/remove mutation at a time so concurrent fetches/deletes never race on one directory.</summary>
     private int _installing;
 
     private PiperCatalog? Catalog()
     {
-        if (_catalogLoaded) return _catalog;
-        _catalog = PiperCatalog.TryLoad(LinuxDataPaths.BaseDir);
-        _catalogLoaded = true;
-        return _catalog;
+        lock (_catalogGate)
+        {
+            if (_catalogLoaded) return _catalog;
+            _catalog = PiperCatalog.TryLoad(LinuxDataPaths.BaseDir);
+            _catalogLoaded = true;
+            return _catalog;
+        }
     }
 
     internal void SetCatalogForTest(PiperCatalog catalog)
     {
-        _catalog = catalog;
-        _catalogLoaded = true;
+        lock (_catalogGate)
+        {
+            _catalog = catalog;
+            _catalogLoaded = true;
+        }
     }
 
     private PiperVoiceInstaller Installer() => new(_config.ModelsRoot);
 
-    /// <summary>
-    /// Write one reply while holding the writer's lock.
-    ///
-    /// <para>Synchronous, and it has to be: the same <see cref="StreamWriter"/> is
-    /// written from the downloader's own thread through the progress callbacks,
-    /// so every write takes one lock — and C# will not let you await inside one.
-    /// <c>AutoFlush</c> is on, so this is the same syscall the async form would
-    /// have made.</para>
-    /// </summary>
     private static void WriteLocked(StreamWriter writer, object gate, Response response)
     {
         lock (gate)
         {
             try { writer.WriteLine(Protocol.Encode(response)); }
             catch (IOException) { /* the client went away mid-install */ }
+            catch (ObjectDisposedException) { }
         }
     }
 
@@ -97,7 +96,7 @@ public sealed partial class DaemonServer
 
         var installed = new List<VoiceEntry>();
 
-        var styles = SupertonicStyles();
+        var styles = SupertonicVoiceStore.InstalledStyles(_config.ModelsRoot);
 
         // Is the configured default a Supertonic style that actually exists?
         // Asked separately from "is it a Piper voice" because the third answer —
@@ -149,24 +148,16 @@ public sealed partial class DaemonServer
                       "the next press will refuse until another is chosen.");
         }
 
-        foreach (string id in installer.Installed())
+        var installedIds = installer.Installed();
+        var installedSet = new HashSet<string>(installedIds, StringComparer.OrdinalIgnoreCase);
+
+        foreach (string id in installedIds)
         {
             var entry = catalog?.Find(id);
             bool isDefault = defaultIsPiper
                 && string.Equals(def.Bare, id, StringComparison.OrdinalIgnoreCase);
 
             installed.Add(new VoiceEntry(
-                // WITH THE CONFIGURED SPEAKER, when this is the voice in force.
-                // Supertonic's row has always carried the style that is chosen;
-                // a Piper row carrying no speaker means the id says something
-                // different from what the daemon will actually say, and the
-                // Voices tab — which builds its speaker dropdown FROM this id —
-                // showed speaker 0 for a voice configured with speaker 6. Chosen
-                // 6, pressed Use, watched it snap back, reported 2026-08-28.
-                //
-                // Only for the default row: an installed voice nobody has chosen
-                // has no speaker, and inventing 0 for it would claim a choice
-                // that was never made.
                 Id: VoiceId.ForPiper(id).WithSpeaker(isDefault ? def.Speaker : null).ToString(),
                 Engine: "piper",
                 Name: entry?.Name ?? id,
@@ -175,10 +166,6 @@ public sealed partial class DaemonServer
                 LanguageCode: entry?.Language.Code,
                 Language: entry?.Language.Display(),
                 Quality: entry?.Quality,
-                // The config on disk is the authority for an installed voice; the
-                // catalog may not carry it at all. en_US-lessac is the live
-                // example — hand-installed, speaks perfectly, and excluded from
-                // the catalog because its terms are a bespoke licence page.
                 SampleRate: _config.PiperVoices.Config(id)?.SampleRate ?? entry?.SampleRate,
                 Bytes: installer.BytesOnDisk(id),
                 Licence: entry?.Licence.Name ?? "not in the catalog — installed by hand",
@@ -197,8 +184,9 @@ public sealed partial class DaemonServer
         }
         else
         {
-            foreach (var v in catalog.Voices.Where(v => !installer.IsInstalled(v.Id)))
+            foreach (var v in catalog.Voices)
             {
+                if (installedSet.Contains(v.Id)) continue;
                 available.Add(new VoiceEntry(
                     Id: v.Qualified().ToString(),
                     Engine: "piper",
@@ -226,27 +214,6 @@ public sealed partial class DaemonServer
                 catalog?.Source?.Revision,
                 notes.Count > 0 ? notes : null),
         };
-    }
-
-    /// <summary>
-    /// Supertonic's styles, from the filenames in <c>voice_styles/</c>. There is
-    /// no manifest of them and never has been — the engine resolves
-    /// <c>&lt;style&gt;.json</c> by name — so the directory is the list.
-    /// </summary>
-    private IReadOnlyList<string> SupertonicStyles()
-    {
-        try
-        {
-            string dir = Path.Combine(_config.ModelsRoot, "voice_styles");
-            if (!Directory.Exists(dir)) return Array.Empty<string>();
-            return Directory.GetFiles(dir, "*.json")
-                .Select(Path.GetFileNameWithoutExtension)
-                .Where(s => !string.IsNullOrEmpty(s))
-                .Select(s => s!)
-                .OrderBy(s => s, StringComparer.Ordinal)
-                .ToArray();
-        }
-        catch { return Array.Empty<string>(); }
     }
 
     private bool IsPiperVoice(string bareId) => _config.PiperVoices.ModelPath(bareId) is not null;
@@ -426,64 +393,70 @@ public sealed partial class DaemonServer
         if (string.IsNullOrWhiteSpace(request.Voice))
             return Response.Fail("voice remove needs a voice id");
 
-        lock (_utteranceGate)
+        if (Interlocked.CompareExchange(ref _installing, 1, 0) != 0)
+            return Response.Fail("a voice install is currently running — wait for it to finish first");
+
+        bool configReloaded = false;
+        Response reply;
+        try
         {
-            RefreshConfig(force: false);
-
-            var wanted = VoiceId.Parse(request.Voice);
-            var installer = Installer();
-
-            if (!installer.IsInstalled(wanted.Bare))
-                return Response.Fail($"'{wanted.Bare}' is not installed");
-
-            // Removing the voice the next press will ask for leaves the daemon with a
-            // setting it cannot honour, and the first symptom would be a hotkey that
-            // refuses with a sentence about a missing voice. Better in front of the
-            // person doing the removing.
-            string effectiveVoice;
-            lock (_configGate) effectiveVoice = EffectiveVoice;
-            var def = VoiceId.Parse(effectiveVoice);
-            if (string.Equals(def.Bare, wanted.Bare, StringComparison.OrdinalIgnoreCase) && !(request.Force ?? false))
+            lock (_utteranceGate)
             {
-                return Response.Fail(
-                    $"'{wanted.Bare}' is the configured default voice — choose another voice first, " +
-                    "or re-send with force.");
-            }
+                RefreshConfigLocked(force: false, out configReloaded);
 
-            // Speaking through the voice being deleted. Linux will let the file go
-            // while the session holds it open and the utterance would finish
-            // normally, but the next press would find nothing; refusing is the
-            // honest answer for the two seconds it costs.
-            // A render does not use the session, so it is asked about separately.
-            if (_engines?.IsRendering(wanted.Bare) == true
-                || _engines?.PiperVoice is { } speaking
-                && string.Equals(speaking, wanted.Bare, StringComparison.OrdinalIgnoreCase)
-                && _session.State != SpeechState.Idle)
-            {
-                return Response.Fail($"'{wanted.Bare}' is speaking right now — stop it first");
-            }
+                var wanted = VoiceId.Parse(request.Voice);
+                var installer = Installer();
 
-            var result = installer.Remove(wanted.Bare);
-            if (result.Ok)
-            {
-                // Same reason as the install path: the directory is gone and nothing
-                // may go on answering with it. Removing DOES move piper/'s own
-                // timestamp, so this is belt and braces rather than a fix — but the
-                // two paths should not differ in whether they say so.
-                _engines?.Voices.Invalidate();
-                _config.PiperVoices.Invalidate();
+                if (!installer.IsInstalled(wanted.Bare))
+                    return Response.Fail($"'{wanted.Bare}' is not installed");
+
+                string effectiveVoice;
+                lock (_configGate) effectiveVoice = EffectiveVoice;
+                var def = VoiceId.Parse(effectiveVoice);
+                if (string.Equals(def.Bare, wanted.Bare, StringComparison.OrdinalIgnoreCase) && !(request.Force ?? false))
+                {
+                    return Response.Fail(
+                        $"'{wanted.Bare}' is the configured default voice — choose another voice first, " +
+                        "or re-send with force.");
+                }
+
+                if (_engines?.IsRendering(wanted.Bare) == true
+                    || _engines?.PiperVoice is { } speaking
+                    && string.Equals(speaking, wanted.Bare, StringComparison.OrdinalIgnoreCase)
+                    && _session.State != SpeechState.Idle)
+                {
+                    return Response.Fail($"'{wanted.Bare}' is speaking right now — stop it first");
+                }
+
+                // Cancel any background calibration and unload any held session
+                // BEFORE deleting files on disk so calibration cannot write into
+                // a vanishing directory or keep files open during removal.
                 _engines?.ForgetCalibration(wanted.Bare);
                 _engines?.UnloadPiperVoice(wanted.Bare);
-                Log($"voice remove: {result.Message}");
-            }
 
-            return new Response
-            {
-                Ok = result.Ok,
-                Error = result.Ok ? null : result.Message,
-                Voice = new VoiceActionPayload(wanted.Bare, false, result.Path, result.Message),
-            };
+                var result = installer.Remove(wanted.Bare);
+                if (result.Ok)
+                {
+                    _engines?.Voices.Invalidate();
+                    _config.PiperVoices.Invalidate();
+                    Log($"voice remove: {result.Message}");
+                }
+
+                reply = new Response
+                {
+                    Ok = result.Ok,
+                    Error = result.Ok ? null : result.Message,
+                    Voice = new VoiceActionPayload(wanted.Bare, false, result.Path, result.Message),
+                };
+            }
         }
+        finally
+        {
+            Interlocked.Exchange(ref _installing, 0);
+        }
+
+        if (configReloaded) ConfigReloaded?.Invoke();
+        return reply;
     }
 }
 

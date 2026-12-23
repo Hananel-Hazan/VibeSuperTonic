@@ -477,7 +477,9 @@ public static class SentenceChunker
         for (int i = end - 1; i > half; i--)
         {
             char c = text[i];
-            if (c is ',' or ';' or ':' or '—' or '\u3001' or '\uFF0C' or '\uFF1B' or '\uFF1A')
+            if (c is '—' or '\u3001' or '\uFF0C' or '\uFF1B' or '\uFF1A')
+                return i + 1;
+            if (c is ',' or ';' or ':' && i + 1 < text.Length && char.IsWhiteSpace(text[i + 1]))
                 return i + 1;
         }
 

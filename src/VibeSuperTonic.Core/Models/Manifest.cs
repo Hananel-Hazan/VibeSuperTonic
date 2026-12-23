@@ -30,6 +30,13 @@ public sealed class ManifestEntry
     }
 }
 
+[JsonSourceGenerationOptions(
+    PropertyNameCaseInsensitive = true,
+    ReadCommentHandling = JsonCommentHandling.Skip,
+    AllowTrailingCommas = true)]
+[JsonSerializable(typeof(Manifest))]
+internal partial class ManifestJsonContext : JsonSerializerContext { }
+
 public sealed class Manifest
 {
     [JsonPropertyName("version")] public string Version { get; set; } = "1";
@@ -42,12 +49,7 @@ public sealed class Manifest
         try
         {
             using var fs = File.OpenRead(path);
-            return JsonSerializer.Deserialize<Manifest>(fs, new JsonSerializerOptions
-            {
-                PropertyNameCaseInsensitive = true,
-                ReadCommentHandling = JsonCommentHandling.Skip,
-                AllowTrailingCommas = true,
-            });
+            return JsonSerializer.Deserialize(fs, ManifestJsonContext.Default.Manifest);
         }
         catch { return null; }
     }

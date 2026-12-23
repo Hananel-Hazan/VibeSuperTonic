@@ -126,6 +126,8 @@ public sealed partial class DaemonServer : IDisposable
 
     /// <summary>Bound by <see cref="Bind"/>, served by <see cref="RunAsync"/>, closed by Dispose.</summary>
     private Socket? _listener;
+    private string? _boundPath;
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     /// <summary>True when the socket is an abstract name (a snap's) rather than a file.</summary>
     private bool _abstractSocket;
@@ -386,42 +388,35 @@ public sealed partial class DaemonServer : IDisposable
         var listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
         try
         {
-            listener.Bind(Protocol.EndPoint(path));
-        }
-        catch (SocketException ex)
-        {
-            // Two daemons started at once and the other won the race between
-            // ClearStaleSocket and Bind.
-            throw new IOException($"could not bind {path}: {ex.Message}", ex);
-        }
-        catch (ArgumentException ex)
-        {
-            // A unix socket path is capped at 108 bytes by the kernel, and
-            // $XDG_RUNTIME_DIR is somebody else's variable — a container, a
-            // deeply nested scratch directory, or an su'd session can all make
-            // one long enough to break the cap. Constructing the endpoint throws
-            // ArgumentOutOfRangeException, which is NOT a SocketException, so it
-            // escaped as an unhandled exception: no log line, exit 134 and a core
-            // file, which is what journald and a systemd restart policy would
-            // read as a crash. Same class of failure as the audio device and the
-            // missing models, and the same fix — say what is wrong, in the place
-            // that is read.
-            throw new IOException(
-                $"cannot use {path} as a control socket: {ex.Message} " +
-                "Set $XDG_RUNTIME_DIR to a shorter directory.", ex);
-        }
+            try
+            {
+                listener.Bind(Protocol.EndPoint(path));
+            }
+            catch (SocketException ex)
+            {
+                // Two daemons started at once and the other won the race between
+                // ClearStaleSocket and Bind.
+                throw new IOException($"could not bind {path}: {ex.Message}", ex);
+            }
+            catch (ArgumentException ex)
+            {
+                throw new IOException(
+                    $"cannot use {path} as a control socket: {ex.Message} " +
+                    "Set $XDG_RUNTIME_DIR to a shorter directory.", ex);
+            }
 
-        if (!_abstractSocket)
-            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            if (!_abstractSocket)
+                File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
 
-        // A unix socket whose accept queue is full fails connect() with EAGAIN
-        // immediately — it does not queue and it does not wait. At a backlog of
-        // 16, twenty threads issuing status calls lost 158 connections out of
-        // 400 under stress. Worse than the failure itself is what the client
-        // concluded from it: a failed connect used to read as "no daemon is
-        // listening", which is the trigger for auto-starting one (R-5).
-        listener.Listen(512);
-        _listener = listener;
+            listener.Listen(512);
+            _listener = listener;
+            _boundPath = path;
+        }
+        catch
+        {
+            listener.Dispose();
+            throw;
+        }
 
         Log($"listening on {path}");
     }
@@ -502,11 +497,12 @@ public sealed partial class DaemonServer : IDisposable
             _stopping = null;
             listener.Close();
             _listener = null;
-            // The socket file, not the listener: a leftover path is what the next
-            // daemon has to reason about in ClearStaleSocket, and leaving one
-            // behind on a clean exit makes that job harder for no reason.
-            if (!_abstractSocket)
-                try { File.Delete(Protocol.SocketPath()); } catch { /* going away anyway */ }
+            string? boundPath = _boundPath;
+            _boundPath = null;
+            // The socket file, not the listener: delete the exact path we bound
+            // so env changes during shutdown/tests cannot touch another socket.
+            if (!_abstractSocket && boundPath is not null)
+                try { File.Delete(boundPath); } catch { /* going away anyway */ }
         }
     }
 
@@ -582,9 +578,9 @@ public sealed partial class DaemonServer : IDisposable
             // "raw binary" was the one malformed input that produced no reply
             // at all rather than "unparseable request".
             using var reader = new StreamReader(
-                stream, new UTF8Encoding(false), detectEncodingFromByteOrderMarks: false);
+                stream, Utf8NoBom, detectEncodingFromByteOrderMarks: false);
             var bounded = new BoundedLineReader(reader);
-            var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
+            using var writer = new StreamWriter(stream, Utf8NoBom, leaveOpen: true) { AutoFlush = true };
 
             while (!token.IsCancellationRequested)
             {
@@ -918,14 +914,20 @@ public sealed partial class DaemonServer : IDisposable
                 return Response.Success();
 
             case RequestVerb.Pause:
+            {
+                bool shouldCue = _session.State != SpeechState.Idle && !_session.IsPaused;
                 _session.Pause();
-                PlayEarcon(EarconKind.Pause);
+                if (shouldCue) PlayEarcon(EarconKind.Pause);
                 return Response.Success();
+            }
 
             case RequestVerb.Resume:
+            {
+                bool shouldCue = _session.State != SpeechState.Idle && _session.IsPaused;
                 _session.Resume();
-                PlayEarcon(EarconKind.Resume);
+                if (shouldCue) PlayEarcon(EarconKind.Resume);
                 return Response.Success();
+            }
 
             case RequestVerb.PauseToggle:
                 return PauseToggle();
@@ -1061,7 +1063,7 @@ public sealed partial class DaemonServer : IDisposable
     /// </param>
     /// <returns>The options to speak with, or null when <paramref name="refusal"/> says why not.</returns>
     private SynthesisOptions? PlanUtterance(
-        string? text, string? voice, string? language, bool interrupting,
+        string? text, string? voice, string? language,
         out Response? refusal, out string? note, out SpeechSessionOptions sessionOptions)
     {
         int rateSteps;
@@ -1104,13 +1106,6 @@ public sealed partial class DaemonServer : IDisposable
         if (_engines is { } engines)
         {
             var selection = engines.Select(effectiveVoice);
-
-            if (selection.NeedsIdle && interrupting)
-            {
-                _session.Stop();
-                try { _session.Completion.Wait(3000); } catch { /* faulted or cancelled; it is done */ }
-                selection = engines.Select(effectiveVoice);
-            }
 
             if (selection.NeedsIdle)
             {
@@ -1173,33 +1168,38 @@ public sealed partial class DaemonServer : IDisposable
 
     /// <summary>
     /// Pick up an edited settings.json / pronunciations.json and hand the result
-    /// to the session. Cheap: two stats, and a rebuild only when a timestamp
-    /// actually moved.
+    /// to the session. Never invokes <see cref="ConfigReloaded"/> while holding
+    /// <c>_utteranceGate</c>.
     /// </summary>
     private string? RefreshConfig(bool force)
     {
-        bool reloaded = false;
+        bool reloaded;
         string? note;
         lock (_utteranceGate)
-        {
-            SpeechSessionOptions? updated = null;
-            IReadOnlyList<string> notes;
-            lock (_configGate)
-            {
-                if (_config.Reload(force))
-                {
-                    updated = _config.SessionOptions;
-                    reloaded = true;
-                }
-                notes = _config.Notes;
-            }
-            if (updated is not null)
-                _session.Options = updated;
-            note = notes.Count > 0 ? string.Join(" ", notes) : null;
-        }
+            note = RefreshConfigLocked(force, out reloaded);
         if (reloaded)
             ConfigReloaded?.Invoke();
         return note;
+    }
+
+    /// <summary>Caller holds <c>_utteranceGate</c>; caller fires <see cref="ConfigReloaded"/> after releasing it.</summary>
+    private string? RefreshConfigLocked(bool force, out bool reloaded)
+    {
+        reloaded = false;
+        SpeechSessionOptions? updated = null;
+        IReadOnlyList<string> notes;
+        lock (_configGate)
+        {
+            if (_config.Reload(force))
+            {
+                updated = _config.SessionOptions;
+                reloaded = true;
+            }
+            notes = _config.Notes;
+        }
+        if (updated is not null)
+            _session.Options = updated;
+        return notes.Count > 0 ? string.Join(" ", notes) : null;
     }
 
     private ConfigPayload ConfigSnapshot()
@@ -1268,8 +1268,11 @@ public sealed partial class DaemonServer : IDisposable
         // 399 -> 116 ms and the `medium` tier only 72 -> 61, against a whole
         // Supertonic pipeline; a count that is right for one is an extrapolation
         // for the other. Saying so beats a number that looks measured and is not.
+        var exec = Execution;
+        var storedProfile = BenchmarkStore.Load(LinuxDataPaths.BenchmarkFile(_config.DataDir));
+
         if (isPiperUtterance
-            && BenchmarkStore.Load(LinuxDataPaths.BenchmarkFile(_config.DataDir)) is { } measured
+            && storedProfile is { } measured
             && measured.Machine.Engine is not "piper")
         {
             notes = notes.Append(
@@ -1306,10 +1309,10 @@ public sealed partial class DaemonServer : IDisposable
         minChunkChars,
         interChunkSilenceMs,
         notes,
-        Execution.Provider,
-        Execution.Threads,
-        Execution.Reason,
-        BenchmarkSnapshot(benchmarkVoice, benchmarkTotalStep, effectiveLanguage),
+        exec.Provider,
+        exec.Threads,
+        exec.Reason,
+        BenchmarkSnapshot(storedProfile, exec, benchmarkVoice, benchmarkTotalStep, effectiveLanguage),
         LinuxDataPaths.StoreRoot,
         _installCheck,
         File.Exists(SteppedAsidePath() ?? ""));
@@ -1326,39 +1329,28 @@ public sealed partial class DaemonServer : IDisposable
     /// <summary>
     /// The stored profile as reported, re-tested against the machine as it is
     /// now rather than as it was at startup.
-    ///
-    /// <para>Re-testing matters: <c>TotalStep</c> is a setting, so editing
-    /// <c>settings.json</c> can invalidate a profile without anything else
-    /// happening — and the moment a user asks <c>config</c> why their benchmark
-    /// stopped applying is exactly when the answer needs to be current.</para>
     /// </summary>
     private BenchmarkSummary? BenchmarkSnapshot(
+        BenchmarkProfile? stored, ExecutionDecision exec,
         string benchmarkVoice, int totalStep, string effectiveLanguage)
     {
-        var stored = BenchmarkStore.Load(LinuxDataPaths.BenchmarkFile(_config.DataDir));
         if (stored is null) return null;
 
-        // THE VOICE THE SWEEP MEASURES, not the one that is speaking. The sweep
-        // is a Supertonic measurement, so comparing it against a Piper voice's
-        // step count reports a difference that means nothing and offers a
-        // re-measure that cannot run — see HostConfig.BenchmarkVoice.
+        // THE VOICE THE SWEEP MEASURES, not the one that is speaking.
         var now = MachineFacts.Current(
             _config.ModelsRoot, totalStep, benchmarkVoice, effectiveLanguage);
 
         var staleness = stored.StalenessAgainst(now);
 
-        // "Applied" is about the session that is running, not only about
-        // staleness: a profile measured five minutes ago is perfectly valid and
-        // still not in force until the daemon restarts.
         bool inForce = staleness.Count == 0
-                       && stored.Threads == Execution.Threads
-                       && string.Equals(stored.Provider, Execution.Provider, StringComparison.Ordinal);
+                       && stored.Threads == exec.Threads
+                       && string.Equals(stored.Provider, exec.Provider, StringComparison.Ordinal);
 
         var reasons = staleness.Count > 0
             ? staleness
             : inForce
                 ? Array.Empty<string>()
-                : new[] { "valid, but the daemon started before it was measured — restart to apply" };
+                : new[] { "valid, but overridden by current settings/power state or pending the next utterance" };
 
         return new BenchmarkSummary(
             stored.MeasuredUtc, stored.Threads, stored.Provider, inForce, reasons);
@@ -1527,10 +1519,15 @@ public sealed partial class DaemonServer : IDisposable
             // Shutting down mid-sweep. The client's connection is going away with
             // us, so there is nobody left to tell.
         }
+        catch (IOException)
+        {
+            // Client disconnected mid-sweep.
+        }
         catch (Exception ex)
         {
             Log($"benchmark failed: {ex.GetType().Name}: {ex.Message}");
-            await WriteAsync(writer, Response.Fail($"benchmark failed: {ex.Message}"));
+            try { await WriteAsync(writer, Response.Fail($"benchmark failed: {ex.Message}")); }
+            catch (IOException) { /* client already gone */ }
         }
         finally
         {
@@ -1731,54 +1728,18 @@ public sealed partial class DaemonServer : IDisposable
             }
         }
 
+        bool configReloaded;
+        Response reply;
         lock (_utteranceGate)
         {
-            _utteranceStarted = true;
-            _session.Stop();
-            try { _session.Completion.Wait(3000); } catch { /* faulted or cancelled; it is done */ }
-
-            if (CheckModelsReady() is { } refusal) return refusal;
-
-            _switch?.ReevaluateWhenIdle();
-
-            var options = PlanUtterance(text, request.Voice, request.Language, interrupting: false,
-                out var engineRefusal, out var engineNote, out var sessionOptions);
-            if (options is null) return engineRefusal!;
-            if (CheckSinkReady() is { } sinkRefusal) return sinkRefusal;
-            notice = Combine(notice, engineNote);
-
-            lock (_gateLock)
-            {
-                _pendingVoice = NonBlank(request.Voice);
-                _pendingLanguage = NonBlank(request.Language);
-            }
-
-            // The notice goes out on BOTH paths, and they are not redundant. The
-            // response answers this caller — vst-ctl, which prints to a stderr that
-            // in the hotkey path nobody is looking at. The Preparing event reaches
-            // every subscriber, which is where the tray and the Reader tab are, and
-            // is therefore the only one of the two a user actually sees.
-            bool started;
-            try
-            {
-                started = _session.Speak(text!, options, notice: notice, sessionOptions: sessionOptions);
-            }
-            finally
-            {
-                lock (_gateLock)
-                {
-                    _pendingVoice = null;
-                    _pendingLanguage = null;
-                }
-            }
-            if (!started)
-                return Refuse($"busy ({_session.State})");
-
-            lock (_gateLock) _gate.NoteState(_session.State);
-
-            _modelLoaded = true;
-            return new Response { Ok = true, Action = ToggleAction.Speak, Notice = notice };
+            reply = LaunchUtteranceLocked(
+                text!, request, notice,
+                stopFirst: true, startOffset: 0, startPaused: false,
+                successAction: ToggleAction.Speak,
+                out configReloaded);
         }
+        if (configReloaded) ConfigReloaded?.Invoke();
+        return reply;
     }
 
     /// <summary>
@@ -1796,7 +1757,19 @@ public sealed partial class DaemonServer : IDisposable
     /// </summary>
     private Response Seek(Request request)
     {
+        bool configReloaded = false;
+        Response reply;
         lock (_utteranceGate)
+        {
+            reply = SeekLocked(request, out configReloaded);
+        }
+        if (configReloaded) ConfigReloaded?.Invoke();
+        return reply;
+    }
+
+    private Response SeekLocked(Request request, out bool configReloaded)
+    {
+        configReloaded = false;
         {
             bool idle;
             int position;
@@ -1868,7 +1841,13 @@ public sealed partial class DaemonServer : IDisposable
                 }
             }
 
-            return RestartAtLocked(text, offset, effective, keepPaused: false);
+            int start = BoundaryPlanner.SnapToWordStart(text, offset);
+            var reply = LaunchUtteranceLocked(
+                text, effective, notice: null,
+                stopFirst: true, startOffset: start, startPaused: false,
+                successAction: ToggleAction.Speak,
+                out configReloaded);
+            return reply;
         }
     }
 
@@ -1974,9 +1953,11 @@ public sealed partial class DaemonServer : IDisposable
         if (request.RateSteps is not int steps)
             return Response.Fail("rate needs a step");
 
+        int prev;
         int now;
         lock (_gateLock)
         {
+            prev = _rateSteps;
             long next = request.RateAbsolute == true ? steps : (long)_rateSteps + steps;
             _rateSteps = (int)Math.Clamp(next, -Protocol.MaxRateSteps, Protocol.MaxRateSteps);
             now = _rateSteps;
@@ -1986,9 +1967,12 @@ public sealed partial class DaemonServer : IDisposable
         if (Math.Abs(steps) > 0 && Math.Abs(now) == Protocol.MaxRateSteps && request.RateAbsolute != true)
             notice += ", the limit";
         Log($"rate: {notice}");
-        if (steps != 0)
-            PlayEarcon(steps > 0 ? EarconKind.RateUp : EarconKind.RateDown);
+        int delta = now - prev;
+        if (delta != 0)
+            PlayEarcon(delta > 0 ? EarconKind.RateUp : EarconKind.RateDown);
 
+        bool configReloaded = false;
+        Response result;
         lock (_utteranceGate)
         {
             SpeechState state;
@@ -2014,64 +1998,18 @@ public sealed partial class DaemonServer : IDisposable
                 return new Response { Ok = true, Notice = notice };
             }
 
-            var restarted = RestartAtLocked(
-                text, offset,
+            int start = BoundaryPlanner.SnapToWordStart(text, offset);
+            var restarted = LaunchUtteranceLocked(
+                text,
                 new Request { Verb = RequestVerb.Seek, Voice = voice, Language = language },
-                keepPaused: keepPaused,
-                notice: notice);
-            return restarted.Ok ? restarted with { Action = null } : restarted;
+                notice: notice,
+                stopFirst: true, startOffset: start, startPaused: keepPaused,
+                successAction: null,
+                out configReloaded);
+            result = restarted;
         }
-    }
-
-    /// <summary>The second half of <see cref="Seek"/>, shared with <see cref="StepRate"/>.</summary>
-    private Response RestartAtLocked(string text, int offset, Request request, bool keepPaused, string? notice = null)
-    {
-        // Snapped in the daemon, not the client, so every client agrees about
-        // where a word starts -- and agrees with the boundary events that drew
-        // the highlight the user clicked on.
-        int start = BoundaryPlanner.SnapToWordStart(text, offset);
-
-        _utteranceStarted = true;
-        _session.Stop();
-        try { _session.Completion.Wait(3000); } catch { /* faulted or cancelled; it is done */ }
-
-        if (CheckModelsReady() is { } refusal) return refusal;
-
-        _switch?.ReevaluateWhenIdle();
-
-        string planSlice = start > 0 && start < text.Length ? text[start..] : text;
-        var options = PlanUtterance(planSlice, request.Voice, request.Language, interrupting: false,
-            out var engineRefusal, out var engineNote, out var sessionOptions);
-        if (options is null) return engineRefusal!;
-        if (CheckSinkReady() is { } sinkRefusal) return sinkRefusal;
-        notice = Combine(notice, engineNote);
-
-        lock (_gateLock)
-        {
-            _pendingVoice = NonBlank(request.Voice);
-            _pendingLanguage = NonBlank(request.Language);
-        }
-
-        bool started;
-        try
-        {
-            started = _session.Restart(text, options, timeoutMs: 0, startOffset: start,
-                notice: notice, sessionOptions: sessionOptions, startPaused: keepPaused);
-        }
-        finally
-        {
-            lock (_gateLock)
-            {
-                _pendingVoice = null;
-                _pendingLanguage = null;
-            }
-        }
-        if (!started)
-            return Refuse($"busy ({_session.State})");
-
-        lock (_gateLock) _gate.NoteState(_session.State);
-        _modelLoaded = true;
-        return new Response { Ok = true, Action = ToggleAction.Speak, Notice = notice };
+        if (configReloaded) ConfigReloaded?.Invoke();
+        return result;
     }
 
     /// <summary>
@@ -2130,31 +2068,31 @@ public sealed partial class DaemonServer : IDisposable
     }
 
     /// <summary>
-    /// Everything that has to be true before speech can start, checked in one
-    /// place because three verbs need it and three copies is how they drift.
-    ///
-    /// <para><b>Per request, never once at startup.</b> Both conditions can
-    /// change under a running daemon — the app downloads the models into it, or
-    /// the audio server comes back — and the next press should then work without
-    /// a restart. Refusing at startup instead would take the control socket with
-    /// it, which is the failure <see cref="LazyAudioSink"/> exists to prevent:
-    /// the verbs that could explain the problem die with the daemon.</para>
-    ///
-    /// <para>Config is refreshed first, so an edit made since the last utterance
-    /// is in force for this one. Same behaviour as the Windows engine: one stat
-    /// per Speak, reparse only when the timestamp moved.</para>
+    /// Caller holds <c>_utteranceGate</c>. Checks that the models needed for
+    /// <paramref name="requestedVoice"/> exist on disk: a Piper-only install
+    /// with an installed Piper voice can speak without Supertonic's <c>onnx/</c>.
     /// </summary>
-    /// <returns>The refusal to send back, or null when speech may proceed.</returns>
-    private Response? CheckModelsReady()
+    private Response? CheckModelsReadyLocked(string? requestedVoice, out bool configReloaded)
     {
-        RefreshConfig(force: false);
+        RefreshConfigLocked(force: false, out configReloaded);
 
-        if (!Directory.Exists(Path.Combine(_config.ModelsRoot, "onnx")))
-            return Refuse(
-                $"no models under {_config.ModelsRoot}. Open VibeSuperTonic and " +
-                "accept the model licence to download them.");
+        if (Directory.Exists(Path.Combine(_config.ModelsRoot, "onnx")))
+            return null;
 
-        return null;
+        // Allow Piper-only installs when the target voice is an installed Piper voice.
+        string effective;
+        lock (_configGate)
+            effective = NonBlank(requestedVoice) ?? EffectiveVoice;
+        if (VoiceId.TryParse(effective, out var vid)
+            && vid.MayBePiper
+            && _config.PiperVoices.ModelPath(vid.Bare) is not null)
+        {
+            return null;
+        }
+
+        return Refuse(
+            $"no models under {_config.ModelsRoot}. Open VibeSuperTonic and " +
+            "accept the model licence to download them.");
     }
 
     private Response? CheckSinkReady()
@@ -2211,6 +2149,8 @@ public sealed partial class DaemonServer : IDisposable
     /// </param>
     private Response StartSpeaking(string text, Request request, string? notice = null)
     {
+        bool configReloaded;
+        Response reply;
         lock (_utteranceGate)
         {
             if (_session.State != SpeechState.Idle)
@@ -2219,57 +2159,76 @@ public sealed partial class DaemonServer : IDisposable
                 return Response.Fail($"busy ({_session.State})");
             }
 
-            _utteranceStarted = true;
-            if (CheckModelsReady() is { } refusal) return refusal;
+            reply = LaunchUtteranceLocked(
+                text, request, notice,
+                stopFirst: false, startOffset: 0, startPaused: false,
+                successAction: null,
+                out configReloaded);
+        }
+        if (configReloaded) ConfigReloaded?.Invoke();
+        return reply;
+    }
 
-            // THE START OF AN UTTERANCE, which is the only moment a provider may
-            // change. The power lead may have moved, settings.json may have been
-            // edited, a benchmark may have been written — this is where all three are
-            // noticed, and it is a no-op that costs one file read when none of them
-            // has. It does nothing at all unless the session is idle, so the answer
-            // cannot change underneath a render already in flight.
-            //
-            // Before Speak rather than after: rebuilding takes about a second, and
-            // paying it after the session has begun scheduling boundaries would put
-            // the highlight a second behind the audio for the first chunk.
-            _switch?.ReevaluateWhenIdle();
+    /// <summary>
+    /// Unified utterance launch path shared by <c>speak</c>, <c>read</c>,
+    /// <c>seek</c>, and <c>rate</c>. Caller holds <c>_utteranceGate</c>.
+    /// </summary>
+    private Response LaunchUtteranceLocked(
+        string text, Request request, string? notice,
+        bool stopFirst, int startOffset, bool startPaused,
+        ToggleAction? successAction, out bool configReloaded)
+    {
+        _utteranceStarted = true;
+        if (stopFirst)
+        {
+            _session.Stop();
+            try { _session.Completion.Wait(3000); } catch { /* faulted or cancelled; it is done */ }
+        }
 
-            var options = PlanUtterance(text, request.Voice, request.Language, interrupting: false,
-                out var engineRefusal, out var engineNote, out var sessionOptions);
-            if (options is null) return engineRefusal!;
-            if (CheckSinkReady() is { } sinkRefusal) return sinkRefusal;
-            notice = Combine(notice, engineNote);
+        if (CheckModelsReadyLocked(request.Voice, out configReloaded) is { } refusal)
+            return refusal;
 
+        _switch?.ReevaluateWhenIdle();
+
+        string planSlice = startOffset > 0 && startOffset < text.Length ? text[startOffset..] : text;
+        var options = PlanUtterance(planSlice, request.Voice, request.Language,
+            out var engineRefusal, out var engineNote, out var sessionOptions);
+        if (options is null) return engineRefusal!;
+        if (CheckSinkReady() is { } sinkRefusal) return sinkRefusal;
+        notice = Combine(notice, engineNote);
+
+        lock (_gateLock)
+        {
+            _pendingVoice = NonBlank(request.Voice);
+            _pendingLanguage = NonBlank(request.Language);
+        }
+
+        bool started;
+        try
+        {
+            started = stopFirst
+                ? _session.Restart(text, options, timeoutMs: 0, startOffset: startOffset,
+                    notice: notice, sessionOptions: sessionOptions, startPaused: startPaused)
+                : _session.Speak(text, options, notice: notice, sessionOptions: sessionOptions);
+        }
+        finally
+        {
             lock (_gateLock)
             {
-                _pendingVoice = NonBlank(request.Voice);
-                _pendingLanguage = NonBlank(request.Language);
+                _pendingVoice = null;
+                _pendingLanguage = null;
             }
-
-            bool started;
-            try
-            {
-                started = _session.Speak(text, options, notice: notice, sessionOptions: sessionOptions);
-            }
-            finally
-            {
-                lock (_gateLock)
-                {
-                    _pendingVoice = null;
-                    _pendingLanguage = null;
-                }
-            }
-            if (!started)
-            {
-                lock (_gateLock) _gate.NoteState(_session.State);
-                return Response.Fail($"busy ({_session.State})");
-            }
-
-            lock (_gateLock) _gate.NoteState(_session.State);
-
-            _modelLoaded = true;   // the first Speak forces the load
-            return new Response { Ok = true, Notice = notice };
         }
+        if (!started)
+        {
+            if (stopFirst) return Refuse($"busy ({_session.State})");
+            lock (_gateLock) _gate.NoteState(_session.State);
+            return Response.Fail($"busy ({_session.State})");
+        }
+
+        lock (_gateLock) _gate.NoteState(_session.State);
+        _modelLoaded = true;
+        return new Response { Ok = true, Action = successAction, Notice = notice };
     }
 
     // ------------------------------------------------------------------ events

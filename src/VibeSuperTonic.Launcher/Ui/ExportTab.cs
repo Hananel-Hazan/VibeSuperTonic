@@ -230,6 +230,12 @@ internal sealed class ExportTab : UserControl
         Controls.Add(banner);
 
         RefreshBitrateChoices();
+        Disposed += (_, _) =>
+        {
+            try { _cts?.Cancel(); } catch { }
+            _cts?.Dispose();
+            _cts = null;
+        };
     }
 
     private static Label MakeLabel(string text) =>
@@ -363,9 +369,9 @@ internal sealed class ExportTab : UserControl
         {
             try
             {
+                var log = new InlineProgress(LogLine);
                 await Task.Run(() =>
                 {
-                    var log = new Progress<string>(LogLine);
                     SapiFileRender.RenderToWav(req, tempWav, log, ct, _renderProgress, _controlFile);
                 }, ct);
 
@@ -447,9 +453,9 @@ internal sealed class ExportTab : UserControl
 
         await RunWithButtonsDisabled(async ct =>
         {
+            var log = new InlineProgress(LogLine);
             await Task.Run(() =>
             {
-                var log = new Progress<string>(LogLine);
                 // The helper renders AND encodes straight to the final file —
                 // both steps out-of-process, so neither ONNX nor Media Foundation
                 // runs inside this self-contained single-file Control Panel.
@@ -502,7 +508,11 @@ internal sealed class ExportTab : UserControl
         _controlFile = Path.Combine(Path.GetTempPath(), $"vst_ctrl_{Guid.NewGuid():N}.txt");
         try { File.WriteAllText(_controlFile, "resume"); } catch { }
         _paused = false;
-        _renderProgress = new Progress<int>(p => _progress.Value = Math.Clamp(p, 0, 100));
+        _renderProgress = new Progress<int>(p =>
+        {
+            if (IsDisposed || Disposing) return;
+            _progress.Value = Math.Clamp(p, 0, 100);
+        });
 
         _log.Clear();
         _loadFile.Enabled = false;
@@ -518,18 +528,21 @@ internal sealed class ExportTab : UserControl
         RefreshPronStatus();
 
         try { await body(ct); }
-        catch (OperationCanceledException) { _status.Text = "Cancelled."; }
-        catch (Exception ex) { LogLine($"ERROR: {ex.Message}"); _status.Text = "Failed — see log."; }
+        catch (OperationCanceledException) { if (!IsDisposed && !Disposing) _status.Text = "Cancelled."; }
+        catch (Exception ex) { LogLine($"ERROR: {ex.Message}"); if (!IsDisposed && !Disposing) _status.Text = "Failed — see log."; }
         finally
         {
-            _progress.Value = 0;
-            _loadFile.Enabled = true;
-            _preview.Enabled = true;
-            _save.Enabled = true;
-            _pause.Enabled = false;
-            _pause.Text = "Pause";
-            _paused = false;
-            _cancel.Enabled = false;
+            if (!IsDisposed && !Disposing)
+            {
+                _progress.Value = 0;
+                _loadFile.Enabled = true;
+                _preview.Enabled = true;
+                _save.Enabled = true;
+                _pause.Enabled = false;
+                _pause.Text = "Pause";
+                _paused = false;
+                _cancel.Enabled = false;
+            }
             try { if (_controlFile is not null) File.Delete(_controlFile); } catch { }
             _controlFile = null;
             _renderProgress = null;
@@ -566,10 +579,28 @@ internal sealed class ExportTab : UserControl
 
     private void LogLine(string msg)
     {
-        // Tee to the on-disk launcher log first (flushed per line) so the trail
+        // Tee to the on-disk launcher log once (flushed per line) so the trail
         // survives a hard COM/SAPI crash that never returns to the UI thread.
         DiagLog.Write($"[Export] {msg}");
-        if (InvokeRequired) { BeginInvoke(new Action<string>(LogLine), msg); return; }
+        if (IsDisposed || Disposing) return;
+        if (InvokeRequired)
+        {
+            try { BeginInvoke(new Action<string>(AppendLogUi), msg); }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+            return;
+        }
+        AppendLogUi(msg);
+    }
+
+    private void AppendLogUi(string msg)
+    {
+        if (IsDisposed || Disposing) return;
         _log.AppendText(msg + Environment.NewLine);
+    }
+
+    private sealed class InlineProgress(Action<string> report) : IProgress<string>
+    {
+        public void Report(string value) => report(value);
     }
 }

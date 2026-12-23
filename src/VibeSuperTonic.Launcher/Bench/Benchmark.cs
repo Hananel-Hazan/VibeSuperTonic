@@ -54,8 +54,11 @@ internal static class Benchmark
         IProgress<int>? progress = null)
     {
         // Apply the preset's settings; the helper's engine reads them on activation.
+        // Drop any per-voice override for the benchmarked voice (temporarily — caller
+        // restores settings) so a stale per-voice entry cannot shadow the preset.
         var settings = EngineSettingsRegistry.Load();
         settings.ApplyPreset(preset);
+        settings.PerVoice.Remove(voiceId);
         EngineSettingsRegistry.Save(settings);
 
         string trimmed = TrimToWords(text, wordCap);
@@ -177,16 +180,24 @@ internal static class Benchmark
 
     public static string TrimToWords(string text, int maxWords)
     {
-        if (maxWords <= 0) return text;
-        int count = 0, i = 0;
+        if (maxWords <= 0 || string.IsNullOrEmpty(text)) return text;
+        int count = 0;
         bool inWord = false;
-        for (; i < text.Length && count < maxWords; i++)
+        for (int i = 0; i < text.Length; i++)
         {
             bool ws = char.IsWhiteSpace(text[i]);
-            if (!ws && !inWord) { count++; inWord = true; }
-            else if (ws) inWord = false;
+            if (!ws && !inWord)
+            {
+                if (count == maxWords) return text[..i].TrimEnd();
+                count++;
+                inWord = true;
+            }
+            else if (ws)
+            {
+                inWord = false;
+            }
         }
-        return i >= text.Length ? text : text[..i];
+        return text;
     }
 
     public static int CountWords(string text)

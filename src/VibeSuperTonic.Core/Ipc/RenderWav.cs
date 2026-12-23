@@ -1,3 +1,7 @@
+using System.Buffers;
+using System.Buffers.Binary;
+using VibeSuperTonic.Core.Audio;
+
 namespace VibeSuperTonic.Core.Ipc;
 
 /// <summary>
@@ -57,6 +61,7 @@ public static class RenderWav
     {
         bool wroteHeader = false;
         int headerRate = 0;
+        int headerChannels = 0;
         long samples = 0;
 
         while (true)
@@ -107,14 +112,12 @@ public static class RenderWav
                     return 0;
                 }
 
-                // GUARDED FOR THE SAME REASON THE SAMPLE WRITES ARE, and found
-                // by the test rather than by reasoning: if the destination has
-                // already gone — speechd closed the pipe between spawning us and
-                // the daemon's first reply, which is what a STOP arriving that
-                // fast looks like — an unguarded write here throws out of this
-                // loop and the module dies with a stack trace instead of exiting
-                // quietly. The first write is the likeliest one to meet a dead
-                // pipe, not the least.
+                if (audio.Channels <= 0 || audio.Channels > 64)
+                {
+                    error.WriteLine($"a render reply carried an invalid channel count ({audio.Channels})");
+                    return 1;
+                }
+
                 try
                 {
                     WriteHeader(output, audio.SampleRate, audio.Channels);
@@ -126,17 +129,18 @@ public static class RenderWav
 
                 wroteHeader = true;
                 headerRate = audio.SampleRate;
+                headerChannels = audio.Channels;
             }
             else if (audio.SampleRate != headerRate)
             {
-                // THE HEADER IS ALREADY OUT AND CANNOT BE REWRITTEN. AudioChunk
-                // carries the rate on every chunk precisely so this is
-                // detectable: the sink follows the voice, so an engine that
-                // changed mid-stream would hand us samples at a rate the header
-                // has already promised. The daemon refuses that switch; if one
-                // arrives anyway, saying so beats playing a chipmunk.
                 error.WriteLine(
                     $"the render changed sample rate mid-stream ({headerRate} -> {audio.SampleRate})");
+                return 1;
+            }
+            else if (audio.Channels != headerChannels)
+            {
+                error.WriteLine(
+                    $"the render changed channel count mid-stream ({headerChannels} -> {audio.Channels})");
                 return 1;
             }
 
@@ -147,37 +151,40 @@ public static class RenderWav
 
             if (audio.Pcm is { Length: > 0 } encoded)
             {
-                byte[] pcm;
-                try { pcm = Convert.FromBase64String(encoded); }
-                catch (FormatException)
-                {
-                    error.WriteLine("a render reply carried unreadable audio");
-                    return 1;
-                }
-
-                // HALF A SAMPLE IS UNREADABLE AUDIO TOO. Written through, an odd
-                // byte count shifts every later sample by one byte, and 16-bit
-                // PCM read one byte out of step is full-scale noise for the rest
-                // of the utterance — played, with exit 0. The daemon never
-                // sends one; if it ever does, refusing beats that.
-                if (pcm.Length % sizeof(short) != 0)
-                {
-                    error.WriteLine($"a render reply carried unreadable audio ({pcm.Length} bytes is not whole samples)");
-                    return 1;
-                }
-
+                int maxDecoded = (encoded.Length / 4 + 1) * 3;
+                byte[] rented = ArrayPool<byte>.Shared.Rent(maxDecoded);
                 try
                 {
-                    output.Write(pcm, 0, pcm.Length);
-                    samples += pcm.Length / 2;
-                    progress?.Invoke(samples);
+                    if (!Convert.TryFromBase64String(encoded, rented, out int pcmLen))
+                    {
+                        error.WriteLine("a render reply carried unreadable audio");
+                        return 1;
+                    }
+
+                    int frameBytes = headerChannels * sizeof(short);
+                    if (pcmLen % frameBytes != 0)
+                    {
+                        error.WriteLine($"a render reply carried unreadable audio ({pcmLen} bytes is not whole samples)");
+                        return 1;
+                    }
+
+                    try
+                    {
+                        output.Write(rented, 0, pcmLen);
+                        samples += pcmLen / frameBytes;
+                        progress?.Invoke(samples);
+                    }
+                    catch (IOException)
+                    {
+                        // The reader went away. For a speechd module this IS the
+                        // stop, and it is how most utterances a screen reader starts
+                        // actually end.
+                        return 0;
+                    }
                 }
-                catch (IOException)
+                finally
                 {
-                    // The reader went away. For a speechd module this IS the
-                    // stop, and it is how most utterances a screen reader starts
-                    // actually end.
-                    return 0;
+                    ArrayPool<byte>.Shared.Return(rented);
                 }
             }
 
@@ -230,47 +237,14 @@ public static class RenderWav
         long data = file.Length - HeaderBytes;
         if (data > uint.MaxValue - 36) return false;               // beyond what RIFF can say
 
-        BitConverter.TryWriteBytes(header[4..8], (uint)(data + 36));
-        BitConverter.TryWriteBytes(header[40..44], (uint)data);
+        BinaryPrimitives.WriteUInt32LittleEndian(header[4..8], (uint)(data + 36));
+        BinaryPrimitives.WriteUInt32LittleEndian(header[40..44], (uint)data);
         file.Position = 0;
         file.Write(header);
         file.Flush();
         return true;
     }
 
-    /// <summary>
-    /// A 44-byte canonical WAV header for 16-bit PCM.
-    ///
-    /// <para><b>Both size fields are 0xFFFFFFFF, on purpose.</b> This streams to
-    /// a pipe, which cannot be seeked, so the sizes cannot be filled in at the
-    /// end — and writing a real length would mean buffering the whole utterance,
-    /// which is the latency the render verb exists to avoid. Every player this
-    /// meets already handles it, because it is how a WAV arriving over a pipe has
-    /// always looked. A real file gets the same header for one reason: a file and
-    /// a pipe must not differ in a way that only appears when someone switches
-    /// between them while debugging.</para>
-    /// </summary>
-    public static void WriteHeader(Stream output, int sampleRate, int channels)
-    {
-        const int BitsPerSample = 16;
-        int blockAlign = channels * BitsPerSample / 8;
-        int byteRate = sampleRate * blockAlign;
-
-        Span<byte> header = stackalloc byte[HeaderBytes];
-        "RIFF"u8.CopyTo(header[..4]);
-        BitConverter.TryWriteBytes(header[4..8], uint.MaxValue);          // RIFF size: unknown
-        "WAVE"u8.CopyTo(header[8..12]);
-        "fmt "u8.CopyTo(header[12..16]);
-        BitConverter.TryWriteBytes(header[16..20], 16);                   // fmt chunk size
-        BitConverter.TryWriteBytes(header[20..22], (short)1);             // PCM
-        BitConverter.TryWriteBytes(header[22..24], (short)channels);
-        BitConverter.TryWriteBytes(header[24..28], sampleRate);
-        BitConverter.TryWriteBytes(header[28..32], byteRate);
-        BitConverter.TryWriteBytes(header[32..34], (short)blockAlign);
-        BitConverter.TryWriteBytes(header[34..36], (short)BitsPerSample);
-        "data"u8.CopyTo(header[36..40]);
-        BitConverter.TryWriteBytes(header[40..44], uint.MaxValue);        // data size: unknown
-
-        output.Write(header);
-    }
+    public static void WriteHeader(Stream output, int sampleRate, int channels) =>
+        WavWriter.WritePcm16Header(output, sampleRate, channels, uint.MaxValue);
 }

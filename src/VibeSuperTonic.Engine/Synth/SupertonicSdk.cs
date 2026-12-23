@@ -55,6 +55,8 @@ namespace Supertonic
         public long[] TtlShape { get; set; }
         public float[] Dp { get; set; }
         public long[] DpShape { get; set; }
+        internal int[] TtlShapeInt { get; }
+        internal int[] DpShapeInt { get; }
 
         public Style(float[] ttl, long[] ttlShape, float[] dp, long[] dpShape)
         {
@@ -62,6 +64,8 @@ namespace Supertonic
             TtlShape = ttlShape;
             Dp = dp;
             DpShape = dpShape;
+            TtlShapeInt = Array.ConvertAll(ttlShape, x => (int)x);
+            DpShapeInt = Array.ConvertAll(dpShape, x => (int)x);
         }
     }
 
@@ -71,193 +75,183 @@ namespace Supertonic
 
     public class UnicodeProcessor
     {
-        private readonly Dictionary<int, long> _indexer;
+        private static readonly HashSet<string> AvailableLangSet = new(Languages.Available, StringComparer.Ordinal);
+        private static readonly Regex CollapseSpacesRegex = new(@"\s+", RegexOptions.Compiled);
+        private static readonly Regex EndsWithPunctuationRegex = new(
+            @"[.!?;:,'\u0022\u201C\u201D\u2018\u2019)\]}…。」』】〉》›»]$",
+            RegexOptions.Compiled);
+
+        private readonly long[] _indexer;
 
         public UnicodeProcessor(string unicodeIndexerPath)
         {
             var json = File.ReadAllText(unicodeIndexerPath);
-            var indexerArray = JsonSerializer.Deserialize<long[]>(json) ?? throw new Exception("Failed to load indexer");
-            _indexer = new Dictionary<int, long>();
-            for (int i = 0; i < indexerArray.Length; i++)
-            {
-                _indexer[i] = indexerArray[i];
-            }
+            _indexer = JsonSerializer.Deserialize<long[]>(json) ?? throw new Exception("Failed to load indexer");
         }
 
-        private static string RemoveEmojis(string text)
-        {
-            var result = new StringBuilder();
-            for (int i = 0; i < text.Length; i++)
-            {
-                int codePoint;
-                if (char.IsHighSurrogate(text[i]) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]))
-                {
-                    // Get the full code point from surrogate pair
-                    codePoint = char.ConvertToUtf32(text[i], text[i + 1]);
-                    i++; // Skip the low surrogate
-                }
-                else
-                {
-                    codePoint = text[i];
-                }
-
-                // Check if code point is in emoji ranges
-                bool isEmoji = (codePoint >= 0x1F600 && codePoint <= 0x1F64F) ||
-                               (codePoint >= 0x1F300 && codePoint <= 0x1F5FF) ||
-                               (codePoint >= 0x1F680 && codePoint <= 0x1F6FF) ||
-                               (codePoint >= 0x1F700 && codePoint <= 0x1F77F) ||
-                               (codePoint >= 0x1F780 && codePoint <= 0x1F7FF) ||
-                               (codePoint >= 0x1F800 && codePoint <= 0x1F8FF) ||
-                               (codePoint >= 0x1F900 && codePoint <= 0x1F9FF) ||
-                               (codePoint >= 0x1FA00 && codePoint <= 0x1FA6F) ||
-                               (codePoint >= 0x1FA70 && codePoint <= 0x1FAFF) ||
-                               (codePoint >= 0x2600 && codePoint <= 0x26FF) ||
-                               (codePoint >= 0x2700 && codePoint <= 0x27BF) ||
-                               (codePoint >= 0x1F1E6 && codePoint <= 0x1F1FF);
-
-                if (!isEmoji)
-                {
-                    if (codePoint > 0xFFFF)
-                    {
-                        // Add back as surrogate pair
-                        result.Append(char.ConvertFromUtf32(codePoint));
-                    }
-                    else
-                    {
-                        result.Append((char)codePoint);
-                    }
-                }
-            }
-            return result.ToString();
-        }
+        private static bool IsEmojiCodePoint(int codePoint) =>
+            (codePoint >= 0x1F600 && codePoint <= 0x1F64F) ||
+            (codePoint >= 0x1F300 && codePoint <= 0x1F5FF) ||
+            (codePoint >= 0x1F680 && codePoint <= 0x1F6FF) ||
+            (codePoint >= 0x1F700 && codePoint <= 0x1F77F) ||
+            (codePoint >= 0x1F780 && codePoint <= 0x1F7FF) ||
+            (codePoint >= 0x1F800 && codePoint <= 0x1F8FF) ||
+            (codePoint >= 0x1F900 && codePoint <= 0x1F9FF) ||
+            (codePoint >= 0x1FA00 && codePoint <= 0x1FA6F) ||
+            (codePoint >= 0x1FA70 && codePoint <= 0x1FAFF) ||
+            (codePoint >= 0x2600 && codePoint <= 0x26FF) ||
+            (codePoint >= 0x2700 && codePoint <= 0x27BF) ||
+            (codePoint >= 0x1F1E6 && codePoint <= 0x1F1FF);
 
         private string PreprocessText(string text, string lang)
         {
-            // TODO: Need advanced normalizer for better performance
+            if (!AvailableLangSet.Contains(lang))
+                throw new ArgumentException($"Invalid language: {lang}. Available: {string.Join(", ", Languages.Available)}");
+
             text = text.Normalize(NormalizationForm.FormKD);
 
-            // Remove emojis (wide Unicode range)
-            // C# doesn't support \u{...} syntax in regex, so we use character filtering instead
-            text = RemoveEmojis(text);
-
-            // Replace various dashes and symbols
-            var replacements = new Dictionary<string, string>
+            // Single pass: remove emojis/special symbols and apply all 1:1 char/token
+            // replacements without 20+ intermediate string allocations.
+            var sb = new StringBuilder(text.Length + 16);
+            for (int i = 0; i < text.Length; i++)
             {
-                {"–", "-"},      // en dash
-                {"‑", "-"},      // non-breaking hyphen
-                {"—", "-"},      // em dash
-                {"_", " "},      // underscore
-                {"\u201C", "\""},     // left double quote
-                {"\u201D", "\""},     // right double quote
-                {"\u2018", "'"},      // left single quote
-                {"\u2019", "'"},      // right single quote
-                {"´", "'"},      // acute accent
-                {"`", "'"},      // grave accent
-                {"[", " "},      // left bracket
-                {"]", " "},      // right bracket
-                {"|", " "},      // vertical bar
-                {"/", " "},      // slash
-                {"#", " "},      // hash
-                {"→", " "},      // right arrow
-                {"←", " "},      // left arrow
-            };
+                char ch = text[i];
+                if (char.IsHighSurrogate(ch) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]))
+                {
+                    int cp = char.ConvertToUtf32(ch, text[i + 1]);
+                    if (!IsEmojiCodePoint(cp))
+                    {
+                        sb.Append(ch);
+                        sb.Append(text[i + 1]);
+                    }
+                    i++;
+                    continue;
+                }
 
-            foreach (var kvp in replacements)
-            {
-                text = text.Replace(kvp.Key, kvp.Value);
+                if (IsEmojiCodePoint(ch)) continue;
+
+                switch (ch)
+                {
+                    case '–':
+                    case '‑':
+                    case '—':
+                        sb.Append('-'); break;
+                    case '_':
+                    case '[':
+                    case ']':
+                    case '|':
+                    case '/':
+                    case '#':
+                    case '→':
+                    case '←':
+                        sb.Append(' '); break;
+                    case '\u201C':
+                    case '\u201D':
+                        sb.Append('"'); break;
+                    case '\u2018':
+                    case '\u2019':
+                    case '´':
+                    case '`':
+                        sb.Append('\''); break;
+                    case '♥':
+                    case '☆':
+                    case '♡':
+                    case '©':
+                    case '\\':
+                        break;
+                    case '@':
+                        sb.Append(" at "); break;
+                    default:
+                        sb.Append(ch); break;
+                }
             }
 
-            // Remove special symbols
-            text = Regex.Replace(text, @"[♥☆♡©\\]", "");
+            text = sb.ToString();
+            if (text.Contains("e.g.,", StringComparison.Ordinal))
+                text = text.Replace("e.g.,", "for example, ", StringComparison.Ordinal);
+            if (text.Contains("i.e.,", StringComparison.Ordinal))
+                text = text.Replace("i.e.,", "that is, ", StringComparison.Ordinal);
 
-            // Replace known expressions
-            var exprReplacements = new Dictionary<string, string>
+            // Fix spacing before punctuation and collapse duplicate quotes in one scan
+            sb.Clear();
+            for (int i = 0; i < text.Length; i++)
             {
-                {"@", " at "},
-                {"e.g.,", "for example, "},
-                {"i.e.,", "that is, "},
-            };
-
-            foreach (var kvp in exprReplacements)
-            {
-                text = text.Replace(kvp.Key, kvp.Value);
+                char ch = text[i];
+                if (ch == ' ' && i + 1 < text.Length && text[i + 1] is ',' or '.' or '!' or '?' or ';' or ':' or '\'')
+                    continue;
+                if ((ch == '"' || ch == '\'') && sb.Length > 0 && sb[^1] == ch)
+                    continue;
+                sb.Append(ch);
             }
 
-            // Fix spacing around punctuation
-            text = Regex.Replace(text, @" ,", ",");
-            text = Regex.Replace(text, @" \.", ".");
-            text = Regex.Replace(text, @" !", "!");
-            text = Regex.Replace(text, @" \?", "?");
-            text = Regex.Replace(text, @" ;", ";");
-            text = Regex.Replace(text, @" :", ":");
-            text = Regex.Replace(text, @" '", "'");
+            text = CollapseSpacesRegex.Replace(sb.ToString(), " ").Trim();
 
-            // Remove duplicate quotes
-            while (text.Contains("\"\""))
-            {
-                text = text.Replace("\"\"", "\"");
-            }
-            while (text.Contains("''"))
-            {
-                text = text.Replace("''", "'");
-            }
-            while (text.Contains("``"))
-            {
-                text = text.Replace("``", "`");
-            }
-
-            // Remove extra spaces
-            text = Regex.Replace(text, @"\s+", " ").Trim();
-
-            // If text doesn't end with punctuation, quotes, or closing brackets, add a period
-            if (!Regex.IsMatch(text, @"[.!?;:,'\u0022\u201C\u201D\u2018\u2019)\]}…。」』】〉》›»]$"))
-            {
+            if (!EndsWithPunctuationRegex.IsMatch(text))
                 text += ".";
-            }
 
-            // Validate language
-            if (!Languages.Available.Contains(lang))
+            return $"<{lang}>{text}</{lang}>";
+        }
+
+        internal (long[] textIds, int maxLen, float[] textMask) CallFlat(List<string> textList, List<string> langList)
+        {
+            int bsz = textList.Count;
+            var processed = new string[bsz];
+            int maxLen = 0;
+            for (int i = 0; i < bsz; i++)
             {
-                throw new ArgumentException($"Invalid language: {lang}. Available: {string.Join(", ", Languages.Available)}");
+                string p = PreprocessText(textList[i], langList[i]);
+                processed[i] = p;
+                if (p.Length > maxLen) maxLen = p.Length;
             }
 
-            // Wrap text with language tags
-            text = $"<{lang}>" + text + $"</{lang}>";
+            var textIds = new long[bsz * maxLen];
+            var textMask = new float[bsz * maxLen];
+            int indexerLen = _indexer.Length;
+            for (int i = 0; i < bsz; i++)
+            {
+                string p = processed[i];
+                int rowOffset = i * maxLen;
+                for (int j = 0; j < p.Length; j++)
+                {
+                    int code = p[j];
+                    if ((uint)code < (uint)indexerLen)
+                        textIds[rowOffset + j] = _indexer[code];
+                    textMask[rowOffset + j] = 1.0f;
+                }
+            }
 
-            return text;
-        }
-
-        private int[] TextToUnicodeValues(string text)
-        {
-            return text.Select(c => (int)c).ToArray();
-        }
-
-        private float[][][] GetTextMask(long[] textIdsLengths)
-        {
-            return Helper.LengthToMask(textIdsLengths);
+            return (textIds, maxLen, textMask);
         }
 
         public (long[][] textIds, float[][][] textMask) Call(List<string> textList, List<string> langList)
         {
-            var processedTexts = textList.Select((t, i) => PreprocessText(t, langList[i])).ToList();
-            var textIdsLengths = processedTexts.Select(t => (long)t.Length).ToArray();
-            long maxLen = textIdsLengths.Max();
-
-            var textIds = new long[textList.Count][];
-            for (int i = 0; i < processedTexts.Count; i++)
+            var processedTexts = new string[textList.Count];
+            var textIdsLengths = new long[textList.Count];
+            long maxLen = 0;
+            for (int i = 0; i < textList.Count; i++)
             {
-                textIds[i] = new long[maxLen];
-                var unicodeVals = TextToUnicodeValues(processedTexts[i]);
-                for (int j = 0; j < unicodeVals.Length; j++)
-                {
-                    if (_indexer.TryGetValue(unicodeVals[j], out long val))
-                    {
-                        textIds[i][j] = val;
-                    }
-                }
+                string p = PreprocessText(textList[i], langList[i]);
+                processedTexts[i] = p;
+                textIdsLengths[i] = p.Length;
+                if (p.Length > maxLen) maxLen = p.Length;
             }
 
-            var textMask = GetTextMask(textIdsLengths);
+            var textIds = new long[textList.Count][];
+            int indexerLen = _indexer.Length;
+            for (int i = 0; i < processedTexts.Length; i++)
+            {
+                var row = new long[maxLen];
+                string p = processedTexts[i];
+                for (int j = 0; j < p.Length; j++)
+                {
+                    int code = p[j];
+                    if ((uint)code < (uint)indexerLen)
+                        row[j] = _indexer[code];
+                }
+                textIds[i] = row;
+            }
+
+            var textMask = Helper.LengthToMask(textIdsLengths);
             return (textIds, textMask);
         }
     }
@@ -327,49 +321,52 @@ namespace Supertonic
             _ldim = cfgs.TTL.LatentDim;
         }
 
-        private (float[][][] noisyLatent, float[][][] latentMask) SampleNoisyLatent(float[] duration)
+        private (float[] noisyLatent, float[] latentMask, int latentDim, int latentLen) SampleNoisyLatentFlat(float[] duration)
         {
             int bsz = duration.Length;
-            float wavLenMax = duration.Max() * SampleRate;
-            var wavLengths = duration.Select(d => (long)(d * SampleRate)).ToArray();
             int chunkSize = _baseChunkSize * _chunkCompressFactor;
-            int latentLen = (int)((wavLenMax + chunkSize - 1) / chunkSize);
-            int latentDim = _ldim * _chunkCompressFactor;
-
-            // Generate random noise
-            var random = new Random();
-            var noisyLatent = new float[bsz][][];
+            var latentLengths = new int[bsz];
+            int latentLen = 1;
             for (int b = 0; b < bsz; b++)
             {
-                noisyLatent[b] = new float[latentDim][];
+                float d = duration[b];
+                long wavLen = float.IsFinite(d) && d > 0f ? (long)(d * SampleRate) : 1L;
+                if (wavLen < 1) wavLen = 1;
+                int lat = (int)((wavLen + chunkSize - 1) / chunkSize);
+                if (lat < 1) lat = 1;
+                latentLengths[b] = lat;
+                if (lat > latentLen) latentLen = lat;
+            }
+
+            int latentDim = _ldim * _chunkCompressFactor;
+            var latentMask = new float[bsz * latentLen];
+            for (int b = 0; b < bsz; b++)
+            {
+                int active = latentLengths[b];
+                int row = b * latentLen;
+                for (int t = 0; t < active; t++) latentMask[row + t] = 1.0f;
+            }
+
+            // Generate masked Gaussian noise directly into a flat buffer (zero jagged allocations).
+            var random = Random.Shared;
+            var noisyLatent = new float[bsz * latentDim * latentLen];
+            for (int b = 0; b < bsz; b++)
+            {
+                int active = latentLengths[b];
+                int batchBase = b * latentDim * latentLen;
                 for (int d = 0; d < latentDim; d++)
                 {
-                    noisyLatent[b][d] = new float[latentLen];
-                    for (int t = 0; t < latentLen; t++)
+                    int rowBase = batchBase + d * latentLen;
+                    for (int t = 0; t < active; t++)
                     {
-                        // Box-Muller transform for normal distribution
                         double u1 = 1.0 - random.NextDouble();
                         double u2 = 1.0 - random.NextDouble();
-                        noisyLatent[b][d][t] = (float)(Math.Sqrt(-2.0 * Math.Log(u1)) * Math.Cos(2.0 * Math.PI * u2));
+                        noisyLatent[rowBase + t] = (float)(Math.Sqrt(-2.0 * Math.Log(u1)) * Math.Cos(2.0 * Math.PI * u2));
                     }
                 }
             }
 
-            var latentMask = Helper.GetLatentMask(wavLengths, _baseChunkSize, _chunkCompressFactor);
-
-            // Apply mask
-            for (int b = 0; b < bsz; b++)
-            {
-                for (int d = 0; d < latentDim; d++)
-                {
-                    for (int t = 0; t < latentLen; t++)
-                    {
-                        noisyLatent[b][d][t] *= latentMask[b][0][t];
-                    }
-                }
-            }
-
-            return (noisyLatent, latentMask);
+            return (noisyLatent, latentMask, latentDim, latentLen);
         }
 
         private (float[] wav, float[] duration) _Infer(List<string> textList, List<string> langList, Style style, int totalStep, float speed = 1.05f, CancellationToken cancellationToken = default, RunOptions? runOptions = null)
@@ -381,112 +378,107 @@ namespace Supertonic
                 throw new ArgumentException("Number of texts must match number of style vectors");
             }
 
-            // Process text
-            var (textIds, textMask) = _textProcessor.Call(textList, langList);
-            var textIdsShape = new long[] { bsz, textIds[0].Length };
-            var textMaskShape = new long[] { bsz, 1, textMask[0][0].Length };
+            // Process text directly into flat tensors (no jagged arrays or intermediate Lists)
+            var (textIdsFlat, textMaxLen, textMaskFlat) = _textProcessor.CallFlat(textList, langList);
+            var textIdsTensor = new DenseTensor<long>(textIdsFlat, new[] { bsz, textMaxLen });
+            var textMaskTensor = new DenseTensor<float>(textMaskFlat, new[] { bsz, 1, textMaxLen });
 
-            var textIdsTensor = Helper.IntArrayToTensor(textIds, textIdsShape);
-            var textMaskTensor = Helper.ArrayToTensor(textMask, textMaskShape);
+            var styleTtlTensor = new DenseTensor<float>(style.Ttl, style.TtlShapeInt);
+            var styleDpTensor = new DenseTensor<float>(style.Dp, style.DpShapeInt);
 
-            var styleTtlTensor = new DenseTensor<float>(style.Ttl, style.TtlShape.Select(x => (int)x).ToArray());
-            var styleDpTensor = new DenseTensor<float>(style.Dp, style.DpShape.Select(x => (int)x).ToArray());
+            var textIdsValue = NamedOnnxValue.CreateFromTensor("text_ids", textIdsTensor);
+            var textMaskValue = NamedOnnxValue.CreateFromTensor("text_mask", textMaskTensor);
+            var styleTtlValue = NamedOnnxValue.CreateFromTensor("style_ttl", styleTtlTensor);
 
             // Run duration predictor
-            var dpInputs = new List<NamedOnnxValue>
+            var dpInputs = new NamedOnnxValue[]
             {
-                NamedOnnxValue.CreateFromTensor("text_ids", textIdsTensor),
+                textIdsValue,
                 NamedOnnxValue.CreateFromTensor("style_dp", styleDpTensor),
-                NamedOnnxValue.CreateFromTensor("text_mask", textMaskTensor)
+                textMaskValue,
             };
-            // RunOptions lets the adapter watchdog call Terminate() on a wedged
-            // Run from another thread. When runOptions is null we use the simple
-            // overload; when provided, the explicit-outputs overload that accepts
-            // RunOptions is used (ORT 1.20 doesn't expose a (inputs, RunOptions)
-            // shortcut — we have to pass outputNames too).
             using var dpOutputs = runOptions is null
                 ? _dpOrt.Run(dpInputs)
                 : _dpOrt.Run(dpInputs, _dpOutputNames, runOptions);
             var durOnnx = dpOutputs.First(o => o.Name == "duration").AsTensor<float>().ToArray();
-            
+
             // Apply speed factor to duration
             for (int i = 0; i < durOnnx.Length; i++)
-            {
                 durOnnx[i] /= speed;
-            }
 
             // Run text encoder
-            var textEncInputs = new List<NamedOnnxValue>
+            var textEncInputs = new NamedOnnxValue[]
             {
-                NamedOnnxValue.CreateFromTensor("text_ids", textIdsTensor),
-                NamedOnnxValue.CreateFromTensor("style_ttl", styleTtlTensor),
-                NamedOnnxValue.CreateFromTensor("text_mask", textMaskTensor)
+                textIdsValue,
+                styleTtlValue,
+                textMaskValue,
             };
             using var textEncOutputs = runOptions is null
                 ? _textEncOrt.Run(textEncInputs)
                 : _textEncOrt.Run(textEncInputs, _textEncOutputNames, runOptions);
             var textEmbTensor = textEncOutputs.First(o => o.Name == "text_emb").AsTensor<float>();
 
-            // Sample noisy latent
-            var (xt, latentMask) = SampleNoisyLatent(durOnnx);
-            var latentShape = new long[] { bsz, xt[0].Length, xt[0][0].Length };
-            var latentMaskShape = new long[] { bsz, 1, latentMask[0][0].Length };
+            // Sample noisy latent directly into flat buffers
+            var (xtFlat, latentMaskFlat, latentDim, latentLen) = SampleNoisyLatentFlat(durOnnx);
+            var latentShape = new[] { bsz, latentDim, latentLen };
+            var noisyLatentTensor = new DenseTensor<float>(xtFlat, latentShape);
+            var latentMaskTensor = new DenseTensor<float>(latentMaskFlat, new[] { bsz, 1, latentLen });
 
-            var totalStepArray = Enumerable.Repeat((float)totalStep, bsz).ToArray();
+            var totalStepArray = new float[bsz];
+            Array.Fill(totalStepArray, (float)totalStep);
+            var currentStepArray = new float[bsz];
 
-            // Iterative denoising. The cancellation check sits at the loop top:
-            // ONNX Run itself isn't interruptible (no RunOptions.Terminate threaded
-            // through), but each iteration is short (~200 ms with totalStep=8) so
-            // a cancellation here makes a SAPI ABORT abandon the synth within one
-            // iteration — i.e. ~200 ms — instead of waiting the full synth (which
-            // could be 5-10 s for a long chunk).
+            var vectorEstInputs = new NamedOnnxValue[]
+            {
+                NamedOnnxValue.CreateFromTensor("noisy_latent", noisyLatentTensor),
+                NamedOnnxValue.CreateFromTensor("text_emb", textEmbTensor),
+                styleTtlValue,
+                textMaskValue,
+                NamedOnnxValue.CreateFromTensor("latent_mask", latentMaskTensor),
+                NamedOnnxValue.CreateFromTensor("total_step", new DenseTensor<float>(totalStepArray, new[] { bsz })),
+                NamedOnnxValue.CreateFromTensor("current_step", new DenseTensor<float>(currentStepArray, new[] { bsz })),
+            };
+
+            // Iterative denoising: update xtFlat and currentStepArray in place across steps
             for (int step = 0; step < totalStep; step++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var currentStepArray = Enumerable.Repeat((float)step, bsz).ToArray();
-
-                var vectorEstInputs = new List<NamedOnnxValue>
-                {
-                    NamedOnnxValue.CreateFromTensor("noisy_latent", Helper.ArrayToTensor(xt, latentShape)),
-                    NamedOnnxValue.CreateFromTensor("text_emb", textEmbTensor),
-                    NamedOnnxValue.CreateFromTensor("style_ttl", styleTtlTensor),
-                    NamedOnnxValue.CreateFromTensor("text_mask", textMaskTensor),
-                    NamedOnnxValue.CreateFromTensor("latent_mask", Helper.ArrayToTensor(latentMask, latentMaskShape)),
-                    NamedOnnxValue.CreateFromTensor("total_step", new DenseTensor<float>(totalStepArray, new int[] { bsz })),
-                    NamedOnnxValue.CreateFromTensor("current_step", new DenseTensor<float>(currentStepArray, new int[] { bsz }))
-                };
+                Array.Fill(currentStepArray, (float)step);
 
                 using var vectorEstOutputs = runOptions is null
                     ? _vectorEstOrt.Run(vectorEstInputs)
                     : _vectorEstOrt.Run(vectorEstInputs, _vectorEstOutputNames, runOptions);
                 var denoisedLatent = vectorEstOutputs.First(o => o.Name == "denoised_latent").AsTensor<float>();
 
-                // Update xt
-                int idx = 0;
-                for (int b = 0; b < bsz; b++)
+                if (denoisedLatent is DenseTensor<float> dense)
                 {
-                    for (int d = 0; d < xt[b].Length; d++)
-                    {
-                        for (int t = 0; t < xt[b][d].Length; t++)
-                        {
-                            xt[b][d][t] = denoisedLatent.GetValue(idx++);
-                        }
-                    }
+                    dense.Buffer.Span.CopyTo(xtFlat);
+                }
+                else
+                {
+                    for (int i = 0; i < xtFlat.Length; i++)
+                        xtFlat[i] = denoisedLatent.GetValue(i);
                 }
             }
 
             cancellationToken.ThrowIfCancellationRequested();
-            // Run vocoder
-            var vocoderInputs = new List<NamedOnnxValue>
+            // Run vocoder directly over the updated xtFlat tensor
+            var vocoderInputs = new NamedOnnxValue[]
             {
-                NamedOnnxValue.CreateFromTensor("latent", Helper.ArrayToTensor(xt, latentShape))
+                NamedOnnxValue.CreateFromTensor("latent", noisyLatentTensor),
             };
             using var vocoderOutputs = runOptions is null
                 ? _vocoderOrt.Run(vocoderInputs)
                 : _vocoderOrt.Run(vocoderInputs, _vocoderOutputNames, runOptions);
             var wavTensor = vocoderOutputs.First(o => o.Name == "wav_tts").AsTensor<float>();
 
-            return (wavTensor.ToArray(), durOnnx);
+            float[] wavOut;
+            if (wavTensor is DenseTensor<float> denseWav)
+                wavOut = denseWav.Buffer.ToArray();
+            else
+                wavOut = wavTensor.ToArray();
+
+            return (wavOut, durOnnx);
         }
 
         public (float[] wav, float[] duration) Call(string text, string lang, Style style, int totalStep, float speed = 1.05f, float silenceDuration = 0.3f, CancellationToken cancellationToken = default, RunOptions? runOptions = null)
@@ -498,13 +490,26 @@ namespace Supertonic
 
             int maxLen = (lang == "ko" || lang == "ja") ? 120 : 300;
             var textList = Helper.ChunkText(text, maxLen);
+            if (textList.Count == 1)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return _Infer(textList, new List<string> { lang }, style, totalStep, speed, cancellationToken, runOptions);
+            }
+
+            float clampedSilence = float.IsFinite(silenceDuration) && silenceDuration > 0f ? silenceDuration : 0f;
+            int silenceLen = (int)(clampedSilence * SampleRate);
+            float[]? silence = silenceLen > 0 ? new float[silenceLen] : null;
+
             var wavCat = new List<float>();
             float durCat = 0.0f;
+            var singleText = new List<string>(1) { "" };
+            var singleLang = new List<string>(1) { lang };
 
             foreach (var chunk in textList)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var (wav, duration) = _Infer(new List<string> { chunk }, new List<string> { lang }, style, totalStep, speed, cancellationToken, runOptions);
+                singleText[0] = chunk;
+                var (wav, duration) = _Infer(singleText, singleLang, style, totalStep, speed, cancellationToken, runOptions);
 
                 if (wavCat.Count == 0)
                 {
@@ -513,11 +518,9 @@ namespace Supertonic
                 }
                 else
                 {
-                    int silenceLen = (int)(silenceDuration * SampleRate);
-                    var silence = new float[silenceLen];
-                    wavCat.AddRange(silence);
+                    if (silence is not null) wavCat.AddRange(silence);
                     wavCat.AddRange(wav);
-                    durCat += duration[0] + silenceDuration;
+                    durCat += duration[0] + clampedSilence;
                 }
             }
 
@@ -855,60 +858,35 @@ namespace Supertonic
         public static Style LoadVoiceStyle(List<string> voiceStylePaths, bool verbose = false)
         {
             int bsz = voiceStylePaths.Count;
-            
-            // Read first file to get dimensions
-            var firstJson = File.ReadAllText(voiceStylePaths[0]);
-            using var firstDoc = JsonDocument.Parse(firstJson);
+
+            // Parse the first file once and reuse its document for index 0.
+            using var firstStream = File.OpenRead(voiceStylePaths[0]);
+            using var firstDoc = JsonDocument.Parse(firstStream);
             var firstRoot = firstDoc.RootElement;
-            
+
             var ttlDims = ParseInt64Array(firstRoot.GetProperty("style_ttl").GetProperty("dims"));
             var dpDims = ParseInt64Array(firstRoot.GetProperty("style_dp").GetProperty("dims"));
-            
+
             long ttlDim1 = ttlDims[1];
             long ttlDim2 = ttlDims[2];
             long dpDim1 = dpDims[1];
             long dpDim2 = dpDims[2];
-            
-            // Pre-allocate arrays with full batch size
-            int ttlSize = (int)(bsz * ttlDim1 * ttlDim2);
-            int dpSize = (int)(bsz * dpDim1 * dpDim2);
-            var ttlFlat = new float[ttlSize];
-            var dpFlat = new float[dpSize];
-            
-            // Fill in the data
-            for (int i = 0; i < bsz; i++)
+
+            int ttlStride = (int)(ttlDim1 * ttlDim2);
+            int dpStride = (int)(dpDim1 * dpDim2);
+            var ttlFlat = new float[bsz * ttlStride];
+            var dpFlat = new float[bsz * dpStride];
+
+            CopyFloat3DInto(firstRoot.GetProperty("style_ttl").GetProperty("data"), ttlFlat, 0);
+            CopyFloat3DInto(firstRoot.GetProperty("style_dp").GetProperty("data"), dpFlat, 0);
+
+            for (int i = 1; i < bsz; i++)
             {
-                var json = File.ReadAllText(voiceStylePaths[i]);
-                using var doc = JsonDocument.Parse(json);
+                using var fs = File.OpenRead(voiceStylePaths[i]);
+                using var doc = JsonDocument.Parse(fs);
                 var root = doc.RootElement;
-
-                // Flatten data
-                var ttlData3D = ParseFloat3DArray(root.GetProperty("style_ttl").GetProperty("data"));
-                var ttlDataFlat = new List<float>();
-                foreach (var batch in ttlData3D)
-                {
-                    foreach (var row in batch)
-                    {
-                        ttlDataFlat.AddRange(row);
-                    }
-                }
-
-                var dpData3D = ParseFloat3DArray(root.GetProperty("style_dp").GetProperty("data"));
-                var dpDataFlat = new List<float>();
-                foreach (var batch in dpData3D)
-                {
-                    foreach (var row in batch)
-                    {
-                        dpDataFlat.AddRange(row);
-                    }
-                }
-
-                // Copy to pre-allocated array
-                int ttlOffset = (int)(i * ttlDim1 * ttlDim2);
-                ttlDataFlat.CopyTo(ttlFlat, ttlOffset);
-                
-                int dpOffset = (int)(i * dpDim1 * dpDim2);
-                dpDataFlat.CopyTo(dpFlat, dpOffset);
+                CopyFloat3DInto(root.GetProperty("style_ttl").GetProperty("data"), ttlFlat, i * ttlStride);
+                CopyFloat3DInto(root.GetProperty("style_dp").GetProperty("data"), dpFlat, i * dpStride);
             }
 
             var ttlShape = new long[] { bsz, ttlDim1, ttlDim2 };
@@ -922,24 +900,19 @@ namespace Supertonic
             return new Style(ttlFlat, ttlShape, dpFlat, dpShape);
         }
 
-        private static float[][][] ParseFloat3DArray(JsonElement element)
+        private static void CopyFloat3DInto(JsonElement element, float[] dest, int offset)
         {
-            var result = new List<float[][]>();
+            int idx = offset;
             foreach (var batch in element.EnumerateArray())
             {
-                var batch2D = new List<float[]>();
                 foreach (var row in batch.EnumerateArray())
                 {
-                    var rowData = new List<float>();
                     foreach (var val in row.EnumerateArray())
                     {
-                        rowData.Add(val.GetSingle());
+                        dest[idx++] = val.GetSingle();
                     }
-                    batch2D.Add(rowData.ToArray());
                 }
-                result.Add(batch2D.ToArray());
             }
-            return result.ToArray();
         }
 
         private static long[] ParseInt64Array(JsonElement element)
@@ -1174,23 +1147,26 @@ namespace Supertonic
         // Chunk text
         // ============================================================================
 
+        private static readonly Regex ParagraphRegex = new(@"\n\s*\n+", RegexOptions.Compiled);
+        private static readonly Regex SentenceRegex = new(
+            @"(?<!Mr\.|Mrs\.|Ms\.|Dr\.|Prof\.|Sr\.|Jr\.|Ph\.D\.|etc\.|e\.g\.|i\.e\.|vs\.|Inc\.|Ltd\.|Co\.|Corp\.|St\.|Ave\.|Blvd\.)(?<!\b[A-Z]\.)(?<=[.!?])\s+",
+            RegexOptions.Compiled);
+
         public static List<string> ChunkText(string text, int maxLen = 300)
         {
+            string trimmed = text.Trim();
+            if (trimmed.Length <= maxLen && !trimmed.Contains('\n'))
+                return new List<string>(1) { trimmed };
+
             var chunks = new List<string>();
 
-            // Split by paragraph (two or more newlines)
-            var paragraphRegex = new Regex(@"\n\s*\n+");
-            var paragraphs = paragraphRegex.Split(text.Trim())
+            var paragraphs = ParagraphRegex.Split(trimmed)
                 .Select(p => p.Trim())
-                .Where(p => !string.IsNullOrEmpty(p))
-                .ToList();
-
-            // Split by sentence boundaries, excluding abbreviations
-            var sentenceRegex = new Regex(@"(?<!Mr\.|Mrs\.|Ms\.|Dr\.|Prof\.|Sr\.|Jr\.|Ph\.D\.|etc\.|e\.g\.|i\.e\.|vs\.|Inc\.|Ltd\.|Co\.|Corp\.|St\.|Ave\.|Blvd\.)(?<!\b[A-Z]\.)(?<=[.!?])\s+");
+                .Where(p => !string.IsNullOrEmpty(p));
 
             foreach (var paragraph in paragraphs)
             {
-                var sentences = sentenceRegex.Split(paragraph);
+                var sentences = SentenceRegex.Split(paragraph);
                 string currentChunk = "";
 
                 foreach (var sentence in sentences)
@@ -1200,32 +1176,23 @@ namespace Supertonic
                     if (currentChunk.Length + sentence.Length + 1 <= maxLen)
                     {
                         if (!string.IsNullOrEmpty(currentChunk))
-                        {
                             currentChunk += " ";
-                        }
                         currentChunk += sentence;
                     }
                     else
                     {
                         if (!string.IsNullOrEmpty(currentChunk))
-                        {
                             chunks.Add(currentChunk.Trim());
-                        }
                         currentChunk = sentence;
                     }
                 }
 
                 if (!string.IsNullOrEmpty(currentChunk))
-                {
                     chunks.Add(currentChunk.Trim());
-                }
             }
 
-            // If no chunks were created, return the original text
             if (chunks.Count == 0)
-            {
-                chunks.Add(text.Trim());
-            }
+                chunks.Add(trimmed);
 
             return chunks;
         }

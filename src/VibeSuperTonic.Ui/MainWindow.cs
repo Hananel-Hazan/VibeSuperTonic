@@ -103,10 +103,12 @@ public sealed class MainWindow : Window
         // and hiding a mapped window is what makes it flash in the taskbar.
         Opacity = 0;
         bool shown = false;
-        LayoutUpdated += (_, _) =>
+        EventHandler? onLayout = null;
+        onLayout = (_, _) =>
         {
             if (shown) return;
             shown = true;
+            LayoutUpdated -= onLayout;
 
             // One frame after layout settles. Posting at Background rather than
             // setting it here is what lets the rescale land first; without the
@@ -115,6 +117,7 @@ public sealed class MainWindow : Window
             Avalonia.Threading.Dispatcher.UIThread.Post(
                 () => Opacity = 1, Avalonia.Threading.DispatcherPriority.Background);
         };
+        LayoutUpdated += onLayout;
 
         // AND UNCONDITIONALLY, SHORTLY AFTER OPENING. The line above is the only
         // thing that makes this window visible, so a layout pass that never
@@ -224,9 +227,8 @@ public sealed class MainWindow : Window
         AttachedToVisualTree += async (_, _) => await ShowFirstRunIfNeededAsync();
         Activated += (_, _) => _client.SetWindowFocused(true);
         Deactivated += (_, _) => _client.SetWindowFocused(false);
-        Closed += (_, _) => _client.SetWindowFocused(false);
 
-        client.Snapshotted += status => Dispatcher.UIThread.Post(async () =>
+        Action<StatusPayload> onSnapshotted = status => Dispatcher.UIThread.Post(async () =>
         {
             _verbSeq++;
             _connected = true;
@@ -246,10 +248,10 @@ public sealed class MainWindow : Window
             // exactly the case where that race is guaranteed: no models means a
             // daemon that has nothing to preload and a window with nothing to
             // ask until the socket exists.
-            await ShowFirstRunIfNeededAsync();
+            await ShowFirstRunIfNeededAsync(config?.Config);
         });
 
-        client.Received += evt => Dispatcher.UIThread.Post(() =>
+        Action<SessionEvent> onReceived = evt => Dispatcher.UIThread.Post(() =>
         {
             // The tray was clicked while this window was already open — under
             // other windows, or minimised, or on another desktop. Restore before
@@ -281,7 +283,7 @@ public sealed class MainWindow : Window
             _reader.Apply(evt);
         });
 
-        client.ConnectedChanged += connected => Dispatcher.UIThread.Post(() =>
+        Action<bool> onConnectedChanged = connected => Dispatcher.UIThread.Post(() =>
         {
             _verbSeq++;
             _connected = connected;
@@ -290,6 +292,17 @@ public sealed class MainWindow : Window
             _reader.ShowDisconnected();
             _offline.Show(true);
         });
+
+        client.Snapshotted += onSnapshotted;
+        client.Received += onReceived;
+        client.ConnectedChanged += onConnectedChanged;
+        Closed += (_, _) =>
+        {
+            _client.SetWindowFocused(false);
+            client.Snapshotted -= onSnapshotted;
+            client.Received -= onReceived;
+            client.ConnectedChanged -= onConnectedChanged;
+        };
     }
 
     /// <summary>
@@ -313,7 +326,7 @@ public sealed class MainWindow : Window
         if (config?.Config is { } c) _banner.Show(c.Install);
     }
 
-    private async Task ShowFirstRunIfNeededAsync()
+    private async Task ShowFirstRunIfNeededAsync(ConfigPayload? existing = null)
     {
         // Both readers are done from ONE config call. They run at the same two
         // moments — the window appearing, and the daemon answering — and asking
@@ -321,8 +334,13 @@ public sealed class MainWindow : Window
         // waiting on.
         if (_firstRunDecided && _installShown) return;
 
-        var config = await _client.SendAsync(new Request { Verb = RequestVerb.Config });
-        if (config?.Config is not { } c) return;              // no daemon yet; the toolbar says so
+        ConfigPayload? c = existing;
+        if (c is null)
+        {
+            var config = await _client.SendAsync(new Request { Verb = RequestVerb.Config });
+            c = config?.Config;
+        }
+        if (c is null) return;              // no daemon yet; the toolbar says so
 
         if (!_installShown)
         {

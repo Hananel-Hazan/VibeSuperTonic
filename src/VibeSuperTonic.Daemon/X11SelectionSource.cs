@@ -120,7 +120,15 @@ public sealed class X11SelectionSource : ISelectionSource, IClipboardCapture
 
     private static SelectionResult OnDisplay(string? display, Func<IntPtr, ServerLink, SelectionResult> capture)
     {
-        EnsureErrorHandlerInstalled();
+        try
+        {
+            EnsureErrorHandlerInstalled();
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            return SelectionResult.None(
+                "libX11 is not installed on this machine, so the daemon cannot read X11 selections — speak text explicitly.");
+        }
 
         string? name = string.IsNullOrWhiteSpace(display)
             ? Environment.GetEnvironmentVariable("DISPLAY")
@@ -132,7 +140,17 @@ public sealed class X11SelectionSource : ISelectionSource, IClipboardCapture
                 "so it cannot see what you have selected — speak text explicitly, " +
                 "or start it from the desktop session.");
 
-        IntPtr dpy = X11Native.XOpenDisplay(name);
+        IntPtr dpy;
+        try
+        {
+            lock (NativeXAuthority.EnvGate)
+                dpy = X11Native.XOpenDisplay(name);
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            return SelectionResult.None(
+                "libX11 is not installed on this machine, so the daemon cannot read X11 selections — speak text explicitly.");
+        }
         if (dpy == IntPtr.Zero)
             return SelectionResult.None(
                 $"could not open X display {name}. If this is a remote or su'd " +
@@ -277,11 +295,10 @@ public sealed class X11SelectionSource : ISelectionSource, IClipboardCapture
         SelectionResult result = ReadSelection(
             replies, use == SelectionUse.Clipboard ? clipboard : primary, utf8);
 
-        // Recorded whichever selection was read, and only on a read that got
-        // that far: the comparison is about PRIMARY's claim, not about what we
-        // did with it. Updating it on a failed read would make the next press
-        // call a genuinely new selection stale.
-        if (result.Ok || use != SelectionUse.Clipboard)
+        // Recorded whichever selection was read, and only on a read that
+        // succeeded: updating on a failed read would make the next press call
+        // a genuinely new selection stale.
+        if (result.Ok)
             lock (_lastPrimaryGate) _lastPrimary = stamp;
 
         if (!result.Ok) return result;
@@ -430,16 +447,41 @@ public sealed class X11SelectionSource : ISelectionSource, IClipboardCapture
                     return true;
                 }
 
-                if (link.Lost || Environment.TickCount64 >= _deadline)
+                long remainingMs = _deadline - Environment.TickCount64;
+                if (link.Lost || remainingMs <= 0)
                 {
                     reply = default;
                     return false;
                 }
 
-                Thread.Sleep(2);
+                int fd = X11Native.XConnectionNumber(dpy);
+                if (fd >= 0)
+                {
+                    var pfd = new PollFd { Fd = fd, Events = POLLIN };
+                    int wait = (int)Math.Min(remainingMs, int.MaxValue);
+                    int r = poll(ref pfd, 1, wait);
+                    if (r < 0 && Marshal.GetLastPInvokeError() != EINTR)
+                    {
+                        reply = default;
+                        return false;
+                    }
+                }
+                else
+                {
+                    Thread.Sleep(2);
+                }
             }
         }
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PollFd { public int Fd; public short Events; public short Revents; }
+
+    private const short POLLIN = 0x001;
+    private const int EINTR = 4;
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern int poll(ref PollFd fds, nuint nfds, int timeoutMs);
 
     private static SelectionResult ReadProperty(IntPtr dpy, IntPtr window, IntPtr property)
     {
@@ -579,6 +621,8 @@ public sealed class X11SelectionSource : ISelectionSource, IClipboardCapture
         {
             if (_errorHandler is not null) return;
 
+            // Safe concurrent XOpenDisplay / XCloseDisplay across worker threads.
+            X11Native.XInitThreads();
             _errorHandler = static (_, _) => 0;   // report nothing, and above all do not exit
             X11Native.XSetErrorHandler(_errorHandler);
             InstallIoHandlers();
@@ -676,9 +720,17 @@ public sealed class X11SelectionSource : ISelectionSource, IClipboardCapture
     /// <summary>Called once, under <see cref="ErrorHandlerGate"/>.</summary>
     private static void InstallIoHandlers()
     {
-        if (!NativeLibrary.TryLoad("libX11.so.6", out IntPtr lib)
-            || !NativeLibrary.TryGetExport(lib, "XSetIOErrorExitHandler", out _))
+        if (!NativeLibrary.TryLoad("libX11.so.6", out IntPtr lib))
             return;
+        try
+        {
+            if (!NativeLibrary.TryGetExport(lib, "XSetIOErrorExitHandler", out _))
+                return;
+        }
+        finally
+        {
+            NativeLibrary.Free(lib);
+        }
 
         IntPtr previous = XSetIOErrorHandler(IoHandler);
         if (previous != IntPtr.Zero)

@@ -1,4 +1,4 @@
-using System.Reflection;
+using VibeSuperTonic.Core.Diagnostics;
 using VibeSuperTonic.Core.Ipc;
 using VibeSuperTonic.SpeechD;
 
@@ -17,12 +17,7 @@ using VibeSuperTonic.SpeechD;
 
 if (args.Contains("--version"))
 {
-    Console.WriteLine(
-        Assembly.GetEntryAssembly()
-            ?.GetCustomAttribute<AssemblyInformationalVersionAttribute>()
-            ?.InformationalVersion
-            ?.Split('+')[0]
-            ?? "unknown");
+    Console.WriteLine(AppVersion.Current());
     return 0;
 }
 
@@ -49,7 +44,10 @@ if (SnapPeer.Current is not null
                     {
                         File.WriteAllText(Path.Combine(Path.GetDirectoryName(marker)!, SnapUpdateMarker.SteppedAsideFileName), own);
                     }
-                    catch (IOException) { /* the voice still goes; only the hint is lost */ }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        /* the voice still goes; only the hint is lost */
+                    }
                     Environment.Exit(0);
                 }
             }

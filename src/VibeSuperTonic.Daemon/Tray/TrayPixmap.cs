@@ -29,12 +29,31 @@ internal enum TrayState
 /// </summary>
 internal static class TrayPixmap
 {
+    private static readonly IReadOnlyList<(int Width, int Height, byte[] Argb)>[] Cached = BuildCache();
+
     /// <summary>
     /// Two sizes, because the host picks and panels differ. 22 is the common
     /// Cinnamon/GNOME tray size and 44 covers the 2x scale this machine runs.
+    /// Pre-rendered once for all 6 (state, uiAttached) combinations so icon
+    /// property queries allocate nothing.
     /// </summary>
-    public static IReadOnlyList<(int Width, int Height, byte[] Argb)> For(TrayState state, bool uiAttached) =>
-        [Render(22, state, uiAttached), Render(44, state, uiAttached)];
+    public static IReadOnlyList<(int Width, int Height, byte[] Argb)> For(TrayState state, bool uiAttached)
+    {
+        int idx = (int)state * 2 + (uiAttached ? 1 : 0);
+        return (uint)idx < (uint)Cached.Length ? Cached[idx] : Cached[0];
+    }
+
+    private static IReadOnlyList<(int Width, int Height, byte[] Argb)>[] BuildCache()
+    {
+        var states = new[] { TrayState.Idle, TrayState.Preparing, TrayState.Speaking };
+        var cache = new IReadOnlyList<(int Width, int Height, byte[] Argb)>[states.Length * 2];
+        for (int s = 0; s < states.Length; s++)
+        {
+            cache[s * 2 + 0] = [Render(22, states[s], false), Render(44, states[s], false)];
+            cache[s * 2 + 1] = [Render(22, states[s], true),  Render(44, states[s], true)];
+        }
+        return cache;
+    }
 
     // Idle is deliberately muted rather than absent: an icon that vanishes when
     // nothing is happening is an icon the user cannot find when they want the

@@ -38,10 +38,16 @@ internal static class X11Native
     // ---------------------------------------------------------------- display
 
     [DllImport(Lib)]
+    internal static extern int XInitThreads();
+
+    [DllImport(Lib)]
     internal static extern IntPtr XOpenDisplay([MarshalAs(UnmanagedType.LPUTF8Str)] string? display);
 
     [DllImport(Lib)]
     internal static extern int XCloseDisplay(IntPtr display);
+
+    [DllImport(Lib)]
+    internal static extern int XConnectionNumber(IntPtr display);
 
     [DllImport(Lib)]
     internal static extern IntPtr XDefaultRootWindow(IntPtr display);

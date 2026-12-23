@@ -60,10 +60,18 @@ public static class EdgeSilence
         return start == 0 && end == pcm.Length ? pcm : pcm[start..end];
     }
 
+    // Squared RMS threshold in raw int16^2 units: (SilenceRms * 32768)^2.
+    private const double SilenceMeanSqThreshold = (SilenceRms * 32768.0) * (SilenceRms * 32768.0);
+
     private static bool Quiet(short[] pcm, int offset, int count)
     {
-        double sum = 0;
-        for (int i = offset; i < offset + count; i++) sum += (double)pcm[i] * pcm[i];
-        return Math.Sqrt(sum / count) / 32768.0 < SilenceRms;
+        long sum = 0;
+        int end = offset + count;
+        for (int i = offset; i < end; i++)
+        {
+            long s = pcm[i];
+            sum += s * s;
+        }
+        return sum < count * SilenceMeanSqThreshold;
     }
 }

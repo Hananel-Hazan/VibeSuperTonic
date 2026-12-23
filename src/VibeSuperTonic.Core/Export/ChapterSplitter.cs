@@ -43,7 +43,10 @@ public static class ChapterSplitter
 
         string normalized = text.ReplaceLineEndings("\n");
         if (!forceSplitOnHeadings && normalized.Length <= maxChapterChars)
-            return [new ExportChapter(1, ExtractLeadingHeading(normalized), normalized.Trim())];
+        {
+            string trimmedWhole = normalized.Trim();
+            return [new ExportChapter(1, ExtractLeadingHeading(trimmedWhole), trimmedWhole)];
+        }
 
         // 1. First split on top-level chapter boundaries (# heading or --- divider line).
         var rawSections = SplitOnHeadingsAndDividers(normalized);
@@ -137,7 +140,7 @@ public static class ChapterSplitter
                     buf.Clear();
                 }
                 title = trimmed.TrimStart('#').Trim();
-                buf.AppendLine(line);
+                buf.Append(line).Append('\n');
             }
             else if (isDivider)
             {
@@ -150,7 +153,7 @@ public static class ChapterSplitter
             }
             else
             {
-                buf.AppendLine(line);
+                buf.Append(line).Append('\n');
             }
         }
 
@@ -165,11 +168,12 @@ public static class ChapterSplitter
         if (trimmed.Length < 3) return false;
         char c = trimmed[0];
         if (c is not ('-' or '*' or '=')) return false;
+        int count = 1;
         for (int i = 1; i < trimmed.Length; i++)
         {
-            if (trimmed[i] != c && trimmed[i] != ' ') return false;
+            if (trimmed[i] == c) count++;
+            else if (trimmed[i] != ' ') return false;
         }
-        int count = trimmed.Count(ch => ch == c);
         return count >= 3;
     }
 

@@ -105,7 +105,13 @@ public sealed class ScopedFields
     private static string Text(JsonNode? node) => node?.GetValueKind() switch
     {
         JsonValueKind.String => node.GetValue<string>() ?? "",
-        JsonValueKind.Number => node.GetValue<double>().ToString(CultureInfo.InvariantCulture),
+        // Go through JSON text rather than GetValue<double>(): a JsonValue created
+        // from a CLR int or long (e.g. after in-memory Save) throws InvalidOperationException
+        // on GetValue<double>().
+        JsonValueKind.Number => double.TryParse(
+                node.ToJsonString(), NumberStyles.Float, CultureInfo.InvariantCulture, out double d)
+            ? d.ToString(CultureInfo.InvariantCulture)
+            : node.ToJsonString(),
         JsonValueKind.True => "true",
         JsonValueKind.False => "false",
         _ => "",

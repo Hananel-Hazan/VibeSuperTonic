@@ -187,8 +187,9 @@ public sealed record ExecutionDecision(int Threads, string Provider, string Reas
         if (!ExecutionProviders.IsGpu(gpuProvider)) gpuProvider = ExecutionProviders.Cuda;
 
         bool profileApplies = stored is not null && stored.StalenessAgainst(now).Count == 0;
+        string measuredRaw = stored?.MeasuredUtc ?? "";
         string measured = profileApplies && stored is not null
-            ? (stored.MeasuredUtc.Length >= 10 ? stored.MeasuredUtc[..10] : stored.MeasuredUtc)
+            ? (measuredRaw.Length >= 10 ? measuredRaw[..10] : measuredRaw)
             : "";
 
         // 1 · What to aim for. `auto` defers to the measurement; anything else is
@@ -291,6 +292,7 @@ public sealed record ExecutionDecision(int Threads, string Provider, string Reas
     private static int? ThreadsFor(BenchmarkProfile stored, string provider, int processorCount)
     {
         if (stored.Provider == provider) return stored.Threads;
+        if (stored.Table is null || stored.Table.Count == 0) return null;
 
         var forProvider = stored.Table
             .Where(r => !r.Failed && r.Provider == provider)
@@ -307,6 +309,7 @@ public sealed record ExecutionDecision(int Threads, string Provider, string Reas
     private static bool GpuLostToCpu(BenchmarkProfile stored, string provider, string? gpuUnavailable) =>
         provider == ExecutionProviders.Cpu
         && gpuUnavailable is null
+        && stored.Table is not null
         && stored.Table.Any(r => r.Provider != ExecutionProviders.Cpu && !r.Failed);
 
     /// <summary>How the decision reads in a log line or a status field.</summary>

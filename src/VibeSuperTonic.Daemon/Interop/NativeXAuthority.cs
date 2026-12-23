@@ -27,6 +27,12 @@ internal static class NativeXAuthority
     private const string Name = "XAUTHORITY";
 
     /// <summary>
+    /// Serializes <c>setenv</c>/<c>unsetenv</c> of <c>XAUTHORITY</c> against
+    /// <c>XOpenDisplay</c>'s native <c>getenv("XAUTHORITY")</c>.
+    /// </summary>
+    internal static readonly object EnvGate = new();
+
+    /// <summary>
     /// What to do, pure. <paramref name="session"/> is
     /// <see cref="Core.Ipc.ClientDisplay.ForWindow"/>'s answer: no
     /// <c>XAUTHORITY</c> key means "nothing reported, or the reported file is
@@ -42,14 +48,17 @@ internal static class NativeXAuthority
     /// <summary>Apply it. Returns the sentence to log when it changed something.</summary>
     internal static string? Apply(IReadOnlyDictionary<string, string?> session)
     {
-        string? current = Marshal.PtrToStringUTF8(getenv(Name));
-        var (change, value) = Decide(current, session);
-        if (!change) return null;
+        lock (EnvGate)
+        {
+            string? current = Marshal.PtrToStringUTF8(getenv(Name));
+            var (change, value) = Decide(current, session);
+            if (!change) return null;
 
-        int rc = value is null ? unsetenv(Name) : setenv(Name, value, 1);
-        return rc == 0
-            ? $"selection: XAUTHORITY now {value ?? "unset (the default)"}, as the latest client reported (was {current ?? "unset"})"
-            : $"selection: could not update XAUTHORITY (errno {Marshal.GetLastPInvokeError()})";
+            int rc = value is null ? unsetenv(Name) : setenv(Name, value, 1);
+            return rc == 0
+                ? $"selection: XAUTHORITY now {value ?? "unset (the default)"}, as the latest client reported (was {current ?? "unset"})"
+                : $"selection: could not update XAUTHORITY (errno {Marshal.GetLastPInvokeError()})";
+        }
     }
 
     [DllImport("libc", SetLastError = true)]

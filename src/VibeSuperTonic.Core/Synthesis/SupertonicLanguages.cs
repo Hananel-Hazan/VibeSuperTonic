@@ -95,17 +95,17 @@ public static class SupertonicLanguages
     /// to "hr" — Supertonic has no Serbian model, and Croatian is the closest
     /// thing in the set.
     /// </summary>
+    private static readonly int[] PrimaryLcids = All
+        .Select(l => Convert.ToInt32(l.HexLcid, 16) & PrimaryLanguageMask)
+        .ToArray();
+
     public static string? FromLcid(ushort langId)
     {
         if (langId == 0) return null;             // fragment carries no language
         int primary = langId & PrimaryLanguageMask;
-        foreach (var l in All)
+        for (int i = 0; i < PrimaryLcids.Length; i++)
         {
-            // Mask BOTH sides. The table stores full LCIDs (409, not 9), so
-            // comparing a masked incoming id against an unmasked table entry
-            // never matches and every tagged fragment silently falls back to
-            // English — which is exactly what shipped-looking-fine looks like.
-            if ((Convert.ToInt32(l.HexLcid, 16) & PrimaryLanguageMask) == primary) return l.Code;
+            if (PrimaryLcids[i] == primary) return All[i].Code;
         }
         return null;
     }
@@ -124,13 +124,13 @@ public static class SupertonicLanguages
     {
         if (string.IsNullOrWhiteSpace(tag)) return null;
 
-        string t = tag.Trim();
-        int cut = t.IndexOfAny(new[] { '-', '_' });
-        string primary = (cut >= 0 ? t[..cut] : t).ToLowerInvariant();
+        ReadOnlySpan<char> t = tag.AsSpan().Trim();
+        int cut = t.IndexOfAny('-', '_');
+        ReadOnlySpan<char> primary = cut >= 0 ? t[..cut] : t;
 
         foreach (var l in All)
         {
-            if (string.Equals(l.Code, primary, StringComparison.Ordinal)) return l.Code;
+            if (primary.Equals(l.Code, StringComparison.OrdinalIgnoreCase)) return l.Code;
         }
         return null;
     }

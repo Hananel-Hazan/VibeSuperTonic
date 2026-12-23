@@ -1,3 +1,5 @@
+using VibeSuperTonic.Core.IO;
+
 namespace VibeSuperTonic.Daemon;
 
 /// <summary>
@@ -60,28 +62,24 @@ internal static class AppImageClient
 
         if (installed == version && sidecarCurrent) return null;
 
+        string? temp = null;
         try
         {
             Directory.CreateDirectory(BinDir);
 
             // Temp-and-rename, in the same directory so the rename cannot cross
-            // a filesystem and degrade into a copy. A half-written client is a
-            // hotkey that does nothing, and the press that finds it is by
-            // definition one the user is making right now.
-            string temp = Path.Combine(BinDir, $".vst-ctl.{Environment.ProcessId}");
+            // a filesystem and degrade into a copy.
+            temp = Path.Combine(BinDir, $".vst-ctl.{Environment.ProcessId}.{Guid.NewGuid():N}");
             File.Copy(source, temp, overwrite: true);
             File.SetUnixFileMode(temp,
                 UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
                 UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
                 UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
             File.Move(temp, ClientPath, overwrite: true);
+            temp = null;
 
-            File.WriteAllText(SidecarPath, appImageFile + "\n");
+            AtomicFile.WriteAllText(SidecarPath, appImageFile + "\n");
 
-            // Three reasons to have done work, and they are not the same event.
-            // Saying "replaced: it reported 0.2.9, this build is 0.2.9" — which
-            // is what one sentence for all three produced — reads as a bug in
-            // the sentence, and invites the reader to distrust the next one.
             return installed is null
                 ? $"installed {ClientPath} ({version}) for the hotkeys"
                 : installed != version
@@ -90,9 +88,8 @@ internal static class AppImageClient
         }
         catch (Exception ex)
         {
-            // Never fatal. The product still works through the AppImage itself,
-            // one squashfs mount slower, and a daemon that refused to start over
-            // a convenience copy would be the very failure this exists to avoid.
+            if (temp is not null)
+                try { File.Delete(temp); } catch { }
             return $"could not install {ClientPath}: {ex.GetType().Name}: {ex.Message}. " +
                    "The hotkeys still work if they are bound to the AppImage itself.";
         }

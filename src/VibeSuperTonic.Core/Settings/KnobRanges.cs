@@ -50,6 +50,16 @@ public static class KnobRanges
                     ? null
                     : $"must be between {Fmt(PitchSemitonesMin)} and {Fmt(PitchSemitonesMax)} semitones";
 
+            case "TotalStep":
+            case "MaxChunkChars":
+            case "MinChunkChars":
+            case "InterChunkSilenceMs":
+            case "MaxCpuPercent":
+                if (value != Math.Floor(value)) return "must be a whole number";
+                return value is >= int.MinValue and <= int.MaxValue
+                    ? null
+                    : "number is out of range";
+
             default:
                 return null;
         }

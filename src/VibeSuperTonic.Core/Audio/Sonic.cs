@@ -53,6 +53,7 @@ public sealed class Sonic
 
     private short[] _inputBuffer;
     private short[] _outputBuffer;
+    private int _inputOffset;
     private int _numInputSamples;
     private int _numOutputSamples;
     private int _remainingInputToCopy;
@@ -75,8 +76,8 @@ public sealed class Sonic
 
     public void WriteSamples(short[] samples, int offset, int count)
     {
-        EnsureCapacity(ref _inputBuffer, (long)_numInputSamples + count);
-        Array.Copy(samples, offset, _inputBuffer, _numInputSamples, count);
+        EnsureInputCapacity(count);
+        Array.Copy(samples, offset, _inputBuffer, _inputOffset + _numInputSamples, count);
         _numInputSamples += count;
         ProcessStreamInput();
     }
@@ -90,8 +91,8 @@ public sealed class Sonic
     {
         if (_numInputSamples == 0) return;
         int pad = _maxRequired;
-        EnsureCapacity(ref _inputBuffer, (long)_numInputSamples + pad);
-        Array.Clear(_inputBuffer, _numInputSamples, pad);
+        EnsureInputCapacity(pad);
+        Array.Clear(_inputBuffer, _inputOffset + _numInputSamples, pad);
         _numInputSamples += pad;
         ProcessStreamInput();
     }
@@ -116,10 +117,31 @@ public sealed class Sonic
         Array.Resize(ref buf, newSize);
     }
 
+    private void EnsureInputCapacity(int additional)
+    {
+        long totalNeeded = (long)_numInputSamples + additional;
+        if ((long)_inputOffset + totalNeeded <= _inputBuffer.Length) return;
+
+        // Compact remaining live samples back to index 0 before resizing so
+        // advancing _inputOffset stays O(1) amortized instead of O(N^2).
+        if (_inputOffset > 0)
+        {
+            if (_numInputSamples > 0)
+                Array.Copy(_inputBuffer, _inputOffset, _inputBuffer, 0, _numInputSamples);
+            _inputOffset = 0;
+        }
+        EnsureCapacity(ref _inputBuffer, totalNeeded);
+    }
+
     private void ShiftInputLeft(int count)
     {
-        if (count >= _numInputSamples) { _numInputSamples = 0; return; }
-        Array.Copy(_inputBuffer, count, _inputBuffer, 0, _numInputSamples - count);
+        if (count >= _numInputSamples)
+        {
+            _inputOffset = 0;
+            _numInputSamples = 0;
+            return;
+        }
+        _inputOffset += count;
         _numInputSamples -= count;
     }
 
@@ -130,8 +152,9 @@ public sealed class Sonic
         if (Math.Abs(_speed - 1.0f) < 0.0001f)
         {
             EnsureCapacity(ref _outputBuffer, (long)_numOutputSamples + _numInputSamples);
-            Array.Copy(_inputBuffer, 0, _outputBuffer, _numOutputSamples, _numInputSamples);
+            Array.Copy(_inputBuffer, _inputOffset, _outputBuffer, _numOutputSamples, _numInputSamples);
             _numOutputSamples += _numInputSamples;
+            _inputOffset = 0;
             _numInputSamples = 0;
             return;
         }
@@ -142,14 +165,14 @@ public sealed class Sonic
             {
                 int copy = Math.Min(_remainingInputToCopy, _numInputSamples);
                 EnsureCapacity(ref _outputBuffer, (long)_numOutputSamples + copy);
-                Array.Copy(_inputBuffer, 0, _outputBuffer, _numOutputSamples, copy);
+                Array.Copy(_inputBuffer, _inputOffset, _outputBuffer, _numOutputSamples, copy);
                 _numOutputSamples += copy;
                 _remainingInputToCopy -= copy;
                 ShiftInputLeft(copy);
             }
             else
             {
-                int period = FindPitchPeriod(_inputBuffer, 0);
+                int period = FindPitchPeriod(_inputBuffer, _inputOffset);
                 if (_speed > 1.0f) SkipPitchPeriod(period);
                 else InsertPitchPeriod(period);
             }
@@ -232,11 +255,12 @@ public sealed class Sonic
             newSamples = period;
             _remainingInputToCopy = (int)(period * (2.0f - _speed) / (_speed - 1.0f));
         }
+        newSamples = Math.Max(1, newSamples);
         EnsureCapacity(ref _outputBuffer, (long)_numOutputSamples + newSamples);
         OverlapAdd(newSamples,
                    _outputBuffer, _numOutputSamples,
-                   _inputBuffer, 0,        // ramp-down: first period of input
-                   _inputBuffer, period);  // ramp-up: second period of input
+                   _inputBuffer, _inputOffset,            // ramp-down: first period of input
+                   _inputBuffer, _inputOffset + period);  // ramp-up: second period of input
         _numOutputSamples += newSamples;
         ShiftInputLeft(period + newSamples);
     }
@@ -256,13 +280,13 @@ public sealed class Sonic
         newSamples = Math.Max(1, newSamples);
         EnsureCapacity(ref _outputBuffer, (long)_numOutputSamples + period + newSamples);
         // First emit one full period verbatim
-        Array.Copy(_inputBuffer, 0, _outputBuffer, _numOutputSamples, period);
+        Array.Copy(_inputBuffer, _inputOffset, _outputBuffer, _numOutputSamples, period);
         _numOutputSamples += period;
         // Then a crossfaded "extra" segment that wraps back to the start
         OverlapAdd(newSamples,
                    _outputBuffer, _numOutputSamples,
-                   _inputBuffer, period,  // ramp-down: tail of period 2
-                   _inputBuffer, 0);      // ramp-up: head of period 1 (reused)
+                   _inputBuffer, _inputOffset + period,   // ramp-down: tail of period 2
+                   _inputBuffer, _inputOffset);           // ramp-up: head of period 1 (reused)
         _numOutputSamples += newSamples;
         ShiftInputLeft(newSamples);
     }

@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
 using Supertonic;
@@ -46,21 +47,19 @@ public sealed class PiperSynthesizer : ISynthesizer
     private readonly string _provider;
     private readonly int _intraOpThreads;
     private readonly int _interOpThreads;
+    private readonly int _emptySentenceIdCount;
 
-    private readonly object _gate = new();
+    private readonly OrtDrainGate _lifecycle = new();
     private InferenceSession? _session;
     private string[]? _outputNames;
-    private bool _disposed;
 
-    private int _inFlight;
-    private readonly ManualResetEventSlim _drained = new(initialState: true);
-
-    /// <summary>Matches <see cref="OrtSynthesizer"/>'s, and for the same reason.</summary>
-    private static readonly TimeSpan DefaultDrainTimeout = TimeSpan.FromSeconds(30);
-    internal TimeSpan DrainTimeout { get; set; } = DefaultDrainTimeout;
+    internal TimeSpan DrainTimeout
+    {
+        get => _lifecycle.DrainTimeout;
+        set => _lifecycle.DrainTimeout = value;
+    }
     internal Action? BeforeCallForTest { get; set; }
-    internal int NativeDisposals => Volatile.Read(ref _nativeDisposals);
-    private int _nativeDisposals;
+    internal int NativeDisposals => _lifecycle.NativeDisposals;
 
     /// <param name="modelPath">The voice's <c>.onnx</c>. Its config is <c>.onnx.json</c> beside it.</param>
     /// <param name="phonemizer">
@@ -92,10 +91,11 @@ public sealed class PiperSynthesizer : ISynthesizer
         // could only answer its rate by loading 63 MB of weights would put a
         // model load inside the press-to-speech budget.
         _config = PiperVoiceConfig.Load(modelPath + ".json");
+        _emptySentenceIdCount = PiperPhonemes.ToIds(Array.Empty<string>(), _config.PhonemeIdMap).Length;
         _phonemizer = phonemizer;
         _provider = provider;
-        _intraOpThreads = intraOpThreads;
-        _interOpThreads = interOpThreads;
+        _intraOpThreads = Math.Max(0, intraOpThreads);
+        _interOpThreads = Math.Max(0, interOpThreads);
     }
 
     /// <summary>Which provider this instance renders on.</summary>
@@ -119,44 +119,60 @@ public sealed class PiperSynthesizer : ISynthesizer
         // legitimately produce nothing (punctuation-only text), and there is no
         // reason to build a 140 MB session to render silence.
         var sentences = _phonemizer.Phonemize(_config.EspeakVoice, text);
+        cancellationToken.ThrowIfCancellationRequested();
         if (sentences.Count == 0) return [];
 
-        InferenceSession session;
-        lock (_gate)
+        // Convert to phoneme IDs before acquiring the session so clauses that
+        // map only to BOS+PAD+EOS (pure whitespace or unmapped symbols) never
+        // load a 140 MB model just to return empty audio.
+        var sentenceIds = new List<long[]>(sentences.Count);
+        foreach (var sentence in sentences)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            session = EnsureLoadedLocked();
-            if (_inFlight++ == 0) _drained.Reset();
+            long[] ids = PiperPhonemes.ToIds(sentence, _config.PhonemeIdMap);
+            if (ids.Length > _emptySentenceIdCount)
+                sentenceIds.Add(ids);
         }
+        if (sentenceIds.Count == 0) return [];
 
-        using var runOptions = new RunOptions();
-        using var registration = cancellationToken.Register(() =>
+        var (session, outputNames) = _lifecycle.AcquireForCall(this, () =>
         {
-            try { runOptions.Terminate = true; } catch { /* already disposed; nothing to stop */ }
+            var s = EnsureLoadedLocked();
+            return (s, _outputNames!);
         });
+
+        var (runOptions, registration) = OrtDrainGate.CreateRunOptions(cancellationToken);
+        using var _1 = runOptions;
+        using var _2 = registration;
 
         try
         {
             BeforeCallForTest?.Invoke();
-            var silence = new float[(int)Math.Max(0, opts.SilenceSeconds * _config.SampleRate)];
+
+            // Common single-sentence fast path: normalize directly from the
+            // ORT output tensor buffer without an intermediate List<float>.
+            if (sentenceIds.Count == 1)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                using var results = RunOneRaw(session, outputNames, sentenceIds[0], opts, runOptions);
+                cancellationToken.ThrowIfCancellationRequested();
+                return NormalizeResult(results);
+            }
+
+            int silenceSamples = (int)Math.Clamp(opts.SilenceSeconds * _config.SampleRate, 0, int.MaxValue);
+            float[]? silence = silenceSamples > 0 ? new float[silenceSamples] : null;
             var audio = new List<float>();
 
-            foreach (var sentence in sentences)
+            foreach (var ids in sentenceIds)
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
-                long[] ids = PiperPhonemes.ToIds(sentence, _config.PhonemeIdMap);
-                // Two ids means BOS and EOS with nothing between them, which is
-                // what a clause of pure whitespace produces. The graph accepts it
-                // and returns a fragment of noise.
-                if (ids.Length <= 2) continue;
-
-                if (audio.Count > 0) audio.AddRange(silence);
-                audio.AddRange(RunOne(session, ids, opts, runOptions));
+                if (audio.Count > 0 && silence is not null) audio.AddRange(silence);
+                using var results = RunOneRaw(session, outputNames, ids, opts, runOptions);
+                AppendResult(audio, results);
             }
 
             cancellationToken.ThrowIfCancellationRequested();
-            return Normalize(audio);
+            return Normalize(CollectionsMarshal.AsSpan(audio));
         }
         catch (OnnxRuntimeException) when (cancellationToken.IsCancellationRequested)
         {
@@ -168,16 +184,14 @@ public sealed class PiperSynthesizer : ISynthesizer
         }
         finally
         {
-            lock (_gate)
-            {
-                if (--_inFlight == 0) _drained.Set();
-            }
+            _lifecycle.ReleaseAfterCall();
         }
     }
 
-    private float[] RunOne(InferenceSession session, long[] ids, PiperOptions opts, RunOptions runOptions)
+    private IDisposableReadOnlyCollection<DisposableNamedOnnxValue> RunOneRaw(
+        InferenceSession session, string[] outputNames, long[] ids, PiperOptions opts, RunOptions runOptions)
     {
-        var inputs = new List<NamedOnnxValue>
+        var inputs = new List<NamedOnnxValue>(_config.NumSpeakers > 1 ? 4 : 3)
         {
             NamedOnnxValue.CreateFromTensor("input",
                 new DenseTensor<long>(ids, [1, ids.Length])),
@@ -187,7 +201,7 @@ public sealed class PiperSynthesizer : ISynthesizer
             // unnamed float[3] and mixing them up produces speech that is merely
             // wrong rather than a failure.
             NamedOnnxValue.CreateFromTensor("scales",
-                new DenseTensor<float>(new[] { opts.NoiseScale, opts.LengthScale, opts.NoiseW }, new[] { 3 })),
+                new DenseTensor<float>(new[] { opts.NoiseScale, opts.LengthScale, opts.NoiseW }, [3])),
         };
 
         // The fourth input exists only on a multi-speaker voice. Sending it to a
@@ -196,8 +210,24 @@ public sealed class PiperSynthesizer : ISynthesizer
             inputs.Add(NamedOnnxValue.CreateFromTensor("sid",
                 new DenseTensor<long>(new long[] { Math.Clamp(opts.SpeakerId, 0, _config.NumSpeakers - 1) }, [1])));
 
-        using var results = session.Run(inputs, _outputNames ??= session.OutputMetadata.Keys.ToArray(), runOptions);
-        return results.First().AsEnumerable<float>().ToArray();
+        return session.Run(inputs, outputNames, runOptions);
+    }
+
+    private static short[] NormalizeResult(IDisposableReadOnlyCollection<DisposableNamedOnnxValue> results)
+    {
+        var first = results.First();
+        if (first.AsTensor<float>() is DenseTensor<float> dense)
+            return Normalize(dense.Buffer.Span);
+        return Normalize(first.AsEnumerable<float>().ToArray());
+    }
+
+    private static void AppendResult(List<float> destination, IDisposableReadOnlyCollection<DisposableNamedOnnxValue> results)
+    {
+        var first = results.First();
+        if (first.AsTensor<float>() is DenseTensor<float> dense)
+            destination.AddRange(dense.Buffer.Span);
+        else
+            destination.AddRange(first.AsEnumerable<float>());
     }
 
     /// <summary>
@@ -212,17 +242,28 @@ public sealed class PiperSynthesizer : ISynthesizer
     /// product's own volume trim is applied after this, in
     /// <c>SpeechSession</c>.</para>
     /// </summary>
-    private static short[] Normalize(List<float> audio)
+    private static short[] Normalize(ReadOnlySpan<float> audio)
     {
-        if (audio.Count == 0) return [];
+        if (audio.IsEmpty) return [];
 
         float peak = 0f;
-        foreach (float s in audio) peak = Math.Max(peak, Math.Abs(s));
+        for (int i = 0; i < audio.Length; i++)
+        {
+            float s = audio[i];
+            if (!float.IsFinite(s)) continue;
+            float abs = Math.Abs(s);
+            if (abs > peak) peak = abs;
+        }
         float gain = peak < 1e-8f ? 0f : 1f / peak;
 
-        var pcm = new short[audio.Count];
+        var pcm = new short[audio.Length];
         for (int i = 0; i < pcm.Length; i++)
-            pcm[i] = (short)Math.Clamp(audio[i] * gain * 32767f, -32767f, 32767f);
+        {
+            float s = audio[i];
+            pcm[i] = float.IsFinite(s)
+                ? (short)Math.Clamp(s * gain * 32767f, -32767f, 32767f)
+                : (short)0;
+        }
         return pcm;
     }
 
@@ -230,14 +271,14 @@ public sealed class PiperSynthesizer : ISynthesizer
         Task.Run(() =>
         {
             cancellationToken.ThrowIfCancellationRequested();
-            lock (_gate)
+            lock (_lifecycle.SyncRoot)
             {
-                ObjectDisposedException.ThrowIf(_disposed, this);
+                ObjectDisposedException.ThrowIf(_lifecycle.IsDisposedLocked, this);
                 EnsureLoadedLocked();
             }
         }, cancellationToken);
 
-    /// <summary>Caller holds <c>_gate</c>.</summary>
+    /// <summary>Caller holds <c>_lifecycle.SyncRoot</c>.</summary>
     private InferenceSession EnsureLoadedLocked()
     {
         if (_session is not null) return _session;
@@ -262,12 +303,14 @@ public sealed class PiperSynthesizer : ISynthesizer
             string dir = Path.GetDirectoryName(Path.GetFullPath(_modelPath))!;
             _session = OptimizedGraphCache.Load(
                 _modelPath, dir, Path.GetFileNameWithoutExtension(_modelPath), NewOptions, out _);
+            _outputNames = _session.OutputMetadata.Keys.ToArray();
             return _session;
         }
 
         using var sessionOptions = NewOptions();
         OrtProviders.Append(sessionOptions, _provider, 0);
         _session = new InferenceSession(_modelPath, sessionOptions);
+        _outputNames = _session.OutputMetadata.Keys.ToArray();
         return _session;
     }
 
@@ -278,33 +321,14 @@ public sealed class PiperSynthesizer : ISynthesizer
     /// handles underneath it, which is an access violation rather than an
     /// exception and takes the daemon with it.
     /// </summary>
-    public void Dispose()
-    {
-        lock (_gate)
-        {
-            if (_disposed) return;
-            _disposed = true;
-        }
-
-        bool drained = _drained.Wait(DrainTimeout);
-
-        InferenceSession? session;
-        lock (_gate)
-        {
-            session = _session;
-            _session = null;
-        }
-
+    public void Dispose() =>
         // The phonemiser is NOT disposed: it is the caller's, one per process,
         // and it outlives every engine switch.
-        if (drained)
+        _lifecycle.Dispose(_ =>
         {
-            if (session is not null)
-            {
-                session.Dispose();
-                Interlocked.Increment(ref _nativeDisposals);
-            }
-            _drained.Dispose();
-        }
-    }
+            InferenceSession? session = _session;
+            _session = null;
+            _outputNames = null;
+            return session is null ? null : session.Dispose;
+        });
 }

@@ -111,4 +111,26 @@ public static class StorePath
 
         return true;
     }
+
+    /// <summary>
+    /// Whether a catalog file name is a plain single-segment filename with no
+    /// directory separators, drive prefixes, control characters, or leading dot.
+    /// Prevents a crafted catalog entry like <c>../../onnx/vocoder.onnx</c> from
+    /// escaping a voice's directory during download or pruning.
+    /// </summary>
+    public static bool IsSafeFileName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        if (name.Length > 128) return false;
+        if (char.IsWhiteSpace(name[0]) || char.IsWhiteSpace(name[^1])) return false;
+        if (name[0] == '.') return false;
+
+        foreach (char c in name)
+        {
+            if (c is '/' or '\\' or ':' or '\0') return false;
+            if (char.IsControl(c)) return false;
+        }
+
+        return true;
+    }
 }

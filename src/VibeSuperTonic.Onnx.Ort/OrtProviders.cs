@@ -142,16 +142,35 @@ public static class OrtProviders
     {
         string lib = Path.Combine(packDirectory, "libonnxruntime.so");
         if (!File.Exists(lib)) return $"{lib} does not exist";
-        if (Interlocked.Exchange(ref _runtimeSet, 1) == 1) return "an ONNX Runtime resolver is already installed";
+
+        IntPtr handle;
+        try
+        {
+            // Eagerly load so any missing shared-library dependency surfaces
+            // immediately with the real dlopen error instead of silently falling
+            // back to the shipped CPU runtime later.
+            handle = NativeLibrary.Load(lib);
+        }
+        catch (Exception ex)
+        {
+            return $"{ex.GetType().Name}: {ex.Message}";
+        }
+
+        if (Interlocked.Exchange(ref _runtimeSet, 1) == 1)
+        {
+            NativeLibrary.Free(handle);
+            return "an ONNX Runtime resolver is already installed";
+        }
 
         try
         {
             NativeLibrary.SetDllImportResolver(typeof(SessionOptions).Assembly, (name, _, _) =>
-                name == "onnxruntime" && NativeLibrary.TryLoad(lib, out IntPtr handle) ? handle : IntPtr.Zero);
+                name == "onnxruntime" ? handle : IntPtr.Zero);
             return null;
         }
         catch (Exception ex)
         {
+            NativeLibrary.Free(handle);
             return $"{ex.GetType().Name}: {ex.Message}";
         }
     }
