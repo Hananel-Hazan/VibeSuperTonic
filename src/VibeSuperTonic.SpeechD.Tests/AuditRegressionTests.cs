@@ -69,6 +69,45 @@ public sealed class AuditRegressionTests
         }
     }
 
+    [Fact]
+    public void SpeechdModule_real_fd_EOF_completes_utterance_and_emits_index_marks_instead_of_STOP()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+
+        string root = Path.Combine(Path.GetTempPath(), $"vst-sd-eof-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(Path.Combine(root, "espeak"));
+        try
+        {
+            string fakeEspeak = Path.Combine(root, "espeak", "espeak-ng");
+            // Emit a minimal 22050 Hz 16-bit mono PCM WAV with 100 samples of audio.
+            File.WriteAllText(fakeEspeak, """
+                #!/bin/sh
+                python3 -c 'import struct,sys; sys.stdout.buffer.write(b"RIFF" + struct.pack("<I", 36+200) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, 22050, 44100, 2, 16) + b"data" + struct.pack("<I", 200) + b"\x01\x00"*100)'
+                """);
+            File.SetUnixFileMode(fakeEspeak,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+            string inPath = Path.Combine(root, "session.in");
+            File.WriteAllText(inPath, "INIT\nCHAR\n<speak>one <mark name=\"m-eof\"/>two</speak>\n.\n");
+
+            using var input = new FileStream(inPath, FileMode.Open, FileAccess.Read);
+            using var output = new MemoryStream();
+            int fd = checked((int)input.SafeFileHandle.DangerousGetHandle());
+
+            new SpeechdModule(input, output, new Voices(root, root), _ => { }, inputFd: fd).Run();
+
+            string text = Encoding.Latin1.GetString(output.ToArray());
+            Assert.Contains("701 BEGIN\n", text);
+            Assert.Contains("700-m-eof\n700 INDEX MARK\n", text);
+            Assert.Contains("702 END\n", text);
+            Assert.DoesNotContain("703 STOP\n", text);
+        }
+        finally
+        {
+            try { Directory.Delete(root, recursive: true); } catch { }
+        }
+    }
+
     private static void WriteU16(Stream s, ushort v)
     {
         Span<byte> buf = stackalloc byte[2];

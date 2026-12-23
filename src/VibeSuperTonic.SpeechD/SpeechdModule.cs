@@ -869,9 +869,11 @@ internal sealed class SpeechdModule
             while (true)
             {
                 if (DrainCommandsAndCheckInterrupt()) return false;
-                if (_in.IsEof) { _stopRequested = true; return false; }
 
-                bool watchIn = _in.HasFd;
+                // Once stdin reaches EOF (e.g. a scripted session or a closed pipe
+                // waiting for the final utterance to finish), stop polling stdin so
+                // POLLHUP does not spin, and let the active utterance complete.
+                bool watchIn = _in.HasFd && !_in.IsEof;
                 nuint nfds = watchIn ? 2u : 1u;
                 if (watchIn)
                 {
@@ -897,7 +899,6 @@ internal sealed class SpeechdModule
                 else if (watchIn && (fds[0].Revents & (LineReader.PollIn | LineReader.PollHup | LineReader.PollErr)) != 0)
                 {
                     if (DrainCommandsAndCheckInterrupt()) return false;
-                    if (_in.IsEof) { _stopRequested = true; return false; }
                 }
 
                 short outRevents = watchIn ? fds[1].Revents : fds[0].Revents;
