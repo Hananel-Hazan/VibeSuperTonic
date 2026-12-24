@@ -230,7 +230,8 @@ jobs:
 
   # ------------------------------------------------------------------- pack
   #
-  # WHY THIS JOB EXISTS. build/pack-tar.sh carries assertions (count: CLAUDE.md), and until
+  # WHY THIS JOB EXISTS. build/pack-tar.sh carries assertions (count:
+  # .claude/skills/release/references/linux-packer.md), and until
   # this job they ran ONLY on the machine that packed a release, only when a
   # human ran the packer. Every one of them guards a failure that is silent — a
   # stale binary, a managed apphost, 330 MB of CUDA provider, a missing espeak
@@ -495,7 +496,8 @@ jobs:
   # ------------------------------------------------------------------- snap
   #
   # THE SNAP, BUILT FROM THE SAME TARBALL. pack-snap.sh publishes nothing: it
-  # repackages the tree pack-tar.sh composed, so the assertions (count: CLAUDE.md) of the
+  # repackages the tree pack-tar.sh composed, so the assertions (count:
+  # .claude/skills/release/references/linux-packer.md) of the
   # pack job are the snap's too, and it adds its own: strict confinement, all
   # five apps present, the hotkey app free of any launcher wrapper, the daemon's
   # native libraries staged, and the module answering INIT from inside the

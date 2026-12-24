@@ -9,7 +9,8 @@
 # a developer machine.
 #
 # ---------------------------------------------------------------------------
-# WHY THIS EXISTS, WHEN THE PACKER ALREADY HAS ITS OWN ASSERTIONS (count: CLAUDE.md).
+# WHY THIS EXISTS, WHEN THE PACKER ALREADY HAS ITS OWN ASSERTIONS
+# (count: .claude/skills/release/references/linux-packer.md).
 #
 # Every one of those runs on the machine that packed the archive — a machine
 # with the .NET SDK, a display, PulseAudio, ICU, espeak-ng already installed,

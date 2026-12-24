@@ -15,7 +15,7 @@ Windows product does not have.
 
 **Why this file exists.** Windows is the shipping platform and has never had a
 plan document — its history lives in commit messages, in
-[CLAUDE.md](../CLAUDE.md)'s release rules, and as a single orphan section at the
+[the release skill](../.claude/skills/release/SKILL.md)'s rules, and as a single orphan section at the
 end of [LINUX-PORT-PLAN.md](LINUX-PORT-PLAN.md). That was fine while Linux was
 catching up. It stopped being fine on 2026-08-16, when
 [Phase 8a](LINUX-PORT-PLAN.md#phase-8a) shipped a per-machine measurement that
@@ -46,7 +46,7 @@ both bitnesses** on a real install.
 | **Rendering happens out of process** | The Control Panel is self-contained single-file; ONNX access-violates and Media Foundation returns `MF_E_INVALIDMEDIATYPE` inside it. `render\VibeSuperTonic.RenderHost.exe` deliberately mirrors an ordinary SAPI host's shape. Do not make it single-file |
 | **`data\settings.json` has one writer** | The Control Panel writes; the engine reads, cached on mtime. Identical to the Linux arrangement, arrived at independently |
 | **The product is portable** | All state under `<BaseDir>\data`. A USB-stick install travels with its settings, its telemetry and (from W1) its benchmark |
-| **Version bumps are the user's decision** | Never inferred. `<VstVersion>` is the *last shipped* version, updated after a release — [CLAUDE.md](../CLAUDE.md) |
+| **Version bumps are the user's decision** | Never inferred. `<VstVersion>` names the version being built, bumped when its work begins (until 2026-08-27 it was the last shipped version) — [the release skill](../.claude/skills/release/SKILL.md) |
 | **One version for every binary** — 2026-08-19 | `Directory.Build.props` stamps `$(VstVersion)` on the whole tree, Windows included. This **reverses** the earlier scoping decision; see [W0](#w0) |
 | **The next release is 0.3.0** | Shared with the first Linux release. A deliberate jump from 0.2.8 |
 
@@ -780,7 +780,7 @@ against what they cost. Nothing here is committed.
 **1 · A diagnostics bundle — `VibeSuperTonic.exe --diag` · half a day.** One ZIP
 containing the version table, `settings.json`, `benchmark.json`, the effective
 configuration, the last N session telemetry files, `launcher.log`, and the
-registration state. [CLAUDE.md](../CLAUDE.md) describes triaging field reports as
+registration state. [The release skill](../.claude/skills/release/SKILL.md) describes triaging field reports as
 a real activity; today that means asking a user to find and paste four things
 from a folder they have never opened, and getting three of them. This is the
 highest ratio of value to effort in the document and it becomes more valuable

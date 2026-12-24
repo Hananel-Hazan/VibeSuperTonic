@@ -171,7 +171,7 @@ info "flathub.json limits Flathub to x86_64, the one architecture this builds"
 
 if [[ -n "$flathub_tag" ]]; then
     tag_commit="$(vst_git rev-parse --verify -q "$flathub_tag^{commit}")" \
-        || die "no tag $flathub_tag here. Tag the release first (CLAUDE.md), then write the submission."
+        || die "no tag $flathub_tag here. Tag the release first (.claude/skills/release/SKILL.md), then write the submission."
     app_source="      - type: git
         url: https://github.com/Hananel-Hazan/VibeSuperTonic.git
         tag: $flathub_tag

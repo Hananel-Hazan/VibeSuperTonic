@@ -422,7 +422,7 @@ for the trailing `.` that piper's clause handling appends — which is
 [P1](#p1)'s business and is documented there.
 
 **Two assertions the packer will need**, in the style of
-[the six it already has](../CLAUDE.md), because both fail silently on a user's
+[the ones it already has](../.claude/skills/release/references/linux-packer.md), because both fail silently on a user's
 machine and nowhere else:
 
 1. The shipped `libespeak-ng.so` declares **exactly** `libm` and `libc`. A build
@@ -1445,7 +1445,7 @@ this goes wrong quietly.
    reintroduce it by "just linking libpiper for now".
 3. **`libpiper` has no win-x86 target.** Its CMake handles win-x64, linux-x64,
    linux-arm, macOS. The engine ships x86 for Balabolka and some Narrator paths,
-   and [CLAUDE.md](../CLAUDE.md) calls skipping it a silent break. Our route
+   and [the release skill](../.claude/skills/release/SKILL.md) calls skipping it a silent break. Our route
    inherits x86 for free because ORT 1.22.1 still ships `win-x86`
    ([trap 4](LINUX-PORT-PLAN.md#traps)) — that pin is now load-bearing for two
    reasons, not one.

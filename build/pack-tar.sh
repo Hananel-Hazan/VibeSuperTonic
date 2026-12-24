@@ -14,7 +14,8 @@
 # archive that is quietly wrong.
 #
 # ---------------------------------------------------------------------------
-# The assertions (CLAUDE.md states how many), and why each exists. Every one of them exists because the
+# The assertions (.claude/skills/release/references/linux-packer.md states
+# how many), and why each exists. Every one of them exists because the
 # failure it catches is SILENT — a green build, a plausible archive, and a defect
 # that surfaces on someone else's machine.
 #

@@ -59,7 +59,8 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          # Same range CLAUDE.md uses for the tag message, minus the heading and
+          # Same range the release skill (.claude/skills/release/SKILL.md) uses for
+          # the tag message, minus the heading and
           # trailing separator so GitHub Release's title isn't duplicated.
           $lines = Get-Content RELEASE_NOTES.md
           $head = "# VibeSuperTonic v$($env:VERSION)"

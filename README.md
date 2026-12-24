@@ -239,7 +239,7 @@ It was built by one human and one AI, and it shows in the best way: every fix in
 
 **House rules, for humans and models alike:**
 
-1. **Read [CLAUDE.md](CLAUDE.md) first.** It's the project's brief for AI agents, and it works for any model, not only Claude. It explains how releases are built, and why each check exists. Then read [docs/TESTING-PLAN.md](docs/TESTING-PLAN.md) before adding a test.
+1. **Read [CLAUDE.md](CLAUDE.md) first.** It's the project's short brief for AI agents, and it works for any model, not only Claude. How releases are built, and why each check exists, is in the [release skill](.claude/skills/release/SKILL.md), which is plain Markdown that any agent or human can read. Then read [docs/TESTING-PLAN.md](docs/TESTING-PLAN.md) before adding a test.
 2. **A check that has never been seen failing is not evidence.** When you add an assertion, break the thing it guards once and watch it catch the break. Then say so in the PR.
 3. **Silence is the worst bug.** For a blind user, a voice that quietly says nothing is worse than a crash with an error message. Treat anything that can fail silently as severe.
 4. **Never test Speech Dispatcher changes against your own `~/.config/speech-dispatcher`.** Use the harness in [spike/speechd-s4-install/](spike/speechd-s4-install/README.md), which redirects `XDG_CONFIG_HOME` precisely so that a mistake doesn't turn somebody's screen reader off.
@@ -267,7 +267,7 @@ bash build/pack-snap.sh                     # needs snapcraft
 bash build/pack-flatpak.sh                  # needs flatpak-builder
 ```
 
-The tarball packer runs a set of assertions against what it built: matching versions, no bundled models, a glibc floor, a native `vst-ctl`, a working phonemiser, a working speechd module, size and startup budgets, and more. Each one exists because the failure it catches is silent. [CLAUDE.md](CLAUDE.md) explains every one and gives their count.
+The tarball packer runs a set of assertions against what it built: matching versions, no bundled models, a glibc floor, a native `vst-ctl`, a working phonemiser, a working speechd module, size and startup budgets, and more. Each one exists because the failure it catches is silent. [The release skill's packer reference](.claude/skills/release/references/linux-packer.md) explains them and gives their count.
 
 **Windows.**
 

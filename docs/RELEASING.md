@@ -22,7 +22,8 @@ requires, and where each submission stands are in
 
 ## 1. Settle the version and prepare the files
 
-Ask which version (CLAUDE.md, "Before you run it: settle the version"). Then,
+Ask which version ([the release skill](../.claude/skills/release/SKILL.md), "Settle the version before you run
+anything"). Then,
 all on Dev:
 
 | File | What it must say |
@@ -30,7 +31,8 @@ all on Dev:
 | `Directory.Build.props` | `<VstVersion>` is the version being built (it is bumped when the version's work begins) |
 | `RELEASE_NOTES.md` | an `# VibeSuperTonic vX.Y.Z` entry at the top, ending with `---`: what a user will notice, what it costs, and what was not tested. The tag message and the GitHub release body are cut from it |
 | `build/desktop/…metainfo.xml` | a `<release version="X.Y.Z" date="…">` entry whose date is the day it is packed, and every screenshot URL pinned to `vX.Y.Z`. The Flathub linter refuses a screenshot URL that names another tag |
-| `README.md`, `CLAUDE.md` | the version table and any claim the release changes |
+| `docs/VERSION-HISTORY.md` | the version table |
+| `README.md`, the release skill and its references | any claim the release changes |
 
 Every claim in the notes is checked against the code or a recorded
 measurement. A limit that was measured goes in the notes next to the feature
@@ -215,7 +217,7 @@ website, source and issue links come from the snap. The dashboard needs by hand:
 
 ## 9. After the release
 
-Record in `CLAUDE.md`'s version table what shipped, its tag and commit, and the
+Record in [VERSION-HISTORY.md](VERSION-HISTORY.md)'s table what shipped, its tag and commit, and the
 snap revision. Update the state paragraph in
 [STORE-SUBMISSION.md](STORE-SUBMISSION.md), "Where each store stands". Delete
 old `.bak` AppImages and any `dist/` artifact of a version that was never

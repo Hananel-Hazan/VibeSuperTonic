@@ -30,7 +30,8 @@
 #      It is code that is dlopen'd into the daemon.
 #   5. The URL is https, from PyPI's file host, names that version, is
 #      x86_64 manylinux, and its glibc tag is at or below the 2.34 floor the rest
-#      of the product holds (CLAUDE.md, assertion 5). A wheel retagged
+#      of the product holds (the glibc floor in
+#      .claude/skills/release/references/linux-packer.md). A wheel retagged
 #      manylinux_2_35 would install cleanly and fail to load on 22.04.
 #   6. BEHAVIOUR, no libvulkan: with a system that has no libvulkan.so.1 the
 #      installer refuses (exit non-zero, says libvulkan.so.1) BEFORE it fetches
