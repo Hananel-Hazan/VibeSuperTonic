@@ -113,7 +113,7 @@ fi
 # 6 and 7. Run the installer against stubs.
 work=$(mktemp -d "${TMPDIR:-/tmp}/vst-webgpu-check-XXXXXX")
 trap 'rm -rf "$work"' EXIT
-mkdir -p "$work/bin" "$work/store/data"
+mkdir -p "$work/bin" "$work/store/data" "$work/home"
 
 cat >"$work/bin/curl" <<'STUB'
 #!/usr/bin/env bash
@@ -147,9 +147,13 @@ exit 0
 STUB
 chmod 755 "$work/bin/curl" "$work/bin/ldconfig"
 
+# An empty HOME, because an installer that gets past the hash goes on to stop the
+# running daemon through $HOME/.local/bin/vst-ctl. With the real HOME, the two
+# sabotages of clause 7 shut down the developer's own reader mid-sentence
+# (2026-12-24, twice).
 run_installer() {   # run_installer <vulkan 0|1>   -> output in $work/out, rc in $rc
     : >"$work/curl.log"
-    PATH="$work/bin:$PATH" STUB_LOG="$work/curl.log" STUB_VULKAN="$1" \
+    HOME="$work/home" PATH="$work/bin:$PATH" STUB_LOG="$work/curl.log" STUB_VULKAN="$1" \
         bash "$script" --dir "$work/store" -y >"$work/out" 2>&1 </dev/null
     rc=$?
 }
