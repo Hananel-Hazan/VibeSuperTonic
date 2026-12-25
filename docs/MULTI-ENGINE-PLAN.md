@@ -1,0 +1,202 @@
+# VibeSuperTonic Multi-Engine Expansion Plan (v2 — Audited)
+
+Created: 2026-12-25. Audited against the live codebase (`VibeSuperTonic` v0.3.2) and grounded in local benchmarks on Intel Core i7-12800H (CPU, 4 intra-op threads, pinned `Microsoft.ML.OnnxRuntime 1.22.1`).
+
+**Hard Non-Negotiable Constraints:**
+- **Zero performance degradation** on existing Supertonic 3 and Piper synthesis, cold startup, idle RAM, and NativeAOT CLI startup.
+- **Zero feature loss** across Linux (daemon, hotkeys, Reader, all 7 UI tabs, SpeechD/Orca, MPRIS2, Export, `vst-ctl`, Snap/Flatpak/AppImage/Tarball) and Windows (SAPI 5 x64 + x86, Control Panel, DirectML, MIT ZIP).
+- **Zero bundled weights** in any package, zero sandbox widening (Snap/Flatpak), and zero orphan or scratch files left behind after any stage.
+
+---
+
+## 1. Measured Hardware Baseline (`ONNX Runtime 1.22.1`, CPU 4 Threads)
+
+All four target engines loaded and synthesized cleanly on our pinned `1.22.1` runtime (kept to preserve 32-bit `win-x86` SAPI hosts per `VibeSuperTonic.Engine.csproj`):
+
+| Engine | License | Languages | Disk Download | Clean CPU RAM (RSS) | Measured CPU Speed | Key Upgrade Over Supertonic 3 |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Supertonic 3** *(current)* | OpenRAIL-M *(archived Jul 2026)* | 31 (no HE, no ZH) | 380 MB | 641 MB | 4.0x RT (12-step) / 9.1x RT (5-step) | Broad multilingual baseline, 10 voices |
+| **Phonikud + Piper-VITS** | MIT | Hebrew (`shaul`) | 61 MB voice + 294 MB Phonikud INT8 | 838 MB | **22.5x RT** (RTF 0.044) | First permissive MIT unpointed Hebrew voice; reuses `PiperSynthesizer` |
+| **Kokoro 82M (timestamped)** | Apache 2.0 | 8 (29 EN + ES/FR/HI/IT/PT + ZH/JA) | 311 MB FP32 / 88 MB INT8 | 704 MB FP32 / 215 MB INT8 | **4.2x RT** (FP32) / 1.6x RT (INT8) | Warm English, 55 voices, **exact per-word `durations` timing** |
+| **Phonon 31M** | Apache 2.0 | English only (open weights) | 79 MB (37M INT8 + 42M FP32 Mimi) | **140 MB** | **20–22x RT** (~25 ms 1st block) | True streaming, ultra-low latency, 165+ voices, zero external G2P |
+| **BlueTTS V3** | MIT + Apache 2.0 | 7 (HE, EN, ES, IT, DE, RU, YI) | 188 MB INT8 (+297 MB RenikudPlus INT8 for HE) | 475 MB EN / 1,271 MB EN+HE | **12–16x RT** (INT8) / 7–9.5x RT (FP32) | Natural EN + HE + inline mixed HE/EN, 15 voices, offline voice cloning |
+
+*(MOSS-TTS-Nano was tested and rejected after severely mangling unpointed Hebrew in live listening.)*
+
+---
+
+## 2. Stages vs. Bulk Verdict
+
+**Strictly staged — NEVER bulk.** Shipping 4 engines, a multi-engine core refactor, streaming DSP, Rust FFI, Flathub offline Cargo sources, and Windows SAPI 5 x86/x64 changes in one giant PR makes memory/audio/highlight regressions impossible to bisect and stalls user value until the hardest piece finishes.
+
+Instead, build the **shared foundation once in Stages 0A + 0B**, prove the entire pipeline end-to-end with **Stage 1 (Phonikud Hebrew)**, then build **Stages 2–4** as cleanly isolated, file-disjoint vertical slices, finishing with **Stage 5 (Windows SAPI 5, full stress suite, and formal code audit)**. Every single stage leaves the repo green, shippable, and non-regressing.
+
+---
+
+## 3. Architectural Traps Caught by Codebase Audit (Baked Into Stages Below)
+
+Every one of these real codebase hazards is addressed directly in the stage designs:
+
+1. **Streaming DSP & Highlighting (`SpeechSession.cs:673-760`, `ChunkPostProcessor.cs:14-41`, `BoundaryScheduler.cs:48-51`):** Running stateless `Sonic`, resampler, and `EdgeSilence.Trim` per 640 ms Phonon block causes clicks every 640 ms and strips mid-sentence pauses; `BoundaryScheduler` throws on non-monotonic frames, and mid-sentence hotkey/MPRIS2 rate changes (`DaemonServer.cs:1987`) restart from offset 0 without progressive boundaries. -> Fixed via `StreamingChunkPostProcessor`, progressive monotonic boundaries, and streaming queue capacity `3`.
+2. **`DiagnosticSynthesizer` Decorator Bypass (`Program.cs:384`, `DiagnosticSynthesizer.cs:25-68`):** Only implements `ISynthesizer` today (silently stripping Kokoro `WordTimings` and Phonon streaming!) and computes RTF against `_inner.SampleRate` instead of the chunk's actual rate. -> Fixed by putting `SynthesizeDetailed` on `ISynthesizer` and forwarding both `SynthesizeDetailed` and `IStreamingSynthesizer` through `DiagnosticSynthesizer`, `ProviderSwitchingSynthesizer`, and `EngineRegistry`.
+3. **Kokoro `WordTiming` Drift Under DSP (`EdgeSilence.cs:58-60`, `PitchShift.cs:63-105`):** Front silence trimming, Sonic time-stretch, and mixed-rate resampling (24 kHz -> 44.1 kHz = 1.84x) shift every raw Kokoro timestamp unless remapped. -> Fixed by returning `(Pcm, TrimmedLeadSamples, TrimmedLength)` from `EdgeSilence` and transforming `WordTiming[]` inside `ChunkPostProcessor.Process` before `BoundaryPlanner`.
+4. **2-Engine Hardcoding Landmines (`VoiceId.cs:143`, `HostConfig.cs:697-703`, `DaemonServer.Render.cs:128-133`, `EngineRoutingSynthesizer.cs:710-751`):**
+   - `VoiceId.MayBePiper => Engine != VoiceEngine.Supertonic` would misroute Kokoro, Phonon, and BlueTTS to Piper! Fix to `Engine is VoiceEngine.Unspecified or VoiceEngine.Piper`.
+   - `HostConfig.SampleRateHint` and `DaemonServer.Render` hardcode `44100` for non-Piper voices -> **1.84x chipmunk audio** on 24 kHz Kokoro/Phonon! Fix via per-engine rate metadata.
+   - `EngineRoutingSynthesizer` loads ONNX models *inside* `lock (_gate)`, freezing all daemon IPC/SpeechD calls. Move session creation outside `_gate` with per-engine load deduplication.
+5. **Supertonic-Only Onboarding & SpeechD Gatekeepers (`DaemonServer.cs:1394, 2075`, `MainWindow.cs:359`, `FirstRunView.cs`, `build/speechd-install.sh:136-143`):** Currently block speaking, benchmarking, onboarding, and SpeechD install if OpenRAIL-M `models/onnx` is absent. Upgrade all four so users can run purely on Apache-2.0/MIT engines.
+6. **Kokoro `zh`/`ja` vs `espeak-ng` (`build/build-espeak.sh:295-313`, `build/check-speechd-payload.sh:158-164`):** Kokoro does NOT use `espeak-ng` for Chinese or Japanese, AND `check-speechd-payload.sh` asserts `ja` is absent from `espeak-ng-data`. Use `EspeakPhonemizer` only for the 6 espeak-backed Kokoro languages (`en`, `es`, `fr`, `hi`, `it`, `pt-br`), and handle `zh`/`ja` via explicit downloaded C# pinyin/lexicon tables (or mark `zh`/`ja` gated on those tables; never add `ja` to `espeak-ng-data`).
+7. **Phonikud Hebrew Calibration & UI Sample Failure (`PiperRate.cs:239-241`, `VoicesTab.cs:531`, `TuneTab.cs:1303`, `PiperVoiceConfig.cs:121-144`, `build/check-piper-catalog.py:85,113`, `pack-tar.sh:595-630`):** Hardcoded English probe/sample text fails on Hebrew-only Phonikud voices, and catalog/packer checks reject `phoneme_type != "espeak"`. Fix with language-keyed probe/sample strings and explicit `"phonikud"` support in config, catalog checker, and packer.
+8. **BlueTTS Inline `<en>` Tag Breakage (`SentenceChunker.cs`, `BoundaryPlanner.cs`):** Injecting `<en>...</en>` in `DaemonServer` breaks chunking mid-tag and highlights `"en"` as a word. Instead, coalesce adjacent `Hebr`+`Latn` runs mapped to the same BlueTTS voice into one plain-text `SpeechUtteranceRun` with `AllowInlineCodeSwitch = true` and handle Latin spans strictly inside `BlueTtsSynthesizer`.
+9. **Hebrew Word Boundaries, RTL Reader & Localized Cleanup (`BoundaryPlanner.cs:41-42`, `ReaderTab.cs:64-70, 514-531`, `SpeechTextCleaner.cs:151-397`, `SynthTextPipeline.cs:51`):** `char.IsLetterOrDigit` returns `false` for Hebrew niqqud (`NonSpacingMark`), geresh (`\u05F3`), and gershayim (`\u05F4`), shattering pointed Hebrew and acronyms (`צה״ל`); `ReaderTab` lacks RTL `FlowDirection`; `SpeechTextCleaner` hardcodes English labels (`"URL link"`). Fix all three in Stage 0A/0B.
+10. **Packaging & `.optcache/` Discipline (`build/flatpak/*.yml.in`, `build/pack-tar.sh:790-818`, `build/check-budgets.sh`):**
+    - `OptimizedGraphCache` duplicates weights on disk (+1.2 GB across 6 engines) and can corrupt split `.onnx_data` models (Phonon). Move all cached graphs into bounded `models/.optcache/` (512 MB LRU, purged on `voice remove`), gated per engine on measured speedup + external-data safety.
+    - Flathub builds 100% offline: Stage 4 (`polyg2p` Rust FFI) requires `org.freedesktop.Sdk.Extension.rust-stable` + offline `build/flatpak/cargo-sources.json`, `GLIBC <= 2.34` verification (`objdump -T`), `Apache-2.0` + `LICENSE-POLYG2P.txt` across Snap/Flatpak/Tarball/AppImage/Windows ZIP, and both `x64` + `x86` `polyg2p.dll` on Windows.
+11. **Windows `SapiEngine` Static-Ctor Preload & 44.1 kHz Hardcoding (`SapiEngine.cs:24-28, 74-95, 223-227`):** Eagerly loading Supertonic (641 MB) in `static SapiEngine()` causes 32-bit `win-x86` OOM even when the user chose Phonon or Kokoro INT8! Move preload to `SetObjectToken` for the chosen engine only, read negotiated `pWaveFormatEx.nSamplesPerSec` dynamically, and extract shared ORT code into `src/VibeSuperTonic.Onnx.Shared/` compiled into both Linux `Onnx.Ort` and Windows `Engine` (`#if ORT_DIRECTML`).
+
+---
+
+## 4. Detailed Staged Roadmap
+
+### Stage 0A — Core Contracts, Shared DSP/Text Upgrades & `Onnx.Shared` Extraction
+*Target: Zero NuGet deps added to `Core`; 100% existing tests green.*
+- **Identity & Options (`Core/Synthesis/`):**
+  - Add `Kokoro`, `Phonon`, `BlueTts` to `VoiceEngine`; update `VoiceId` parsing/formatting and fix `MayBePiper` (`VoiceId.cs:143`).
+  - Add sealed `KokoroOptions`, `PhononOptions`, `BlueTtsOptions` (with `AllowInlineCodeSwitch`) to `SynthesisOptions.cs`; add `PhonemeType` to `PiperVoiceConfig`.
+  - Add `WordTiming`, `SynthesisResult(short[] Pcm, int SampleRate, IReadOnlyList<WordTiming>? WordTimings)`, default `SynthesizeDetailed(...)` on `ISynthesizer`, and `IStreamingSynthesizer` (`IAsyncEnumerable<StreamingAudioBlock>`).
+- **Audio DSP & Speedups (`Core/Audio/`):**
+  - Upgrade `AudioBuffer.FloatToPcm16`, `SpeechRate.ApplyGain`, `EdgeSilence.Quiet`, and `PiperSynthesizer.Normalize` with `.NET 10` built-in `System.Numerics.Tensors.TensorPrimitives` / `Vector<float>` (4–8x faster, zero NuGet deps).
+  - Return `(Pcm, TrimmedLeadSamples, TrimmedLength)` from `EdgeSilence` (`FindBounds` zero-copy `ReadOnlySpan<short>` into `TimeStretch`/`Resample` to eliminate 1–2 LOH array allocations per chunk).
+  - Upgrade `PitchShift.Resample` (`PitchShift.cs:117-128`) from 2-tap linear to 4-tap Catmull-Rom cubic interpolation to eliminate aliasing across 22.05 / 24 / 44.1 kHz mixed-engine utterances.
+  - Transform `WordTiming[]` cleanly inside `ChunkPostProcessor.Process` across lead trim, Sonic stretch, and resampling (`newFrame = clamp(round((raw - lead) * postLen / trimmedLen), 0, postLen)`).
+  - Add `StreamingChunkPostProcessor` (persistent `Sonic` + stateful resampler + lead-only-on-block-0 + trailing-margin holdback until EOS) to guarantee click-free 640 ms Phonon streaming.
+- **Hebrew, Text & Tokenizers (`Core/Text/`):**
+  - Fix `BoundaryPlanner.IsWordChar` for Hebrew niqqud (`NonSpacingMark`), geresh (`\u05F3`), gershayim (`\u05F4`), and intra-word `"`; support exact `WordTiming[]` in `BoundaryPlanner.PlanChunk`.
+  - Pass `language` into `SpeechTextCleaner.Clean` (`SynthTextPipeline.cs:51`) and localize spoken labels (`he`, `en`, etc.).
+  - Add Yiddish (`yi`, script `Hebr`) to `ScriptDetector.Languages`.
+  - Add pure-C# `UnigramTokenizer` (with `<0xXX>` byte fallback), `WordPieceTokenizer`, and `SpeechNumberNormalizer` (offset-mapped currency/percentage/version/unit cleanup).
+- **Settings & Shared ORT (`Core/Settings/`, `src/VibeSuperTonic.Onnx.Shared/`):**
+  - Bump `SettingsSchema` (`v9 -> v10`, additive only); replace binary `piper`/`supertonic` branching in `SettingsScope`, `ScopedFields`, `KnobRanges`, `SettingsReset`, and `VoicePicker` with a per-engine capability descriptor (handling Phonon's DSP-only speed scaling, Kokoro native speed, BlueTTS steps/CFG, and precision overrides). Fix `SettingsScope.KeyFor` so only `Supertonic` stays bare.
+  - Extract `OrtDrainGate`, `OrtProviders`, `OrtSessionFactory`, and bounded 512 MB LRU `models/.optcache/` manager into `src/VibeSuperTonic.Onnx.Shared/` (compile-included by both Linux `Onnx.Ort` and Windows `Engine`).
+
+### Stage 0B — Multi-Engine `EngineRegistry`, Streaming `SpeechSession` & Full Feature Wiring
+*Target: Full multi-engine plumbing across Daemon, UI, SpeechD, MPRIS2, Export, and Benchmarks with zero regression on Supertonic 3 and Piper.*
+- **`Daemon/EngineRegistry.cs` (replaces hardcoded 2-engine `EngineRoutingSynthesizer`):**
+  - Pluggable `IEngineProvider` registry keyed by `VoiceEngine`, preserving exact `EngineLease` pin/retire/dispose-off-gate semantics.
+  - Load ONNX sessions **outside `_gate`** with per-engine load deduplication (`SemaphoreSlim` barrier) so lazy loading never stalls IPC or SpeechD.
+  - RAM-budgeted LRU eviction (`MaxResidentModelMb`: default 1,500 MB on 64-bit, 750 MB on 32-bit x86) + context-aware idle unload (`IdleUnloadSeconds = 300`, suppressed for 10 min after any `Request.ClientKindSpeechd` activity).
+  - O(1) cached voice-store discovery keyed on directory `LastWriteTimeUtc` + explicit `Invalidate()` on install/remove.
+- **Decorator, Session & Benchmark Fixes:**
+  - Forward `SynthesizeDetailed` and `IStreamingSynthesizer` through `DiagnosticSynthesizer` (fixing mixed-rate RTF using returned `SampleRate` + tracking TTFB) and `ProviderSwitchingSynthesizer`.
+  - Upgrade `SpeechSession`: use `SynthesisResult.WordTimings` when present; add streaming block consumption (`BlockingCollection` capacity `3`, `StreamingChunkPostProcessor`, progressive monotonic `WordBoundary` scheduling so hotkeys/MPRIS2 rate changes resume at the active word).
+  - Generalize `BenchmarkStore` keys to `(MachineId, VoiceEngine, Precision, ModelFingerprint)` and fix `DaemonServer.cs:1394` (`BenchmarkAsync`) + `HostConfig.cs:934` (`BenchmarkVoiceFor`).
+- **Existing Features Upgraded (`HostConfig`, `DaemonServer`, `SpeechD`, `Ui`, `Ctl`):**
+  - Fix `HostConfig.SampleRateHint`, `IsVoiceInstalled`, `ChooseUnmappedVoice`, `ResolveFallbackVoice`, `LanguageForVoice`, `DaemonServer.Render` `fallbackRate` + multi-run engine pinning, and `CheckModelsReadyLocked` (allow any installed engine without requiring Supertonic).
+  - `Ui`: `FirstRunView` allows skipping OpenRAIL-M to pick an Apache-2.0/MIT engine; `VoicesTab` grouped by engine with on-demand per-voice installs, license modals, size/RAM badges, and language-appropriate Sample text; `TuneTab` capability-driven knobs + localized Save & Test text; `ReaderTab` RTL `FlowDirection` + shared `BoundaryPlanner.IsWordChar` + RTL arrow navigation; `StatusTab` engine/RAM/precision telemetry; `ExportTab` engine-grouped installed-voice picker.
+  - `SpeechD`: `InstalledVoices` + `VoiceList` scan all engines (installed voices only) with accurate language/gender metadata; update `build/speechd-install.sh:136` `count_voices`.
+  - **Gate:** Zero-regression benchmark check (Supertonic 3 & Piper RTF/TTFB <= +2%, cold daemon RSS <= +3 MB, `vst-ctl --version` <= floor + 35 ms).
+
+### Stage 1 — Phonikud + Piper-VITS (MIT Hebrew)
+*Proves the entire Stage 0 stack end-to-end with lowest risk and immediately ships clean MIT Hebrew.*
+- Implement `Onnx.Shared/Piper/PhonikudPhonemizer.cs` (`IPhonemizer`, pure C# ~800 LOC, MIT) using `WordPieceTokenizer` + `phonikud-1.0.int8.onnx` (294 MB, lazy-loaded, LRU/idle-unloadable).
+- Update `PiperVoiceConfig`, `PiperSynthesizer`, `PiperCalibrator` (language-keyed `ProbeText` with Hebrew pangram!), `piper-voices.json`, `build/check-piper-catalog.py`, `build/pack-tar.sh:595-630`, and `build/build-espeak.sh:295-313` to support `phoneme_type: "phonikud"` without invoking `espeak-ng`.
+- Add `he_IL-shaul-phonikud` (60.6 MB, MIT) + shared `phonikud-1.0.int8.onnx` dependency (pinned commit SHA + SHA-256 + mirrors) to catalog.
+- **Parity & Tests:** `spike/phonikud-parity/` (200 unpointed Hebrew sentences, 100% phoneme-ID parity vs Python `phonikud`, 5 sabotages) + Hebrew calibration + UI Sample + `ReaderTab` RTL & niqqud/geresh/gershayim tests.
+
+### Stage 2 — Kokoro 82M Timestamped (8 Languages + Exact Word Highlighting)
+*Parallelizable with Stage 3 after Stage 1 merges.*
+- Implement `Onnx.Shared/Kokoro/KokoroSynthesizer.cs` (single ONNX file, 24 kHz, 510-token chunking, dynamic `durations` -> `WordTiming[]` offset-mapped across sub-chunks and `SilenceSeconds`, Apache 2.0).
+- Default to **FP32 (311 MB, measured 4.2x RT)** on 64-bit CPU/GPU and **INT8 (88 MB, 1.6x RT)** on 32-bit Windows x86 or low-RAM mode; allow per-machine benchmark auto-selection.
+- **Phonemizers:**
+  - Linux: `KokoroEspeakPhonemizer` wrapping `EspeakPhonemizer` for the 6 espeak-backed languages (`en-us`, `en-gb`, `es`, `fr`, `hi`, `it`, `pt-br`; verify `hi_dict` in `build-espeak.sh`).
+  - Chinese (`zh`) & Japanese (`ja`): explicit downloaded lightweight C# pinyin/lexicon dictionary pack alongside the Kokoro model (never feed `espeak-ng` into Kokoro `zh`/`ja` and never violate `check-speechd-payload.sh`'s `ja`-absent assertion).
+  - Windows MIT ZIP: pure-C# downloaded Apache-2.0/BSD English dictionary G2P (`KokoroDictPhonemizer`) or `polyg2p.dll` (Stage 4), keeping Windows 100% MIT.
+- Per-voice on-demand `.bin` installs (`af_heart`, `am_michael`, `bf_emma`, etc., 0.5 MB each) in `KokoroCatalog`/`KokoroVoiceStore`.
+- **Parity & Tests:** `spike/kokoro-parity/` (150 sentences + 5 sabotages) + Kokoro exact `WordTiming` drift test under `TrimLeadingSilence` + `PitchSemitones` + `StretchFactor` + `24k -> 44.1k` resampling.
+
+### Stage 3 — Phonon 31M Streaming (165+ English Voices, ~25 ms First Audio)
+*Parallelizable with Stage 2 after Stage 1 merges.*
+- Implement `Onnx.Shared/Phonon/PhononSynthesizer.cs` (`ISynthesizer`, `IStreamingSynthesizer`):
+  - Loads `onnx-community/phonon-31m-en-ONNX` (`model_int8.onnx` 37 MB + `mimi_decoder.onnx` 42 MB = 79 MB total, 140 MB RAM, optional FP32 `model.onnx` 116 MB, Apache 2.0) + `UnigramTokenizer` + `SpeechNumberNormalizer`.
+  - **Performance optimizations:**
+    1. Pre-allocated fixed-capacity `OrtValue.CreateTensorValueFromMemory` KV-cache slab (~90% fewer managed allocations).
+    2. Cached 125-frame voice-prompt KV prefix per voice (verified bit/SNR equivalent against full prefill in parity spike; automatic fallback if positional mismatch).
+    3. 2-stage overlapped pipeline: decode block `k` via `mimi_decoder.onnx` concurrently while the LM computes block `k+1`.
+  - Routes 100% of user speed adjustment through Sonic `StreamingChunkPostProcessor` (Phonon has no native speed tensor), enforces `eos_logits > 4.0` + `max_frames` safety cap, and handles on-demand single-voice `.bin` downloads (0.25 MB each from the 165-voice Apache-2.0 catalog).
+- **Parity & Tests:** `spike/phonon-parity/` (`temperature=0` >70 dB SNR vs upstream, streaming-vs-batch parity, cached-KV-vs-full-prefill parity, EOS cap test, 5 sabotages) + streaming click-free seam test + mid-block Pause/Rate/Cancel stress tests.
+
+### Stage 4 — BlueTTS V3 (`polyg2p` Rust FFI + `RenikudPlus` + Voice Cloning)
+*Dedicated stage due to cross-cutting Rust FFI, Flathub offline build, and bilingual HE/EN frontend.*
+- **Rust C-ABI `polyg2p` (`build/polyg2p-ffi/`):**
+  - Pin `maxmelichov/polyg2p` commit + `Cargo.lock` (Apache 2.0, zero GPL/eSpeak). Expose 4 C functions (`create`, `phonemize`, `free_string`, `destroy`) wrapped in a C# `SafeHandle`.
+  - Build `libpolyg2p.so` via `build/build-polyg2p.sh` (`opt-level="z"`, `lto=true`, `panic="abort"`, stripped, built against `GLIBC <= 2.34` floor verified with `objdump -T`), cached in CI by commit pin.
+  - Add `POLYG2P_BUDGET_MIB=4` to `build/check-budgets.sh` + sabotage test in `budget-sabotage.sh` (tarball stays well under 75 MiB).
+  - Update Flathub (`org.freedesktop.Sdk.Extension.rust-stable` + offline `build/flatpak/cargo-sources.json`), Snap (`license:` includes `Apache-2.0`), and ship `LICENSE-POLYG2P.txt` in all archives.
+  - Download `polyg2p_data_nolex/` (`en.lex`, `en.g2p`, `en-large.g2p`, `ru_*.lex`, Apache-2.0/BSD only, zero CC-BY-SA) alongside BlueTTS weights (never bundled in app archive).
+- **Hebrew `RenikudPlus` (`Onnx.Shared/BlueTts/RenikudPlusPhonemizer.cs`):**
+  - Pure-C# port of `renikud_onnx` (with CC-BY-4.0 / Apache-2.0 attribution) + `Core/Text/HebrewTextNormalizer.cs` (Hebrew numbers/dates/currency/acronyms).
+  - Downloads `notmax123/RenikudPlus` `model_int8.onnx` (297 MB, Apache 2.0) ONLY when user enables BlueTTS Hebrew; lazy-loaded ONLY on first Hebrew utterance (English-only stays at 475 MB RAM) and subject to LRU/idle unload.
+- **`BlueTtsSynthesizer` (`Onnx.Shared/BlueTts/`):**
+  - 4 graphs (`text_encoder.onnx`, `duration_predictor_style.onnx`, `vector_estimator.int8.onnx` 63 MB default [12–16x RT] or FP32 245 MB, `vocoder.onnx` 97 MB, 44.1 kHz, MIT) + 15 built-in voices with calibrated `speed_scale[lang]`.
+  - **Seamless Hebrew + English code-switching:** When `AutoDetectLanguage` maps adjacent `Hebr`+`Latn` runs to the same BlueTTS voice, coalesce into one plain-text run with `AllowInlineCodeSwitch = true` and segment Latin runs *inside* `BlueTtsSynthesizer` — zero impact on `SentenceChunker`, `TextOffsetMap`, or `BoundaryPlanner`.
+  - **Stage 4B (Opt-In Offline Voice Cloning):** On-demand download of `reference_encoder.onnx` (129 MB, MIT) + UI flow to turn a local 8–10 s clean WAV into a reusable local `voices/<custom>.json`.
+- **Parity & Tests:** `spike/bluetts-parity/` (100 EN + 100 HE + 30 mixed HE/EN sentences vs upstream `blue_onnx` + 5 sabotages) + `polyg2p` `SafeHandle` concurrency/fuzz tests + offline Flathub build test.
+
+### Stage 5 — Windows SAPI 5 Convergence, Stress Testing & Formal Code Audit
+- **Windows SAPI 5 (`VibeSuperTonic.Engine`, `VibeSuperTonic.Launcher`, `build/pack-zip.ps1`):**
+  - Remove static-ctor Supertonic preload (`SapiEngine.cs:74-95`); preload ONLY the active voice's engine inside `SetObjectToken`.
+  - Compute all byte/frame budgets dynamically from negotiated `pWaveFormatEx.nSamplesPerSec` and resample `sourceRate -> targetRate` via `ChunkPostProcessor`.
+  - Compile `src/VibeSuperTonic.Onnx.Shared/` into `Engine` (`#if ORT_DIRECTML`) so all 6 engines share DirectML, TDR device-loss recovery, CPU fallback, and hang watchdog.
+  - Enforce single-active-engine eviction + INT8 defaults on 32-bit `win-x86` (`< 750 MB` cap, safely under 1.5 GB 32-bit VA limit).
+  - Unify `SapiEngine.EmitWordBoundaries` onto `BoundaryPlanner.PlanChunk` (exact Kokoro timings on Windows SAPI too!).
+  - Cross-compile `polyg2p.dll` for BOTH `x86_64-pc-windows-msvc` AND `i686-pc-windows-msvc` (`engine\x64\polyg2p.dll`, `engine\x86\polyg2p.dll`), verify PE headers in `check-zip-tree.ps1`, and keep default Windows ZIP 100% MIT + Apache 2.0.
+  - Upgrade `EngineSettings` (`PerEngine` + qualified `PerVoice`), dynamic per-voice SAPI token registration with accurate Windows hex LCIDs (`40D` HE, `804` ZH, `409` en-US, `809` en-GB) + clean `--unregister`, and Control Panel Voice Manager.
+  - Full Windows 10 VM pass (`x64` + `x86`, `TestHarness --stress`, `pack-zip.ps1`, `check-zip-tree.ps1` + sabotages, standard-user all-users install).
+
+---
+
+## 5. Hard Zero-Regression Budgets, Stress Suite & Code Audit Gates
+
+### Numeric Performance & Size Gates (Checked After Every Stage)
+| Metric | Hard Ceiling | How Checked |
+| --- | --- | --- |
+| Supertonic 3 & Piper RTF / TTFB | `<= +2%` vs v0.3.2 baseline | `BenchmarkStore` before/after comparison on identical hardware |
+| `vst-ctl --version` & `vst-speechd --version` | `<= fork/exec floor + 35 ms` | `build/check-budgets.sh` (NativeAOT closure kept clean) |
+| Cold daemon startup & idle RSS | Bind `< 100 ms`; idle RSS `<= +3 MB` | `DaemonStartupTests` + startup probe (zero eager model load) |
+| Linux tarball & `polyg2p` payload | Tarball `< 75 MiB`; `polyg2p <= 4 MiB` | `build/check-budgets.sh` + `budget-sabotage.sh` |
+| Multi-engine churn & idle-unload RSS | `<= 25 MB` post-warmup drift; idle unload returns within `<= +20 MB` of cold | Extended `spike/daemon-stress/rss-budget.py` (with 2 MB/utterance leak sabotage) |
+| Windows `win-x86` working set | `< 350 MB` startup (Phonon/Kokoro); `< 900 MB` across 3-engine swap | Windows 10 VM `TestHarness --stress` (32-bit host) |
+
+### Mandatory Stress & Sabotage Tests (Stage 5 Gate + Per-Stage Subsets)
+1. **Mixed-Engine Multi-Run Torture:** Single utterance alternating `Kokoro 24 kHz + Phonikud-Piper 22.05 kHz + Phonon 24 kHz streaming + Supertonic 44.1 kHz + BlueTTS HE/EN` -> zero crashes, zero chipmunk rate mismatch, monotonic boundaries.
+2. **Kokoro Coordinate-Drift Proof:** `TrimLeadingSilence + PitchSemitones(+3) + StretchFactor(1.4) + Resample(24k->44.1k)` -> `WordBoundary.Frame` matches transformed `WordTiming` within <= 1 ms.
+3. **Phonon Streaming Abort / Pause / Rate-Change Storm:** 100x mid-KV-step cancels (`< 100 ms` unwind, zero ORT crash, zero `OrtValue` leak) + mid-block Pause/Rate/Next-Sentence via IPC & MPRIS2 (resumes at active word, click-free seam continuity check).
+4. **Hebrew Calibration, RTL & Code-Switching Suite:** Phonikud `PiperCalibrator` + UI Sample/Test; Hebrew niqqud/geresh/gershayim (`שָׁלוֹם צה״ל ג׳אז`) highlighting & RTL arrowing; BlueTTS inline HE/EN offset accuracy.
+5. **Idle-Unload vs SpeechD & Uninstall Race Fuzz:** Concurrent `RenderAsync` (SpeechD + Export) + `Speak` + `voice remove` + accelerated idle unload -> zero mid-render disposal, SpeechD 10-min suppression verified, zero resurrected directories.
+6. **Hostile Input, `.optcache/` & External `.onnx_data` Sabotage:** Empty/emoji/100 KB/surrogates/RTL bidi/corrupt `.optcache/`/truncated `.part`/`../` path traversal.
+7. **Packaging, ABI & Offline Flathub Verification:** `pack-tar.sh`, `pack-appimage.sh`, `smoke-test.sh` (`ubuntu:22.04`, `--cpus 2`), `check-speechd-payload.sh`, `objdump -T libpolyg2p.so` (`GLIBC <= 2.34`), offline `flatpak-builder`, Snap lint, Windows `check-zip-tree.ps1` PE arch verification, and `--negative-control` on all 4 parity spikes.
+
+### Static Code Audit & Clean-Tree Gate (Every Stage)
+- Grep audit for stale 2-engine assumptions (`== "piper"`, `!= VoiceEngine.Supertonic`, hardcoded `44100`, `models/onnx`, `SupertonicVoiceId`, `KnownSupertonicStyles`).
+- Native resource audit: every `InferenceSession`, `OrtValue`, `RunOptions`, and `polyg2p` handle guarded by `OrtDrainGate` / `SafeHandle`; lock ordering `_emitGate -> _gate` preserved; zero blocking calls in `SpeechSession.Emitted` subscribers.
+- Security & privacy audit: SHA-256 verified before atomic move; `StorePath.Under` on every disk path; zero spoken text (English or Hebrew) leaked into logs or redacted `--diag` ZIPs.
+- Clean-tree & orphan audit: delete `.work/<stage>/` scratch folders when each stage ends, verify clean `git status`, run `python3 ~/Dropbox/#Cluade_skill/tools/build_hygiene.py prune <workspace>`, and commit via Shabbat-safe `sc`.
+
+---
+
+## 6. Execution Playbook: Fresh Chats, Subagents & `/swarm`
+
+| Stage | Recommended Mode | File Ownership & Parallelism Rules |
+| --- | --- | --- |
+| **Stage 0A** *(Core contracts, DSP, Hebrew/RTL, `Onnx.Shared`)* | **1 fresh chat** (sequential; optional read-only research subagent) | Owns `Core/*` and `Onnx.Shared/OrtSessionFactory.cs` + `OrtDrainGate.cs`. Do **not** parallelize — defines every shared interface. |
+| **Stage 0B** *(Daemon `EngineRegistry`, Streaming `SpeechSession`, UI, SpeechD)* | **1 fresh chat** (sequential) | Owns `Daemon/*`, `SpeechD/*`, `Ui/*`. Must hit green tests + zero-regression Supertonic/Piper benchmark before Stage 1. |
+| **Stage 1** *(Phonikud + Piper-VITS Hebrew)* | **1 fresh chat** (fast 1-sitting win) | Owns `Onnx.Shared/Piper/PhonikudPhonemizer.cs`, `PiperVoiceConfig.cs`, `PiperRate.cs`, `piper-voices.json`, `check-piper-catalog.py`, `spike/phonikud-parity/`. Proves Stage 0 end-to-end on real MIT Hebrew! |
+| **Stages 2 & 3** *(Kokoro 82M + Phonon 31M)* | **Parallel `/swarm`** (2 isolated `workspace:"share"` workers + 1 verifier) **OR** 2 fresh chats | **95% disjoint files:** Worker 1 owns `Onnx.Shared/Kokoro/*`, `Core/Models/Kokoro*`, `Daemon/Kokoro*`, `spike/kokoro-parity/`; Worker 2 owns `Onnx.Shared/Phonon/*`, `Core/Models/Phonon*`, `Daemon/Phonon*`, `spike/phonon-parity/`. Coordinator merges thin 5-line registration hooks and runs **serialized** `dotnet test VibeSuperTonic.linux.slnx -m:1` (never parallel MSBuild in one tree!). |
+| **Stage 4** *(BlueTTS V3 + `polyg2p` + `RenikudPlus`)* | **1 fresh chat** (optionally 1 `workspace:"share"` subagent for Rust `build/polyg2p-ffi/` while main agent builds C# `RenikudPlus` + `BlueTtsSynthesizer`) | Disjoint directories (`build/polyg2p-ffi/` + Flathub/Snap vs `Onnx.Shared/BlueTts/*` + `Core/Text/HebrewTextNormalizer.cs` + `spike/bluetts-parity/`). |
+| **Stage 5** *(Windows SAPI 5, Stress Suite & Final Code Audit)* | **1 fresh chat** + 1 independent read-only audit subagent (or `/boost`) | Owns `Engine/*`, `Launcher/*`, `build/pack-zip.ps1`, `build/check-zip-tree.ps1`, `MultiEngineStressTests.cs`, and Windows 10 VM verification pass. |
+
+### Per-Stage Exit Checklist (Before Opening the Next Chat)
+1. `dotnet build VibeSuperTonic.linux.slnx -c Release --no-incremental` -> 0 warnings, 0 errors; `dotnet test VibeSuperTonic.linux.slnx -m:1` -> 100% green.
+2. Zero-regression benchmark & budget checks pass (`check-budgets.sh`, Supertonic 3 & Piper RTF/TTFB within +2%, cold daemon RSS within +3 MB).
+3. Every new check/test observed failing once before passing (sabotage proof).
+4. Delete all `.work/<stage>/` temp downloads/scripts, confirm zero untracked orphan files in `git status`, run `build_hygiene.py prune`, update stage status in `docs/MULTI-ENGINE-PLAN.md`, and commit via `sc`.
