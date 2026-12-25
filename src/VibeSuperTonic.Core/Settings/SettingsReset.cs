@@ -37,6 +37,7 @@ public static class SettingsReset
     [
         "MaxCpuPercent", "OnnxInterOpThreads", "Provider", "ClipboardFallback", "AutoCopy", "GpuOnBattery",
         "AutoDetectLanguage", "ShortcutsMode", "MprisEnabled", "MprisShowTextSnippet", "EarconsEnabled", "TextCleanup",
+        SettingsSchema.MaxResidentModelMbKey, SettingsSchema.IdleUnloadSecondsKey, SettingsSchema.MaxOptCacheMbKey,
     ];
 
     /// <summary>Reset one scope.</summary>

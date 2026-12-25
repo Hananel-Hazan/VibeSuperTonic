@@ -12,6 +12,9 @@ public enum VoiceEngine
     Unspecified,
     Supertonic,
     Piper,
+    Kokoro,
+    Phonon,
+    BlueTts,
 }
 
 /// <summary>
@@ -61,6 +64,9 @@ public readonly record struct VoiceId(VoiceEngine Engine, string Bare, int? Spea
 {
     public const string SupertonicPrefix = "supertonic:";
     public const string PiperPrefix = "piper:";
+    public const string KokoroPrefix = "kokoro:";
+    public const string PhononPrefix = "phonon:";
+    public const string BlueTtsPrefix = "bluetts:";
 
     /// <summary>Separates a voice from the speaker inside it.</summary>
     public const char SpeakerSeparator = '#';
@@ -81,6 +87,12 @@ public readonly record struct VoiceId(VoiceEngine Engine, string Bare, int? Spea
             return Qualified(VoiceEngine.Piper, s[PiperPrefix.Length..], s);
         if (s.StartsWith(SupertonicPrefix, StringComparison.OrdinalIgnoreCase))
             return Qualified(VoiceEngine.Supertonic, s[SupertonicPrefix.Length..], s);
+        if (s.StartsWith(KokoroPrefix, StringComparison.OrdinalIgnoreCase))
+            return Qualified(VoiceEngine.Kokoro, s[KokoroPrefix.Length..], s);
+        if (s.StartsWith(PhononPrefix, StringComparison.OrdinalIgnoreCase))
+            return Qualified(VoiceEngine.Phonon, s[PhononPrefix.Length..], s);
+        if (s.StartsWith(BlueTtsPrefix, StringComparison.OrdinalIgnoreCase))
+            return Qualified(VoiceEngine.BlueTts, s[BlueTtsPrefix.Length..], s);
 
         var (bare, speaker) = SplitSpeaker(s);
         return new VoiceId(VoiceEngine.Unspecified, bare, speaker);
@@ -129,6 +141,19 @@ public readonly record struct VoiceId(VoiceEngine Engine, string Bare, int? Spea
     /// <inheritdoc cref="ForPiper"/>
     public static VoiceId ForSupertonic(string bare) => new(VoiceEngine.Supertonic, Require(bare));
 
+    /// <inheritdoc cref="ForPiper"/>
+    public static VoiceId ForKokoro(string bare) => new(VoiceEngine.Kokoro, Require(bare));
+
+    /// <inheritdoc cref="ForPiper"/>
+    public static VoiceId ForPhonon(string bare) => new(VoiceEngine.Phonon, Require(bare));
+
+    /// <inheritdoc cref="ForPiper"/>
+    public static VoiceId ForBlueTts(string bare) => new(VoiceEngine.BlueTts, Require(bare));
+
+    /// <summary>Construct a voice id for any <see cref="VoiceEngine"/>.</summary>
+    public static VoiceId For(VoiceEngine engine, string bare, int? speaker = null) =>
+        new(engine, Require(bare), speaker);
+
     private static string Require(string bare)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(bare);
@@ -136,11 +161,11 @@ public readonly record struct VoiceId(VoiceEngine Engine, string Bare, int? Spea
     }
 
     /// <summary>
-    /// Whether this id could name a Piper voice at all — false only when it
-    /// explicitly says Supertonic. The store still decides; this is what saves
-    /// asking it about an id that has already ruled itself out.
+    /// Whether this id could name a Piper voice at all — true only when it is
+    /// explicitly Piper or left unqualified (legacy bare id). Explicit ids for
+    /// Supertonic, Kokoro, Phonon, and BlueTTS rule out querying the Piper store.
     /// </summary>
-    public bool MayBePiper => Engine != VoiceEngine.Supertonic;
+    public bool MayBePiper => Engine is VoiceEngine.Unspecified or VoiceEngine.Piper;
 
     /// <summary>
     /// The canonical string: qualified when the engine is known, bare when it is
@@ -153,6 +178,9 @@ public readonly record struct VoiceId(VoiceEngine Engine, string Bare, int? Spea
         {
             VoiceEngine.Piper => PiperPrefix + tail,
             VoiceEngine.Supertonic => SupertonicPrefix + tail,
+            VoiceEngine.Kokoro => KokoroPrefix + tail,
+            VoiceEngine.Phonon => PhononPrefix + tail,
+            VoiceEngine.BlueTts => BlueTtsPrefix + tail,
             _ => tail,
         };
     }

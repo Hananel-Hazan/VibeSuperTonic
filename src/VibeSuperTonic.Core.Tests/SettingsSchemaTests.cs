@@ -108,7 +108,7 @@ public sealed class SettingsSchemaTests
         Assert.Equal(8, startSchema);
         Assert.True(SettingsSchema.ApplyWindowsMigrations(loaded, startSchema));
 
-        Assert.Equal(9, loaded.SchemaVersion);
+        Assert.Equal(SettingsSchema.CurrentSchemaVersion, loaded.SchemaVersion);
         Assert.False(loaded.UseDirectML);
         Assert.Equal(1.15f, loaded.EngineSpeed, 3);
         Assert.Single(loaded.PerVoice);
@@ -144,7 +144,7 @@ public sealed class SettingsSchemaTests
         Assert.False(hydrated.UseDirectML);
         Assert.Single(hydrated.PerVoice);
         Assert.Equal("fr", hydrated.PerVoice["M1"].Language); // v5 -> v6 applied cleanly
-        Assert.Equal(9, hydrated.SchemaVersion);
+        Assert.Equal(SettingsSchema.CurrentSchemaVersion, hydrated.SchemaVersion);
     }
 
     [Fact]
@@ -187,37 +187,56 @@ public sealed class SettingsSchemaTests
     }
 
     [Fact]
-    public void SchemaVersion_10_is_not_downgraded_by_stamp_upgrade_or_migration()
+    public void SchemaVersion_11_is_not_downgraded_by_stamp_upgrade_or_migration()
     {
-        var jsonObj = (JsonObject)JsonNode.Parse("""{ "SchemaVersion": 10, "Provider": "cpu" }""")!;
-        Assert.Equal(10, SettingsSchema.StampSchemaVersion(jsonObj));
-        Assert.Equal(10, (int)jsonObj["SchemaVersion"]!);
+        var jsonObj = (JsonObject)JsonNode.Parse("""{ "SchemaVersion": 11, "Provider": "cpu" }""")!;
+        Assert.Equal(11, SettingsSchema.StampSchemaVersion(jsonObj));
+        Assert.Equal(11, (int)jsonObj["SchemaVersion"]!);
 
-        Assert.Equal(10, SettingsSchema.UpgradeSchemaVersion(10));
+        Assert.Equal(11, SettingsSchema.UpgradeSchemaVersion(11));
 
-        var win = new FakeWindowsSettings { SchemaVersion = 10, InterChunkSilenceMs = 200 };
+        var win = new FakeWindowsSettings { SchemaVersion = 11, InterChunkSilenceMs = 200 };
         int start = SettingsSchema.ResolveMigrationStartSchema(
             fileExists: true,
-            fileJson: """{ "SchemaVersion": 10, "InterChunkSilenceMs": 200 }""",
-            loadedSchemaVersion: 10);
-        Assert.Equal(10, start);
+            fileJson: """{ "SchemaVersion": 11, "InterChunkSilenceMs": 200 }""",
+            loadedSchemaVersion: 11);
+        Assert.Equal(11, start);
         Assert.False(SettingsSchema.ApplyWindowsMigrations(win, start));
-        Assert.Equal(10, win.SchemaVersion);
+        Assert.Equal(11, win.SchemaVersion);
         Assert.Equal(200, win.InterChunkSilenceMs);
     }
 
     [Fact]
-    public void Migration_v8_to_v9_turns_untouched_InterChunkSilenceMs_200_into_0_and_keeps_custom_values()
+    public void Migration_v9_to_v10_is_strictly_additive_and_leaves_all_v9_values_untouched()
+    {
+        var v9 = new FakeWindowsSettings
+        {
+            SchemaVersion = 9,
+            InterChunkSilenceMs = 200,
+            RateClampCeiling = 1.3f,
+            UseDirectML = false,
+            EngineSpeed = 1.25f,
+        };
+        Assert.True(SettingsSchema.ApplyWindowsMigrations(v9, effectiveSchema: 9));
+        Assert.Equal(10, v9.SchemaVersion);
+        Assert.Equal(200, v9.InterChunkSilenceMs);
+        Assert.Equal(1.3f, v9.RateClampCeiling, 3);
+        Assert.False(v9.UseDirectML);
+        Assert.Equal(1.25f, v9.EngineSpeed, 3);
+    }
+
+    [Fact]
+    public void Migration_v8_to_v10_turns_untouched_InterChunkSilenceMs_200_into_0_and_keeps_custom_values()
     {
         var untouched = new FakeWindowsSettings { SchemaVersion = 8, InterChunkSilenceMs = 200 };
         Assert.True(SettingsSchema.ApplyWindowsMigrations(untouched, effectiveSchema: 8));
         Assert.Equal(0, untouched.InterChunkSilenceMs);
-        Assert.Equal(9, untouched.SchemaVersion);
+        Assert.Equal(SettingsSchema.CurrentSchemaVersion, untouched.SchemaVersion);
 
         var chosen = new FakeWindowsSettings { SchemaVersion = 8, InterChunkSilenceMs = 350 };
         Assert.True(SettingsSchema.ApplyWindowsMigrations(chosen, effectiveSchema: 8));
         Assert.Equal(350, chosen.InterChunkSilenceMs);
-        Assert.Equal(9, chosen.SchemaVersion);
+        Assert.Equal(SettingsSchema.CurrentSchemaVersion, chosen.SchemaVersion);
     }
 
     [Fact]

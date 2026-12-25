@@ -48,7 +48,7 @@ public static class SynthTextPipeline
         TextOffsetMap cleanMap;
         if (textCleanup is { Enabled: true })
         {
-            cleaned = SpeechTextCleaner.Clean(joined, textCleanup, out cleanMap);
+            cleaned = SpeechTextCleaner.Clean(joined, textCleanup, out cleanMap, language);
         }
         else
         {

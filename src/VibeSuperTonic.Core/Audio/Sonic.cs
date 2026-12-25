@@ -76,9 +76,16 @@ public sealed class Sonic
 
     public void WriteSamples(short[] samples, int offset, int count)
     {
-        EnsureInputCapacity(count);
-        Array.Copy(samples, offset, _inputBuffer, _inputOffset + _numInputSamples, count);
-        _numInputSamples += count;
+        ArgumentNullException.ThrowIfNull(samples);
+        WriteSamples(samples.AsSpan(offset, count));
+    }
+
+    public void WriteSamples(ReadOnlySpan<short> samples)
+    {
+        if (samples.IsEmpty) return;
+        EnsureInputCapacity(samples.Length);
+        samples.CopyTo(_inputBuffer.AsSpan(_inputOffset + _numInputSamples, samples.Length));
+        _numInputSamples += samples.Length;
         ProcessStreamInput();
     }
 

@@ -63,7 +63,7 @@ public sealed class Batch3UiTests
         await TestHelpers.FlushAsync();
 
         var saved = SettingsFile.Read(settingsPath);
-        Assert.Equal(9, (int)saved["SchemaVersion"]!);
+        Assert.Equal(VibeSuperTonic.Core.Settings.SettingsSchema.CurrentSchemaVersion, (int)saved["SchemaVersion"]!);
         Assert.True(saved.Bool("AutoDetectLanguage"));
         Assert.Equal("uk", saved["ScriptLanguages"]!["Cyrl"]!.ToString());
         Assert.Equal("piper:ru_RU-irina-medium", saved["LanguageVoices"]!["ru"]!.ToString());

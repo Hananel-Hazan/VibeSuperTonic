@@ -117,12 +117,79 @@ public static partial class SpeechTextCleaner
         @"\b[A-Za-z][A-Za-z0-9_]*\b",
         RegexOptions.Compiled, RegexTimeout);
 
+    private sealed record LocalizedLabels(
+        string CodeBlock,
+        string Url,
+        string Email,
+        string Uuid,
+        string Hash,
+        string LinkToFormat,
+        string EmailAtFormat);
+
+    private static readonly LocalizedLabels EnglishLabels = new(
+        CodeBlock: "code block",
+        Url: "URL link",
+        Email: "email address",
+        Uuid: "ID",
+        Hash: "hash",
+        LinkToFormat: "link to {0}",
+        EmailAtFormat: "email at {0}");
+
+    private static readonly Dictionary<string, LocalizedLabels> LabelsByLanguage = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["en"] = EnglishLabels,
+        ["he"] = new("קטע קוד", "קישור", "כתובת אימייל", "מזהה", "גיבוב", "קישור אל {0}", "אימייל ב {0}"),
+        ["iw"] = new("קטע קוד", "קישור", "כתובת אימייל", "מזהה", "גיבוב", "קישור אל {0}", "אימייל ב {0}"),
+        ["yi"] = new("קאָד בלאָק", "לינק", "אימעיל אַדרעס", "אידענטיפֿיקאַטאָר", "העש", "לינק צו {0}", "אימעיל אויף {0}"),
+        ["es"] = new("bloque de código", "enlace web", "correo electrónico", "ID", "hash", "enlace a {0}", "correo en {0}"),
+        ["fr"] = new("bloc de code", "lien web", "adresse e-mail", "identifiant", "empreinte", "lien vers {0}", "e-mail sur {0}"),
+        ["de"] = new("Codeblock", "Weblink", "E-Mail-Adresse", "Kennung", "Hash", "Link zu {0}", "E-Mail bei {0}"),
+        ["it"] = new("blocco di codice", "collegamento web", "indirizzo email", "ID", "hash", "collegamento a {0}", "email su {0}"),
+        ["pt"] = new("bloco de código", "link da web", "endereço de e-mail", "ID", "hash", "link para {0}", "e-mail em {0}"),
+        ["ru"] = new("блок кода", "ссылка", "электронная почта", "идентификатор", "хеш", "ссылка на {0}", "почта на {0}"),
+        ["ar"] = new("مقطع برمجي", "رابط", "عنوان بريد إلكتروني", "معرف", "تجزئة", "رابط إلى {0}", "بريد في {0}"),
+        ["hi"] = new("कोड ब्लॉक", "वेब लिंक", "ईमेल पता", "आईडी", "हैश", "{0} का लिंक", "{0} पर ईमेल"),
+        ["zh"] = new("代码块", "网页链接", "电子邮箱", "编号", "哈希值", "指向 {0} 的链接", "{0} 的邮箱"),
+        ["ja"] = new("コードブロック", "リンク", "メールアドレス", "ID", "ハッシュ", "{0} へのリンク", "{0} のメール"),
+    };
+
+    private static LocalizedLabels LabelsFor(string? language)
+    {
+        string primary = ScriptDetector.PrimarySubtag(language);
+        return primary.Length > 0 && LabelsByLanguage.TryGetValue(primary, out var labels)
+            ? labels
+            : EnglishLabels;
+    }
+
+    /// <summary>
+    /// Resolve a spoken replacement label: use the user's explicit custom label
+    /// when it differs from the default English placeholder, otherwise pick the
+    /// localized default for <paramref name="language"/>.
+    /// </summary>
+    private static string ResolveLabel(string? configured, string englishDefault, string localizedDefault)
+    {
+        if (string.IsNullOrWhiteSpace(configured)) return localizedDefault;
+        string trimmed = configured.Trim();
+        return string.Equals(trimmed, englishDefault, StringComparison.Ordinal)
+            ? localizedDefault
+            : trimmed;
+    }
+
     /// <summary>
     /// Clean <paramref name="text"/> according to <paramref name="options"/> and
     /// produce an exact <see cref="TextOffsetMap"/> mapping cleaned indices back
     /// to <paramref name="text"/>.
     /// </summary>
-    public static string Clean(string text, TextCleanupOptions? options, out TextOffsetMap map)
+    public static string Clean(string text, TextCleanupOptions? options, out TextOffsetMap map) =>
+        Clean(text, options, out map, language: null);
+
+    /// <summary>
+    /// Clean <paramref name="text"/> according to <paramref name="options"/> and
+    /// <paramref name="language"/> (localizing default spoken labels for URLs,
+    /// emails, code blocks, UUIDs, and hashes) while maintaining an exact
+    /// <see cref="TextOffsetMap"/> back to <paramref name="text"/>.
+    /// </summary>
+    public static string Clean(string text, TextCleanupOptions? options, out TextOffsetMap map, string? language)
     {
         if (string.IsNullOrEmpty(text) || options is null || !options.Enabled)
         {
@@ -130,6 +197,7 @@ public static partial class SpeechTextCleaner
             return text ?? "";
         }
 
+        var labels = LabelsFor(language);
         string current = text;
         TextOffsetMap combined = TextOffsetMap.Identity(text.Length);
 
@@ -148,7 +216,7 @@ public static partial class SpeechTextCleaner
         string codeMode = NormalizeMode(options.CodeBlocks, "label");
         if (codeMode != "literal" && HasPairedFence(current))
         {
-            string label = NonBlank(options.CodeBlockLabel, "code block");
+            string label = ResolveLabel(options.CodeBlockLabel, EnglishLabels.CodeBlock, labels.CodeBlock);
             ApplyPass(s => ApplyRegexEdits(s, FencedCodeRegex, m =>
             {
                 if (codeMode == "skip") return new SpanEdit(m.Index, m.Length, "");
@@ -212,21 +280,21 @@ public static partial class SpeechTextCleaner
         string urlMode = NormalizeMode(options.Urls, "label");
         if (urlMode != "literal" && MightContainUrl(current))
         {
-            string urlLabel = NonBlank(options.UrlLabel, "URL link");
-            ApplyPass(s => CleanUrls(s, urlMode, urlLabel));
+            string urlLabel = ResolveLabel(options.UrlLabel, EnglishLabels.Url, labels.Url);
+            ApplyPass(s => CleanUrls(s, urlMode, urlLabel, labels));
         }
 
         // 5. Email addresses
         string emailMode = NormalizeMode(options.Emails, "label");
         if (emailMode != "literal" && current.Contains('@'))
         {
-            string emailLabel = NonBlank(options.EmailLabel, "email address");
+            string emailLabel = ResolveLabel(options.EmailLabel, EnglishLabels.Email, labels.Email);
             ApplyPass(s => ApplyRegexEdits(s, EmailRegex, m =>
             {
                 string rep = emailMode switch
                 {
                     "skip" => "",
-                    "domain" => $"email at {m.Groups[2].Value}",
+                    "domain" => string.Format(CultureInfo.InvariantCulture, labels.EmailAtFormat, m.Groups[2].Value),
                     _ => emailLabel,
                 };
                 return new SpanEdit(m.Index, m.Length, rep);
@@ -245,8 +313,8 @@ public static partial class SpeechTextCleaner
         string hashMode = NormalizeMode(options.HashesAndPaths, "short");
         if (hashMode != "literal")
         {
-            string uuidLabel = NonBlank(options.UuidLabel, "ID");
-            string hashLabel = NonBlank(options.HashLabel, "hash");
+            string uuidLabel = ResolveLabel(options.UuidLabel, EnglishLabels.Uuid, labels.Uuid);
+            string hashLabel = ResolveLabel(options.HashLabel, EnglishLabels.Hash, labels.Hash);
 
             if (current.Contains('-'))
             {
@@ -304,7 +372,8 @@ public static partial class SpeechTextCleaner
 
     // ------------------------------------------------------------- rule helpers
 
-    private static (string Next, TextOffsetMap PassMap) CleanUrls(string input, string mode, string urlLabel)
+    private static (string Next, TextOffsetMap PassMap) CleanUrls(
+        string input, string mode, string urlLabel, LocalizedLabels labels)
     {
         var edits = new List<SpanEdit>();
         try
@@ -319,7 +388,7 @@ public static partial class SpeechTextCleaner
                 string replacement = mode switch
                 {
                     "skip" => "",
-                    "domain" => DescribeUrlDomain(url, urlLabel),
+                    "domain" => DescribeUrlDomain(url, urlLabel, labels),
                     _ => urlLabel,
                 };
                 edits.Add(new SpanEdit(start, len, replacement));
@@ -376,13 +445,13 @@ public static partial class SpeechTextCleaner
         return n;
     }
 
-    private static string DescribeUrlDomain(string url, string fallbackLabel)
+    private static string DescribeUrlDomain(string url, string fallbackLabel, LocalizedLabels labels)
     {
         if (url.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase))
         {
             int at = url.IndexOf('@');
             if (at > 0 && at + 1 < url.Length)
-                return $"email at {url[(at + 1)..]}";
+                return string.Format(CultureInfo.InvariantCulture, labels.EmailAtFormat, url[(at + 1)..]);
             return fallbackLabel;
         }
 
@@ -394,7 +463,7 @@ public static partial class SpeechTextCleaner
             string host = uri.Host;
             if (host.StartsWith("www.", StringComparison.OrdinalIgnoreCase))
                 host = host[4..];
-            return $"link to {host}";
+            return string.Format(CultureInfo.InvariantCulture, labels.LinkToFormat, host);
         }
         return fallbackLabel;
     }
@@ -784,7 +853,4 @@ public static partial class SpeechTextCleaner
 
     private static string NormalizeMode(string? raw, string fallback) =>
         string.IsNullOrWhiteSpace(raw) ? fallback : raw.Trim().ToLowerInvariant();
-
-    private static string NonBlank(string? raw, string fallback) =>
-        string.IsNullOrWhiteSpace(raw) ? fallback : raw.Trim();
 }

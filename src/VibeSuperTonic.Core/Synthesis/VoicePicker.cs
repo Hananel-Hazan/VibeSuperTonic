@@ -69,18 +69,18 @@ public static class VoicePicker
     }
 
     /// <summary>
-    /// The languages that engine offers. Empty for Supertonic, which is one
-    /// model for all of them — an emptiness the UI reads as "no language level
-    /// here" rather than "no languages", and the two must not be confused.
+    /// The languages that engine offers. Empty for engines without a language level
+    /// (Supertonic, Phonon, BlueTTS) — an emptiness the UI reads as "no language
+    /// level here" rather than "no languages".
     /// </summary>
     public static IReadOnlyList<PickerRow> Languages(IReadOnlyList<VoiceEntry>? installed, string engine)
     {
-        if (IsSupertonic(engine)) return [];
+        if (!EngineCapabilities.For(engine).HasLanguageLevel) return [];
 
         var rows = new List<PickerRow>();
         foreach (var entry in installed ?? [])
         {
-            if (EngineOf(entry) != engine) continue;
+            if (!string.Equals(EngineOf(entry), engine, StringComparison.OrdinalIgnoreCase)) continue;
             string code = entry.LanguageCode ?? LanguageFromId(entry.Id);
             if (code.Length == 0 || rows.Any(r => r.Value == code)) continue;
             rows.Add(new PickerRow(code, entry.Language is { Length: > 0 } l ? l : code));
@@ -90,34 +90,39 @@ public static class VoicePicker
     }
 
     /// <summary>
-    /// The voices inside one engine and language. For Supertonic these are its
-    /// styles, which is what makes all ten selectable; <paramref name="language"/>
-    /// is ignored there because the styles do not have one.
+    /// The voices inside one engine and language. For engines with
+    /// <see cref="EngineDescriptor.ExpandsStylesAsVoices"/> (Supertonic), style names
+    /// are expanded from <c>SpeakerNames</c>; <paramref name="language"/> is ignored
+    /// for any engine without a language level.
     /// </summary>
     public static IReadOnlyList<PickerRow> Voices(
         IReadOnlyList<VoiceEntry>? installed, string engine, string language)
     {
+        var desc = EngineCapabilities.For(engine);
         var rows = new List<PickerRow>();
 
         foreach (var entry in installed ?? [])
         {
-            if (EngineOf(entry) != engine) continue;
+            if (!string.Equals(EngineOf(entry), desc.Key, StringComparison.OrdinalIgnoreCase)) continue;
 
-            if (IsSupertonic(engine))
+            if (desc.ExpandsStylesAsVoices)
             {
                 foreach (string style in entry.SpeakerNames ?? [])
-                    rows.Add(new PickerRow(VoiceId.ForSupertonic(style).ToString(), style));
+                    rows.Add(new PickerRow(VoiceId.For(desc.Engine, style).ToString(), style));
                 continue;
             }
 
-            string code = entry.LanguageCode ?? LanguageFromId(entry.Id);
-            if (language.Length > 0 && code != language) continue;
+            if (desc.HasLanguageLevel)
+            {
+                string code = entry.LanguageCode ?? LanguageFromId(entry.Id);
+                if (language.Length > 0 && code != language) continue;
+            }
 
             // The id WITHOUT a speaker: the speaker is the next level down, and a
             // voice that carries one here would be listed once per speaker again.
             rows.Add(new PickerRow(
                 VoiceId.Parse(entry.Id).WithSpeaker(null).ToString(),
-                Describe(entry)));
+                Describe(entry, desc)));
         }
 
         return rows;
@@ -134,7 +139,7 @@ public static class VoicePicker
         var wanted = VoiceId.Parse(voice).WithSpeaker(null).ToString();
         foreach (var entry in installed ?? [])
         {
-            if (IsSupertonic(EngineOf(entry))) continue;
+            if (!EngineCapabilities.For(EngineOf(entry)).SupportsSpeakers) continue;
             if (!string.Equals(VoiceId.Parse(entry.Id).WithSpeaker(null).ToString(), wanted, StringComparison.OrdinalIgnoreCase)) continue;
             if (entry.SpeakerNames is not { Count: > 1 } names) return [];
 
@@ -157,22 +162,21 @@ public static class VoicePicker
     public static VoiceSelection Locate(IReadOnlyList<VoiceEntry>? installed, string? inForce)
     {
         if (string.IsNullOrWhiteSpace(inForce))
-            return new VoiceSelection("supertonic", "", "", null);
+            return new VoiceSelection(EngineCapabilities.Supertonic.Key, "", "", null);
 
         var wanted = VoiceId.Parse(inForce);
-        string engine = wanted.Engine switch
-        {
-            VoiceEngine.Piper => "piper",
-            VoiceEngine.Supertonic => "supertonic",
-            _ => GuessEngine(installed, wanted),
-        };
+        VoiceEngine resolvedEngine = wanted.Engine != VoiceEngine.Unspecified
+            ? wanted.Engine
+            : (EngineCapabilities.TryParseEngine(GuessEngine(installed, wanted), out var guessed)
+                ? guessed
+                : VoiceEngine.Supertonic);
 
-        string voice = IsSupertonic(engine)
-            ? VoiceId.ForSupertonic(wanted.Bare).ToString()
-            : (wanted with { Engine = VoiceEngine.Piper, Speaker = null }).ToString();
+        var desc = EngineCapabilities.For(resolvedEngine);
+        string engine = desc.Key;
+        string voice = new VoiceId(resolvedEngine, wanted.Bare).ToString();
 
         string language = "";
-        if (!IsSupertonic(engine))
+        if (desc.HasLanguageLevel)
         {
             foreach (var entry in installed ?? [])
             {
@@ -183,7 +187,8 @@ public static class VoicePicker
             if (language.Length == 0) language = LanguageFromId(voice);
         }
 
-        return new VoiceSelection(engine, language, voice, wanted.Speaker);
+        int? speaker = desc.SupportsSpeakers ? wanted.Speaker : null;
+        return new VoiceSelection(engine, language, voice, speaker);
     }
 
     /// <summary>
@@ -211,25 +216,22 @@ public static class VoicePicker
     {
         if (string.IsNullOrWhiteSpace(voice)) return "";
         var id = VoiceId.Parse(voice);
-        return id.Engine == VoiceEngine.Supertonic
-            ? id.WithSpeaker(null).ToString()
-            : id.WithSpeaker(speaker).ToString();
+        bool supportsSpeakers = id.Engine == VoiceEngine.Unspecified
+            || EngineCapabilities.For(id.Engine).SupportsSpeakers;
+        return supportsSpeakers
+            ? id.WithSpeaker(speaker).ToString()
+            : id.WithSpeaker(null).ToString();
     }
 
     private static string EngineOf(VoiceEntry entry) =>
-        entry.Engine is { Length: > 0 } e ? e : VoiceId.Parse(entry.Id).Engine switch
-        {
-            VoiceEngine.Piper => "piper",
-            VoiceEngine.Supertonic => "supertonic",
-            _ => "supertonic",
-        };
-
-    private static bool IsSupertonic(string engine) =>
-        string.Equals(engine, "supertonic", StringComparison.OrdinalIgnoreCase);
+        entry.Engine is { Length: > 0 } e
+            ? (EngineCapabilities.TryGet(e, out var known) ? known.Key : e.Trim().ToLowerInvariant())
+            : EngineCapabilities.KeyFor(VoiceId.Parse(entry.Id).Engine);
 
     private static string Pretty(string engine) =>
-        IsSupertonic(engine) ? "Supertonic" : engine.Length == 0 ? engine
-            : char.ToUpperInvariant(engine[0]) + engine[1..];
+        EngineCapabilities.TryGet(engine, out var desc)
+            ? desc.DisplayName
+            : engine.Length == 0 ? engine : char.ToUpperInvariant(engine[0]) + engine[1..];
 
     /// <summary>
     /// A voice's language from its id — <c>piper:en_US-ljspeech-high</c> is
@@ -243,17 +245,27 @@ public static class VoicePicker
         return dash <= 0 ? "" : bare[..dash];
     }
 
-    private static string Describe(VoiceEntry entry)
+    private static string Describe(VoiceEntry entry, EngineDescriptor desc)
     {
         string bare = VoiceId.Parse(entry.Id).Bare;
 
-        // "en_US-ljspeech-high" reads as "ljspeech · high" once the language is
-        // the level above it, and the licence belongs here because it is the
-        // thing a user chooses ON: five of the English voices are NonCommercial.
-        var parts = bare.Split('-');
-        string name = parts.Length > 1 ? string.Join('-', parts[1..]) : bare;
+        // Piper ids follow "en_US-ljspeech-high" -> "ljspeech-high" once the
+        // language level sits above it. Other engines keep their display name or bare id.
+        string name;
+        if (desc.Engine == VoiceEngine.Piper)
+        {
+            var parts = bare.Split('-');
+            name = parts.Length > 1 ? string.Join('-', parts[1..]) : bare;
+        }
+        else
+        {
+            name = entry.Name is { Length: > 0 } n ? n : bare;
+        }
+
         string licence = LicenceLabel(entry) is { Length: > 0 } l ? $"  ·  {l}" : "";
-        string speakers = entry.SpeakerNames is { Count: > 1 } s ? $"  ·  {s.Count} speakers" : "";
+        string speakers = desc.SupportsSpeakers && entry.SpeakerNames is { Count: > 1 } s
+            ? $"  ·  {s.Count} speakers"
+            : "";
         return $"{name}{speakers}{licence}";
     }
 
@@ -270,10 +282,11 @@ public static class VoicePicker
     private static string LicenceLabel(VoiceEntry entry) => entry.LicenceClass switch
     {
         "public" => "public domain",
+        "mit" => "MIT",
         "by" => "CC BY",
         "by-sa" => "CC BY-SA",
         "nc" => "NonCommercial",
-        "apache" => "Apache-2.0",
+        "apache" or "apache-2.0" => "Apache-2.0",
         "agpl" => "AGPL",
         _ => entry.Licence ?? "",
     };
@@ -282,15 +295,17 @@ public static class VoicePicker
     {
         foreach (var entry in installed ?? [])
         {
+            string entryEngine = EngineOf(entry);
+            var desc = EngineCapabilities.For(entryEngine);
             var id = VoiceId.Parse(entry.Id);
-            if (IsSupertonic(EngineOf(entry))
+            if (desc.ExpandsStylesAsVoices
                 && (entry.SpeakerNames ?? []).Contains(wanted.Bare, StringComparer.OrdinalIgnoreCase))
             {
-                return "supertonic";
+                return entryEngine;
             }
             if (string.Equals(id.Bare, wanted.Bare, StringComparison.OrdinalIgnoreCase))
-                return EngineOf(entry);
+                return entryEngine;
         }
-        return "supertonic";
+        return EngineCapabilities.Supertonic.Key;
     }
 }

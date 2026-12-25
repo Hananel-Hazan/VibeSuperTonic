@@ -1,3 +1,5 @@
+using System.Numerics;
+
 namespace VibeSuperTonic.Core.Audio;
 
 /// <summary>
@@ -197,11 +199,45 @@ public static class SpeechRate
     public static void ApplyGain(short[] pcm, float scale)
     {
         ArgumentNullException.ThrowIfNull(pcm);
-        if (!float.IsFinite(scale) || Math.Abs(scale - 1f) < 0.001f) return;
-        double gain = scale;
-        for (int i = 0; i < pcm.Length; i++)
+        ApplyGain(pcm.AsSpan(), scale);
+    }
+
+    /// <inheritdoc cref="ApplyGain(short[], float)"/>
+    public static void ApplyGain(Span<short> pcm, float scale)
+    {
+        if (pcm.IsEmpty || !float.IsFinite(scale) || Math.Abs(scale - 1f) < 0.001f) return;
+        if (scale == 0f)
         {
-            double v = pcm[i] * gain;
+            pcm.Clear();
+            return;
+        }
+
+        int i = 0;
+        int sCount = Vector<short>.Count;
+        int fCount = Vector<float>.Count;
+        if (Vector.IsHardwareAccelerated && sCount == fCount * 2 && pcm.Length >= sCount)
+        {
+            var gainVec = new Vector<float>(scale);
+            var minVec = new Vector<float>(short.MinValue);
+            var maxVec = new Vector<float>(short.MaxValue);
+
+            int limit = pcm.Length - sCount;
+            for (; i <= limit; i += sCount)
+            {
+                var sv = new Vector<short>(pcm.Slice(i, sCount));
+                Vector.Widen(sv, out Vector<int> lo, out Vector<int> hi);
+
+                var flo = Vector.Min(Vector.Max(Vector.ConvertToSingle(lo) * gainVec, minVec), maxVec);
+                var fhi = Vector.Min(Vector.Max(Vector.ConvertToSingle(hi) * gainVec, minVec), maxVec);
+
+                Vector.Narrow(Vector.ConvertToInt32(flo), Vector.ConvertToInt32(fhi))
+                    .CopyTo(pcm.Slice(i, sCount));
+            }
+        }
+
+        for (; i < pcm.Length; i++)
+        {
+            float v = pcm[i] * scale;
             if (v >= short.MaxValue) pcm[i] = short.MaxValue;
             else if (v <= short.MinValue) pcm[i] = short.MinValue;
             else pcm[i] = (short)(int)v;

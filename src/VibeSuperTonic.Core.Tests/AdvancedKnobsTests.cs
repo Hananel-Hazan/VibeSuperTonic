@@ -121,17 +121,19 @@ public sealed class AdvancedKnobsTests
 
     private const string Everything = """
         {
-          "SchemaVersion": 9,
+          "SchemaVersion": 10,
           "VoiceId": "piper:en_US-lessac-medium", "DefaultVoice": "M1",
           "LanguageVoices": { "de": "piper:de_DE-thorsten-high" },
           "ScriptLanguages": { "Cyrl": "uk" },
           "Language": "de", "TotalStep": 12, "EngineSpeed": 1.2, "DspRate": 1.1, "VolumeTrimDb": -2,
           "RateClampCeiling": 1.4, "SynthesisSilenceSec": 0.5, "MaxChunkChars": 150, "MinChunkChars": 50,
           "InterChunkSilenceMs": 100, "PitchSemitones": 2, "TrimChunkEdges": false, "TrimLeadingSilence": true,
+          "CfgScale": 1.5, "Precision": "int8",
           "MaxCpuPercent": 50, "OnnxInterOpThreads": 3,
           "Provider": "cpu", "ClipboardFallback": true, "AutoCopy": true, "GpuOnBattery": true,
           "AutoDetectLanguage": true, "ShortcutsMode": "portal", "MprisEnabled": false, "MprisShowTextSnippet": true,
           "EarconsEnabled": true, "TextCleanup": { "Enabled": false },
+          "MaxResidentModelMb": 1500, "IdleUnloadSeconds": 300, "MaxOptCacheMb": 512,
           "UseDirectML": true, "OnnxThreads": 6,
           "PerEngine": { "piper": { "EngineSpeed": 1.5 }, "supertonic": { "TotalStep": 4 } },
           "PerVoice": { "M1": { "VolumeTrimDb": 3 }, "M2": { "DspRate": 0.9 } }
@@ -151,7 +153,7 @@ public sealed class AdvancedKnobsTests
 
         // The voice choices, schema version, Windows-only keys this build does not
         // own, and the overrides on an engine or a voice all survive.
-        Assert.Equal(9, (int)root["SchemaVersion"]!);
+        Assert.Equal(10, (int)root["SchemaVersion"]!);
         Assert.Equal("piper:en_US-lessac-medium", (string)root["VoiceId"]!);
         Assert.Equal("M1", (string)root["DefaultVoice"]!);
         Assert.NotNull(root["LanguageVoices"]);

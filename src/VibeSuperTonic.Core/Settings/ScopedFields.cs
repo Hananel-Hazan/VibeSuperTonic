@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using VibeSuperTonic.Core.Synthesis;
 
 namespace VibeSuperTonic.Core.Settings;
 
@@ -32,7 +33,7 @@ public sealed class ScopedFields
 
     private JsonObject _file = [];
     private SettingsScopeKind _kind = SettingsScopeKind.All;
-    private string _engine = "supertonic";
+    private string _engine = EngineCapabilities.Supertonic.Key;
     private string _voiceKey = "";
 
     /// <param name="keys">Every key the editor shows, scoped or not.</param>
@@ -45,6 +46,15 @@ public sealed class ScopedFields
 
     /// <summary>Whether anything has been typed since the last load or save.</summary>
     public bool Touched { get; private set; }
+
+    /// <summary>Currently active engine key for this scope.</summary>
+    public string Engine => _engine;
+
+    /// <summary>Capability descriptor for the currently active engine.</summary>
+    public EngineDescriptor EngineDescriptor => EngineCapabilities.For(_engine);
+
+    /// <summary>Whether <paramref name="key"/> applies to the currently active engine.</summary>
+    public bool AppliesToCurrentEngine(string key) => SettingsScope.AppliesTo(key, _engine);
 
     /// <summary>The text each box should show. Unset keys are the empty string.</summary>
     public IReadOnlyDictionary<string, string> Values => _values;

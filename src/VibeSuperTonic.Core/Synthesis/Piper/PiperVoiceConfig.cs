@@ -21,11 +21,16 @@ namespace VibeSuperTonic.Core.Synthesis.Piper;
 /// </summary>
 public sealed class PiperVoiceConfig
 {
+    public const string EspeakPhonemeType = "espeak";
+    public const string PhonikudPhonemeType = "phonikud";
+
     private PiperVoiceConfig(
         int sampleRate, string espeakVoice, int numSpeakers,
         float noiseScale, float lengthScale, float noiseW,
         IReadOnlyDictionary<string, int[]> phonemeIdMap,
-        string? quality)
+        string? quality,
+        string phonemeType,
+        string? languageCode)
     {
         SampleRate = sampleRate;
         EspeakVoice = espeakVoice;
@@ -35,6 +40,8 @@ public sealed class PiperVoiceConfig
         NoiseW = noiseW;
         PhonemeIdMap = phonemeIdMap;
         Quality = quality;
+        PhonemeType = phonemeType;
+        LanguageCode = languageCode;
     }
 
     /// <summary>
@@ -68,6 +75,18 @@ public sealed class PiperVoiceConfig
 
     /// <summary>The tier — "low", "medium", "high" — or null on a voice that omits it.</summary>
     public string? Quality { get; }
+
+    /// <summary>
+    /// Normalized phonemizer kind from <c>phoneme_type</c>: <c>"espeak"</c> (default when omitted)
+    /// or <c>"phonikud"</c> (MIT Hebrew diacritizer + IPA phonemizer).
+    /// </summary>
+    public string PhonemeType { get; }
+
+    /// <summary>True when this voice uses the Phonikud Hebrew phonemizer rather than espeak-ng.</summary>
+    public bool IsPhonikud => string.Equals(PhonemeType, PhonikudPhonemeType, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Optional <c>language.code</c> from the voice JSON (e.g. <c>en_US</c>, <c>he_IL</c>).</summary>
+    public string? LanguageCode { get; }
 
     /// <summary>The per-utterance defaults this voice ships, as the backend takes them.</summary>
     public PiperOptions DefaultOptions(string voiceId, float silenceSeconds = 0.3f) =>
@@ -118,6 +137,7 @@ public sealed class PiperVoiceConfig
         // so a formatting accident does not cost a working voice.
         //
         // Absent means espeak, confirmed in upstream's config.py.
+        string normalizedPhonemeType = EspeakPhonemeType;
         if (root.TryGetProperty("phoneme_type", out var pt)
             && pt.ValueKind == JsonValueKind.String
             && pt.GetString() is { Length: > 0 } phonemeType)
@@ -125,23 +145,39 @@ public sealed class PiperVoiceConfig
             string kind = phonemeType.Trim();
             int dot = kind.LastIndexOf('.');
             if (dot >= 0) kind = kind[(dot + 1)..];
-            if (!kind.Equals("espeak", StringComparison.OrdinalIgnoreCase))
+            if (kind.Equals(EspeakPhonemeType, StringComparison.OrdinalIgnoreCase))
+            {
+                normalizedPhonemeType = EspeakPhonemeType;
+            }
+            else if (kind.Equals(PhonikudPhonemeType, StringComparison.OrdinalIgnoreCase))
+            {
+                normalizedPhonemeType = PhonikudPhonemeType;
+            }
+            else
+            {
                 throw new InvalidDataException(
                     $"Piper voice config has phoneme_type '{phonemeType}'{where}: its symbols are " +
-                    "not espeak phonemes, so this voice cannot be spoken by this engine. " +
-                    "A voice like this renders noise rather than failing, which is why it is " +
-                    "refused here. Remove it and install one the Voices tab offers.");
+                    "not supported phonemes (expected 'espeak' or 'phonikud'), so this voice cannot " +
+                    "be spoken by this engine. A voice like this renders noise rather than failing, " +
+                    "which is why it is refused here. Remove it and install one the Voices tab offers.");
+            }
         }
 
-        string espeak = root.TryGetProperty("espeak", out var esp)
-                        && esp.ValueKind == JsonValueKind.Object
-                        && esp.TryGetProperty("voice", out var v)
-                        && v.ValueKind == JsonValueKind.String
-                        && v.GetString() is { Length: > 0 } voice
+        string? parsedEspeak = root.TryGetProperty("espeak", out var esp)
+                               && esp.ValueKind == JsonValueKind.Object
+                               && esp.TryGetProperty("voice", out var v)
+                               && v.ValueKind == JsonValueKind.String
+                               && v.GetString() is { Length: > 0 } voice
             ? voice
+            : null;
+
+        if (parsedEspeak is null && normalizedPhonemeType == EspeakPhonemeType)
+        {
             // Not defaulted to en-us: phonemising the wrong language produces
             // fluent-sounding nonsense, which is worse than a refusal.
-            : throw new InvalidDataException($"Piper voice config has no espeak.voice{where}");
+            throw new InvalidDataException($"Piper voice config has no espeak.voice{where}");
+        }
+        string espeak = parsedEspeak ?? "";
 
         // Defaulted, unlike the two above: upstream's own values, and a voice
         // that omits the block renders correctly with them.
@@ -198,7 +234,15 @@ public sealed class PiperVoiceConfig
             ? q.GetString()
             : null;
 
+        string? languageCode = root.TryGetProperty("language", out var langObj)
+                               && langObj.ValueKind == JsonValueKind.Object
+                               && langObj.TryGetProperty("code", out var langCodeEl)
+                               && langCodeEl.ValueKind == JsonValueKind.String
+                               && langCodeEl.GetString() is { Length: > 0 } lc
+            ? lc
+            : null;
+
         return new PiperVoiceConfig(sampleRate, espeak, numSpeakers,
-            noiseScale, lengthScale, noiseW, ids, quality);
+            noiseScale, lengthScale, noiseW, ids, quality, normalizedPhonemeType, languageCode);
     }
 }

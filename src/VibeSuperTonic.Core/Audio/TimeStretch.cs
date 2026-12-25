@@ -55,20 +55,42 @@ public static class TimeStretch
     public static short[] Stretch(short[] input, double factor, int sampleRate)
     {
         ArgumentNullException.ThrowIfNull(input);
+        ValidateArgs(factor, sampleRate);
+        if (Math.Abs(factor - 1.0) < 0.001) return input;
+        if (input.Length < Sonic.MinGripSamples(sampleRate)) return input;
+        return StretchCore(input, factor, sampleRate);
+    }
+
+    /// <summary>
+    /// Zero-copy span overload of <see cref="Stretch(short[], double, int)"/> so
+    /// callers slicing out edge silence do not allocate an intermediate buffer
+    /// before stretching.
+    /// </summary>
+    public static short[] Stretch(ReadOnlySpan<short> input, double factor, int sampleRate)
+    {
+        ValidateArgs(factor, sampleRate);
+        if (input.IsEmpty) return [];
+        if (Math.Abs(factor - 1.0) < 0.001 || input.Length < Sonic.MinGripSamples(sampleRate))
+            return input.ToArray();
+        return StretchCore(input, factor, sampleRate);
+    }
+
+    private static void ValidateArgs(double factor, int sampleRate)
+    {
         ArgumentOutOfRangeException.ThrowIfLessThan(sampleRate, Sonic.MinSampleRate);
         float speed = (float)factor;
         if (!double.IsFinite(factor) || factor <= 0 || !float.IsFinite(speed) || speed <= 0)
             throw new ArgumentOutOfRangeException(nameof(factor), factor, "stretch factor must be finite and positive");
-        if (Math.Abs(factor - 1.0) < 0.001) return input;
+    }
 
+    private static short[] StretchCore(ReadOnlySpan<short> input, double factor, int sampleRate)
+    {
         // Sonic needs 2× the max pitch period to grip — 1356 samples (~30.7 ms) at
         // 44.1 kHz, 678 at 22.05 kHz, 492 at 16 kHz — so short single-word Piper
         // and screen-reader utterances (50–90 ms) stretch cleanly rather than
         // sitting below the old 4096-sample phase-vocoder floor (review item 65).
-        if (input.Length < Sonic.MinGripSamples(sampleRate)) return input;
-
-        var sonic = new Sonic(sampleRate, speed);
-        sonic.WriteSamples(input, 0, input.Length);
+        var sonic = new Sonic(sampleRate, (float)factor);
+        sonic.WriteSamples(input);
         sonic.Flush();
 
         double rawExpected = input.Length / factor;

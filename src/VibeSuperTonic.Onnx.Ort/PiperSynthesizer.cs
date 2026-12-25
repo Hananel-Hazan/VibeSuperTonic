@@ -1,9 +1,10 @@
 using System.Runtime.InteropServices;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
-using Supertonic;
+using VibeSuperTonic.Core.Audio;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Synthesis.Piper;
+using VibeSuperTonic.Onnx.Shared;
 
 namespace VibeSuperTonic.Onnx.Ort;
 
@@ -47,6 +48,9 @@ public sealed class PiperSynthesizer : ISynthesizer
     private readonly string _provider;
     private readonly int _intraOpThreads;
     private readonly int _interOpThreads;
+    private readonly string? _optCacheDir;
+    private readonly string? _cacheOwnerTag;
+    private readonly long _maxOptCacheBytes;
     private readonly int _emptySentenceIdCount;
 
     private readonly OrtDrainGate _lifecycle = new();
@@ -73,7 +77,10 @@ public sealed class PiperSynthesizer : ISynthesizer
         IPhonemizer phonemizer,
         string provider = ExecutionProviders.Cpu,
         int intraOpThreads = 0,
-        int interOpThreads = 1)
+        int interOpThreads = 1,
+        string? optCacheDir = null,
+        string? cacheOwnerTag = null,
+        long maxOptCacheBytes = OptCacheManager.DefaultMaxBytes)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(modelPath);
         ArgumentNullException.ThrowIfNull(phonemizer);
@@ -96,6 +103,9 @@ public sealed class PiperSynthesizer : ISynthesizer
         _provider = provider;
         _intraOpThreads = Math.Max(0, intraOpThreads);
         _interOpThreads = Math.Max(0, interOpThreads);
+        _optCacheDir = optCacheDir;
+        _cacheOwnerTag = cacheOwnerTag;
+        _maxOptCacheBytes = maxOptCacheBytes;
     }
 
     /// <summary>Which provider this instance renders on.</summary>
@@ -231,41 +241,10 @@ public sealed class PiperSynthesizer : ISynthesizer
     }
 
     /// <summary>
-    /// Peak-normalise, then clip — what upstream does, reproduced rather than
-    /// improved on.
-    ///
-    /// <para><b>Over the whole call, not per sentence.</b> Upstream normalises
-    /// each sentence independently, which is audible as level pumping when a
-    /// paragraph is read; our chunker usually hands over one sentence at a time,
-    /// so for the common case this IS upstream's behaviour, and for the case
-    /// where it is not, one gain across the chunk is the better of the two. The
-    /// product's own volume trim is applied after this, in
-    /// <c>SpeechSession</c>.</para>
+    /// Peak-normalise, then clip — SIMD-vectorised via <see cref="AudioBuffer.NormalizeFloatToPcm16"/>.
     /// </summary>
-    private static short[] Normalize(ReadOnlySpan<float> audio)
-    {
-        if (audio.IsEmpty) return [];
-
-        float peak = 0f;
-        for (int i = 0; i < audio.Length; i++)
-        {
-            float s = audio[i];
-            if (!float.IsFinite(s)) continue;
-            float abs = Math.Abs(s);
-            if (abs > peak) peak = abs;
-        }
-        float gain = peak < 1e-8f ? 0f : 1f / peak;
-
-        var pcm = new short[audio.Length];
-        for (int i = 0; i < pcm.Length; i++)
-        {
-            float s = audio[i];
-            pcm[i] = float.IsFinite(s)
-                ? (short)Math.Clamp(s * gain * 32767f, -32767f, 32767f)
-                : (short)0;
-        }
-        return pcm;
-    }
+    internal static short[] Normalize(ReadOnlySpan<float> audio) =>
+        AudioBuffer.NormalizeFloatToPcm16(audio);
 
     public Task PreloadAsync(CancellationToken cancellationToken = default) =>
         Task.Run(() =>
@@ -283,33 +262,21 @@ public sealed class PiperSynthesizer : ISynthesizer
     {
         if (_session is not null) return _session;
 
-        SessionOptions NewOptions() => new()
-        {
-            IntraOpNumThreads = _intraOpThreads,
-            InterOpNumThreads = _interOpThreads,
-        };
+        string cacheDir = !string.IsNullOrWhiteSpace(_optCacheDir)
+            ? _optCacheDir
+            : Path.GetDirectoryName(Path.GetFullPath(_modelPath))!;
 
-        // CPU: the optimised graph is saved beside the voice's calibration.json
-        // and reused while the .onnx is the same file (review item 82). The level
-        // was already ORT_ENABLE_ALL (the managed default, read from a fresh
-        // SessionOptions), so the saving is the optimisation pass itself.
-        // Measured 2026-11-20 on en_US-ryan-medium, 20 threads, 5 to 6 fresh
-        // processes each: 502-528 ms before; 554-605 ms on the run that writes
-        // the 63 MB graph; 398-419 ms on every run after. Same samples out.
-        // A GPU provider keeps the old path: its graph is provider-specific and
-        // none of the GPU packs has been measured with a saved one.
-        if (!ExecutionProviders.IsGpu(_provider))
-        {
-            string dir = Path.GetDirectoryName(Path.GetFullPath(_modelPath))!;
-            _session = OptimizedGraphCache.Load(
-                _modelPath, dir, Path.GetFileNameWithoutExtension(_modelPath), NewOptions, out _);
-            _outputNames = _session.OutputMetadata.Keys.ToArray();
-            return _session;
-        }
+        var sessionConfig = new OrtSessionConfig(
+            Provider: _provider,
+            DeviceId: 0,
+            IntraOpThreads: _intraOpThreads,
+            InterOpThreads: _interOpThreads,
+            EnableOptCache: true,
+            OptCacheDir: cacheDir,
+            CacheOwnerTag: _cacheOwnerTag,
+            MaxOptCacheBytes: _maxOptCacheBytes);
 
-        using var sessionOptions = NewOptions();
-        OrtProviders.Append(sessionOptions, _provider, 0);
-        _session = new InferenceSession(_modelPath, sessionOptions);
+        _session = OrtSessionFactory.Create(_modelPath, sessionConfig, out _);
         _outputNames = _session.OutputMetadata.Keys.ToArray();
         return _session;
     }

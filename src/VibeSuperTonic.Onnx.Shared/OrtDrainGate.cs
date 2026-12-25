@@ -1,19 +1,19 @@
 using Microsoft.ML.OnnxRuntime;
 
-namespace VibeSuperTonic.Onnx.Ort;
+namespace VibeSuperTonic.Onnx.Shared;
 
 /// <summary>
-/// Shared thread-safe lifecycle gate for ONNX Runtime synthesizers
-/// (<see cref="OrtSynthesizer"/> and <see cref="PiperSynthesizer"/>).
+/// Shared thread-safe lifecycle gate for ONNX Runtime synthesizers across both
+/// Linux (<c>VibeSuperTonic.Onnx.Ort</c>) and Windows (<c>VibeSuperTonic.Engine</c>).
 ///
 /// <para>Prevents native use-after-free by tracking in-flight inference calls
 /// under a single lock and draining them before releasing native sessions on
 /// <see cref="Dispose"/>. Also handles <see cref="RunOptions.Terminate"/>
-/// cancellation wiring and ORT cancellation exception translation.</para>
+/// cancellation wiring.</para>
 /// </summary>
-internal sealed class OrtDrainGate
+public sealed class OrtDrainGate
 {
-    internal static readonly TimeSpan DefaultDrainTimeout = TimeSpan.FromSeconds(30);
+    public static readonly TimeSpan DefaultDrainTimeout = TimeSpan.FromSeconds(30);
 
     private readonly object _gate = new();
     private readonly ManualResetEventSlim _drained = new(initialState: true);
@@ -21,14 +21,17 @@ internal sealed class OrtDrainGate
     private int _inFlight;
     private int _nativeDisposals;
 
-    internal object SyncRoot => _gate;
-    internal TimeSpan DrainTimeout { get; set; } = DefaultDrainTimeout;
-    internal int NativeDisposals => Volatile.Read(ref _nativeDisposals);
-    internal bool IsDisposed => Volatile.Read(ref _disposed);
-    internal bool IsDisposedLocked => _disposed;
+    public object SyncRoot => _gate;
+    public TimeSpan DrainTimeout { get; set; } = DefaultDrainTimeout;
+    public int NativeDisposals => Volatile.Read(ref _nativeDisposals);
+    public bool IsDisposed => Volatile.Read(ref _disposed);
+    public bool IsDisposedLocked => _disposed;
 
-    internal T AcquireForCall<T>(object owner, Func<T> acquireLocked)
+    public T AcquireForCall<T>(object owner, Func<T> acquireLocked)
     {
+        ArgumentNullException.ThrowIfNull(owner);
+        ArgumentNullException.ThrowIfNull(acquireLocked);
+
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, owner);
@@ -38,7 +41,7 @@ internal sealed class OrtDrainGate
         }
     }
 
-    internal void ReleaseAfterCall()
+    public void ReleaseAfterCall()
     {
         lock (_gate)
         {
@@ -46,7 +49,7 @@ internal sealed class OrtDrainGate
         }
     }
 
-    internal static (RunOptions Options, CancellationTokenRegistration Registration) CreateRunOptions(
+    public static (RunOptions Options, CancellationTokenRegistration Registration) CreateRunOptions(
         CancellationToken cancellationToken)
     {
         var runOptions = new RunOptions();
@@ -57,8 +60,10 @@ internal sealed class OrtDrainGate
         return (runOptions, registration);
     }
 
-    internal void Dispose(Func<bool, Action?> detachLocked)
+    public void Dispose(Func<bool, Action?> detachLocked)
     {
+        ArgumentNullException.ThrowIfNull(detachLocked);
+
         lock (_gate)
         {
             if (_disposed) return;

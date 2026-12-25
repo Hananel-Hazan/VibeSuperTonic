@@ -1019,22 +1019,26 @@ public sealed class TuneTabAndSettingsFileTests
     }
 
     [Fact]
-    public void SettingsFile_Write_stamps_SchemaVersion_9_without_downgrading_higher_versions_and_leaves_unstamped_files_clean()
+    public void SettingsFile_Write_stamps_CurrentSchemaVersion_without_downgrading_higher_versions_and_leaves_unstamped_files_clean()
     {
         using var tmp = new TempDirectory();
         string settingsPath = tmp.File("settings.json");
 
         SettingsFile.Write(settingsPath, new JsonObject { ["Provider"] = "cpu" });
         var fresh = SettingsFile.Read(settingsPath);
-        Assert.Equal(9, fresh["SchemaVersion"]?.GetValue<int>());
+        Assert.Equal(VibeSuperTonic.Core.Settings.SettingsSchema.CurrentSchemaVersion, fresh["SchemaVersion"]?.GetValue<int>());
 
         SettingsFile.Write(settingsPath, new JsonObject { ["SchemaVersion"] = 8, ["Provider"] = "cpu" });
         var upgraded = SettingsFile.Read(settingsPath);
-        Assert.Equal(9, upgraded["SchemaVersion"]?.GetValue<int>());
+        Assert.Equal(VibeSuperTonic.Core.Settings.SettingsSchema.CurrentSchemaVersion, upgraded["SchemaVersion"]?.GetValue<int>());
 
-        SettingsFile.Write(settingsPath, new JsonObject { ["SchemaVersion"] = 10, ["Provider"] = "cpu" });
+        SettingsFile.Write(settingsPath, new JsonObject { ["SchemaVersion"] = 9, ["Provider"] = "cpu" });
+        var upgradedFrom9 = SettingsFile.Read(settingsPath);
+        Assert.Equal(VibeSuperTonic.Core.Settings.SettingsSchema.CurrentSchemaVersion, upgradedFrom9["SchemaVersion"]?.GetValue<int>());
+
+        SettingsFile.Write(settingsPath, new JsonObject { ["SchemaVersion"] = 11, ["Provider"] = "cpu" });
         var future = SettingsFile.Read(settingsPath);
-        Assert.Equal(10, future["SchemaVersion"]?.GetValue<int>());
+        Assert.Equal(11, future["SchemaVersion"]?.GetValue<int>());
 
         string pronPath = tmp.File("pronunciations.json");
         SettingsFile.Write(pronPath, new JsonObject { ["Enabled"] = true }, stampSchema: false);

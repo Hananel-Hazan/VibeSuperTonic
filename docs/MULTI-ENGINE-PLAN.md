@@ -58,7 +58,7 @@ Every one of these real codebase hazards is addressed directly in the stage desi
 
 ## 4. Detailed Staged Roadmap
 
-### Stage 0A — Core Contracts, Shared DSP/Text Upgrades & `Onnx.Shared` Extraction
+### Stage 0A — Core Contracts, Shared DSP/Text Upgrades & `Onnx.Shared` Extraction — **DONE** (2026-12-25)
 *Target: Zero NuGet deps added to `Core`; 100% existing tests green.*
 - **Identity & Options (`Core/Synthesis/`):**
   - Add `Kokoro`, `Phonon`, `BlueTts` to `VoiceEngine`; update `VoiceId` parsing/formatting and fix `MayBePiper` (`VoiceId.cs:143`).

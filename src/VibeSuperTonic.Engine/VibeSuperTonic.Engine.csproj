@@ -58,6 +58,14 @@
 
   <ItemGroup>
     <!--
+      Shared ORT primitives (OrtDrainGate, OrtProviders, OrtSessionFactory, OptCacheManager)
+      compiled directly against Microsoft.ML.OnnxRuntime.DirectML with ORT_DIRECTML defined.
+    -->
+    <Compile Include="..\VibeSuperTonic.Onnx.Shared\**\*.cs" Link="OnnxShared\%(RecursiveDir)%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!--
       Exposes internal test hooks (e.g. SupertonicAdapter._testInjectDeviceLossOnNextCall)
       to the harness so it can deterministically drive the device-loss recovery path
       without needing to artificially kill the GPU.

@@ -6,7 +6,7 @@ using System.Text.Json.Serialization;
 namespace VibeSuperTonic.Core.Settings;
 
 /// <summary>
-/// Shared schema v9 constants, additive option models, and cross-platform
+/// Shared schema v10 constants, additive option models, and cross-platform
 /// migration primitives for <c>data/settings.json</c>.
 ///
 /// <para><b>Why this lives in Core.</b> Both the Linux UI (<c>SettingsFile</c>)
@@ -16,11 +16,15 @@ namespace VibeSuperTonic.Core.Settings;
 /// <c>SchemaVersion = 0</c> on Windows — triggering legacy v0→v3 migrations that
 /// wiped <c>PerVoice</c>, forced <c>UseDirectML = true</c>, and overwrote
 /// <c>EngineSpeed</c> (review item 145).</para>
+///
+/// <para><b>v9 → v10 is strictly additive:</b> introduces multi-engine keys
+/// (<c>MaxResidentModelMb</c>, <c>IdleUnloadSeconds</c>, <c>MaxOptCacheMb</c>,
+/// <c>Precision</c>, <c>CfgScale</c>) without mutating any existing v9 field.</para>
 /// </summary>
 public static class SettingsSchema
 {
     /// <summary>Current on-disk <c>settings.json</c> schema version.</summary>
-    public const int CurrentSchemaVersion = 9;
+    public const int CurrentSchemaVersion = 10;
 
     /// <summary>
     /// Baseline schema assumed for an existing <c>settings.json</c> that omits
@@ -53,6 +57,14 @@ public static class SettingsSchema
     public const string MprisEnabledKey = "MprisEnabled";
     public const string MprisShowTextSnippetKey = "MprisShowTextSnippet";
     public const string TextCleanupKey = "TextCleanup";
+
+    // --- Schema v10 multi-engine additive keys ---
+
+    public const string MaxResidentModelMbKey = "MaxResidentModelMb";
+    public const string IdleUnloadSecondsKey = "IdleUnloadSeconds";
+    public const string MaxOptCacheMbKey = "MaxOptCacheMb";
+    public const string PrecisionKey = "Precision";
+    public const string CfgScaleKey = "CfgScale";
 
     /// <summary>Valid values for <see cref="ShortcutsModeKey"/>.</summary>
     public static readonly string[] ShortcutsModes = ["auto", "portal", "desktop", "off"];

@@ -1,3 +1,5 @@
+using System.Globalization;
+using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Text;
 
 namespace VibeSuperTonic.Core.Audio;
@@ -28,18 +30,43 @@ namespace VibeSuperTonic.Core.Audio;
 public static class BoundaryPlanner
 {
     /// <summary>
-    /// What counts as part of a word. Matches <c>SapiEngine.IsWordChar</c>
-    /// exactly, apostrophes and hyphens included, so "don't" and "well-known"
-    /// are one highlight on both platforms rather than two or three.
+    /// What counts as part of a word: letters, digits, combining non-spacing marks
+    /// (Hebrew niqqud, Arabic harakat, combining diacritics), apostrophes, hyphens,
+    /// Hebrew geresh (<c>\u05F3</c>) and gershayim (<c>\u05F4</c>).
     ///
     /// <para>The right single quotation mark U+2019 and the modifier letter
     /// apostrophe U+02BC count as apostrophes too: text from Word, browsers and
-    /// PDFs writes "don’t", which otherwise highlights as two words. (U+02BC is
-    /// a letter to <c>char.IsLetter</c> already; it is named so the intent does
-    /// not rest on a Unicode category.)</para>
+    /// PDFs writes "don’t", which otherwise highlights as two words.</para>
     /// </summary>
     public static bool IsWordChar(char c) =>
-        char.IsLetterOrDigit(c) || c == '\'' || c == '\u2019' || c == '\u02BC' || c == '-';
+        char.IsLetterOrDigit(c)
+        || c == '\''
+        || c == '\u2019'
+        || c == '\u02BC'
+        || c == '-'
+        || c == '\u05F3'
+        || c == '\u05F4'
+        || CharUnicodeInfo.GetUnicodeCategory(c) == UnicodeCategory.NonSpacingMark;
+
+    /// <summary>
+    /// Context-aware word-character test that additionally treats an intra-word
+    /// ASCII double-quote (<c>"</c>) as part of the word when flanked by word
+    /// characters (e.g. Hebrew acronyms typed as <c>צה"ל</c>, <c>ארה"ב</c>,
+    /// <c>ד"ר</c>), without consuming ordinary opening/closing quotes around
+    /// <c>"hello"</c>.
+    /// </summary>
+    public static bool IsWordCharAt(string text, int index)
+    {
+        if (string.IsNullOrEmpty(text) || (uint)index >= (uint)text.Length) return false;
+        char c = text[index];
+        if (IsWordChar(c)) return true;
+        if (c == '"' && index > 0 && index + 1 < text.Length
+            && IsWordChar(text[index - 1]) && char.IsLetter(text[index + 1]))
+        {
+            return true;
+        }
+        return false;
+    }
 
     /// <summary>
     /// Move <paramref name="offset"/> back to the first character of the word it
@@ -69,10 +96,10 @@ public static class BoundaryPlanner
         // fragment would begin with a lone low surrogate.
         if (char.IsLowSurrogate(text[offset]) && char.IsHighSurrogate(text[offset - 1])) offset--;
 
-        if (!IsWordChar(text[offset])) return offset;
+        if (!IsWordCharAt(text, offset)) return offset;
 
         int start = offset;
-        while (start > 0 && IsWordChar(text[start - 1])) start--;
+        while (start > 0 && IsWordCharAt(text, start - 1)) start--;
         return start;
     }
 
@@ -98,7 +125,23 @@ public static class BoundaryPlanner
         TextOffsetMap map,
         int sourceBase,
         int chunkFrames,
-        long streamStartFrame)
+        long streamStartFrame) =>
+        PlanChunk(into, chunkText, map, sourceBase, chunkFrames, streamStartFrame, wordTimings: null);
+
+    /// <summary>
+    /// Append the events for one rendered chunk in non-decreasing frame order,
+    /// using exact model-reported <paramref name="wordTimings"/> (post-DSP
+    /// chunk-local frames) when provided and falling back to proportional
+    /// placement otherwise.
+    /// </summary>
+    public static void PlanChunk(
+        ICollection<BoundaryEvent> into,
+        string chunkText,
+        TextOffsetMap map,
+        int sourceBase,
+        int chunkFrames,
+        long streamStartFrame,
+        IReadOnlyList<WordTiming>? wordTimings)
     {
         ArgumentNullException.ThrowIfNull(into);
         ArgumentNullException.ThrowIfNull(chunkText);
@@ -116,14 +159,37 @@ public static class BoundaryPlanner
             SourceLengthAt(map, 0, n),
             BoundaryKind.Sentence));
 
+        if (wordTimings is { Count: > 0 })
+        {
+            long prevFrame = streamStartFrame;
+            for (int i = 0; i < wordTimings.Count; i++)
+            {
+                var wt = wordTimings[i];
+                int charOffset = Math.Clamp(wt.CharOffset, 0, n);
+                int charLen = Math.Clamp(wt.CharLength, 0, n - charOffset);
+                if (charLen <= 0) continue;
+
+                long frame = streamStartFrame + Math.Clamp(wt.StartFrame, 0, chunkFrames);
+                if (frame < prevFrame) frame = prevFrame;
+                prevFrame = frame;
+
+                into.Add(new BoundaryEvent(
+                    frame,
+                    sourceBase + map.ToSource(charOffset),
+                    SourceLengthAt(map, charOffset, charLen),
+                    BoundaryKind.Word));
+            }
+            return;
+        }
+
         int pos = 0;
         while (pos < n)
         {
-            while (pos < n && !IsWordChar(chunkText[pos])) pos++;
+            while (pos < n && !IsWordCharAt(chunkText, pos)) pos++;
             if (pos >= n) break;
 
             int start = pos;
-            while (pos < n && IsWordChar(chunkText[pos])) pos++;
+            while (pos < n && IsWordCharAt(chunkText, pos)) pos++;
             int wordLen = pos - start;
             if (wordLen == 0) continue;
 

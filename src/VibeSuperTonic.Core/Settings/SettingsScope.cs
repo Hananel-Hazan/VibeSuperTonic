@@ -54,6 +54,7 @@ public static class SettingsScope
         "Language", "TotalStep", "EngineSpeed", "DspRate", "VolumeTrimDb",
         "RateClampCeiling", "SynthesisSilenceSec", "MaxChunkChars", "MinChunkChars",
         "InterChunkSilenceMs", "PitchSemitones", "TrimChunkEdges", "TrimLeadingSilence",
+        "CfgScale", "Precision",
     ];
 
     public static bool IsScoped(string key) => Array.IndexOf(Keys, key) >= 0;
@@ -93,26 +94,31 @@ public static class SettingsScope
 
     /// <summary>Whether <paramref name="key"/> can do anything for an engine's voices.</summary>
     public static bool AppliesTo(string key, string engine) =>
-        !string.Equals(engine, PiperEngine, StringComparison.Ordinal)
-        || Array.IndexOf(SupertonicOnlyKeys, key) < 0;
+        EngineCapabilities.TryGet(engine, out var descriptor)
+            ? descriptor.SupportsSettingKey(key)
+            : !string.Equals(engine, PiperEngine, StringComparison.OrdinalIgnoreCase)
+              || Array.IndexOf(SupertonicOnlyKeys, key) < 0;
 
     /// <summary>
-    /// How a section names a voice: the bare style for Supertonic, the qualified
-    /// id for Piper, and never the speaker.
+    /// How a section names a voice: only Supertonic (and legacy unqualified ids)
+    /// stay bare; every other engine (<c>piper:</c>, <c>kokoro:</c>, <c>phonon:</c>,
+    /// <c>bluetts:</c>) is stored qualified without any <c>#speaker</c> suffix.
     ///
-    /// <para>The style form is what the Windows engine's own <c>PerVoice</c>
-    /// already uses, so one settings.json keeps working on both platforms. The
-    /// speaker is left out because it selects who speaks rather than how, and
-    /// 904 sections for one voice is not a file anybody can read.</para>
+    /// <para>The bare style form is what the Windows engine's own <c>PerVoice</c>
+    /// already uses for Supertonic, so one settings.json keeps working on both
+    /// platforms. The speaker is left out because it selects who speaks rather than
+    /// how, and 904 sections for one voice is not a file anybody can read.</para>
     /// </summary>
     public static string KeyFor(VoiceId voice) =>
-        voice.Engine == VoiceEngine.Piper
-            ? new VoiceId(VoiceEngine.Piper, voice.Bare).ToString()
-            : voice.Bare;
+        voice.Engine is VoiceEngine.Supertonic or VoiceEngine.Unspecified
+            ? voice.Bare
+            : new VoiceId(voice.Engine, voice.Bare).ToString();
 
     /// <summary>The engine name a scope section uses.</summary>
-    public static string EngineNameFor(VoiceId voice, bool isPiper) =>
-        isPiper || voice.Engine == VoiceEngine.Piper ? PiperEngine : "supertonic";
+    public static string EngineNameFor(VoiceId voice, bool isPiper = false) =>
+        voice.Engine != VoiceEngine.Unspecified
+            ? EngineCapabilities.KeyFor(voice.Engine)
+            : (isPiper ? PiperEngine : EngineCapabilities.Supertonic.Key);
 
     /// <summary>One override section, or null when it is not there.</summary>
     public static JsonObject? Section(JsonObject? root, string section, string name) =>

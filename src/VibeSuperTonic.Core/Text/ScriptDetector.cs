@@ -97,6 +97,7 @@ public static class ScriptDetector
         new("uk", "Ukrainian", Cyrl),
         new("vi", "Vietnamese", Latn),
         new("cy", "Welsh", Latn),
+        new("yi", "Yiddish", Hebr),
     ];
 
     private struct RawSpan

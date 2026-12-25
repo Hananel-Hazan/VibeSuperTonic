@@ -120,3 +120,62 @@ public sealed record PiperOptions(
     int SpeakerId = 0,
     float SilenceSeconds = 0.3f)
     : SynthesisOptions(VoiceId, SilenceSeconds);
+
+/// <summary>
+/// Per-utterance options for Kokoro 82M (timestamped, 24 kHz, Apache 2.0).
+/// </summary>
+/// <param name="VoiceId">Kokoro voice key, e.g. <c>af_heart</c>.</param>
+/// <param name="Language">Kokoro language tag, e.g. <c>en-us</c>, <c>en-gb</c>, <c>es</c>, <c>fr</c>, <c>hi</c>, <c>it</c>, <c>pt-br</c>, <c>zh</c>, <c>ja</c>.</param>
+/// <param name="Speed">Native Kokoro speed tensor value (1.0 = normal pace).</param>
+/// <param name="SilenceSeconds">Silence appended between internally split sub-chunks.</param>
+public sealed record KokoroOptions(
+    string VoiceId,
+    string Language = "en-us",
+    float Speed = 1.0f,
+    float SilenceSeconds = 0.3f)
+    : SynthesisOptions(VoiceId, SilenceSeconds);
+
+/// <summary>
+/// Per-utterance options for Phonon 31M (streaming English TTS, 24 kHz, Apache 2.0).
+/// Phonon has no native speed tensor; all user speed adjustment is applied via
+/// Sonic in <c>StreamingChunkPostProcessor</c>.
+/// </summary>
+/// <param name="VoiceId">Phonon voice key from the Apache-2.0 voice prompt catalog.</param>
+/// <param name="Temperature">Sampling temperature (<c>0</c> = greedy deterministic decoding).</param>
+/// <param name="TopK">Top-K token sampling cutoff when <paramref name="Temperature"/> &gt; 0.</param>
+/// <param name="MaxFrames">Safety cap on generated Mimi audio frames to guard against missed EOS.</param>
+/// <param name="EosThreshold">EOS logit threshold used to stop autoregressive generation cleanly.</param>
+/// <param name="Seed">Optional deterministic PRNG seed for parity and regression testing.</param>
+/// <param name="SilenceSeconds">Silence appended between internally split sub-chunks.</param>
+public sealed record PhononOptions(
+    string VoiceId,
+    float Temperature = 0.7f,
+    int TopK = 50,
+    int MaxFrames = 500,
+    float EosThreshold = 4.0f,
+    int? Seed = null,
+    float SilenceSeconds = 0.3f)
+    : SynthesisOptions(VoiceId, SilenceSeconds);
+
+/// <summary>
+/// Per-utterance options for BlueTTS V3 (multilingual EN/HE/ES/IT/DE/RU/YI, 44.1 kHz, MIT + Apache 2.0).
+/// </summary>
+/// <param name="VoiceId">BlueTTS voice key (built-in or local cloned voice).</param>
+/// <param name="Language">Primary utterance language code (e.g. <c>he</c>, <c>en</c>, <c>yi</c>).</param>
+/// <param name="TotalStep">Flow-matching / diffusion step count (default 10).</param>
+/// <param name="Speed">Model-side speed multiplier (combined with per-language calibration).</param>
+/// <param name="CfgScale">Classifier-free guidance scale (default 1.0).</param>
+/// <param name="AllowInlineCodeSwitch">
+/// When true, <c>BlueTtsSynthesizer</c> handles inline Latin spans inside Hebrew runs
+/// internally without injecting markup tags into <c>SentenceChunker</c> or <c>BoundaryPlanner</c>.
+/// </param>
+/// <param name="SilenceSeconds">Silence appended between internally split sub-chunks.</param>
+public sealed record BlueTtsOptions(
+    string VoiceId,
+    string Language = "en",
+    int TotalStep = 10,
+    float Speed = 1.0f,
+    float CfgScale = 1.0f,
+    bool AllowInlineCodeSwitch = false,
+    float SilenceSeconds = 0.3f)
+    : SynthesisOptions(VoiceId, SilenceSeconds);

@@ -2,6 +2,7 @@ using Microsoft.ML.OnnxRuntime;
 using Supertonic;
 using VibeSuperTonic.Core.Audio;
 using VibeSuperTonic.Core.Synthesis;
+using VibeSuperTonic.Onnx.Shared;
 
 namespace VibeSuperTonic.Onnx.Ort;
 
