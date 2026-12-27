@@ -60,6 +60,22 @@ if (-not (Test-Path -LiteralPath $manifest)) {
     }
 }
 
+foreach ($catName in @('kokoro-voices.json', 'phonon-voices.json')) {
+    $catPath = Join-Path $Tree $catName
+    if (-not (Test-Path -LiteralPath $catPath)) {
+        Fail "$catName is missing from the tree"
+    } else {
+        try {
+            $catJson = Get-Content -Raw -LiteralPath $catPath | ConvertFrom-Json
+            $catVoices = @($catJson.voices)
+            if ($catVoices.Count -eq 0) { Fail "$catName lists no voices" }
+            else { Info "${catName}: $($catVoices.Count) voices" }
+        } catch {
+            Fail "$catName does not parse: $($_.Exception.Message)"
+        }
+    }
+}
+
 # --- 2. one version, read off the files in the box ----------------------------
 function ProductVersion([string]$path) {
     if (-not (Test-Path -LiteralPath $path)) { return "MISSING" }
@@ -153,9 +169,9 @@ if ($shippedModels.Count -gt 0) {
 } else {
     Info "models\: empty"
 }
-$strayOnnx = @(Get-ChildItem -LiteralPath $Tree -Recurse -Filter *.onnx -File -ErrorAction SilentlyContinue)
+$strayOnnx = @(Get-ChildItem -LiteralPath $Tree -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*.onnx' -or $_.Name -like '*.onnx_data' })
 if ($strayOnnx.Count -gt 0) {
-    Fail "tree holds $($strayOnnx.Count) .onnx file(s), first $($strayOnnx[0].FullName.Substring($Tree.Length + 1)): model weights must not ship anywhere in the ZIP"
+    Fail "tree holds $($strayOnnx.Count) .onnx/.onnx_data file(s), first $($strayOnnx[0].FullName.Substring($Tree.Length + 1)): model weights must not ship anywhere in the ZIP"
 }
 
 # --- 5. no debug symbols or debug DLLs where the packer strips them -------------

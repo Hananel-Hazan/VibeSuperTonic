@@ -30,7 +30,7 @@ using VibeSuperTonic.Core.Telemetry;
 //   vst-ctl render "text" --out f.mp3   export a file (wav; mp3, aac, flac via ffmpeg)
 //   vst-ctl voices              what is installed, and what the catalog offers
 //   vst-ctl voice install ID    download a catalog voice and calibrate it
-//   vst-ctl voice remove ID     delete an installed Piper voice
+//   vst-ctl voice remove ID     delete an installed downloadable voice (Piper/Kokoro/Phonon)
 //   vst-ctl shutdown            stop the daemon; the next press starts it again
 //
 // It holds no state. The daemon decides what a toggle means, which is what
@@ -547,17 +547,17 @@ static void PrintUsage() =>
                        underruns, memory, last error. A table; --json for one line
           benchmark    measure this machine's best thread count and record it
           voices       list installed voices and what the catalog offers
-          voice install ID   download a catalog voice and calibrate it
-          voice remove ID    delete an installed Piper voice
+          voice install ID   download a catalog voice (Piper, Kokoro, or Phonon)
+          voice remove ID    delete an installed Piper, Kokoro, or Phonon voice
           shutdown     stop the daemon; the next hotkey press starts it again
 
         Options:
           --voice ID   (`--voice=ID` works too, for every option with a value)
                        speak with this voice — a Supertonic style (M1) or an
-                       installed Piper voice (en_US-lessac-medium), which also
-                       chooses the engine
-          --language C speak Supertonic in this language (de, fr, ja); a Piper
-                       voice ignores it, since the model is the language
+                       installed Piper/Kokoro/Phonon voice (e.g. kokoro:af_heart,
+                       phonon:ada, en_US-lessac-medium), which also chooses the engine
+          --language C speak Supertonic in this language (de, fr, ja); fixed-language
+                       voices (Piper, Kokoro, Phonon) use their own trained language
           --rate N     render at a speech-dispatcher rate, -100..100, adjusting
                        whatever settings.json asks for. `render` only; 0 changes
                        nothing. This is what carries a screen reader's speed.
@@ -944,7 +944,7 @@ static void PrintVoices(VoicesPayload list)
             if (v.Quality is { } q) bits.Add(q);
             if (v.Language is { } lang) bits.Add(lang);
             if (v.SampleRate is { } rate) bits.Add($"{rate / 1000} kHz");
-            if (v.Bytes is > 0) bits.Add($"{v.Bytes / (1024 * 1024)} MB");
+            if (v.Bytes is > 0) bits.Add(FormatSize(v.Bytes.Value));
             if (v.EstimatedRamMb is > 0) bits.Add($"~{v.EstimatedRamMb} MB RAM");
             if (v.Licence is { } lic) bits.Add(lic);
             // "styles" for Supertonic and "speakers" for multi-speaker voices, because they are
@@ -979,9 +979,10 @@ static void PrintVoices(VoicesPayload list)
                      }))
             {
                 string nc = v.LicenceClass == "nc" ? "  NON-COMMERCIAL" : "";
+                string sizeStr = v.Bytes is > 0 ? FormatSize(v.Bytes.Value) : "";
                 Console.WriteLine(
                     $"      {v.Id,-38} {v.Quality,-6} {v.SampleRate / 1000,2} kHz " +
-                    $"{v.Bytes / (1024 * 1024),4} MB  {v.Licence}{nc}");
+                    $"{sizeStr,7}  {v.Licence}{nc}");
             }
         }
     }
@@ -1168,6 +1169,11 @@ static int RunDiagnosticsBundle(StreamReader reader, StreamWriter writer, string
 /// return when stderr is a terminal, and printed as ordinary lines when it is
 /// not: a log file full of \r is worse than no bar at all.</para>
 /// </summary>
+static string FormatSize(long bytes) =>
+    bytes >= 1024 * 1024
+        ? $"{bytes / (1024 * 1024)} MB"
+        : $"{Math.Max(1, (bytes + 512) / 1024)} KB";
+
 static int RunVoiceInstall(StreamReader reader)
 {
     bool tty = !Console.IsErrorRedirected;
@@ -1199,8 +1205,9 @@ static int RunVoiceInstall(StreamReader reader)
             else if (p.BytesTotal > 0)
             {
                 double pct = 100.0 * p.BytesReceived / p.BytesTotal;
-                string bar = $"  {p.File} {p.BytesReceived / (1024 * 1024),4}/" +
-                             $"{p.BytesTotal / (1024 * 1024)} MB  {pct,5:F1}%";
+                string bar = p.BytesTotal >= 1024 * 1024
+                    ? $"  {p.File} {p.BytesReceived / (1024 * 1024),4}/{p.BytesTotal / (1024 * 1024)} MB  {pct,5:F1}%"
+                    : $"  {p.File} {p.BytesReceived / 1024,4}/{Math.Max(1, (p.BytesTotal + 512) / 1024)} KB  {pct,5:F1}%";
                 if (tty) { Console.Error.Write($"\r{bar}   "); wroteBar = true; }
                 else Console.Error.WriteLine(bar);
             }

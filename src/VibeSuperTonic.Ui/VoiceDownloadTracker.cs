@@ -35,7 +35,9 @@ internal sealed class VoiceDownloadTracker
         if (progress.BytesTotal <= 0) return;
 
         ProgressFraction = Math.Clamp((double)progress.BytesReceived / progress.BytesTotal, 0, 1);
-        StatusText = $"{progress.BytesReceived / (1024 * 1024)}/{progress.BytesTotal / (1024 * 1024)} MB";
+        StatusText = progress.BytesTotal >= 1024 * 1024
+            ? $"{progress.BytesReceived / (1024 * 1024)}/{progress.BytesTotal / (1024 * 1024)} MB"
+            : $"{progress.BytesReceived / 1024}/{Math.Max(1, (progress.BytesTotal + 512) / 1024)} KB";
     }
 
     public void Complete()
@@ -45,9 +47,14 @@ internal sealed class VoiceDownloadTracker
         StatusText = "";
     }
 
-    private static bool Matches(string a, string b) =>
-        string.Equals(a, b, StringComparison.Ordinal)
-        || (VoiceId.TryParse(a, out var va)
-            && VoiceId.TryParse(b, out var vb)
-            && string.Equals(va.Bare, vb.Bare, StringComparison.OrdinalIgnoreCase));
+    private static bool Matches(string a, string b)
+    {
+        if (string.Equals(a, b, StringComparison.Ordinal))
+            return true;
+        if (!VoiceId.TryParse(a, out var va) || !VoiceId.TryParse(b, out var vb))
+            return false;
+        if (va.Engine != VoiceEngine.Unspecified && vb.Engine != VoiceEngine.Unspecified && va.Engine != vb.Engine)
+            return false;
+        return string.Equals(va.Bare, vb.Bare, StringComparison.OrdinalIgnoreCase);
+    }
 }

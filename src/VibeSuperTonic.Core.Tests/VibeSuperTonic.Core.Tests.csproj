@@ -44,6 +44,10 @@
     -->
     <None Include="..\..\piper-voices.json" Link="Resources\piper-voices.json"
           CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\kokoro-voices.json" Link="Resources\kokoro-voices.json"
+          CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\phonon-voices.json" Link="Resources\phonon-voices.json"
+          CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

@@ -40,5 +40,7 @@
     <Project Path="spike/piper-render/PiperRender.csproj" />
     <Project Path="spike/piper-phonemes/PiperPhonemes.csproj" />
     <Project Path="spike/phonikud-parity/PhonikudParity.csproj" />
+    <Project Path="spike/kokoro-parity/KokoroParity.csproj" />
+    <Project Path="spike/phonon-parity/PhononParity.csproj" />
   </Folder>
 </Solution>

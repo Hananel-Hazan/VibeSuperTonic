@@ -198,6 +198,16 @@ cp "$root/models-manifest.json" "$staging/models-manifest.json"
        Generate it with: python3 build/gen-piper-catalog.py"
 cp "$root/piper-voices.json" "$staging/piper-voices.json"
 
+# Kokoro 82M (Stage 2) and Phonon 31M (Stage 3) voice catalogs: metadata + SHA-256
+# pins only, zero model weights bundled.
+[[ -f "$root/kokoro-voices.json" ]] || die "kokoro-voices.json missing from $root.
+       Generate it with: python3 build/gen-kokoro-catalog.py"
+cp "$root/kokoro-voices.json" "$staging/kokoro-voices.json"
+
+[[ -f "$root/phonon-voices.json" ]] || die "phonon-voices.json missing from $root.
+       Generate it with: python3 build/gen-phonon-catalog.py"
+cp "$root/phonon-voices.json" "$staging/phonon-voices.json"
+
 # The installer, and the keybinding logic it sources. Phase 5 wrote how to bind;
 # the installer knows where things landed — the absolute path is only knowable at
 # install time, which is why the split exists.
@@ -359,11 +369,11 @@ if [[ -n "$found_models" ]]; then
        first run behind the OpenRAIL-M acceptance, and shipping them makes that
        screen a lie."
 fi
-# A belt-and-braces sweep: an .onnx anywhere in the tree means something copied
+# A belt-and-braces sweep: an .onnx or .onnx_data anywhere in the tree means something copied
 # a model in by a route models/ does not cover.
-found_onnx="$(find "$staging" -name '*.onnx')"
+found_onnx="$(find "$staging" \( -name '*.onnx' -o -name '*.onnx_data' \))"
 if [[ -n "$found_onnx" ]]; then
-    die "an .onnx file is in the staging tree; the archive must ship no models"
+    die "an .onnx/.onnx_data file is in the staging tree; the archive must ship no models"
 fi
 info "models/ is empty, as it must be"
 
@@ -379,22 +389,29 @@ info "models/ is empty, as it must be"
 # person — and all three produce a catalog that loads perfectly and is wrong,
 # which is this packer's whole reason for existing.
 _assert_catalog() {
-    local file="$staging/piper-voices.json"
-    local bytes
-    bytes=$(stat -c%s "$file")
-
-    # A catalog of 60-odd voices is metadata of a few dozen KB. A megabyte means something other than
-    # metadata got in.
-    (( bytes < 1048576 )) || die "piper-voices.json is $(numfmt --to=iec "$bytes").
-       A catalog is metadata; this is large enough to be carrying voice data."
-
-    command -v python3 >/dev/null || die "python3 is needed to check piper-voices.json.
-       It is the same interpreter build/gen-piper-catalog.py runs on. Skipping the
+    command -v python3 >/dev/null || die "python3 is needed to check the voice catalogs.
+       It is the same interpreter build/gen-*-catalog.py runs on. Skipping the
        check is not an option: an unverified catalog ships voices that download
        without a hash."
 
-    python3 "$root/build/check-piper-catalog.py" "$file" \
-        || die "piper-voices.json did not pass its checks"
+    local pair name script file bytes
+    for pair in \
+        "piper-voices.json:check-piper-catalog.py" \
+        "kokoro-voices.json:check-kokoro-catalog.py" \
+        "phonon-voices.json:check-phonon-catalog.py"; do
+        name="${pair%%:*}"
+        script="${pair#*:}"
+        file="$staging/$name"
+        [[ -f "$file" ]] || die "$name is missing from $staging"
+        bytes=$(stat -c%s "$file")
+
+        # Catalogs are pure metadata (tens/hundreds of KB). >= 1 MiB means weight data leaked in.
+        (( bytes < 1048576 )) || die "$name is $(numfmt --to=iec "$bytes").
+       A catalog is metadata; this is large enough to be carrying voice data."
+
+        python3 "$root/build/$script" "$file" \
+            || die "$name did not pass its checks"
+    done
 }
 _assert_catalog
 
@@ -595,15 +612,23 @@ _assert_espeak() {
     mapfile -t voices < <(python3 -c '
 import json, sys
 c = json.load(open(sys.argv[1]))
-v = sorted({
+v = {
     e.get("espeakVoice", "")
     for e in c["voices"]
     if str(e.get("phonemeType") or "espeak").strip().lower() == "espeak"
-} - {""})
+} - {""}
+kc = json.load(open(sys.argv[2]))
+for e in kc.get("voices", []):
+    if str(e.get("phonemizer") or "").strip().lower() == "espeak":
+        ev = str(e.get("espeakVoice") or "").strip()
+        if ev.lower() in ("ja", "zh", "cmn"):
+            sys.exit(f"kokoro catalog illegally requests espeak for CJK voice: {ev}")
+        if ev:
+            v.add(ev)
 if not v:
-    sys.exit("the catalog names no espeakVoice")
-print("\n".join(v))
-' "$staging/piper-voices.json")
+    sys.exit("the catalogs name no espeakVoice")
+print("\n".join(sorted(v)))
+' "$staging/piper-voices.json" "$staging/kokoro-voices.json")
 
     # mapfile's exit status is mapfile's, NOT the process substitution's, so a
     # python that died leaves an EMPTY array and a `|| die` that never fires —
@@ -825,21 +850,38 @@ info "glibc floor $glibc_max (${glibc_worst#$staging/}) — Ubuntu 22.04+, Debia
 step "Writing INSTALL.txt and LICENSE-MODELS.txt…"
 
 cat > "$staging/LICENSE-MODELS.txt" <<'EOF'
-The VibeSuperTonic code is MIT licensed. This file is about the SUPERTONIC
-VOICE MODELS, which are a separate matter — see also LICENSE-PHONEMIZER.txt for
-espeak-ng, which is GPL-3.0-or-later and IS in this archive, and the Voices tab
-for the Piper voices, each of which carries its own terms.
+The VibeSuperTonic code is MIT licensed. This file is about the NEURAL VOICE
+MODELS, which are NOT included in this archive — see also LICENSE-PHONEMIZER.txt
+for espeak-ng (GPL-3.0-or-later, bundled in espeak/) and the Voices tab for
+individual voice licences.
 
-The neural voice models are NOT included in this archive. They are downloaded on
-first run, directly from Hugging Face, and are distributed by Supertone, Inc.
-under the OpenRAIL-M license. By accepting the download on the first-run screen
-you agree to Supertone's terms:
+1. Supertonic (OpenRAIL-M)
+   Downloaded on first run directly from Hugging Face, distributed by
+   Supertone, Inc. under the OpenRAIL-M license. By accepting the download on
+   the first-run screen you agree to Supertone's terms:
 
-  https://huggingface.co/Supertone/supertonic-3
+     https://huggingface.co/Supertone/supertonic-3
 
-VibeSuperTonic does not redistribute the models. The SHA-256 hashes pinned in
-models-manifest.json are verified after download, which is what prevents
-tampering in transit.
+   Verified against pinned SHA-256 hashes in models-manifest.json.
+
+2. Piper & Phonikud voices (per-voice licences + MIT diacritizer)
+   Downloaded on demand via piper-voices.json. Each voice carries its own terms
+   (most CC0 / permissive; a few NonCommercial), shown before download. Hebrew
+   Phonikud voices additionally download the MIT-licensed Phonikud ONNX
+   diacritizer on demand.
+
+3. Kokoro 82M (Apache-2.0 + MIT/Apache-2.0 lexicons)
+   Downloaded on demand via kokoro-voices.json (onnx-community/Kokoro-82M-v1.0-
+   ONNX-timestamped, Apache-2.0). Optional/CJK pronunciation lexicons download
+   on demand under Apache-2.0 (hexgrad/misaki) and MIT (mozillazg/pinyin-data,
+   phrase-pinyin-data, davidluzgouveia/kanji-data).
+
+4. Phonon 31M Streaming English (Apache-2.0)
+   Downloaded on demand via phonon-voices.json (onnx-community/phonon-31m-en-ONNX
+   and gradium/phonon-voices, Apache-2.0).
+
+VibeSuperTonic does not redistribute any model weights. Every download is
+verified against pinned SHA-256 hashes before use.
 EOF
 
 # The phonemiser's licence and the source offer (P5). A SEPARATE FILE from
@@ -948,10 +990,10 @@ VibeSuperTonic's own code is MIT (with CC BY 4.0 attribution for the C# port
 of thewh1teagle/phonikud Hebrew G2P — see LICENSE.txt and LICENSE-PHONEMIZER.txt).
 This archive also contains espeak-ng, which is GPL-3.0-or-later, so the archive
 AS A WHOLE is under those terms — see LICENSE-PHONEMIZER.txt, which also says
-where to get its source. No voice models are in here at all: the Supertonic
-voices download on first run under Supertone's OpenRAIL-M terms
-(LICENSE-MODELS.txt), and each Piper voice carries its own licence, shown in
-the Voices tab before anything is downloaded.
+where to get its source. No voice models are in here at all: the Supertonic voices download on first run
+under Supertone's OpenRAIL-M terms (LICENSE-MODELS.txt), Piper voices each carry
+their own licence, and Kokoro 82M and Phonon 31M download on demand under the
+Apache-2.0 licence — all shown in the Voices tab before anything is downloaded.
 
 
 UPGRADING? STOP THE DAEMON FIRST
@@ -1044,12 +1086,15 @@ If a hotkey does nothing, the daemon's log is the place to look:
 
 Other voices, other languages
 -----------------------------
-The ten Supertonic voices speak 31 languages (each voice speaks all 31). For
-anything else there are @PIPER_VOICES@ Piper voices across @PIPER_LANGS@
-languages/locales, 60 to 115 MB each, downloaded on request.
+The ten Supertonic voices speak 31 languages (each voice speaks all 31). Beyond
+Supertonic, VibeSuperTonic offers on-demand downloads for:
+
+  - @PIPER_VOICES@ Piper voices across @PIPER_LANGS@ languages/locales (60 to 115 MB each)
+  - @KOKORO_VOICES@ Kokoro 82M timestamped voices across 8 languages (Apache-2.0, 24 kHz)
+  - @PHONON_VOICES@ Phonon 31M streaming English voices (Apache-2.0, 24 kHz, low latency)
 
     ./vst-ctl voices                                 what is installed, and what is offered
-    ./vst-ctl voice install <id> --accept-licence    download one and calibrate it
+    ./vst-ctl voice install <id> --accept-licence    download one (e.g. kokoro:af_heart, phonon:<id>)
     ./vst-ctl voice remove <id>                      delete one
 
 Or use the Voices tab in the window, which is those same verbs with the licence
@@ -1232,14 +1277,22 @@ piper_counts="$(python3 -c '
 import json, sys
 v = json.load(open(sys.argv[1]))["voices"]
 nc = sum(1 for e in v if e.get("licence", {}).get("class") == "nc")
-print(len(v), len({e["language"]["code"] for e in v}), nc)
-' "$staging/piper-voices.json")"
-read -r piper_n piper_langs piper_nc <<<"$piper_counts"
-[[ "$piper_n" =~ ^[0-9]+$ && "$piper_langs" =~ ^[0-9]+$ && "$piper_nc" =~ ^[0-9]+$ ]] \
-    || die "could not count the catalog's voices for INSTALL.txt (got: $piper_counts)"
-sed -i -e "s/@PIPER_VOICES@/$piper_n/" -e "s/@PIPER_LANGS@/$piper_langs/" -e "s/@PIPER_NC_VOICES@/$piper_nc/" "$staging/INSTALL.txt"
-[[ "$(grep -c '@PIPER_' "$staging/INSTALL.txt" || true)" == 0 ]] \
-    || die "INSTALL.txt still has an unreplaced @PIPER_ placeholder"
+kv = len(json.load(open(sys.argv[2]))["voices"])
+pv = len(json.load(open(sys.argv[3]))["voices"])
+print(len(v), len({e["language"]["code"] for e in v}), nc, kv, pv)
+' "$staging/piper-voices.json" "$staging/kokoro-voices.json" "$staging/phonon-voices.json")"
+read -r piper_n piper_langs piper_nc kokoro_n phonon_n <<<"$piper_counts"
+[[ "$piper_n" =~ ^[0-9]+$ && "$piper_langs" =~ ^[0-9]+$ && "$piper_nc" =~ ^[0-9]+$ && "$kokoro_n" =~ ^[0-9]+$ && "$phonon_n" =~ ^[0-9]+$ ]] \
+    || die "could not count the catalogs' voices for INSTALL.txt (got: $piper_counts)"
+sed -i \
+    -e "s/@PIPER_VOICES@/$piper_n/" \
+    -e "s/@PIPER_LANGS@/$piper_langs/" \
+    -e "s/@PIPER_NC_VOICES@/$piper_nc/" \
+    -e "s/@KOKORO_VOICES@/$kokoro_n/" \
+    -e "s/@PHONON_VOICES@/$phonon_n/" \
+    "$staging/INSTALL.txt"
+[[ "$(grep -c -E '@(PIPER|KOKORO|PHONON)_' "$staging/INSTALL.txt" || true)" == 0 ]] \
+    || die "INSTALL.txt still has an unreplaced catalog placeholder"
 
 # ------------------------------------------------------------------ install.sh
 #

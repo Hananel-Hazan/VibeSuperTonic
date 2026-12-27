@@ -89,6 +89,25 @@ public sealed class Stage0BMultiEngineVoiceTests : IDisposable
     }
 
     [Fact]
+    public void M2_InstalledVoices_ignores_partial_Phonon_install_missing_mimi_or_tokenizer()
+    {
+        Directory.CreateDirectory(Path.Combine(Models, "phonon", "voices"));
+        File.WriteAllText(Path.Combine(Models, "phonon", "model_int8.onnx"), "x");
+        File.WriteAllBytes(Path.Combine(Models, "phonon", "voices", "broken.bin"), new byte[64]);
+
+        var scanner = new InstalledVoices(Models);
+        Assert.DoesNotContain(scanner.Read(), v => v.RenderVoice.StartsWith("phonon:", StringComparison.Ordinal));
+
+        // Completing the required shared assets makes phonon:broken appear without recreating InstalledVoices.
+        File.WriteAllText(Path.Combine(Models, "phonon", "model_int8.onnx_data"), "x");
+        File.WriteAllText(Path.Combine(Models, "phonon", "mimi_decoder.onnx"), "x");
+        File.WriteAllText(Path.Combine(Models, "phonon", "mimi_decoder.onnx_data"), "x");
+        File.WriteAllText(Path.Combine(Models, "phonon", "tokenizer.json"), "{}");
+
+        Assert.Contains(scanner.Read(), v => v.Name == "phonon-broken" && v.RenderVoice == "phonon:broken");
+    }
+
+    [Fact]
     public void VoiceList_Resolve_matches_kokoro_by_name_and_by_symbolic_gender()
     {
         var list = VoiceList.Build(

@@ -399,6 +399,7 @@ public sealed class VoicesTab : UserControl
             (quality == "any tier" || string.Equals(v.Quality, quality, StringComparison.OrdinalIgnoreCase)) &&
             (search.Length == 0
              || v.Id.Contains(search, StringComparison.OrdinalIgnoreCase)
+             || (v.Name ?? "").Contains(search, StringComparison.OrdinalIgnoreCase)
              || (v.Language ?? "").Contains(search, StringComparison.OrdinalIgnoreCase)
              || (v.Engine ?? "").Contains(search, StringComparison.OrdinalIgnoreCase))).ToList();
 
@@ -429,7 +430,7 @@ public sealed class VoicesTab : UserControl
         if (v.Quality is { } q) bits.Add(q);
         if (v.Language is { } lang) bits.Add(lang);
         if (v.SampleRate is { } rate) bits.Add($"{rate / 1000} kHz");
-        if (v.Bytes is > 0) bits.Add($"{v.Bytes / (1024 * 1024)} MB");
+        if (v.Bytes is > 0) bits.Add(FormatSize(v.Bytes.Value));
         int ramMb = v.EstimatedRamMb ?? desc.EstimatedRamMb();
         if (ramMb > 0) bits.Add($"~{ramMb} MB RAM");
         if (v.Licence is { } lic) bits.Add(lic);
@@ -584,7 +585,7 @@ public sealed class VoicesTab : UserControl
         var availDesc = EngineCapabilities.For(v.Engine);
         if (!string.IsNullOrWhiteSpace(v.Quality)) detailBits.Add(v.Quality);
         if (v.SampleRate is > 0) detailBits.Add($"{v.SampleRate.Value / 1000} kHz");
-        if (v.Bytes is > 0) detailBits.Add($"{v.Bytes.Value / (1024 * 1024)} MB");
+        if (v.Bytes is > 0) detailBits.Add(FormatSize(v.Bytes.Value));
         int availRam = v.EstimatedRamMb ?? availDesc.EstimatedRamMb();
         if (availRam > 0) detailBits.Add($"~{availRam} MB RAM");
         var details = string.Join(" · ", detailBits);
@@ -626,6 +627,11 @@ public sealed class VoicesTab : UserControl
         return cell;
     }
 
+    private static string FormatSize(long bytes) =>
+        bytes >= 1024 * 1024
+            ? $"{bytes / (1024 * 1024)} MB"
+            : $"{Math.Max(1, (bytes + 512) / 1024)} KB";
+
     /// <summary>
     /// Language-appropriate sample sentence so Hebrew, Japanese, Ukrainian, etc.
     /// voices are auditioned in their own language rather than English.
@@ -637,6 +643,25 @@ public sealed class VoicesTab : UserControl
         {
             if (string.Equals(v.Engine, EngineCapabilities.BlueTts.Key, StringComparison.OrdinalIgnoreCase))
                 lang = "he";
+            else if (string.Equals(v.Engine, EngineCapabilities.Phonon.Key, StringComparison.OrdinalIgnoreCase))
+                lang = "en";
+            else if (string.Equals(v.Engine, EngineCapabilities.Kokoro.Key, StringComparison.OrdinalIgnoreCase))
+            {
+                string bare = VoiceId.Parse(v.Id).Bare;
+                lang = bare.Length > 0 ? char.ToLowerInvariant(bare[0]) switch
+                {
+                    'a' => "en-US",
+                    'b' => "en-GB",
+                    'e' => "es",
+                    'f' => "fr",
+                    'h' => "hi",
+                    'i' => "it",
+                    'j' => "ja",
+                    'p' => "pt",
+                    'z' => "zh",
+                    _ => "en-US",
+                } : "en-US";
+            }
             else if (string.Equals(v.Engine, EngineCapabilities.Piper.Key, StringComparison.OrdinalIgnoreCase))
             {
                 string bare = VoiceId.Parse(v.Id).Bare;
@@ -1025,7 +1050,7 @@ public sealed class VoicesTab : UserControl
         var summaryBits = new List<string>();
         if (!string.IsNullOrWhiteSpace(v.Language)) summaryBits.Add(v.Language);
         if (!string.IsNullOrWhiteSpace(v.Quality)) summaryBits.Add(v.Quality);
-        if (v.Bytes is > 0) summaryBits.Add($"{v.Bytes.Value / (1024 * 1024)} MB");
+        if (v.Bytes is > 0) summaryBits.Add(FormatSize(v.Bytes.Value));
         int confirmRam = v.EstimatedRamMb ?? EngineCapabilities.For(v.Engine).EstimatedRamMb();
         if (confirmRam > 0) summaryBits.Add($"~{confirmRam} MB RAM");
         if (v.SampleRate is > 0) summaryBits.Add($"at {v.SampleRate.Value / 1000} kHz");

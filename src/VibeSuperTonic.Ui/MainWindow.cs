@@ -5,6 +5,7 @@ using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Threading;
 using VibeSuperTonic.Core.Models;
+using VibeSuperTonic.Core.Synthesis.Phonon;
 using VibeSuperTonic.Core.Session;
 using VibeSuperTonic.Core.Ipc;
 
@@ -397,15 +398,46 @@ public sealed class MainWindow : Window
         }
         catch { }
 
-        foreach (string engineDir in new[] { "kokoro", "phonon", "bluetts" })
+        foreach (var (engineDir, patterns) in new (string, string[])[]
+        {
+            ("kokoro", ["*.bin"]),
+            ("phonon", ["*.bin", "*.json"]),
+            ("bluetts", ["*.json", "*.bin"]),
+        })
         {
             try
             {
                 string dir = Path.Combine(modelsRoot, engineDir);
-                if (Directory.Exists(dir)
-                    && Directory.EnumerateFiles(dir, "*.onnx", SearchOption.TopDirectoryOnly).Any())
+                if (!Directory.Exists(dir)
+                    || !Directory.EnumerateFiles(dir, "*.onnx", SearchOption.TopDirectoryOnly).Any())
                 {
+                    continue;
+                }
+
+                if (engineDir == "phonon")
+                {
+                    bool hasRealMarker = File.Exists(PhononAssets.Int8ModelPathFor(modelsRoot))
+                                         || File.Exists(PhononAssets.Fp32ModelPathFor(modelsRoot))
+                                         || File.Exists(PhononAssets.MimiDecoderPathFor(modelsRoot));
+                    if (hasRealMarker && !PhononAssets.HasAnyModelAssets(modelsRoot))
+                        continue;
+                }
+
+                if (engineDir == "kokoro" && File.Exists(Path.Combine(dir, "voices.bin")))
                     return true;
+
+                string voicesDir = Path.Combine(dir, "voices");
+                if (!Directory.Exists(voicesDir))
+                    continue;
+
+                foreach (string pattern in patterns)
+                {
+                    foreach (string vf in Directory.EnumerateFiles(voicesDir, pattern, SearchOption.TopDirectoryOnly))
+                    {
+                        string stem = Path.GetFileNameWithoutExtension(vf);
+                        if (!string.IsNullOrEmpty(stem) && StorePath.IsSafeVoiceId(stem) && stem.Length == stem.Trim().Length)
+                            return true;
+                    }
                 }
             }
             catch { }

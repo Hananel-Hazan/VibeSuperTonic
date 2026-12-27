@@ -40,6 +40,8 @@ on:
       - 'global.json'
       - 'build/desktop/**'
       - 'piper-voices.json'
+      - 'kokoro-voices.json'
+      - 'phonon-voices.json'
       - '.github/workflows/flathub.yml'
   workflow_dispatch:
 

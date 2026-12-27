@@ -8,12 +8,15 @@ using VibeSuperTonic.Core.Ipc;
 using VibeSuperTonic.Core.Session;
 using VibeSuperTonic.Core.Settings;
 using VibeSuperTonic.Core.Synthesis;
+using VibeSuperTonic.Core.Synthesis.Kokoro;
 using VibeSuperTonic.Core.Synthesis.Piper;
 using VibeSuperTonic.Core.Telemetry;
 using VibeSuperTonic.Daemon;
 using VibeSuperTonic.Linux.Audio;
 using VibeSuperTonic.Onnx.Ort;
 using VibeSuperTonic.Onnx.Shared;
+using VibeSuperTonic.Onnx.Shared.Kokoro;
+using VibeSuperTonic.Onnx.Shared.Phonon;
 using VibeSuperTonic.Onnx.Shared.Piper;
 using VibeSuperTonic.Piper;
 
@@ -391,6 +394,39 @@ using var engines = new EngineRegistry(
     tryUnloadPhonikudGuarded: canUnload => phonikudPhonemizer.TryUnloadWhenIdle(canUnload),
     phonikudRamMb: () => phonikudPhonemizer.ResidentRamMb);
 
+// ------------------------------------------------------------ Kokoro & Phonon
+//
+// Zero eager startup cost: neither provider opens ONNX weights, lexicons, or
+// espeak-ng until a Kokoro or Phonon voice is actually requested.
+var kokoroEspeak = new Lazy<KokoroEspeakPhonemizer>(
+    () => new KokoroEspeakPhonemizer(phonemizer.Value),
+    LazyThreadSafetyMode.ExecutionAndPublication);
+var kokoroPhonemizer = new KokoroCompositePhonemizer(
+    config.KokoroVoices.LexiconsRoot,
+    new LazyKokoroEspeakAdapter(kokoroEspeak));
+
+engines.RegisterProvider(new KokoroEngineProvider(
+    config.KokoroVoices,
+    (modelPath, precision) => new KokoroSynthesizer(
+        modelPath,
+        config.KokoroVoices.VoicesRoot,
+        kokoroPhonemizer,
+        precision: precision,
+        provider: ExecutionProviders.Cpu,
+        intraOpThreads: switcher.Decision.Threads,
+        interOpThreads: CpuBudget.InterOpThreads(config.Settings.OnnxInterOpThreads),
+        optCacheDir: optCacheDir,
+        maxOptCacheBytes: MaxOptCacheBytes())));
+
+engines.RegisterProvider(new PhononEngineProvider(
+    config.PhononVoices,
+    paths => new PhononSynthesizer(
+        paths,
+        provider: ExecutionProviders.Cpu,
+        intraOpThreads: switcher.Decision.Threads,
+        interOpThreads: CpuBudget.InterOpThreads(config.Settings.OnnxInterOpThreads),
+        maxOptCacheBytes: MaxOptCacheBytes())));
+
 // Opened on the first request that needs to play, not here. Opening here meant a
 // machine whose audio server was unreachable got an unhandled exception and a
 // core dump before the control socket existed -- so every verb that could have
@@ -646,3 +682,17 @@ finally
 
 DaemonLog.Write("stopped");
 return exitCode;
+
+/// <summary>
+/// Defers <see cref="EspeakPhonemizer"/> initialisation until a non-CJK espeak-backed
+/// Kokoro voice actually phonemises text, keeping daemon startup cost at zero.
+/// </summary>
+file sealed class LazyKokoroEspeakAdapter(Lazy<KokoroEspeakPhonemizer> inner) : IKokoroPhonemizer
+{
+    public bool SupportsLanguage(string kokoroLanguage) =>
+        KokoroVocab.EspeakVoiceFor(kokoroLanguage) is not null;
+
+    public KokoroPhonemization Phonemize(
+        string text, string kokoroLanguage, CancellationToken cancellationToken = default) =>
+        inner.Value.Phonemize(text, kokoroLanguage, cancellationToken);
+}

@@ -307,6 +307,15 @@ want |= cat
 if os.path.exists(sys.argv[2]):
     corpus = json.load(open(sys.argv[2]))
     want |= {e["espeak_voice"] for e in corpus.get("entries", []) if e.get("espeak_voice")}
+if os.path.exists(sys.argv[3]):
+    kc = json.load(open(sys.argv[3]))
+    for e in kc.get("voices", []):
+        if str(e.get("phonemizer") or "").strip().lower() == "espeak":
+            ev = str(e.get("espeakVoice") or "").strip()
+            if ev.lower() in ("ja", "zh", "cmn"):
+                sys.exit(f"kokoro catalog illegally requests espeak for CJK voice: {ev}")
+            if ev:
+                want.add(ev)
 # THIRD SOURCE (CODE-REVIEW item 91): Hebrew and Arabic have no Piper voice in
 # the catalog, but a Hebrew or Arabic screen reader falls back to espeak
 # and said nothing for want of he_dict / ar_dict (under 1 MB for both), and any
@@ -314,7 +323,7 @@ if os.path.exists(sys.argv[2]):
 # product should speak it before the catalog does.
 want |= {"he", "ar"}
 print("\n".join(sorted(want)))
-' "$catalog" "$root/spike/piper-phonemes/corpus.json")
+' "$catalog" "$root/spike/piper-phonemes/corpus.json" "$root/kokoro-voices.json")
 
     # mapfile reports ITS OWN success, not the subshell's, so a python that died
     # leaves an empty array — and every loop below then does nothing: no
@@ -372,8 +381,17 @@ want = {
 if os.path.exists(sys.argv[2]):
     corpus = json.load(open(sys.argv[2]))
     want |= {e["espeak_voice"] for e in corpus.get("entries", []) if e.get("espeak_voice")}
+if os.path.exists(sys.argv[3]):
+    kc = json.load(open(sys.argv[3]))
+    for e in kc.get("voices", []):
+        if str(e.get("phonemizer") or "").strip().lower() == "espeak":
+            ev = str(e.get("espeakVoice") or "").strip()
+            if ev.lower() in ("ja", "zh", "cmn"):
+                sys.exit(f"kokoro catalog illegally requests espeak for CJK voice: {ev}")
+            if ev:
+                want.add(ev)
 print("\n".join(sorted(want)))
-' "$root/piper-voices.json" "$root/spike/piper-phonemes/corpus.json")
+' "$root/piper-voices.json" "$root/spike/piper-phonemes/corpus.json" "$root/kokoro-voices.json")
     (( ${#voices[@]} > 0 )) || die "no espeak voices came back from the catalog"
 fi
 probe="${probe:-1 2 3, this is a test.}"

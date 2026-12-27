@@ -1,5 +1,6 @@
 using VibeSuperTonic.Core.Models;
 using VibeSuperTonic.Core.Synthesis;
+using VibeSuperTonic.Core.Synthesis.Phonon;
 
 namespace VibeSuperTonic.SpeechD;
 
@@ -158,14 +159,46 @@ internal sealed class InstalledVoices
 
             entries.Add((folder + ":", engineDir.LastWriteTimeUtc.Ticks, 0));
             bool hasOnnx = false;
+            bool hasRealPhononMarker = false;
             foreach (var f in engineDir.EnumerateFiles("*.onnx").OrderBy(x => x.Name, StringComparer.Ordinal))
             {
                 try
                 {
                     hasOnnx = true;
                     entries.Add((folder + ":onnx:" + f.Name, f.LastWriteTimeUtc.Ticks, f.Length));
+                    if (folder == "phonon"
+                        && (string.Equals(f.Name, PhononAssets.Int8ModelFileName, StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(f.Name, PhononAssets.Fp32ModelFileName, StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(f.Name, PhononAssets.MimiDecoderFileName, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        hasRealPhononMarker = true;
+                    }
                 }
                 catch { /* vanished mid-scan */ }
+            }
+
+            bool engineReady = hasOnnx;
+            if (folder == "phonon" && hasRealPhononMarker)
+            {
+                // Fold companion external-data and tokenizer files into the stamp so completing
+                // a partial Phonon install invalidates the cache immediately.
+                foreach (string companion in new[]
+                {
+                    PhononAssets.Int8ModelDataFileName,
+                    PhononAssets.Fp32ModelDataFileName,
+                    PhononAssets.MimiDecoderDataFileName,
+                    PhononAssets.TokenizerFileName,
+                })
+                {
+                    try
+                    {
+                        var cf = new FileInfo(Path.Combine(engineDir.FullName, companion));
+                        if (cf.Exists)
+                            entries.Add((folder + ":dep:" + cf.Name, cf.LastWriteTimeUtc.Ticks, cf.Length));
+                    }
+                    catch { /* vanished mid-scan */ }
+                }
+                engineReady = PhononAssets.HasAnyModelAssets(_modelsRoot);
             }
 
             var voicesDir = new DirectoryInfo(Path.Combine(engineDir.FullName, "voices"));
@@ -180,7 +213,7 @@ internal sealed class InstalledVoices
                     try
                     {
                         entries.Add((folder + ":v:" + vf.Name, vf.LastWriteTimeUtc.Ticks, vf.Length));
-                        if (!hasOnnx) continue;
+                        if (!engineReady) continue;
                         string stem = Path.GetFileNameWithoutExtension(vf.Name);
                         if (!string.IsNullOrEmpty(stem) && StorePath.IsSafeVoiceId(stem) && seen.Add(stem))
                             target.Add(stem);

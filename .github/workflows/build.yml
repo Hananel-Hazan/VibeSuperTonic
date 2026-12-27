@@ -265,7 +265,7 @@ jobs:
           path: |
             build/espeak-out/espeak
             build/espeak-out/install
-          key: espeak-${{ runner.os }}-${{ hashFiles('build/build-espeak.sh', 'piper-voices.json', 'spike/piper-phonemes/corpus.json') }}
+          key: espeak-${{ runner.os }}-${{ hashFiles('build/build-espeak.sh', 'piper-voices.json', 'kokoro-voices.json', 'spike/piper-phonemes/corpus.json') }}
 
       - name: Build espeak-ng
         if: steps.espeak-cache.outputs.cache-hit != 'true'
@@ -326,7 +326,7 @@ jobs:
           path: |
             build/espeak-out/espeak
             build/espeak-out/install
-          key: espeak-${{ runner.os }}-${{ hashFiles('build/build-espeak.sh', 'piper-voices.json', 'spike/piper-phonemes/corpus.json') }}
+          key: espeak-${{ runner.os }}-${{ hashFiles('build/build-espeak.sh', 'piper-voices.json', 'kokoro-voices.json', 'spike/piper-phonemes/corpus.json') }}
 
       - name: Build espeak-ng
         if: steps.espeak-cache.outputs.cache-hit != 'true'
@@ -407,7 +407,7 @@ jobs:
           path: |
             build/espeak-out/espeak
             build/espeak-out/install
-          key: espeak-${{ runner.os }}-${{ hashFiles('build/build-espeak.sh', 'piper-voices.json', 'spike/piper-phonemes/corpus.json') }}
+          key: espeak-${{ runner.os }}-${{ hashFiles('build/build-espeak.sh', 'piper-voices.json', 'kokoro-voices.json', 'spike/piper-phonemes/corpus.json') }}
 
       - name: Build espeak-ng
         if: steps.espeak-cache.outputs.cache-hit != 'true'

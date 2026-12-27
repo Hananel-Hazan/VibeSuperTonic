@@ -3,6 +3,7 @@ using VibeSuperTonic.Core.Ipc;
 using VibeSuperTonic.Core.Models;
 using VibeSuperTonic.Core.Session;
 using VibeSuperTonic.Core.Synthesis;
+using VibeSuperTonic.Core.Synthesis.Phonon;
 using VibeSuperTonic.Onnx.Shared;
 
 namespace VibeSuperTonic.Daemon;
@@ -33,6 +34,10 @@ public sealed partial class DaemonServer
     private readonly object _catalogGate = new();
     private PiperCatalog? _catalog;
     private bool _catalogLoaded;
+    private KokoroCatalog? _kokoroCatalog;
+    private bool _kokoroCatalogLoaded;
+    private PhononCatalog? _phononCatalog;
+    private bool _phononCatalogLoaded;
 
     /// <summary>One install/remove mutation at a time so concurrent fetches/deletes never race on one directory.</summary>
     private int _installing;
@@ -57,7 +62,49 @@ public sealed partial class DaemonServer
         }
     }
 
+    private KokoroCatalog? KokoroCatalogInstance()
+    {
+        lock (_catalogGate)
+        {
+            if (_kokoroCatalogLoaded) return _kokoroCatalog;
+            _kokoroCatalog = KokoroCatalog.TryLoad(LinuxDataPaths.BaseDir);
+            _kokoroCatalogLoaded = true;
+            return _kokoroCatalog;
+        }
+    }
+
+    internal void SetKokoroCatalogForTest(KokoroCatalog? catalog)
+    {
+        lock (_catalogGate)
+        {
+            _kokoroCatalog = catalog;
+            _kokoroCatalogLoaded = true;
+        }
+    }
+
+    private PhononCatalog? PhononCatalogInstance()
+    {
+        lock (_catalogGate)
+        {
+            if (_phononCatalogLoaded) return _phononCatalog;
+            _phononCatalog = PhononCatalog.TryLoad(LinuxDataPaths.BaseDir);
+            _phononCatalogLoaded = true;
+            return _phononCatalog;
+        }
+    }
+
+    internal void SetPhononCatalogForTest(PhononCatalog? catalog)
+    {
+        lock (_catalogGate)
+        {
+            _phononCatalog = catalog;
+            _phononCatalogLoaded = true;
+        }
+    }
+
     private PiperVoiceInstaller Installer() => new(_config.ModelsRoot);
+    private KokoroVoiceInstaller KokoroInstaller() => new(_config.ModelsRoot);
+    private PhononVoiceInstaller PhononInstaller() => new(_config.ModelsRoot);
 
     private static void WriteLocked(StreamWriter writer, object gate, Response response)
     {
@@ -76,7 +123,11 @@ public sealed partial class DaemonServer
         RefreshConfig(force: false);
 
         var installer = Installer();
+        var kokoroInstaller = KokoroInstaller();
+        var phononInstaller = PhononInstaller();
         var catalog = Catalog();
+        var kokoroCatalog = KokoroCatalogInstance();
+        var phononCatalog = PhononCatalogInstance();
         var notes = new List<string>();
 
         string effectiveVoice;
@@ -172,9 +223,72 @@ public sealed partial class DaemonServer
                 EstimatedRamMb: ramMb));
         }
 
-        // Discover any installed Kokoro, Phonon, and BlueTTS voices under models/<engine>/voices/.
-        AppendInstalledEngineVoices(installed, VoiceEngine.Kokoro, "kokoro", ["*.bin"], "Apache-2.0", "apache-2.0", def, defEngine);
-        AppendInstalledEngineVoices(installed, VoiceEngine.Phonon, "phonon", ["*.bin", "*.json"], "Apache-2.0", "apache-2.0", def, defEngine);
+        // Installed Kokoro voices (enriched from kokoro-voices.json when present).
+        var installedKokoroIds = kokoroInstaller.Installed();
+        var installedKokoroSet = new HashSet<string>(installedKokoroIds, StringComparer.OrdinalIgnoreCase);
+        foreach (string id in installedKokoroIds)
+        {
+            var entry = kokoroCatalog?.Find(id);
+            string qualified = VoiceId.ForKokoro(id).ToString();
+            string prec = _config.PrecisionFor(qualified);
+            bool isDefault = defEngine == VoiceEngine.Kokoro
+                && string.Equals(def.Bare, id, StringComparison.OrdinalIgnoreCase);
+            int ramMb = kokoroCatalog?.ModelFor(prec)?.EstimatedRamMb is > 0 and var catRam
+                ? catRam
+                : EngineCapabilities.Kokoro.EstimatedRamMb(prec);
+
+            installed.Add(new VoiceEntry(
+                Id: qualified,
+                Engine: EngineCapabilities.Kokoro.Key,
+                Name: entry?.Name ?? id,
+                Installed: true,
+                IsDefault: isDefault,
+                LanguageCode: entry?.Language.Code ?? HostConfig.KokoroLanguageForVoice(id),
+                Language: entry?.Language.Display() ?? HostConfig.KokoroLanguageForVoice(id),
+                Quality: !string.IsNullOrWhiteSpace(entry?.Grade) ? entry.Grade : null,
+                SampleRate: entry?.SampleRate ?? EngineCapabilities.Kokoro.DefaultSampleRate,
+                Bytes: kokoroInstaller.VoiceBytesOnDisk(id),
+                Licence: entry?.Licence.Name ?? "Apache-2.0",
+                LicenceClass: entry?.Licence.Class ?? "apache",
+                LicenceUrl: entry?.Licence.Url,
+                EstimatedRamMb: ramMb));
+        }
+        AppendInstalledEngineVoices(installed, VoiceEngine.Kokoro, "kokoro", ["*.bin"], "Apache-2.0", "apache", def, defEngine, installedKokoroSet);
+
+        // Installed Phonon voices (enriched from phonon-voices.json when present).
+        var installedPhononIds = phononInstaller.Installed();
+        var installedPhononSet = new HashSet<string>(installedPhononIds, StringComparer.OrdinalIgnoreCase);
+        foreach (string id in installedPhononIds)
+        {
+            var entry = phononCatalog?.Find(id);
+            string qualified = VoiceId.ForPhonon(id).ToString();
+            string prec = _config.PrecisionFor(qualified);
+            bool isDefault = defEngine == VoiceEngine.Phonon
+                && string.Equals(def.Bare, id, StringComparison.OrdinalIgnoreCase);
+            int ramMb = phononCatalog?.EstimatedRamMb(prec) ?? EngineCapabilities.Phonon.EstimatedRamMb(prec);
+
+            installed.Add(new VoiceEntry(
+                Id: qualified,
+                Engine: EngineCapabilities.Phonon.Key,
+                Name: entry?.Name ?? id,
+                Installed: true,
+                IsDefault: isDefault,
+                LanguageCode: "en_US",
+                Language: "English",
+                SampleRate: entry?.SampleRate ?? PhononConstants.SampleRate,
+                Bytes: phononInstaller.BytesOnDisk(id),
+                Licence: entry?.Licence.Name ?? "Apache-2.0",
+                LicenceClass: entry?.Licence.Class ?? "apache",
+                LicenceUrl: entry?.Licence.Url,
+                EstimatedRamMb: ramMb));
+        }
+        bool hasRealPhononMarker = File.Exists(PhononAssets.Int8ModelPathFor(_config.ModelsRoot))
+                                   || File.Exists(PhononAssets.Fp32ModelPathFor(_config.ModelsRoot))
+                                   || File.Exists(PhononAssets.MimiDecoderPathFor(_config.ModelsRoot));
+        if (!hasRealPhononMarker)
+            AppendInstalledEngineVoices(installed, VoiceEngine.Phonon, "phonon", ["*.bin", "*.json"], "Apache-2.0", "apache", def, defEngine, installedPhononSet);
+
+        // Discover any installed BlueTTS voices under models/bluetts/voices/.
         AppendInstalledEngineVoices(installed, VoiceEngine.BlueTts, "bluetts", ["*.json", "*.bin"], "MIT", "mit", def, defEngine);
 
         var available = new List<VoiceEntry>();
@@ -208,6 +322,58 @@ public sealed partial class DaemonServer
             }
         }
 
+        if (kokoroCatalog is not null)
+        {
+            foreach (var v in kokoroCatalog.Voices)
+            {
+                if (installedKokoroSet.Contains(v.Id)) continue;
+                string qualified = v.Qualified().ToString();
+                string prec = _config.PrecisionFor(qualified);
+                int ramMb = kokoroCatalog.ModelFor(prec)?.EstimatedRamMb is > 0 and var catRam
+                    ? catRam
+                    : EngineCapabilities.Kokoro.EstimatedRamMb(prec);
+                available.Add(new VoiceEntry(
+                    Id: qualified,
+                    Engine: EngineCapabilities.Kokoro.Key,
+                    Name: v.Name,
+                    Installed: false,
+                    IsDefault: false,
+                    LanguageCode: v.Language.Code,
+                    Language: v.Language.Display(),
+                    Quality: !string.IsNullOrWhiteSpace(v.Grade) ? v.Grade : null,
+                    SampleRate: v.SampleRate,
+                    Bytes: kokoroCatalog.EstimatedDownloadBytes(v, precision: prec, modelsRoot: _config.ModelsRoot),
+                    Licence: v.Licence.Name,
+                    LicenceClass: v.Licence.Class,
+                    LicenceUrl: v.Licence.Url,
+                    EstimatedRamMb: ramMb));
+            }
+        }
+
+        if (phononCatalog is not null)
+        {
+            foreach (var v in phononCatalog.Voices)
+            {
+                if (installedPhononSet.Contains(v.Id)) continue;
+                string qualified = v.Qualified().ToString();
+                string prec = _config.PrecisionFor(qualified);
+                available.Add(new VoiceEntry(
+                    Id: qualified,
+                    Engine: EngineCapabilities.Phonon.Key,
+                    Name: v.Name,
+                    Installed: false,
+                    IsDefault: false,
+                    LanguageCode: "en_US",
+                    Language: "English",
+                    SampleRate: v.SampleRate,
+                    Bytes: phononCatalog.EstimatedDownloadBytes(v, modelsRoot: _config.ModelsRoot, precision: prec),
+                    Licence: v.Licence.Name,
+                    LicenceClass: v.Licence.Class,
+                    LicenceUrl: v.Licence.Url,
+                    EstimatedRamMb: phononCatalog.EstimatedRamMb(prec)));
+            }
+        }
+
         return new Response
         {
             Ok = true,
@@ -228,7 +394,8 @@ public sealed partial class DaemonServer
         string licenceName,
         string licenceClass,
         VoiceId def,
-        VoiceEngine defEngine)
+        VoiceEngine defEngine,
+        HashSet<string>? alreadyAdded = null)
     {
         try
         {
@@ -238,7 +405,9 @@ public sealed partial class DaemonServer
             if (!Directory.EnumerateFiles(engineDir, "*.onnx", SearchOption.TopDirectoryOnly).Any()) return;
 
             var desc = EngineCapabilities.For(engine);
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seen = alreadyAdded is not null
+                ? new HashSet<string>(alreadyAdded, StringComparer.OrdinalIgnoreCase)
+                : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var files = voicePatterns
                 .SelectMany(p => Directory.EnumerateFiles(voicesDir, p, SearchOption.TopDirectoryOnly))
                 .OrderBy(f => f, StringComparer.OrdinalIgnoreCase);
@@ -247,6 +416,7 @@ public sealed partial class DaemonServer
             {
                 string bare = Path.GetFileNameWithoutExtension(file);
                 if (!StorePath.IsSafeVoiceId(bare) || !seen.Add(bare)) continue;
+                alreadyAdded?.Add(bare);
                 var vid = new VoiceId(engine, bare);
                 string langCode = engine switch
                 {
@@ -304,11 +474,38 @@ public sealed partial class DaemonServer
         }
 
         var wanted = VoiceId.Parse(request.Voice);
+        if (wanted.Engine == VoiceEngine.Kokoro)
+        {
+            await InstallKokoroVoiceAsync(writer, request, wanted, token);
+            return;
+        }
+        if (wanted.Engine == VoiceEngine.Phonon)
+        {
+            await InstallPhononVoiceAsync(writer, request, wanted, token);
+            return;
+        }
         if (!wanted.MayBePiper)
         {
             await WriteAsync(writer, Response.Fail(
-                $"'{request.Voice.Trim()}' is a {EngineCapabilities.For(wanted.Engine).DisplayName} voice, not a Piper catalog voice."));
+                $"'{request.Voice.Trim()}' is a {EngineCapabilities.For(wanted.Engine).DisplayName} voice and cannot be downloaded via voice install."));
             return;
+        }
+
+        // Unqualified ids check Piper first (preserving existing behavior), then fall back
+        // to Kokoro and Phonon catalogs when no Piper voice matches.
+        if (wanted.Engine == VoiceEngine.Unspecified
+            && Catalog()?.Find(wanted.Bare) is null)
+        {
+            if (KokoroCatalogInstance()?.Find(wanted.Bare) is not null)
+            {
+                await InstallKokoroVoiceAsync(writer, request, VoiceId.ForKokoro(wanted.Bare), token);
+                return;
+            }
+            if (PhononCatalogInstance()?.Find(wanted.Bare) is not null)
+            {
+                await InstallPhononVoiceAsync(writer, request, VoiceId.ForPhonon(wanted.Bare), token);
+                return;
+            }
         }
 
         if (Catalog() is not { } catalog)
@@ -458,6 +655,227 @@ public sealed partial class DaemonServer
         }
     }
 
+    private async Task InstallKokoroVoiceAsync(StreamWriter writer, Request request, VoiceId wanted, CancellationToken token)
+    {
+        if (KokoroCatalogInstance() is not { } catalog)
+        {
+            await WriteAsync(writer, Response.Fail(
+                $"no {KokoroCatalog.FileName} beside {LinuxDataPaths.BaseDir} — " +
+                "this install has no Kokoro catalog to download from"));
+            return;
+        }
+
+        if (catalog.Find(wanted.Bare) is not { } voice)
+        {
+            await WriteAsync(writer, Response.Fail(
+                $"'{wanted.Bare}' is not in the Kokoro catalog. `vst-ctl voices` lists what is."));
+            return;
+        }
+
+        if (request.AcceptLicence != true)
+        {
+            await WriteAsync(writer, Response.Fail(
+                $"{voice.Qualified()} is licensed \"{voice.Licence.Name}\"" +
+                (string.IsNullOrWhiteSpace(voice.Licence.Url) ? "" : $" ({voice.Licence.Url})") +
+                ". Re-send with acceptLicence to download it."));
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _installing, 1, 0) != 0)
+        {
+            await WriteAsync(writer, Response.Fail("a voice install is already running"));
+            return;
+        }
+
+        try
+        {
+            var installer = KokoroInstaller();
+            string qualifiedId = voice.Qualified().ToString();
+            string precision;
+            lock (_configGate) precision = _config.PrecisionFor(qualifiedId);
+
+            var writeLock = new object();
+            var log = CreateInstallLogProgress(writer, writeLock, qualifiedId);
+            var bytes = CreateInstallByteProgress(writer, writeLock, qualifiedId);
+
+            long downloadBytes = catalog.EstimatedDownloadBytes(voice, precision: precision, modelsRoot: _config.ModelsRoot);
+            Log($"voice install: {qualifiedId} ({FormatBytesShort(downloadBytes)}, {precision}, {voice.Licence.Name})");
+
+            VoiceInstallResult result;
+            try
+            {
+                result = await installer.InstallAsync(
+                    voice, catalog, precision: precision, includeOptionalLexicon: false,
+                    log: log, bytes: bytes, ct: token);
+            }
+            catch (OperationCanceledException)
+            {
+                Log($"voice install: {qualifiedId} cancelled");
+                WriteLocked(writer, writeLock, Response.Fail($"{qualifiedId} install cancelled"));
+                return;
+            }
+
+            if (!result.Ok)
+            {
+                Log($"voice install: {result.Message}");
+                WriteLocked(writer, writeLock, new Response
+                {
+                    Ok = false,
+                    Error = result.Message,
+                    Voice = new VoiceActionPayload(qualifiedId, false, result.Path, result.Message),
+                });
+                return;
+            }
+
+            _engines?.InvalidateStores();
+            _config.KokoroVoices.Invalidate();
+            Log($"voice install: {result.Message}");
+
+            WriteLocked(writer, writeLock, new Response
+            {
+                Ok = true,
+                Voice = new VoiceActionPayload(qualifiedId, true, result.Path, result.Message),
+            });
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _installing, 0);
+        }
+    }
+
+    private async Task InstallPhononVoiceAsync(StreamWriter writer, Request request, VoiceId wanted, CancellationToken token)
+    {
+        if (PhononCatalogInstance() is not { } catalog)
+        {
+            await WriteAsync(writer, Response.Fail(
+                $"no {PhononCatalog.FileName} beside {LinuxDataPaths.BaseDir} — " +
+                "this install has no Phonon catalog to download from"));
+            return;
+        }
+
+        if (catalog.Find(wanted.Bare) is not { } voice)
+        {
+            await WriteAsync(writer, Response.Fail(
+                $"'{wanted.Bare}' is not in the Phonon catalog. `vst-ctl voices` lists what is."));
+            return;
+        }
+
+        if (request.AcceptLicence != true)
+        {
+            await WriteAsync(writer, Response.Fail(
+                $"{voice.Qualified()} is licensed \"{voice.Licence.Name}\"" +
+                (string.IsNullOrWhiteSpace(voice.Licence.Url) ? "" : $" ({voice.Licence.Url})") +
+                ". Re-send with acceptLicence to download it."));
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _installing, 1, 0) != 0)
+        {
+            await WriteAsync(writer, Response.Fail("a voice install is already running"));
+            return;
+        }
+
+        try
+        {
+            var installer = PhononInstaller();
+            string qualifiedId = voice.Qualified().ToString();
+            string precision;
+            lock (_configGate) precision = _config.PrecisionFor(qualifiedId);
+
+            var writeLock = new object();
+            var log = CreateInstallLogProgress(writer, writeLock, qualifiedId);
+            var bytes = CreateInstallByteProgress(writer, writeLock, qualifiedId);
+
+            long downloadBytes = catalog.EstimatedDownloadBytes(voice, modelsRoot: _config.ModelsRoot, precision: precision);
+            Log($"voice install: {qualifiedId} ({FormatBytesShort(downloadBytes)}, {precision}, {voice.Licence.Name})");
+
+            VoiceInstallResult result;
+            try
+            {
+                result = await installer.InstallAsync(
+                    voice, catalog, log: log, bytes: bytes, ct: token, precision: precision);
+            }
+            catch (OperationCanceledException)
+            {
+                Log($"voice install: {qualifiedId} cancelled");
+                WriteLocked(writer, writeLock, Response.Fail($"{qualifiedId} install cancelled"));
+                return;
+            }
+
+            if (!result.Ok)
+            {
+                Log($"voice install: {result.Message}");
+                WriteLocked(writer, writeLock, new Response
+                {
+                    Ok = false,
+                    Error = result.Message,
+                    Voice = new VoiceActionPayload(qualifiedId, false, result.Path, result.Message),
+                });
+                return;
+            }
+
+            _engines?.InvalidateStores();
+            _config.PhononVoices.Invalidate();
+            Log($"voice install: {result.Message}");
+
+            WriteLocked(writer, writeLock, new Response
+            {
+                Ok = true,
+                Voice = new VoiceActionPayload(qualifiedId, true, result.Path, result.Message),
+            });
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _installing, 0);
+        }
+    }
+
+    private static InlineProgress<string> CreateInstallLogProgress(
+        StreamWriter writer, object writeLock, string voiceId) =>
+        new(line =>
+        {
+            lock (writeLock)
+            {
+                try
+                {
+                    writer.WriteLine(Protocol.Encode(new Response
+                    {
+                        Ok = true,
+                        VoiceProgress = new VoiceProgress(voiceId, Message: line),
+                    }));
+                }
+                catch (IOException) { }
+                catch (ObjectDisposedException) { }
+            }
+        });
+
+    private static InlineProgress<DownloadProgress> CreateInstallByteProgress(
+        StreamWriter writer, object writeLock, string voiceId) =>
+        new(p =>
+        {
+            lock (writeLock)
+            {
+                try
+                {
+                    long received = p.OverallBytesTotal > 0 ? p.OverallBytesReceived : p.BytesReceived;
+                    long total = p.OverallBytesTotal > 0 ? p.OverallBytesTotal : p.BytesTotal;
+                    writer.WriteLine(Protocol.Encode(new Response
+                    {
+                        Ok = true,
+                        VoiceProgress = new VoiceProgress(
+                            voiceId, Path.GetFileName(p.Path), received, total),
+                    }));
+                }
+                catch (IOException) { }
+                catch (ObjectDisposedException) { }
+            }
+        });
+
+    private static string FormatBytesShort(long bytes) =>
+        bytes >= 1024 * 1024
+            ? $"{bytes / (1024 * 1024)} MB"
+            : $"{Math.Max(1, (bytes + 512) / 1024)} KB";
+
     // ------------------------------------------------------------------ remove
 
     private Response VoiceRemove(Request request)
@@ -477,62 +895,48 @@ public sealed partial class DaemonServer
                 RefreshConfigLocked(force: false, out configReloaded);
 
                 var wanted = VoiceId.Parse(request.Voice);
-                if (!wanted.MayBePiper)
+                VoiceEngine targetEngine = wanted.Engine;
+                if (targetEngine == VoiceEngine.Unspecified)
                 {
-                    return Response.Fail(
-                        $"'{request.Voice.Trim()}' is a {EngineCapabilities.For(wanted.Engine).DisplayName} voice — only installed Piper voices can be removed with voice remove.");
+                    if (Installer().IsInstalled(wanted.Bare))
+                        targetEngine = VoiceEngine.Piper;
+                    else if (KokoroInstaller().IsInstalled(wanted.Bare)
+                             || (KokoroAssets.VoicePathFor(_config.ModelsRoot, wanted.Bare) is { } kp && File.Exists(kp)))
+                        targetEngine = VoiceEngine.Kokoro;
+                    else if (PhononInstaller().IsInstalled(wanted.Bare)
+                             || (PhononAssets.VoicePathFor(_config.ModelsRoot, wanted.Bare) is { } pp && File.Exists(pp)))
+                        targetEngine = VoiceEngine.Phonon;
+                    else
+                        targetEngine = VoiceEngine.Piper;
                 }
 
-                var installer = Installer();
-
-                if (!installer.IsInstalled(wanted.Bare))
-                    return Response.Fail($"'{wanted.Bare}' is not installed");
+                if (targetEngine is not (VoiceEngine.Piper or VoiceEngine.Kokoro or VoiceEngine.Phonon))
+                {
+                    return Response.Fail(
+                        $"'{request.Voice.Trim()}' is a {EngineCapabilities.For(targetEngine).DisplayName} voice and cannot be removed with voice remove.");
+                }
 
                 string effectiveVoice;
-                lock (_configGate) effectiveVoice = EffectiveVoice;
+                VoiceEngine defEngine;
+                lock (_configGate)
+                {
+                    effectiveVoice = EffectiveVoice;
+                    defEngine = _config.ResolveEngine(effectiveVoice);
+                }
                 var def = VoiceId.Parse(effectiveVoice);
-                if (string.Equals(def.Bare, wanted.Bare, StringComparison.OrdinalIgnoreCase) && !(request.Force ?? false))
+
+                if (targetEngine == VoiceEngine.Kokoro)
                 {
-                    return Response.Fail(
-                        $"'{wanted.Bare}' is the configured default voice — choose another voice first, " +
-                        "or re-send with force.");
+                    reply = RemoveKokoroVoiceLocked(request, wanted, def, defEngine);
                 }
-
-                if (_engines?.IsRendering(wanted.Bare) == true
-                    || _engines?.ActiveVoice is { } speaking
-                    && string.Equals(speaking, wanted.Bare, StringComparison.OrdinalIgnoreCase)
-                    && _session.State != SpeechState.Idle)
+                else if (targetEngine == VoiceEngine.Phonon)
                 {
-                    return Response.Fail($"'{wanted.Bare}' is speaking right now — stop it first");
+                    reply = RemovePhononVoiceLocked(request, wanted, def, defEngine);
                 }
-
-                // Cancel any background calibration and unload any held session
-                // BEFORE deleting files on disk so calibration cannot write into
-                // a vanishing directory or keep files open during removal.
-                _engines?.ForgetCalibration(wanted.Bare);
-                _engines?.UnloadVoice(wanted.ToString());
-
-                var result = installer.Remove(wanted.Bare);
-                if (result.Ok)
+                else
                 {
-                    string cacheDir = OptCacheManager.CacheDirectoryFor(_config.ModelsRoot);
-                    OptCacheManager.PurgeOwner(cacheDir, "piper-" + wanted.Bare);
-                    if (!installer.HasAnyInstalledPhonikudVoice())
-                        OptCacheManager.PurgeOwner(cacheDir, PhonikudAssets.DependencyId);
-                    _engines?.InvalidateStores();
-                    _config.PiperVoices.Invalidate();
-                    // Re-run UnloadVoice AFTER removal & store invalidation so any concurrent
-                    // cold load that committed mid-remove cannot survive in EngineRegistry._slots.
-                    _engines?.UnloadVoice(wanted.ToString());
-                    Log($"voice remove: {result.Message}");
+                    reply = RemovePiperVoiceLocked(request, wanted, def, defEngine);
                 }
-
-                reply = new Response
-                {
-                    Ok = result.Ok,
-                    Error = result.Ok ? null : result.Message,
-                    Voice = new VoiceActionPayload(wanted.Bare, false, result.Path, result.Message),
-                };
             }
         }
         finally
@@ -542,6 +946,171 @@ public sealed partial class DaemonServer
 
         if (configReloaded) ConfigReloaded?.Invoke();
         return reply;
+    }
+
+    private Response RemovePiperVoiceLocked(Request request, VoiceId wanted, VoiceId def, VoiceEngine defEngine)
+    {
+        var installer = Installer();
+        if (!installer.IsInstalled(wanted.Bare))
+            return Response.Fail($"'{wanted.Bare}' is not installed");
+
+        if (defEngine == VoiceEngine.Piper
+            && string.Equals(def.Bare, wanted.Bare, StringComparison.OrdinalIgnoreCase)
+            && !(request.Force ?? false))
+        {
+            return Response.Fail(
+                $"'{wanted.Bare}' is the configured default voice — choose another voice first, " +
+                "or re-send with force.");
+        }
+
+        if (_engines?.IsRendering(wanted.Bare) == true
+            || _engines?.ActiveEngine == VoiceEngine.Piper
+            && _engines.ActiveVoice is { } speaking
+            && string.Equals(speaking, wanted.Bare, StringComparison.OrdinalIgnoreCase)
+            && _session.State != SpeechState.Idle)
+        {
+            return Response.Fail($"'{wanted.Bare}' is speaking right now — stop it first");
+        }
+
+        // Cancel any background calibration and unload any held session
+        // BEFORE deleting files on disk so calibration cannot write into
+        // a vanishing directory or keep files open during removal.
+        _engines?.ForgetCalibration(wanted.Bare);
+        _engines?.UnloadVoice(VoiceId.ForPiper(wanted.Bare).ToString());
+
+        var result = installer.Remove(wanted.Bare);
+        if (result.Ok)
+        {
+            string cacheDir = OptCacheManager.CacheDirectoryFor(_config.ModelsRoot);
+            OptCacheManager.PurgeOwner(cacheDir, "piper-" + wanted.Bare);
+            if (!installer.HasAnyInstalledPhonikudVoice())
+                OptCacheManager.PurgeOwner(cacheDir, PhonikudAssets.DependencyId);
+            _engines?.InvalidateStores();
+            _config.PiperVoices.Invalidate();
+            // Re-run UnloadVoice AFTER removal & store invalidation so any concurrent
+            // cold load that committed mid-remove cannot survive in EngineRegistry._slots.
+            _engines?.UnloadVoice(VoiceId.ForPiper(wanted.Bare).ToString());
+            Log($"voice remove: {result.Message}");
+        }
+
+        return new Response
+        {
+            Ok = result.Ok,
+            Error = result.Ok ? null : result.Message,
+            Voice = new VoiceActionPayload(wanted.Bare, false, result.Path, result.Message),
+        };
+    }
+
+    private Response RemoveKokoroVoiceLocked(Request request, VoiceId wanted, VoiceId def, VoiceEngine defEngine)
+    {
+        var installer = KokoroInstaller();
+        string qualifiedId = VoiceId.ForKokoro(wanted.Bare).ToString();
+        string? voicePath = KokoroAssets.VoicePathFor(_config.ModelsRoot, wanted.Bare);
+        if (voicePath is null || !File.Exists(voicePath))
+            return Response.Fail($"'{qualifiedId}' is not installed");
+
+        if (defEngine == VoiceEngine.Kokoro
+            && string.Equals(def.Bare, wanted.Bare, StringComparison.OrdinalIgnoreCase)
+            && !(request.Force ?? false))
+        {
+            return Response.Fail(
+                $"'{qualifiedId}' is the configured default voice — choose another voice first, " +
+                "or re-send with force.");
+        }
+
+        bool isLastVoice = installer.Installed()
+            .All(v => string.Equals(v, wanted.Bare, StringComparison.OrdinalIgnoreCase));
+
+        if (_engines?.IsRendering(qualifiedId) == true
+            || _engines?.ActiveEngine == VoiceEngine.Kokoro
+            && _engines.ActiveVoice is { } speaking
+            && string.Equals(speaking, wanted.Bare, StringComparison.OrdinalIgnoreCase)
+            && _session.State != SpeechState.Idle
+            || (isLastVoice && (_engines?.IsEngineRendering(VoiceEngine.Kokoro) == true
+                                || (_engines?.ActiveEngine == VoiceEngine.Kokoro && _session.State != SpeechState.Idle))))
+        {
+            return Response.Fail($"'{qualifiedId}' is speaking right now — stop it first");
+        }
+
+        _engines?.UnloadVoice(qualifiedId, unloadSharedSlot: isLastVoice);
+        var result = installer.Remove(wanted.Bare);
+        if (result.Ok)
+        {
+            bool noneLeft = installer.Installed().Count == 0;
+            if (noneLeft)
+            {
+                string cacheDir = OptCacheManager.CacheDirectoryFor(_config.ModelsRoot);
+                OptCacheManager.PurgeOwner(cacheDir, "kokoro-fp32");
+                OptCacheManager.PurgeOwner(cacheDir, "kokoro-int8");
+            }
+            _engines?.InvalidateStores();
+            _config.KokoroVoices.Invalidate();
+            _engines?.UnloadVoice(qualifiedId, unloadSharedSlot: noneLeft);
+            Log($"voice remove: {result.Message}");
+        }
+
+        return new Response
+        {
+            Ok = result.Ok,
+            Error = result.Ok ? null : result.Message,
+            Voice = new VoiceActionPayload(qualifiedId, false, result.Path, result.Message),
+        };
+    }
+
+    private Response RemovePhononVoiceLocked(Request request, VoiceId wanted, VoiceId def, VoiceEngine defEngine)
+    {
+        var installer = PhononInstaller();
+        string qualifiedId = VoiceId.ForPhonon(wanted.Bare).ToString();
+        string? voicePath = PhononAssets.VoicePathFor(_config.ModelsRoot, wanted.Bare);
+        if (voicePath is null || !File.Exists(voicePath))
+            return Response.Fail($"'{qualifiedId}' is not installed");
+
+        if (defEngine == VoiceEngine.Phonon
+            && string.Equals(def.Bare, wanted.Bare, StringComparison.OrdinalIgnoreCase)
+            && !(request.Force ?? false))
+        {
+            return Response.Fail(
+                $"'{qualifiedId}' is the configured default voice — choose another voice first, " +
+                "or re-send with force.");
+        }
+
+        bool isLastVoice = installer.Installed()
+            .All(v => string.Equals(v, wanted.Bare, StringComparison.OrdinalIgnoreCase));
+
+        if (_engines?.IsRendering(qualifiedId) == true
+            || _engines?.ActiveEngine == VoiceEngine.Phonon
+            && _engines.ActiveVoice is { } speaking
+            && string.Equals(speaking, wanted.Bare, StringComparison.OrdinalIgnoreCase)
+            && _session.State != SpeechState.Idle
+            || (isLastVoice && (_engines?.IsEngineRendering(VoiceEngine.Phonon) == true
+                                || (_engines?.ActiveEngine == VoiceEngine.Phonon && _session.State != SpeechState.Idle))))
+        {
+            return Response.Fail($"'{qualifiedId}' is speaking right now — stop it first");
+        }
+
+        _engines?.UnloadVoice(qualifiedId, unloadSharedSlot: isLastVoice);
+        var result = installer.Remove(wanted.Bare);
+        if (result.Ok)
+        {
+            bool noneLeft = installer.Installed().Count == 0;
+            if (noneLeft)
+            {
+                string cacheDir = OptCacheManager.CacheDirectoryFor(_config.ModelsRoot);
+                OptCacheManager.PurgeOwner(cacheDir, "phonon-int8");
+                OptCacheManager.PurgeOwner(cacheDir, "phonon-fp32");
+            }
+            _engines?.InvalidateStores();
+            _config.PhononVoices.Invalidate();
+            _engines?.UnloadVoice(qualifiedId, unloadSharedSlot: noneLeft);
+            Log($"voice remove: {result.Message}");
+        }
+
+        return new Response
+        {
+            Ok = result.Ok,
+            Error = result.Ok ? null : result.Message,
+            Voice = new VoiceActionPayload(qualifiedId, false, result.Path, result.Message),
+        };
     }
 }
 

@@ -109,27 +109,31 @@ Every one of these real codebase hazards is addressed directly in the stage desi
   - Packaging & budgets (`build/pack-tar.sh` + `build/check-budgets.sh`): all 12 assertions + `check-speechd-payload.sh` green; archive **62M** (budget 75 MiB), `espeak/` **14M** (budget 18 MiB), `vst-ctl` **11 ms** / `vst-speechd` **7 ms** (fork/exec floor 5 ms, budget 40 ms), glibc floor **2.34**.
   - Zero-regression vs shipped `v0.3.2` tarball (isolated side-by-side): cold bind **99.7 ms** vs 104.6 ms (**-4.9 ms**, `< 100 ms`), cold idle RSS **70.23 MB** vs 69.34 MB (**+0.90 MB**, `<= +3 MB`), paired ABBA warm synthesis (`n=10`): Supertonic 3 median paired RTF delta **-1.81%** (faster), Piper (`en_US-bryce-medium`) median paired RTF delta **-2.26%** (faster).
 
-### Stage 2 — Kokoro 82M Timestamped (8 Languages + Exact Word Highlighting)
-*Parallelizable with Stage 3 after Stage 1 merges.*
-- Implement `Onnx.Shared/Kokoro/KokoroSynthesizer.cs` (single ONNX file, 24 kHz, 510-token chunking, dynamic `durations` -> `WordTiming[]` offset-mapped across sub-chunks and `SilenceSeconds`, Apache 2.0).
-- Default to **FP32 (311 MB, measured 4.2x RT)** on 64-bit CPU/GPU and **INT8 (88 MB, 1.6x RT)** on 32-bit Windows x86 or low-RAM mode; allow per-machine benchmark auto-selection.
+### Stage 2 — Kokoro 82M Timestamped (8 Languages + Exact Word Highlighting) — **DONE** (2026-12-26)
+*Executed in parallel with Stage 3 after Stage 1 landed.*
+- Implemented `Onnx.Shared/Kokoro/KokoroSynthesizer.cs` (single timestamped ONNX file, 24 kHz, 510-token chunking, dynamic `durations` -> exact `WordTiming[]` mapped across sub-chunks and `SilenceSeconds`, `OrtDrainGate` + `RunOptions.Terminate` + bounded `.optcache`, Apache 2.0, zero `VibeSuperTonic.Piper` ref, compiles clean on Linux & Windows `ORT_DIRECTML`).
+- Default **FP32** (`model.onnx`, 325.5 MB, 64-bit) and optional **INT8** (`model_quantized.onnx`, 92.4 MB, 32-bit x86 / low-RAM) with precision-keyed resident slots (`kokoro:fp32` / `kokoro:int8`) in `KokoroVoiceStore` + `KokoroEngineProvider`.
 - **Phonemizers:**
-  - Linux: `KokoroEspeakPhonemizer` wrapping `EspeakPhonemizer` for the 6 espeak-backed languages (`en-us`, `en-gb`, `es`, `fr`, `hi`, `it`, `pt-br`; verify `hi_dict` in `build-espeak.sh`).
-  - Chinese (`zh`) & Japanese (`ja`): explicit downloaded lightweight C# pinyin/lexicon dictionary pack alongside the Kokoro model (never feed `espeak-ng` into Kokoro `zh`/`ja` and never violate `check-speechd-payload.sh`'s `ja`-absent assertion).
-  - Windows MIT ZIP: pure-C# downloaded Apache-2.0/BSD English dictionary G2P (`KokoroDictPhonemizer`) or `polyg2p.dll` (Stage 4), keeping Windows 100% MIT.
-- Per-voice on-demand `.bin` installs (`af_heart`, `am_michael`, `bf_emma`, etc., 0.5 MB each) in `KokoroCatalog`/`KokoroVoiceStore`.
-- **Parity & Tests:** `spike/kokoro-parity/` (150 sentences + 5 sabotages) + Kokoro exact `WordTiming` drift test under `TrimLeadingSilence` + `PitchSemitones` + `StretchFactor` + `24k -> 44.1k` resampling.
+  - Linux: `Onnx.Ort/KokoroEspeakPhonemizer.cs` wrapping `EspeakPhonemizer` strictly for the 6 espeak-backed languages (`en-us`, `en-gb`, `es`, `fr-fr`, `hi`, `it`, `pt-br`; `hi_dict` present, hard guard rejecting `zh`/`ja` so `ja` never enters `espeak-ng-data`).
+  - Pure-C# `Core/Synthesis/Kokoro/KokoroDictPhonemizer.cs` (Apache-2.0 `hexgrad/misaki` EN lexicons) + `KokoroCjkDictPhonemizer.cs` (MIT `mozillazg/pinyin-data` + `phrase-pinyin-data` for `zh`; MIT `davidluzgouveia/kanji-data` for `ja`) + `KokoroCompositePhonemizer.cs` with live on-disk `(exists, length, mtime)` reload/unload and `Invalidate()`.
+- On-demand per-voice `.bin` catalog & installer (`kokoro-voices.json`, `build/gen-kokoro-catalog.py`, `build/check-kokoro-catalog.py`, `KokoroCatalog`, `KokoroVoiceInstaller` — 54 named v1.0 voices: 41 espeak + 13 cjk-dict, 2 models, 4 permissive lexicons, all SHA-256 pinned, orphan-pruning on failed first install, shared weight + `.optcache` reclamation on last voice removal).
+- **Parity & Live Verification:** `spike/kokoro-parity/` **150/150** full (**130/130** offline espeak-only) identical to upstream `misaki` + **5/5** `--negative-control` sabotages caught; live FP32 (RTF 0.304, +0 sample duration error, 0.0000 ms DSP WordTiming drift under `TrimLeadingSilence` + `+3st` pitch + `1.4x` stretch + `24k -> 44.1k` resample, >510-tok 65.3 s / 180 timings) and live INT8 (RTF 0.524, 0.0000 ms drift).
 
-### Stage 3 — Phonon 31M Streaming (165+ English Voices, ~25 ms First Audio)
-*Parallelizable with Stage 2 after Stage 1 merges.*
-- Implement `Onnx.Shared/Phonon/PhononSynthesizer.cs` (`ISynthesizer`, `IStreamingSynthesizer`):
-  - Loads `onnx-community/phonon-31m-en-ONNX` (`model_int8.onnx` 37 MB + `mimi_decoder.onnx` 42 MB = 79 MB total, 140 MB RAM, optional FP32 `model.onnx` 116 MB, Apache 2.0) + `UnigramTokenizer` + `SpeechNumberNormalizer`.
-  - **Performance optimizations:**
-    1. Pre-allocated fixed-capacity `OrtValue.CreateTensorValueFromMemory` KV-cache slab (~90% fewer managed allocations).
-    2. Cached 125-frame voice-prompt KV prefix per voice (verified bit/SNR equivalent against full prefill in parity spike; automatic fallback if positional mismatch).
-    3. 2-stage overlapped pipeline: decode block `k` via `mimi_decoder.onnx` concurrently while the LM computes block `k+1`.
-  - Routes 100% of user speed adjustment through Sonic `StreamingChunkPostProcessor` (Phonon has no native speed tensor), enforces `eos_logits > 4.0` + `max_frames` safety cap, and handles on-demand single-voice `.bin` downloads (0.25 MB each from the 165-voice Apache-2.0 catalog).
-- **Parity & Tests:** `spike/phonon-parity/` (`temperature=0` >70 dB SNR vs upstream, streaming-vs-batch parity, cached-KV-vs-full-prefill parity, EOS cap test, 5 sabotages) + streaming click-free seam test + mid-block Pause/Rate/Cancel stress tests.
+### Stage 3 — Phonon 31M Streaming (165+ English Voices, ~25 ms First Audio) — **DONE** (2026-12-26)
+*Executed in parallel with Stage 2 after Stage 1 landed.*
+- Implemented `Onnx.Shared/Phonon/PhononSynthesizer.cs` (`ISynthesizer`, `IStreamingSynthesizer`, 24 kHz, `#if ORT_DIRECTML`-clean, zero `VibeSuperTonic.Piper` ref), `PhononKvSlab.cs`, and `PhononVoicePrefixCache.cs`:
+  - Loads `onnx-community/phonon-31m-en-ONNX` (`model_int8.onnx` + `.onnx_data`, `mimi_decoder.onnx` + `.onnx_data`, `tokenizer.json`, optional FP32 `model.onnx` + `.onnx_data`, Apache 2.0) + `UnigramTokenizer` + `SpeechNumberNormalizer`, with external-data `.optcache` bypass and precision-tagged `CacheOwnerTag`.
+  - **Three production optimizations:** (1) pre-allocated ping-pong zero-copy pinned `OrtValue` KV slab (`ActiveOrtValueCount == 0` under 100x mid-step cancel storm), (2) bounded 8-voice LRU cached 125-frame voice-prompt KV prefix with automatic fallback to full prefill on mismatch, and (3) 2-stage overlapped LM -> Mimi `Channel` decoding with 32-frame causal sliding context (~640 ms blocks, click-free seams).
+  - Routes 100% of user speed adjustment through Sonic `StreamingChunkPostProcessor`, enforces `eos_logits > 4.0` + `max_frames` cap, and ships 166 Apache-2.0 voices + 2 shared packs in `phonon-voices.json` (`build/gen-phonon-catalog.py`, `build/check-phonon-catalog.py`, `PhononCatalog`, `PhononVoiceInstaller`, `PhononVoiceStore`, `PhononEngineProvider`).
+- **Parity & Live Verification:** `spike/phonon-parity/` **50/50** offline normalizer + **50/50** live tokenizer + **5/5** offline & **5/5** live sabotages caught; live `temperature=0` **8/8** bit-exact **999.00 dB SNR** vs Python ORT 1.22.1 (INT8 15.9x–20.9x RT, FP32 9.4x–12.9x RT); 2-stage streaming vs batch **4/4** **999.00 dB SNR** & **0 LSB** seam error (TTFB 39.0–58.4 ms, 8 overlapped decodes); FP32 cached KV prefix **999.00 dB SNR** + fallback verified; click-free 640 ms Sonic+44.1k seams and mid-block Pause/Resume/Rate/20x Cancel stress tests pass.
+- **Stage 2 & 3 Shared Integration, Independent Audit & Exit Gate — DONE (2026-12-26):**
+  - Coordinator wired `Program.cs` (zero eager startup cost), `HostConfig`, `EngineRegistry` (per-voice shared-slot pin/active tracking & warm-slot preservation), `DaemonServer.Voices` (`voices`/`voice install`/`voice remove` + `.optcache` purge), `SpeechD/InstalledVoices` + `build/speechd-install.sh` (partial-Phonon gating), `Ui` (`VoicesTab`, `TuneTab`, `MainWindow`, `AboutTab`, `VoiceDownloadTracker`), `Ctl`, `pack-tar.sh`, `build-espeak.sh`, `pack-zip.ps1`, `check-zip-tree.ps1`, `.github/workflows/build.yml` & `flathub.yml`, and `LICENSE`.
+  - Independent read-only audit (`auditor`): Round 1 found **2 HIGH, 5 MEDIUM, 5 LOW**; all 12 resolved with fail-before -> pass-after tests; Round 2 **APPROVED (0 HIGH, 0 MEDIUM)** plus 2 minor polish items landed.
+  - Final Release builds: Linux (`VibeSuperTonic.linux.slnx`, 0w/0e) + all Windows targets (`Engine` win-x64 & win-x86, `Launcher`, `RenderHost`, `TestHarness`, `Launcher.Tests` — all 0w/0e).
+  - Full Linux test suite (`dotnet test VibeSuperTonic.linux.slnx -c Release -m:1`): **2,962 / 2,962 passed** (Core 2,166, Daemon 466 incl. 5-engine mixed-run integration tests, SpeechD 155, Ui 175).
+  - All 3 catalog validators (`piper`: 66, `kokoro`: 54, `phonon`: 166) and all 4 `--negative-control` parity spikes pass.
+  - Packaging & budgets (`build/pack-tar.sh` + `check-budgets.sh` + `check-speechd-payload.sh`): archive **62M** (budget 75 MiB, zero growth vs `v0.3.2`), `espeak/` **14M** (budget 18 MiB, 35 voices incl. 6 Kokoro espeak langs, `ja` absent), `vst-ctl` **6 ms** / `vst-speechd` **8 ms** (floor 6 ms, budget 41 ms), glibc floor **2.34**, zero bundled weights.
+  - Isolated side-by-side zero-regression vs shipped `v0.3.2` tarball: cold idle RSS **73.59 MB** vs 72.21 MB (**+1.39 MB**, `<= +3 MB`); paired ABBA warm synthesis (`n=10`): Supertonic 3 (`M1`) RTF **-1.27%** / TTFB **-1.34%**, Piper (`en_US-ryan-medium`) RTF **-16.43%** / TTFB **-16.64%** (all well within `<= +2%`).
 
 ### Stage 4 — BlueTTS V3 (`polyg2p` Rust FFI + `RenikudPlus` + Voice Cloning)
 *Dedicated stage due to cross-cutting Rust FFI, Flathub offline build, and bilingual HE/EN frontend.*

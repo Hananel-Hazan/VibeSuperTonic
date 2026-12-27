@@ -256,11 +256,11 @@ public sealed class AboutTab : UserControl
 
                     LICENCES. The program's own source is MIT. The Linux packages (since
                     0.2.11) are GPL-3.0-or-later as a whole, because they include espeak-ng;
-                    see LICENSE-PHONEMIZER.txt. The Supertonic voice models are not part of
-                    the program: they are downloaded from Hugging Face on first run and are
-                    distributed by Supertone, Inc. under the OpenRAIL-M licence, which you
-                    accepted on the first-run screen (LICENSE-MODELS.txt). Each Piper voice
-                    carries its own licence, shown to you at download.
+                    see LICENSE-PHONEMIZER.txt. No voice models are shipped in the package:
+                    Supertonic downloads on first run under Supertone's OpenRAIL-M licence
+                    (LICENSE-MODELS.txt), Piper voices each carry their own licence, and
+                    Kokoro 82M and Phonon 31M download on demand under the Apache-2.0
+                    licence — all shown to you before download in the Voices tab.
 
                     https://github.com/Hananel-Hazan/VibeSuperTonic
                     """))

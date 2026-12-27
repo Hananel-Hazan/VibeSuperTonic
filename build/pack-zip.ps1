@@ -172,6 +172,12 @@ if (-not (Test-Path "$root\models-manifest.json")) {
     throw "models-manifest.json not found at $root — the Status tab fetches and verifies the models against it"
 }
 Copy-Item "$root\models-manifest.json" "$staging\models-manifest.json"
+foreach ($cat in @("kokoro-voices.json", "phonon-voices.json")) {
+    if (-not (Test-Path "$root\$cat")) {
+        throw "$cat not found at $root — required for on-demand Kokoro/Phonon voice downloads"
+    }
+    Copy-Item "$root\$cat" "$staging\$cat"
+}
 
 # Benchmark sample text (Twenty Thousand Leagues excerpt — replaceable by user)
 if (Test-Path "$root\samples") {
@@ -181,17 +187,25 @@ if (Test-Path "$root\samples") {
 
 # A pointer for users on what they're agreeing to when models download
 @"
-The VibeSuperTonic engine code is MIT licensed.
+The VibeSuperTonic engine code is MIT licensed. No neural voice models are
+redistributed in this ZIP archive — all models download on demand and are
+verified against pinned SHA-256 hashes.
 
-The neural voice models (downloaded by VibeSuperTonic.exe on first launch) are
-distributed by Supertone, Inc. under the OpenRAIL-M license. By running the
-launcher and accepting the model download, you agree to Supertone's terms:
+1. Supertonic (OpenRAIL-M)
+   Downloaded by VibeSuperTonic.exe on first launch from Hugging Face under
+   Supertone, Inc.'s OpenRAIL-M license:
 
-  https://huggingface.co/Supertone/supertonic-3
+     https://huggingface.co/Supertone/supertonic-3
 
-VibeSuperTonic does not redistribute the models — they are downloaded directly
-from Hugging Face at install time. The sha256 hashes pinned in the launcher
-prevent tampering.
+2. Kokoro 82M (Apache-2.0 + Apache-2.0/MIT lexicons)
+   Downloaded on demand via kokoro-voices.json (onnx-community/Kokoro-82M-v1.0-
+   ONNX-timestamped, Apache-2.0). Pronunciation lexicons download on demand
+   under Apache-2.0 (hexgrad/misaki) and MIT (mozillazg/pinyin-data,
+   phrase-pinyin-data, davidluzgouveia/kanji-data).
+
+3. Phonon 31M Streaming English (Apache-2.0)
+   Downloaded on demand via phonon-voices.json (onnx-community/phonon-31m-en-ONNX
+   and gradium/phonon-voices, Apache-2.0).
 "@ | Out-File "$staging\LICENSE-MODELS.txt" -Encoding utf8
 
 # Brief plain-text install instructions for users who don't read the README

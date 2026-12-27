@@ -355,11 +355,11 @@ public sealed class TuneTab : UserControl
             Children = { _clearScope, _scopeNote },
         });
         grid.Children.Add(Row("Engine", _engine,
-            "Supertonic is one model set with ten styles. Piper is one voice per download; "
-            + "add and remove them in the Voices tab."));
+            "Supertonic is one model set with ten styles. Piper, Kokoro, and Phonon voices "
+            + "download on demand; add and remove them in the Voices tab."));
         grid.Children.Add(Row("Voice language", _voiceLanguage,
-            "A Piper voice is trained for one language. Supertonic has no such level — it "
-            + "takes the language per utterance, from the Language field below."));
+            "Piper, Kokoro, and Phonon voices have a fixed language. Supertonic takes the "
+            + "language per utterance from the Language field below."));
         grid.Children.Add(Row("Voice", _voice,
             "Each row shows its licence: a NonCommercial voice says so here, before you use it."));
         grid.Children.Add(Row("Speaker", _speaker,
@@ -1363,6 +1363,24 @@ public sealed class TuneTab : UserControl
                 int dash = parsed.Bare.IndexOf('-');
                 if (dash > 0) return parsed.Bare[..dash];
             }
+            if (parsed.Engine == VoiceEngine.Kokoro && parsed.Bare.Length > 0)
+            {
+                return char.ToLowerInvariant(parsed.Bare[0]) switch
+                {
+                    'a' => "en-US",
+                    'b' => "en-GB",
+                    'e' => "es",
+                    'f' => "fr",
+                    'h' => "hi",
+                    'i' => "it",
+                    'j' => "ja",
+                    'p' => "pt",
+                    'z' => "zh",
+                    _ => "en-US",
+                };
+            }
+            if (parsed.Engine == VoiceEngine.Phonon)
+                return "en";
             if (parsed.Engine == VoiceEngine.BlueTts)
                 return "he";
         }

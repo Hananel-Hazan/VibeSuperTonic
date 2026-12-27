@@ -759,7 +759,7 @@ public sealed class Stage0BEngineRegistryTests : IDisposable
         Assert.True(voicesReply.Ok);
         var phEntry = Assert.Single(voicesReply.Voices!.Installed, v => v.Id == "phonon:en_speaker");
         Assert.Equal("Apache-2.0", phEntry.Licence);
-        Assert.Equal("apache-2.0", phEntry.LicenceClass);
+        Assert.Equal("apache", phEntry.LicenceClass);
         Assert.Contains(voicesReply.Voices.Installed, v => v.Id == "bluetts:he_bin");
         Assert.Contains(voicesReply.Voices.Notes!, n => n.Contains("configured default voice", StringComparison.OrdinalIgnoreCase));
     }

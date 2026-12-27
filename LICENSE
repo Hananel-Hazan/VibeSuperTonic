@@ -45,3 +45,13 @@ numeric expansion with a clean-room MIT Modern Hebrew number speller, and
 hardening regex/Unicode handling. The optional Phonikud ONNX diacritizer
 model (phonikud-1.0.int8.onnx) is not redistributed in this repository or
 release archives; it is downloaded on demand under the MIT license.
+
+Optional Kokoro 82M (onnx-community/Kokoro-82M-v1.0-ONNX-timestamped) and
+Phonon 31M (onnx-community/phonon-31m-en-ONNX + gradium/phonon-voices) neural
+TTS models and voice packs are NOT redistributed in this repository or release
+archives. They are downloaded on demand under the Apache License 2.0, verified
+against pinned SHA-256 hashes in kokoro-voices.json and phonon-voices.json.
+Optional Kokoro pronunciation lexicons (hexgrad/misaki under Apache-2.0,
+mozillazg/pinyin-data & phrase-pinyin-data under MIT, and
+davidluzgouveia/kanji-data under MIT) are also downloaded on demand under their
+respective permissive licenses.

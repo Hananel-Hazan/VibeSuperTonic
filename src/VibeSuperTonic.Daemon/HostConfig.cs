@@ -7,6 +7,7 @@ using System.Text.RegularExpressions;
 using VibeSuperTonic.Core.Audio;
 using VibeSuperTonic.Core.Models;
 using VibeSuperTonic.Core.Session;
+using VibeSuperTonic.Core.Synthesis.Phonon;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Synthesis.Piper;
 using VibeSuperTonic.Core.Text;
@@ -335,6 +336,8 @@ public sealed class HostConfig
         DataDir = dataDir;
         ModelsRoot = modelsRoot;
         PiperVoices = new PiperVoiceStore(modelsRoot);
+        KokoroVoices = new KokoroVoiceStore(modelsRoot);
+        PhononVoices = new PhononVoiceStore(modelsRoot);
         _state = new ConfigState(
             Settings: new LinuxSettings(),
             RawSettings: null,
@@ -358,6 +361,12 @@ public sealed class HostConfig
     /// options are built here.
     /// </summary>
     public PiperVoiceStore PiperVoices { get; }
+
+    /// <summary>O(1) mtime-cached Kokoro 82M model and voice store under <c>models/kokoro/</c>.</summary>
+    public KokoroVoiceStore KokoroVoices { get; }
+
+    /// <summary>O(1) mtime-cached Phonon 31M model and voice store under <c>models/phonon/</c>.</summary>
+    public PhononVoiceStore PhononVoices { get; }
     public string SettingsPath => LinuxDataPaths.SettingsFile(DataDir);
     public string PronunciationsPath => LinuxDataPaths.PronunciationsFile(DataDir);
 
@@ -499,9 +508,13 @@ public sealed class HostConfig
         var id = VoiceId.Parse(string.IsNullOrWhiteSpace(voice) ? configured : voice);
         if (id.Engine != VoiceEngine.Unspecified)
             return id.Engine;
-        return PiperVoices.ModelPath(id.Bare) is not null
-            ? VoiceEngine.Piper
-            : VoiceEngine.Supertonic;
+        if (PiperVoices.ModelPath(id.Bare) is not null)
+            return VoiceEngine.Piper;
+        if (KokoroVoices.VoicePath(id.Bare) is not null)
+            return VoiceEngine.Kokoro;
+        if (PhononVoices.HasVoice(id.Bare))
+            return VoiceEngine.Phonon;
+        return VoiceEngine.Supertonic;
     }
 
     /// <summary>Effective concrete precision (<c>fp32</c> or <c>int8</c>) for <paramref name="voice"/>.</summary>
@@ -513,14 +526,41 @@ public sealed class HostConfig
         return EngineCapabilities.For(engine).ResolvePrecision(scoped.Precision);
     }
 
-    /// <summary>True when any engine has model weights installed under <see cref="ModelsRoot"/>.</summary>
+    /// <summary>True when any engine has usable model weights (and voices) installed under <see cref="ModelsRoot"/>.</summary>
     public bool HasAnyInstalledEngine()
     {
         if (Directory.Exists(Path.Combine(ModelsRoot, "onnx")))
             return true;
         if (PiperVoices.Voices.Count > 0)
             return true;
-        return HasEngineOnnx("kokoro") || HasEngineOnnx("phonon") || HasEngineOnnx("bluetts");
+        if (KokoroVoices.Voices.Count > 0 || HasLegacyEngineWithVoices("kokoro", ["*.bin"]))
+            return true;
+        if (PhononVoices.Voices.Count > 0 || (HasLegacySyntheticPhononOnnx() && EnumerateEngineVoiceIds("phonon", ["*.bin", "*.json"]).Any()))
+            return true;
+        return HasEngineOnnx("bluetts") && EnumerateEngineVoiceIds("bluetts", ["*.json", "*.bin"]).Any();
+    }
+
+    private bool HasLegacyEngineWithVoices(string folder, string[] patterns) =>
+        HasEngineOnnx(folder)
+        && (EnumerateEngineVoiceIds(folder, patterns).Any()
+            || (folder == "kokoro" && File.Exists(Path.Combine(ModelsRoot, "kokoro", "voices.bin"))));
+
+    private bool HasLegacySyntheticPhononOnnx()
+    {
+        if (HasRealPhononAssetMarker())
+            return false;
+        return HasEngineOnnx("phonon");
+    }
+
+    private bool HasRealPhononAssetMarker()
+    {
+        try
+        {
+            return File.Exists(PhononAssets.Int8ModelPathFor(ModelsRoot))
+                   || File.Exists(PhononAssets.Fp32ModelPathFor(ModelsRoot))
+                   || File.Exists(PhononAssets.MimiDecoderPathFor(ModelsRoot));
+        }
+        catch { return false; }
     }
 
     private bool HasEngineOnnx(string folder)
@@ -873,6 +913,7 @@ public sealed class HostConfig
                 return PiperVoices.ModelPath(parsed.Bare) is not null;
             case VoiceEngine.Kokoro:
             {
+                if (KokoroVoices.VoicePath(parsed.Bare) is not null) return true;
                 if (!HasEngineOnnx("kokoro")) return false;
                 string voicesDir = Path.Combine(ModelsRoot, "kokoro", "voices");
                 string? voicePath = StorePath.Under(voicesDir, parsed.Bare + ".bin");
@@ -881,6 +922,8 @@ public sealed class HostConfig
             }
             case VoiceEngine.Phonon:
             {
+                if (PhononVoices.HasVoice(parsed.Bare)) return true;
+                if (HasRealPhononAssetMarker()) return false;
                 if (!HasEngineOnnx("phonon")) return false;
                 string voicesDir = Path.Combine(ModelsRoot, "phonon", "voices");
                 string? binPath = StorePath.Under(voicesDir, parsed.Bare + ".bin");
@@ -897,7 +940,9 @@ public sealed class HostConfig
                 return (jsonPath is not null && File.Exists(jsonPath))
                        || (binPath is not null && File.Exists(binPath));
             }
-            case VoiceEngine.Unspecified when PiperVoices.ModelPath(parsed.Bare) is not null:
+            case VoiceEngine.Unspecified when PiperVoices.ModelPath(parsed.Bare) is not null
+                                              || KokoroVoices.VoicePath(parsed.Bare) is not null
+                                              || PhononVoices.HasVoice(parsed.Bare):
                 return true;
             default:
             {
@@ -949,6 +994,11 @@ public sealed class HostConfig
             }
         }
 
+        foreach (string bare in KokoroVoices.Voices)
+        {
+            if (PronunciationRule.MatchesLanguage(langCode, KokoroLanguageForVoice(bare)))
+                return VoiceId.ForKokoro(bare).ToString();
+        }
         if (HasEngineOnnx("kokoro"))
         {
             foreach (string bare in EnumerateEngineVoiceIds("kokoro", ["*.bin"]))
@@ -958,11 +1008,16 @@ public sealed class HostConfig
             }
         }
 
-        if (PronunciationRule.MatchesLanguage(langCode, "en") && HasEngineOnnx("phonon"))
+        if (PronunciationRule.MatchesLanguage(langCode, "en"))
         {
-            string? firstPhonon = EnumerateEngineVoiceIds("phonon", ["*.bin", "*.json"]).FirstOrDefault();
-            if (firstPhonon is not null)
-                return VoiceId.ForPhonon(firstPhonon).ToString();
+            if (PhononVoices.Voices.Count > 0)
+                return VoiceId.ForPhonon(PhononVoices.Voices[0]).ToString();
+            if (HasLegacySyntheticPhononOnnx())
+            {
+                string? firstPhonon = EnumerateEngineVoiceIds("phonon", ["*.bin", "*.json"]).FirstOrDefault();
+                if (firstPhonon is not null)
+                    return VoiceId.ForPhonon(firstPhonon).ToString();
+            }
         }
 
         if (BlueTtsSpeaksLanguage(langCode) && HasEngineOnnx("bluetts"))
@@ -1138,9 +1193,10 @@ public sealed class HostConfig
         {
             var desc = EngineCapabilities.Kokoro;
             var (kokoroSpeed, kokoroStretch) = desc.ComputeRate(scoped.EngineSpeed, scopedDsp, scoped.RateClampCeiling);
-            string kokoroLang = !string.IsNullOrWhiteSpace(language)
-                ? language.Trim()
-                : KokoroLanguageForVoice(voiceId);
+            // Kokoro voices are single-language (SupportsPerUtteranceLanguage == false):
+            // always use the voice's own language so bare "en" from AutoDetectLanguage or
+            // --language never clobbers British voices (bf_*/bm_*) to American en-US.
+            string kokoroLang = KokoroLanguageForVoice(voiceId);
             var options = new KokoroOptions(
                 voiceId,
                 Language: kokoroLang,

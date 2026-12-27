@@ -39,10 +39,57 @@ public sealed class Stage0BUiTests
 
         Assert.False(MainWindow.HasAnyInstalledEngine(models));
 
-        // Kokoro-only install skips FirstRun!
-        Directory.CreateDirectory(Path.Combine(models, "kokoro"));
-        File.WriteAllText(Path.Combine(models, "kokoro", "kokoro.onnx"), "x");
+        // Kokoro-only install (with model + voice pack) skips FirstRun; orphaned .onnx with 0 voices does not!
+        Directory.CreateDirectory(Path.Combine(models, "kokoro", "voices"));
+        File.WriteAllText(Path.Combine(models, "kokoro", "model.onnx"), "x");
+        Assert.False(MainWindow.HasAnyInstalledEngine(models));
+
+        File.WriteAllBytes(Path.Combine(models, "kokoro", "voices", "af_heart.bin"), new byte[64]);
         Assert.True(MainWindow.HasAnyInstalledEngine(models));
+
+        // Partial real Phonon install (missing mimi_decoder.onnx / .onnx_data / tokenizer.json) does NOT skip FirstRun.
+        using var tmp2 = new TempDirectory();
+        string models2 = Path.Combine(tmp2.Path, "models");
+        Directory.CreateDirectory(Path.Combine(models2, "phonon", "voices"));
+        File.WriteAllText(Path.Combine(models2, "phonon", "model_int8.onnx"), "x");
+        File.WriteAllBytes(Path.Combine(models2, "phonon", "voices", "ada.bin"), new byte[64]);
+        Assert.False(MainWindow.HasAnyInstalledEngine(models2));
+
+        File.WriteAllText(Path.Combine(models2, "phonon", "model_int8.onnx_data"), "x");
+        File.WriteAllText(Path.Combine(models2, "phonon", "mimi_decoder.onnx"), "x");
+        File.WriteAllText(Path.Combine(models2, "phonon", "mimi_decoder.onnx_data"), "x");
+        File.WriteAllText(Path.Combine(models2, "phonon", "tokenizer.json"), "{}");
+        Assert.True(MainWindow.HasAnyInstalledEngine(models2));
+    }
+
+    [Fact]
+    public void L5_VoiceDownloadTracker_does_not_match_same_bare_id_across_different_explicit_engines()
+    {
+        var tracker = new VoiceDownloadTracker();
+        Assert.True(tracker.TryBegin("kokoro:shared_name"));
+        Assert.True(tracker.IsDownloading("kokoro:shared_name"));
+        Assert.True(tracker.IsDownloading("shared_name"));
+        Assert.False(tracker.IsDownloading("phonon:shared_name"));
+        Assert.False(tracker.IsDownloading("piper:shared_name"));
+    }
+
+    [AvaloniaFact]
+    public void L1_AboutTab_documents_Kokoro_and_Phonon_Apache_licences()
+    {
+        var about = new AboutTab();
+        var window = new Window { Content = about };
+        window.Show();
+        try
+        {
+            string text = string.Join("\n", TestHelpers.Descendants<TextBlock>(about).Select(t => t.Text ?? ""));
+            Assert.Contains("Kokoro", text, StringComparison.Ordinal);
+            Assert.Contains("Phonon", text, StringComparison.Ordinal);
+            Assert.Contains("Apache-2.0", text, StringComparison.Ordinal);
+        }
+        finally
+        {
+            window.Close();
+        }
     }
 
     // ----------------------------------------- Reader RTL & Hebrew word navigation

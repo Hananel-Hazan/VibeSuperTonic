@@ -497,7 +497,10 @@ public sealed class DaemonVoiceTests : IDisposable
             using var writer = new StreamWriter(stream) { AutoFlush = true };
             using var reader = new StreamReader(stream);
 
-            foreach (string badId in new[] { "kokoro:en_US-lessac-medium", "supertonic:en_US-lessac-medium", "phonon:en_default" })
+            server.SetKokoroCatalogForTest(new KokoroCatalog());
+            server.SetPhononCatalogForTest(new PhononCatalog());
+
+            foreach (string badId in new[] { "kokoro:en_US-lessac-medium", "supertonic:en_US-lessac-medium", "phonon:en_default", "bluetts:en_US-lessac-medium" })
             {
                 await writer.WriteLineAsync(Protocol.Encode(new Request
                 {
@@ -507,8 +510,8 @@ public sealed class DaemonVoiceTests : IDisposable
                 }));
                 var reply = Protocol.TryDecode<Response>((await reader.ReadLineAsync(serverCts.Token))!);
                 Assert.NotNull(reply);
-                Assert.False(reply!.Ok, $"Expected VoiceInstall to reject '{badId}'");
-                Assert.Contains("not a Piper catalog voice", reply.Error ?? "", StringComparison.OrdinalIgnoreCase);
+                Assert.False(reply!.Ok, $"Expected VoiceInstall to reject '{badId}' without cross-installing Piper");
+                Assert.False(Directory.Exists(Path.Combine(Models, "piper", "en_US-lessac-medium")));
             }
         }
         finally

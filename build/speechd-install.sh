@@ -146,7 +146,15 @@ count_voices() {
         for f in "$models"/kokoro/voices/*.bin; do [[ -f "$f" ]] && n=$((n + 1)); done
     fi
     has_onnx=0
-    for f in "$models"/phonon/*.onnx; do [[ -f "$f" ]] && has_onnx=1; done
+    if [[ -f "$models/phonon/model_int8.onnx" || -f "$models/phonon/model.onnx" || -f "$models/phonon/mimi_decoder.onnx" ]]; then
+        if [[ -f "$models/phonon/mimi_decoder.onnx" && -f "$models/phonon/mimi_decoder.onnx_data" && -f "$models/phonon/tokenizer.json" ]] \
+           && { [[ -f "$models/phonon/model_int8.onnx" && -f "$models/phonon/model_int8.onnx_data" ]] \
+                || [[ -f "$models/phonon/model.onnx" && -f "$models/phonon/model.onnx_data" ]]; }; then
+            has_onnx=1
+        fi
+    else
+        for f in "$models"/phonon/*.onnx; do [[ -f "$f" ]] && has_onnx=1; done
+    fi
     if (( has_onnx )); then
         for f in "$models"/phonon/voices/*.bin; do [[ -f "$f" ]] && n=$((n + 1)); done
         for f in "$models"/phonon/voices/*.json; do [[ -f "$f" && ! -f "${f%.json}.bin" ]] && n=$((n + 1)); done
