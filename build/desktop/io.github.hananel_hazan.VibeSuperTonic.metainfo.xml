@@ -51,7 +51,7 @@
       speak on Linux can use the same voices.
     </p>
     <ul>
-      <li>Two engines: Supertonic, and Piper with 65 voices in 35 languages</li>
+      <li>Five offline neural engines (300+ downloadable voices): Supertonic 3, Piper + Phonikud Hebrew, Kokoro 82M (timestamped), Phonon 31M (low-latency streaming), and BlueTTS V3 (multilingual + offline voice cloning)</li>
       <li>Eight global hotkeys: Ctrl+` reads the selection, Ctrl+~ stops, plus Ctrl+Alt bindings to pause/resume, adjust speed, jump by sentence and read the clipboard</li>
       <li>A window that follows along as it reads, with speed, voice and pronunciation controls</li>
       <li>Works on X11, and on Wayland with KDE Plasma. On GNOME's Wayland session the
@@ -67,19 +67,19 @@
   </description>
 
   <!-- Pinned to the release tag so the URLs never move (Flathub asks for that).
-       They resolve once v0.3.2 is pushed; the build validates with no network. -->
+       They resolve once v0.4.0 is pushed; the build validates with no network. -->
   <screenshots>
     <screenshot type="default">
       <caption>Reading the selection aloud, highlighting each word</caption>
-      <image>https://raw.githubusercontent.com/Hananel-Hazan/VibeSuperTonic/v0.3.2/docs/screenshots/reader.png</image>
+      <image>https://raw.githubusercontent.com/Hananel-Hazan/VibeSuperTonic/v0.4.0/docs/screenshots/reader.png</image>
     </screenshot>
     <screenshot>
       <caption>Downloading voices, with each voice's licence shown first</caption>
-      <image>https://raw.githubusercontent.com/Hananel-Hazan/VibeSuperTonic/v0.3.2/docs/screenshots/voices.png</image>
+      <image>https://raw.githubusercontent.com/Hananel-Hazan/VibeSuperTonic/v0.4.0/docs/screenshots/voices.png</image>
     </screenshot>
     <screenshot>
       <caption>Engine, voice, speed and quality, for all voices or just one</caption>
-      <image>https://raw.githubusercontent.com/Hananel-Hazan/VibeSuperTonic/v0.3.2/docs/screenshots/tune.png</image>
+      <image>https://raw.githubusercontent.com/Hananel-Hazan/VibeSuperTonic/v0.4.0/docs/screenshots/tune.png</image>
     </screenshot>
   </screenshots>
 
@@ -114,6 +114,18 @@
 
   <releases>
     <!-- The date is the day it is packed; docs/RELEASING.md step 1 sets it. -->
+    <release version="0.4.0" date="2026-12-26" type="stable">
+      <description>
+        <p>Five offline neural speech engines on Linux and Windows: Supertonic 3, Piper + Phonikud Hebrew, Kokoro 82M (exact word timings), Phonon 31M (ultra-low-latency streaming), and BlueTTS V3 (multilingual + inline Hebrew/English + offline voice cloning).</p>
+        <ul>
+          <li>Phonikud + Piper-VITS pure-C# Hebrew synthesis with RTL Reader support and Hebrew niqqud/geresh word highlighting</li>
+          <li>Kokoro 82M (54 voices, 8 languages, Apache-2.0) with exact per-word timing alignment across speed, pitch, and resampling</li>
+          <li>Phonon 31M streaming English (166 voices, Apache-2.0) with ~25 ms first-block latency and stateful streaming DSP</li>
+          <li>BlueTTS V3 multilingual (15 voices, MIT/Apache-2.0) with inline Hebrew/English code-switching and offline voice cloning</li>
+          <li>Optional Supertonic onboarding (run purely on Apache-2.0/MIT engines), shared LRU memory cap, automatic idle unload, and unified Windows SAPI 5 multi-engine support</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.3.2" date="2026-12-06" type="stable">
       <description>
         <p>Multilingual voice routing, smart text cleanup, headphone and desktop media controls, in-app shortcuts, and cross-platform reliability fixes.</p>

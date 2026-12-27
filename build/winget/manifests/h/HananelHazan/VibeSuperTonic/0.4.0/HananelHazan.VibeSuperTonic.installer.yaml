@@ -1,0 +1,20 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.10.0.schema.json
+PackageIdentifier: HananelHazan.VibeSuperTonic
+PackageVersion: 0.4.0
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+- RelativeFilePath: VibeSuperTonic.exe
+ArchiveBinariesDependOnPath: true
+Dependencies:
+  PackageDependencies:
+  - PackageIdentifier: Microsoft.DotNet.Runtime.10
+  - PackageIdentifier: Microsoft.VCRedist.2015+.x64
+# Placeholder date & SHA-256 until the Windows 10 VM sweep (docs/WINDOWS-VM-SWEEP-PLAN.md) produces the verified 0.4.0 ZIP.
+ReleaseDate: 2026-12-26
+Installers:
+- Architecture: x64
+  InstallerUrl: https://github.com/Hananel-Hazan/VibeSuperTonic/releases/download/v0.4.0/VibeSuperTonic-0.4.0-win.zip
+  InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+ManifestType: installer
+ManifestVersion: 1.10.0

@@ -1,3 +1,40 @@
+# VibeSuperTonic v0.4.0
+
+*Five offline neural speech engines on Linux and Windows: Supertonic 3, Piper + pure-C# Hebrew Phonikud, Kokoro 82M with exact word timestamps, Phonon 31M ultra-low-latency streaming, and BlueTTS V3 multilingual with offline voice cloning.*
+
+```
+VibeSuperTonic-0.4.0-linux-x64.tar.gz
+VibeSuperTonic-0.4.0-amd64.snap           (built by CI)
+VibeSuperTonic-0.4.0-x86_64.flatpak       (built by CI)
+VibeSuperTonic-0.4.0-x86_64.AppImage
+VibeSuperTonic-0.4.0-win.zip
+```
+
+## Five offline neural engines (300+ downloadable voices)
+
+- **No OpenRAIL-M lock-in.** Supertonic 3 is now optional. Fresh installs on both Linux and Windows can run purely on Apache-2.0 / MIT engines (Kokoro, Phonon, BlueTTS, Phonikud) without downloading Supertonic.
+- **Phonikud + Piper-VITS Hebrew (`piper:he_IL-shaul-phonikud`).** Pure-C# unpointed Hebrew diacritization and synthesis with zero `espeak-ng` dependency (~22.5× real-time on CPU), plus RTL Reader direction, Hebrew niqqud / geresh / gershayim word highlighting, and localized Hebrew cleanup labels.
+- **Kokoro 82M timestamped (54 voices across 8 languages, Apache-2.0).** Warm English (US/UK), Spanish, French, Hindi, Italian, Portuguese, Mandarin Chinese, and Japanese voices with exact per-word `WordTiming[]` highlighting that stays aligned (<= 1 ms drift) across silence trimming, pitch shift, time-stretch, and resampling. Choice of FP32 or INT8 weights.
+- **Phonon 31M streaming English (166 voices, Apache-2.0).** Ultra-low-latency streaming synthesis (~25 ms first 640 ms audio block, ~140 MB RAM, ~20–22× real-time on CPU) with click-free stateful streaming DSP (`StreamingChunkPostProcessor`), progressive word highlighting, and sub-100 ms mid-stream cancel/pause/rate response.
+- **BlueTTS V3 multilingual & offline voice cloning (15 built-in voices, MIT + Apache-2.0).** English, Hebrew, Spanish, Italian, German, Russian, and Yiddish with seamless inline mixed Hebrew/English reading (powered by stripped Apache-2.0 `polyg2p` + optional lazy `RenikudPlus` Hebrew G2P), CFG guidance and step controls, and one-click offline voice cloning from a short audio sample (`reference_encoder.onnx`).
+
+## Memory, speed, and zero-regression discipline
+
+- **Bounded model RAM & idle unload.** All engines share one LRU memory budget (`MaxResidentModelMb`, default 1,500 MB on 64-bit / 750 MB single-active-engine on 32-bit Windows), automatic idle unload (`IdleUnloadSeconds`, default 300 s, reclaiming >93% of model memory on Linux), and a shared 512 MB LRU graph cache (`models/.optcache/`).
+- **DSP speedups & mixed-rate fidelity.** SIMD-accelerated PCM conversion and Catmull-Rom cubic resampling across mixed 22.05 / 24 / 44.1 kHz multi-engine utterances.
+- **Zero regression vs v0.3.2 on Linux:** cold idle RSS +2.08 MB (<= +3 MB ceiling), paired Supertonic 3 RTF +1.32% and Piper RTF -1.72% (both within <= +2%), Linux tarball 64 MiB (< 75 MiB), `vst-ctl` 9 ms / `vst-speechd` 7 ms.
+
+## Windows SAPI 5 convergence
+
+- **All five engines natively inside SAPI 5 (`x64` and `x86`) and OneCore.** Removed static-constructor Supertonic preload so 32-bit readers stay safely below the 32-bit virtual-address ceiling; dynamic sample-rate negotiation preserves each voice's native rate; shared DirectML probing, recovery, CPU fallback, and hang watchdog across all engines.
+- **Control Panel Voice Manager & dynamic SAPI registration.** New Voices tab to browse, download (SHA-256 verified with licence confirmation), sample, and remove voices across all five engines, with automatic SAPI5 + OneCore registration (`40D` HE, `804` ZH, `411` JA, `409` en-US, `809` en-GB) and clean `--unregister`. Windows ZIP stays 100% MIT + Apache-2.0 (zero `espeak-ng`, zero bundled weights).
+
+## What has not been tested yet
+
+- **Windows 10 VM runtime pass.** All six Windows targets compile cleanly with zero warnings and passed three rounds of independent static code review (0 HIGH / 0 MEDIUM / 0 LOW), and the live Windows 10 VM pass (`x64` + `x86` `polyg2p.dll` MSVC build, `Launcher.Tests`, `TestHarness --stress`, and 32-bit SAPI readers) is tracked as one sweep in `docs/WINDOWS-VM-SWEEP-PLAN.md`.
+
+---
+
 # VibeSuperTonic v0.3.2
 
 *Mixed-language reading, cleaner text, headphone controls and shortcuts you can change

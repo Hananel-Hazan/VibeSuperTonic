@@ -82,12 +82,12 @@ GitHub opens each file on its own page; press **View raw** there to play it. For
 
 It can do more than you'd expect from something that started as a weekend project and then took over a lot of weekends.
 
-- 🗣️ **Two neural engines, many voices.** **Supertonic** has 10 voice styles (5 female, 5 male) that speak **31 languages**. **Piper** adds **65 voices in 35 languages**, one download per voice, each pinned by SHA-256.
+- 🗣️ **Five offline neural engines, 300+ downloadable voices.** **Supertonic 3** (10 voice styles, 31 languages), **Piper + Phonikud** (66 voices across 36 languages, including pure-C# Hebrew), **Kokoro 82M** (54 voices across 8 languages with exact per-word timing, Apache-2.0), **Phonon 31M** (166 ultra-low-latency streaming English voices, Apache-2.0), and **BlueTTS V3** (15 multilingual voices with inline Hebrew/English and offline voice cloning, MIT + Apache-2.0). Supertonic is optional — every download is pinned by SHA-256 and shows its licence first.
 - ⌨️ **Global hotkeys.** ``Ctrl+` `` reads whatever is selected and interrupts anything already playing, `Ctrl+~` stops, and six `Ctrl+Alt` keys pause/resume (``Ctrl+Alt+` ``), change speed (`Ctrl+Alt+=` / `Ctrl+Alt+-`), jump by sentence (`Ctrl+Alt+PgDn` / `Ctrl+Alt+PgUp`), and read the clipboard (`Ctrl+Alt+~`).
 - 👀 **A Reader window** that highlights each word as it's spoken. Click any word to jump there.
 - 🦮 **A Speech Dispatcher module**, so Orca and other speechd clients can use these voices. It refuses to register while no voice is installed, and it **puts every other synthesizer back**. Adding one module the naive way removes all the others, and a blind user's desktop going quiet is the worst bug this project can ship.
 - ⚡ **Keystroke echo stays on espeak-ng.** We measured a single letter at 383 ms with the neural voice and 4 ms with espeak-ng. So typing echo goes to the fast voice and reading goes to the nice one. That's a decision made from a measurement, not something nobody noticed.
-- 🎛️ **Tuning:** speed up to 2× without the chipmunk effect (pitch-preserving Sonic time-stretch), quality presets, and volume trim. Settings can apply to all voices, to one engine, or to a single voice.
+- 🎛️ **Tuning:** speed up to 2× without the chipmunk effect (pitch-preserving Sonic time-stretch), pitch shift (−6 to +6 semitones), quality presets, model precision (INT8/FP32), and volume trim. Settings can apply to all voices, to one engine, or to a single voice.
 - 📖 **A pronunciation dictionary.** Teach it that "Tcl" is "tickle", that "kg" is "kilograms", and how to say your colleague's name.
 - 🧮 **It measures your machine** once and picks a thread count and CPU or GPU from the result, instead of guessing.
 - 🎮 **Optional GPU acceleration** (CUDA, Intel OpenVINO, and Vulkan/WebGPU on Linux; DirectML on Windows). If the GPU isn't available it falls back to the CPU on its own.
@@ -104,7 +104,7 @@ These are the missing things, stated plainly so you don't find them the hard way
 - 🧷 **In the snap and the Flatpak, the hotkeys and the screen reader take one terminal command.** A sandbox isn't allowed to change your desktop's shortcuts or Speech Dispatcher's configuration, and we'd rather ask you than ask the store for scary permissions. See [the commands](#snap-ubuntu-app-center-and-kubuntu-discover).
 - 🔁 **On KDE you need to log out and back in** once after binding the hotkeys, because KDE reads new shortcuts only at login.
 - 📦 **After a snap update, the screen-reader voice keeps running the old version until you next log in.** Speech Dispatcher never restarts a voice module, so we can't swap it underneath you. Updates wait until you choose **Update now** in the notification or tray menu (or until snapd applies them within 14 days).
-- 🎵 **No Linux pitch control and no phoneme tags.** Supertonic works from spelling (Windows SAPI supports `<pitch>` via Sonic pitch shifting; the Linux UI has no pitch slider).
+- 🎵 **No SSML phoneme tags yet.** Pitch shifting (−6 to +6 semitones) works on both Linux and Windows, while `<phoneme>` tags are not yet parsed; use the Pronunciations tab for custom words.
 - 🧪 **Orca works on Kubuntu, but it hasn't had a daily screen-reader user yet.** Someone who lives in Orca will notice things we don't. [We'd love your report](#calling-ai-riders-and-ai-agents).
 - 🏪 **It isn't on Flathub yet** (`flathub/flathub#10671` passed test build and awaits Flathub's `too-new` review window). Until then, download the `.flatpak` file on the [Releases page](https://github.com/Hananel-Hazan/VibeSuperTonic/releases/latest).
 - 🪟 **The Windows binaries are unsigned**, so SmartScreen will look at you suspiciously on first run.
@@ -260,7 +260,8 @@ VibeSuperTonic is free, and it will stay free. If it reads to you every day and 
 ```bash
 git clone https://github.com/Hananel-Hazan/VibeSuperTonic.git
 cd VibeSuperTonic
-bash build/build-espeak.sh                  # builds the phonemiser; ~2 min, only when it's stale
+bash build/build-espeak.sh                  # builds espeak-ng; ~2 min, only when stale
+bash build/build-polyg2p.sh                 # builds Apache-2.0 polyg2p FFI; needs Rust
 bash build/pack-tar.sh                      # dist/VibeSuperTonic-<version>-linux-x64.tar.gz
 bash build/pack-appimage.sh                 # built from the tarball's tree
 bash build/pack-snap.sh                     # needs snapcraft
@@ -272,14 +273,15 @@ The tarball packer runs a set of assertions against what it built: matching vers
 **Windows.**
 
 ```powershell
+.\build\build-polyg2p.ps1                   # builds x64 + x86 polyg2p.dll; needs Rust + MSVC
 .\build\pack-zip.ps1 -Version <X.Y.Z>       # dist\VibeSuperTonic-<version>-win.zip
 ```
 
 ## Windows
 
-The project started here: a **portable SAPI 5 engine** that shows up in any SAPI 5 client, including Balabolka, NVDA, Microsoft Narrator, System.Speech, Edge Read Aloud and Lingoes. It has ten voices (`VibeSuperTonic M1`…`F5`) speaking 31 languages and full SAPI events (word and sentence boundaries, bookmarks, SSML `<prosody rate>` and `<pitch>`, sentence skip), plus a Control Panel with Status, Tune, Pronunciations, Export, Benchmark, Monitor, Advanced and About tabs.
+The project started here: a **portable SAPI 5 engine** that shows up in any SAPI 5 client, including Balabolka, NVDA, Microsoft Narrator, System.Speech, Edge Read Aloud and Lingoes. It supports all five pure-MIT/Apache-2.0/OpenRAIL-M engines (Supertonic 3, Phonikud Hebrew, Kokoro 82M, Phonon 31M streaming, and BlueTTS V3) with full SAPI events (word and sentence boundaries, exact Kokoro timings, bookmarks, SSML `<prosody rate>` and `<pitch>`, sentence skip), plus a Control Panel with Status, Voices, Tune, Pronunciations, Export, Benchmark, Monitor, Advanced and About tabs.
 
-**Install:** download `VibeSuperTonic-<version>-win.zip` from [Releases](https://github.com/Hananel-Hazan/VibeSuperTonic/releases), extract it anywhere, run `VibeSuperTonic.exe` and press **Repair all**. That's one UAC prompt to register the voices, then a ~380 MB model download. After that the folder is fully portable.
+**Install:** download `VibeSuperTonic-<version>-win.zip` from [Releases](https://github.com/Hananel-Hazan/VibeSuperTonic/releases), extract it anywhere, run `VibeSuperTonic.exe`, install any voice(s) on the **Voices** tab (Supertonic is optional), or press **Repair all** on the **Status** tab. That's one UAC prompt to register your installed voices with accurate Windows language tags. After that the folder is fully portable.
 
 ### ⚠️ You probably need the 32-bit runtimes too
 
@@ -305,7 +307,7 @@ In both cases the Control Panel's own Test button keeps working, because the Con
 
 ## Under the hood
 
-- **One platform-neutral core** (`VibeSuperTonic.Core`), with the text pipeline, DSP, model download and telemetry, and 2,476 Linux tests (more than 2,400 tests across the Linux suites).
+- **One platform-neutral core** (`VibeSuperTonic.Core`) and shared ONNX runtime layer (`VibeSuperTonic.Onnx.Shared`), with the text pipeline, streaming DSP, model download, telemetry, and 3,004 Linux tests across `Core`, `Daemon`, `SpeechD`, and `Ui`.
 - **Linux:** `vibesupertonicd` owns the model and the audio device. `vst-ctl` is a NativeAOT client, so a hotkey press doesn't pay for starting .NET. `vibesupertonic-ui` is the Avalonia window. `vst-speechd` is the Speech Dispatcher module. Piper's ONNX graph runs on the ONNX Runtime already in the box, and it's checked for phoneme parity against Piper itself on every push (327 sentences, 8 languages, zero divergences).
 - **Windows:** a pure-C# COM in-process server (`ISpTTSEngine`) registered through .NET ComHosting, with an HKLM voice token written once and an HKCU CLSID that *Repair all* rewrites after the folder moves, without admin rights.
 - Design notes: [LINUX-PORT-PLAN](docs/LINUX-PORT-PLAN.md), [PIPER-PLAN](docs/PIPER-PLAN.md), [SPEECHD-PLAN](docs/SPEECHD-PLAN.md), [STORE-SUBMISSION](docs/STORE-SUBMISSION.md), [RELEASING](docs/RELEASING.md), [WINDOWS-PLAN](docs/WINDOWS-PLAN.md).
@@ -324,7 +326,8 @@ In both cases the Control Panel's own Test button keeps working, because the Con
 - [x] Programs that publish no highlight: a clipboard switch, and opt-in AutoCopy through the RemoteDesktop portal, Wayland only *(0.2.19)*
 - [ ] AutoCopy inside the snap and the Flatpak, and restoring the clipboard afterwards
 - [ ] A report from a daily screen-reader user
-- [ ] Pitch shifting on Linux *(Windows SAPI supports pitch via Sonic)*
+- [x] Pitch shifting on Linux *(0.3.2)*
+- [x] Five neural engines on Linux and Windows: Supertonic 3, Piper + Phonikud Hebrew, Kokoro 82M, Phonon 31M streaming, BlueTTS V3 + offline voice cloning *(0.4.0)*
 - [ ] Signed Windows binaries
 - [x] Windows: 31 Supertonic languages *(the remaining Windows catch-up items are in [WINDOWS-PLAN](docs/WINDOWS-PLAN.md))*
 
