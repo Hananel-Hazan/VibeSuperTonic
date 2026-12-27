@@ -86,7 +86,7 @@ public sealed record InstallFingerprint(InstallIdentity Identity, string Recorde
     /// bind script; a different machine means re-measure; a moved store means
     /// neither, and the voice list simply follows it.</para>
     /// </summary>
-    public IReadOnlyList<InstallChange> ChangesAgainst(InstallIdentity now)
+    public IReadOnlyList<InstallChange> ChangesAgainst(InstallIdentity now, string? activePortableHome = null)
     {
         ArgumentNullException.ThrowIfNull(now);
         var changes = new List<InstallChange>();
@@ -135,7 +135,21 @@ public sealed record InstallFingerprint(InstallIdentity Identity, string Recorde
             changes.Add(new InstallChange(message, InstallImpact.Bindings));
         }
 
-        if (!string.Equals(Identity.Home, now.Home, StringComparison.Ordinal))
+        // Upgrading a portable-home AppImage from pre-0.4.0 (which recorded the
+        // <AppImage>.home path in install.json) to 0.4.0+ (which recovers the real
+        // /etc/passwd home for desktop shortcut detection) does NOT move the user's
+        // home or break bindings while that same portable home is still active. If
+        // the portable home was actually removed (activePortableHome is null), keep
+        // warning so dead bindings pointing into <AppImage>.home/.local/bin get fixed.
+        bool portableHomeRecordMigration = !string.IsNullOrEmpty(activePortableHome)
+            && oldAppImage.Length > 0
+            && string.Equals(oldAppImage, newAppImage, StringComparison.Ordinal)
+            && string.Equals(
+                (Identity.Home ?? "").TrimEnd('/'),
+                activePortableHome.TrimEnd('/'),
+                StringComparison.Ordinal);
+
+        if (!portableHomeRecordMigration && !string.Equals(Identity.Home, now.Home, StringComparison.Ordinal))
         {
             changes.Add(new InstallChange(
                 $"the home directory changed — it was {Identity.Home}",

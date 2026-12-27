@@ -180,6 +180,45 @@ public class InstallFingerprintTests
         Assert.Equal(InstallImpact.Bindings, Assert.Single(changes).Impact);
     }
 
+    [Fact]
+    public void Portable_home_to_real_home_upgrade_on_same_AppImage_does_not_report_home_changed()
+    {
+        var oldId = Where(
+            baseDir: "/tmp/.mount_aaa",
+            appImage: "/apps/VibeSuperTonic.AppImage",
+            home: "/apps/VibeSuperTonic.AppImage.home",
+            version: "0.3.2");
+        var nowId = Where(
+            baseDir: "/tmp/.mount_bbb",
+            appImage: "/apps/VibeSuperTonic.AppImage",
+            home: "/home/x",
+            version: "0.4.0");
+
+        var changes = Recorded(oldId).ChangesAgainst(
+            nowId, activePortableHome: "/apps/VibeSuperTonic.AppImage.home");
+
+        Assert.Empty(changes);
+    }
+
+    [Fact]
+    public void Deleted_portable_home_on_same_AppImage_still_invalidates_bindings()
+    {
+        var oldId = Where(
+            baseDir: "/tmp/.mount_aaa",
+            appImage: "/apps/VibeSuperTonic.AppImage",
+            home: "/apps/VibeSuperTonic.AppImage.home");
+        var nowId = Where(
+            baseDir: "/tmp/.mount_bbb",
+            appImage: "/apps/VibeSuperTonic.AppImage",
+            home: "/home/x");
+
+        var changes = Recorded(oldId).ChangesAgainst(nowId, activePortableHome: null);
+
+        var change = Assert.Single(changes);
+        Assert.Equal(InstallImpact.Bindings, change.Impact);
+        Assert.Contains("VibeSuperTonic.AppImage.home", change.What, StringComparison.Ordinal);
+    }
+
     // ------------------------------------------------------------------ check
 
     /// <summary>

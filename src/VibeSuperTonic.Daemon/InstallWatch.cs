@@ -63,7 +63,7 @@ internal static class InstallWatch
         try { recorded = InstallStore.Load(path); }
         catch (ArgumentException) { /* a caller bug in a check that must not stop a start */ }
 
-        var changes = recorded?.ChangesAgainst(now) ?? Array.Empty<InstallChange>();
+        var changes = recorded?.ChangesAgainst(now, LinuxDataPaths.PortableHome) ?? Array.Empty<InstallChange>();
         var benchmarkStale = profile?.StalenessAgainst(machineNow) ?? Array.Empty<string>();
 
         // ONLY WHEN SOMETHING MOVED. Reading the desktop entry on every start
@@ -96,7 +96,8 @@ internal static class InstallWatch
         try
         {
             string home = LinuxDataPaths.RealHome;
-            string dataHome = Environment.GetEnvironmentVariable("XDG_DATA_HOME") is { Length: > 0 } x
+            string dataHome = LinuxDataPaths.PortableHome is null
+                && Environment.GetEnvironmentVariable("XDG_DATA_HOME") is { Length: > 0 } x
                 ? x
                 : Path.Combine(home, ".local", "share");
 
