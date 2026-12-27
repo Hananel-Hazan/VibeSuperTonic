@@ -49,12 +49,46 @@ internal sealed class BackgroundWorkTracker
     }
 
     /// <summary>
-    /// Wait until every tracked background task (including any follow-up task queued
-    /// while waiting) finishes, or until <paramref name="timeout"/> elapses.
+    /// Register an in-flight off-gate operation running on the caller's thread (such as a
+    /// cold ONNX session build, startup preload/warmup, or synchronous external unload) so
+    /// <see cref="Drain"/> waits for it to finish before owner teardown returns.
+    /// </summary>
+    public IDisposable EnterScope()
+    {
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_gate)
+            _pending.Add(tcs.Task);
+        return new Scope(this, tcs);
+    }
+
+    private void ExitScope(TaskCompletionSource tcs)
+    {
+        lock (_gate)
+            _pending.Remove(tcs.Task);
+        tcs.TrySetResult();
+    }
+
+    private sealed class Scope(BackgroundWorkTracker owner, TaskCompletionSource tcs) : IDisposable
+    {
+        private TaskCompletionSource? _tcs = tcs;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _tcs, null) is { } pending)
+                owner.ExitScope(pending);
+        }
+    }
+
+    /// <summary>
+    /// Wait until every tracked background task and active scope (including any follow-up
+    /// work queued while waiting) finishes, or until <paramref name="timeout"/> elapses.
     /// </summary>
     public bool Drain(TimeSpan timeout)
     {
-        long deadline = Environment.TickCount64 + Math.Max(0, (long)timeout.TotalMilliseconds);
+        bool infinite = timeout == Timeout.InfiniteTimeSpan;
+        long deadline = infinite
+            ? long.MaxValue
+            : Environment.TickCount64 + Math.Max(0, (long)timeout.TotalMilliseconds);
         while (true)
         {
             Task[] snapshot;
@@ -64,15 +98,24 @@ internal sealed class BackgroundWorkTracker
                 snapshot = _pending.ToArray();
             }
 
-            long remainingMs = deadline - Environment.TickCount64;
-            if (remainingMs <= 0)
+            int waitMs;
+            if (infinite)
             {
-                lock (_gate) return _pending.Count == 0;
+                waitMs = Timeout.Infinite;
+            }
+            else
+            {
+                long remainingMs = deadline - Environment.TickCount64;
+                if (remainingMs <= 0)
+                {
+                    lock (_gate) return _pending.Count == 0;
+                }
+                waitMs = (int)Math.Min(remainingMs, int.MaxValue);
             }
 
             try
             {
-                if (!Task.WaitAll(snapshot, (int)Math.Min(remainingMs, int.MaxValue)))
+                if (!Task.WaitAll(snapshot, waitMs))
                     return false;
             }
             catch (AggregateException)

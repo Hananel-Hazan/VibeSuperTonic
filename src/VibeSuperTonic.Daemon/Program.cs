@@ -313,6 +313,18 @@ Func<int, string, ISynthesizer> synthesizerFor =
         optCacheDir: optCacheDir,
         maxOptCacheBytes: MaxOptCacheBytes());
 
+// Run the daemon body inside a dedicated async local function so EVERY `using`
+// resource (server, session, audio sink, tray/MPRIS/shortcuts, EngineRegistry +
+// drained background disposals, phonemizers, and ProviderSwitchingSynthesizer)
+// completes deterministic Dispose() BEFORE we return or invoke _exit().
+int finalExitCode = await RunDaemonAsync();
+DaemonLog.Write("stopped");
+if (gpuUnavailable is null)
+    GpuProviderPack.ExitCleanAfterTeardown(finalExitCode);
+return finalExitCode;
+
+async Task<int> RunDaemonAsync()
+{
 // The session speaks through the switch, not through a fixed backend: the
 // battery rule, an edited Provider setting and a freshly written benchmark all
 // take effect on the next utterance rather than the next daemon start. It owns
@@ -760,6 +772,11 @@ catch (IOException ex)
 }
 finally
 {
+    // Cancel lifetime FIRST so `vst-ctl shutdown` (which only cancels DaemonServer's
+    // internal linked token) immediately aborts any in-flight startup preload / GPU
+    // warmup via RunOptions.Terminate instead of running to completion during shutdown.
+    try { lifetime.Cancel(); } catch { /* already cancelled */ }
+
     session.Stop();
     try { await session.Completion.WaitAsync(TimeSpan.FromSeconds(5)); } catch { /* going away */ }
     // A Piper build or active-voice preload still running must not outlive the router it is building into.
@@ -782,8 +799,8 @@ finally
     switcher?.FlushUsage();
 }
 
-DaemonLog.Write("stopped");
 return exitCode;
+}
 
 /// <summary>
 /// Defers <see cref="EspeakPhonemizer"/> initialisation until a non-CJK espeak-backed

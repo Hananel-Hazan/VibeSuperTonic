@@ -1438,9 +1438,21 @@ public sealed class HostConfig
                 if (string.IsNullOrWhiteSpace(activeVoiceBare)) return [];
                 var cfg = PiperVoices.Config(activeVoiceBare);
                 if (cfg is null) return [];
-                string word = cfg.IsPhonikud
-                    ? "שלום"
-                    : VoiceSampleText.WarmupWordForLanguage(cfg.LanguageCode);
+                string qualified = VoiceId.ForPiper(activeVoiceBare).ToString();
+                string piperLang = cfg.IsPhonikud
+                    ? "he"
+                    : LanguageForVoice(state, qualified, state.Settings);
+                string word = VoiceSampleText.WarmupWordForLanguage(piperLang);
+                int speakerId = 0;
+                string startupRaw = string.IsNullOrWhiteSpace(voiceOverride)
+                    ? ConfiguredVoiceOf(state.Settings)
+                    : voiceOverride.Trim();
+                if (VoiceId.TryParse(startupRaw, out var parsedStartup)
+                    && string.Equals(parsedStartup.Bare, activeVoiceBare, StringComparison.OrdinalIgnoreCase)
+                    && parsedStartup.Speaker is > 0 and var spk)
+                {
+                    speakerId = cfg.NumSpeakers > 1 ? Math.Clamp(spk, 0, cfg.NumSpeakers - 1) : 0;
+                }
                 return
                 [
                     new PreloadWarmupStep(
@@ -1450,7 +1462,7 @@ public sealed class HostConfig
                             LengthScale: cfg.LengthScale,
                             NoiseScale: cfg.NoiseScale,
                             NoiseW: cfg.NoiseW,
-                            SpeakerId: 0,
+                            SpeakerId: speakerId,
                             SilenceSeconds: 0f),
                         GpuOnly: true),
                 ];

@@ -41,6 +41,9 @@ public class EngineRoutingTests : IDisposable
               "num_speakers": 1
             }
             """);
+        var curve = new PiperRateCalibration(
+            [new PiperRatePoint(1.0f, 1.0), new PiperRatePoint(0.5f, 1.8)], "probe", DateTimeOffset.UtcNow);
+        curve.TrySave(Path.Combine(dir, PiperVoiceStore.CalibrationFileName), out _);
         return dir;
     }
 

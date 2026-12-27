@@ -133,9 +133,36 @@ internal static class GpuProviderPack
         }
     }
 
+    /// <summary>
+    /// Terminate the process cleanly via POSIX <c>_exit(status)</c> AFTER every managed
+    /// <see cref="IDisposable"/> resource, socket, audio sink, D-Bus connection, ONNX
+    /// session, background disposal drain, and log/stdout/stderr flush has already completed.
+    ///
+    /// <para><b>Why this is needed when a GPU provider was loaded.</b> Observed in three
+    /// coredumps (<c>BoostBench</c> + two <c>vibesupertonicd</c> CUDA shutdowns after
+    /// <c>Main()</c> returned 0): ORT 1.22.1's <c>libonnxruntime_providers_cuda.so</c> +
+    /// CUDA 12 / cuDNN 9 C++ static destructors run during glibc's <c>__run_exit_handlers</c>
+    /// before .NET's <c>libhostpolicy.so</c> global destructor, intermittently corrupting the
+    /// glibc heap and aborting in <c>_int_free_chunk</c> (<c>SIGABRT</c>, 512–950 MB core
+    /// file) even after every ONNX session was cleanly disposed.</para>
+    /// </summary>
+    public static void ExitCleanAfterTeardown(int exitCode)
+    {
+        try { Console.Out.Flush(); } catch { }
+        try { Console.Error.Flush(); } catch { }
+        try { FlushNativeStdio(IntPtr.Zero); } catch { }
+        PosixExit(exitCode);
+    }
+
     [DllImport("libc", EntryPoint = "setenv", SetLastError = true, CharSet = CharSet.Ansi)]
     private static extern int SetEnv(string name, string value, int overwrite);
 
     [DllImport("libc", EntryPoint = "execv", SetLastError = true, CharSet = CharSet.Ansi)]
     private static extern int Exec(string path, string?[] argv);
+
+    [DllImport("libc", EntryPoint = "fflush")]
+    private static extern int FlushNativeStdio(IntPtr stream);
+
+    [DllImport("libc", EntryPoint = "_exit")]
+    private static extern void PosixExit(int status);
 }

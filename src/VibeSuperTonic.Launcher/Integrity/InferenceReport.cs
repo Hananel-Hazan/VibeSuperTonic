@@ -2,6 +2,7 @@ using VibeSuperTonic.Core.Models;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Synthesis.BlueTts;
 using VibeSuperTonic.Core.Synthesis.Phonon;
+using VibeSuperTonic.Core.Synthesis.Piper;
 using VibeSuperTonic.Core.Telemetry;
 using VibeSuperTonic.Launcher.Bench;
 using VibeSuperTonic.Launcher.Telemetry;
@@ -84,16 +85,17 @@ internal sealed class InferenceReport
             return new InferenceReport(configured, ReadLive(), "unknown (settings unreadable)");
         }
 
-        // Resolve the active engine from DefaultVoice so non-Supertonic voices
-        // (Kokoro, Phonon, Piper, BlueTTS) report their own execution policy rather
-        // than Supertonic's benchmark thread count or DirectML setting.
+        // Resolve the active engine from DefaultVoice identically to WindowsEngineManager
+        // (including unqualified Phonikud-Piper voices) so non-Supertonic voices report
+        // their own execution policy rather than Supertonic's benchmark threads or DirectML setting.
         var activeVoice = VoiceId.TryParse(settings.DefaultVoice, out var parsedVoice)
             ? parsedVoice
             : new VoiceId(VoiceEngine.Supertonic, "M1");
-        VoiceEngine activeEngine = activeVoice.Engine is VoiceEngine.Unspecified
-            ? VoiceEngine.Supertonic
-            : activeVoice.Engine;
-        var resolvedForVoice = settings.ResolveFor(settings.DefaultVoice);
+        VoiceEngine activeEngine = ResolveActiveEngine(activeVoice, MachineFacts.ModelsRoot);
+        string effectiveVoiceKey = activeEngine == VoiceEngine.Supertonic
+            ? settings.DefaultVoice
+            : new VoiceId(activeEngine, activeVoice.Bare).ToString();
+        var resolvedForVoice = settings.ResolveFor(effectiveVoiceKey);
 
         // ---- Mirror of the engine's decision, in the engine's order.
         //
@@ -369,6 +371,39 @@ internal sealed class InferenceReport
     /// <summary>The date half of a round-trip UTC stamp, for a human reading a row.</summary>
     private static string ShortDate(string measuredUtc) =>
         measuredUtc.Length >= 10 ? measuredUtc[..10] : measuredUtc;
+
+    internal static VoiceEngine ResolveActiveEngine(VoiceId parsedVoice, string modelsRoot)
+    {
+        if (parsedVoice.Engine != VoiceEngine.Unspecified)
+            return parsedVoice.Engine;
+
+        if (!string.IsNullOrWhiteSpace(modelsRoot)
+            && StorePath.IsSafeVoiceId(parsedVoice.Bare)
+            && IsInstalledPhonikudPiper(modelsRoot, parsedVoice.Bare))
+        {
+            return VoiceEngine.Piper;
+        }
+
+        return VoiceEngine.Supertonic;
+    }
+
+    private static bool IsInstalledPhonikudPiper(string modelsRoot, string bareVoice)
+    {
+        try
+        {
+            string piperDir = Path.Combine(modelsRoot, "piper");
+            string? voiceDir = StorePath.Under(piperDir, bareVoice);
+            if (voiceDir is null || !Directory.Exists(voiceDir)) return false;
+            string? onnxPath = StorePath.Under(voiceDir, bareVoice + ".onnx");
+            if (onnxPath is null || !File.Exists(onnxPath)) return false;
+            string configPath = onnxPath + ".json";
+            return File.Exists(configPath) && PiperVoiceConfig.Load(configPath).IsPhonikud;
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     internal static string DescribeBenchmarkApplicability(
         VoiceEngine activeEngine,

@@ -1,4 +1,6 @@
+using System.Net.Sockets;
 using System.Runtime.CompilerServices;
+using System.Text;
 using VibeSuperTonic.Core.Audio;
 using VibeSuperTonic.Core.Ipc;
 using VibeSuperTonic.Core.Models;
@@ -133,7 +135,8 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
         bool streaming = false,
         Func<IAsyncEnumerable<StreamingAudioBlock>>? onStream = null,
         Action<string, SynthesisOptions>? onSynthInput = null,
-        Action? onDispose = null) : IStreamingSynthesizer
+        Action? onDispose = null,
+        Action<string, SynthesisOptions, CancellationToken>? onSynthInputCt = null) : IStreamingSynthesizer
     {
         public int SampleRate => sampleRate;
         public int SynthCalls;
@@ -149,6 +152,7 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
         {
             Interlocked.Increment(ref SynthCalls);
             onSynthInput?.Invoke(text, options);
+            onSynthInputCt?.Invoke(text, options, ct);
             short[] pcm = onSynth is not null ? onSynth() : [10, 20, 30];
             return new SynthesisResult(pcm, sampleRate, null);
         }
@@ -1255,5 +1259,363 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
         allowStDisposeFinish.Set();
         await stDisposeTask.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.True(Volatile.Read(ref stDisposeCompleted));
+    }
+
+    [Fact]
+    public async Task EngineRegistry_Dispose_cancels_and_drains_in_flight_PreloadAsync_before_returning()
+    {
+        // Case A: Supertonic (externally owned) warmup in PreloadAsync is cancelled AND drained by Dispose().
+        InstallFakeSupertonic("F2");
+        var stCfg = LoadedConfig("""{ "VoiceId": "supertonic:F2", "DefaultVoice": "F2", "Language": "en" }""");
+
+        using var warmupEntered = new ManualResetEventSlim(false);
+        using var allowWarmupExit = new ManualResetEventSlim(false);
+        bool warmupCancelled = false;
+        bool warmupExited = false;
+
+        var stInner = new FakeSynth(44100, onSynthInputCt: (_, _, ct) =>
+        {
+            warmupEntered.Set();
+            try
+            {
+                ct.WaitHandle.WaitOne(TimeSpan.FromSeconds(5));
+                Volatile.Write(ref warmupCancelled, ct.IsCancellationRequested);
+                allowWarmupExit.Wait(TimeSpan.FromSeconds(5));
+            }
+            finally
+            {
+                Volatile.Write(ref warmupExited, true);
+            }
+            ct.ThrowIfCancellationRequested();
+        });
+
+        using var switcher = new ProviderSwitchingSynthesizer(
+            stCfg,
+            new ExecutionDecision(2, ExecutionProviders.Cuda, "GPU", FromProfile: true),
+            stInner, (_, _) => stInner, gpuUnavailable: null,
+            () => SpeechStateProbe.Idle, _ => { });
+        var stReg = new EngineRegistry(
+            switcher, stCfg.PiperVoices, _ => new FakeSynth(22050),
+            () => SpeechStateProbe.Idle, _ => { },
+            startIdleTimer: false,
+            supertonicSwitcher: switcher,
+            resolveWarmupSteps: (eng, bare) => stCfg.BuildStartupWarmupSteps(eng, bare));
+
+        Assert.Null(stReg.SelectAtStartup("supertonic:F2").Error);
+        var preloadTask = stReg.PreloadAsync(CancellationToken.None);
+        Assert.True(warmupEntered.Wait(TimeSpan.FromSeconds(5)), "Supertonic warmup should start.");
+
+        var disposeTask = Task.Run(() => stReg.Dispose());
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref warmupCancelled), TimeSpan.FromSeconds(5)),
+            "EngineRegistry.Dispose() must cancel in-flight PreloadAsync via _disposeCts.");
+        await Task.Delay(80);
+        Assert.False(disposeTask.IsCompleted, "EngineRegistry.Dispose() must wait for PreloadAsync to unwind.");
+
+        allowWarmupExit.Set();
+        await disposeTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(Volatile.Read(ref warmupExited), "PreloadAsync warmup must exit before Dispose() returns.");
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => preloadTask.WaitAsync(TimeSpan.FromSeconds(5)));
+
+        // Case B: BlueTTS bilingual warmup cancelled in step 1 must NOT execute step 2.
+        InstallFakeBlueTts("noa", includeHebrewPack: true);
+        var blueCfg = LoadedConfig("""{ "VoiceId": "bluetts:noa", "AutoDetectLanguage": true, "LanguageVoices": { "he": "bluetts:noa", "en": "bluetts:noa" } }""");
+        var seenLangs = new List<string>();
+        using var blueStep1Entered = new ManualResetEventSlim(false);
+        using var allowBlueStep1Exit = new ManualResetEventSlim(false);
+        bool blueCancelled = false;
+
+        var blueReg = new EngineRegistry(
+            new FakeSynth(44100), blueCfg.PiperVoices, _ => new FakeSynth(22050),
+            () => SpeechStateProbe.Idle, _ => { },
+            precisionForVoice: v => blueCfg.PrecisionFor(v),
+            startIdleTimer: false,
+            resolveWarmupSteps: (eng, bare) => blueCfg.BuildStartupWarmupSteps(eng, bare));
+        blueReg.RegisterProvider(new BlueTtsEngineProvider(
+            blueCfg.BlueTtsVoices,
+            _ => new FakeSynth(44100, onSynthInputCt: (_, opts, ct) =>
+            {
+                var bo = Assert.IsType<BlueTtsOptions>(opts);
+                lock (seenLangs) seenLangs.Add(bo.Language);
+                blueStep1Entered.Set();
+                ct.WaitHandle.WaitOne(TimeSpan.FromSeconds(5));
+                Volatile.Write(ref blueCancelled, ct.IsCancellationRequested);
+                allowBlueStep1Exit.Wait(TimeSpan.FromSeconds(5));
+                ct.ThrowIfCancellationRequested();
+            })));
+
+        Assert.Null(blueReg.SelectAtStartup("bluetts:noa").Error);
+        var bluePreloadTask = blueReg.PreloadAsync(CancellationToken.None);
+        Assert.True(blueStep1Entered.Wait(TimeSpan.FromSeconds(5)));
+
+        var blueDisposeTask = Task.Run(() => blueReg.Dispose());
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref blueCancelled), TimeSpan.FromSeconds(5)));
+        await Task.Delay(80);
+        Assert.False(blueDisposeTask.IsCompleted);
+
+        allowBlueStep1Exit.Set();
+        await blueDisposeTask.WaitAsync(TimeSpan.FromSeconds(5));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => bluePreloadTask.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(["en"], seenLangs);
+    }
+
+    [Fact]
+    public async Task EngineRegistry_Dispose_drains_in_flight_cold_load_and_disposes_built_synth_before_returning()
+    {
+        InstallFakeKokoro("af_alloy", includeFp32: true);
+        InstallFakeBlueTts("noa", includeHebrewPack: false);
+        var cfg = LoadedConfig();
+
+        // Case 1: Select() cold load in provider.Create() during Dispose() must finish AND dispose built synth before Dispose() returns.
+        using var createEntered = new ManualResetEventSlim(false);
+        using var allowCreateFinish = new ManualResetEventSlim(false);
+        using var builtDisposeStarted = new ManualResetEventSlim(false);
+        using var allowBuiltDisposeFinish = new ManualResetEventSlim(false);
+        bool builtDisposed = false;
+
+        var reg1 = new EngineRegistry(
+            new FakeSynth(44100), cfg.PiperVoices, _ => new FakeSynth(22050),
+            () => SpeechStateProbe.Idle, _ => { },
+            precisionForVoice: v => cfg.PrecisionFor(v),
+            startIdleTimer: false);
+        reg1.RegisterProvider(new KokoroEngineProvider(cfg.KokoroVoices, (_, _) =>
+        {
+            createEntered.Set();
+            allowCreateFinish.Wait(TimeSpan.FromSeconds(5));
+            return new FakeSynth(24000, onDispose: () =>
+            {
+                builtDisposeStarted.Set();
+                allowBuiltDisposeFinish.Wait(TimeSpan.FromSeconds(5));
+                Volatile.Write(ref builtDisposed, true);
+            });
+        }));
+
+        var selectTask = Task.Run(() => reg1.Select("kokoro:af_alloy"));
+        Assert.True(createEntered.Wait(TimeSpan.FromSeconds(5)), "provider.Create should start.");
+
+        var disposeTask1 = Task.Run(() => reg1.Dispose());
+        await Task.Delay(80);
+        Assert.False(disposeTask1.IsCompleted, "Dispose() must wait for in-flight Select() cold load.");
+
+        allowCreateFinish.Set();
+        Assert.True(builtDisposeStarted.Wait(TimeSpan.FromSeconds(5)), "Select() must dispose built synth on disposedDuringLoad.");
+        await Task.Delay(80);
+        Assert.False(disposeTask1.IsCompleted, "Dispose() must wait until built.Dispose() finishes.");
+
+        allowBuiltDisposeFinish.Set();
+        await disposeTask1.WaitAsync(TimeSpan.FromSeconds(5));
+        var sel = await selectTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.NotNull(sel.Error);
+        Assert.True(Volatile.Read(ref builtDisposed), "Built synth must be fully disposed before EngineRegistry.Dispose() returns.");
+
+        // Case 2: PinVoice() cold load in provider.Create() during Dispose() must also drain.
+        using var pinCreateEntered = new ManualResetEventSlim(false);
+        using var allowPinCreateFinish = new ManualResetEventSlim(false);
+        bool pinBuiltDisposed = false;
+
+        var reg2 = new EngineRegistry(
+            new FakeSynth(44100), cfg.PiperVoices, _ => new FakeSynth(22050),
+            () => SpeechStateProbe.Idle, _ => { },
+            precisionForVoice: v => cfg.PrecisionFor(v),
+            startIdleTimer: false);
+        reg2.RegisterProvider(new BlueTtsEngineProvider(cfg.BlueTtsVoices, _ =>
+        {
+            pinCreateEntered.Set();
+            allowPinCreateFinish.Wait(TimeSpan.FromSeconds(5));
+            return new FakeSynth(44100, onDispose: () => Volatile.Write(ref pinBuiltDisposed, true));
+        }));
+
+        var pinTask = Task.Run(() => reg2.PinVoice("bluetts:noa", out _));
+        Assert.True(pinCreateEntered.Wait(TimeSpan.FromSeconds(5)));
+
+        var disposeTask2 = Task.Run(() => reg2.Dispose());
+        await Task.Delay(80);
+        Assert.False(disposeTask2.IsCompleted, "Dispose() must wait for in-flight PinVoice() cold load.");
+
+        allowPinCreateFinish.Set();
+        await disposeTask2.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Null(await pinTask.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(Volatile.Read(ref pinBuiltDisposed));
+    }
+
+    [Fact]
+    public async Task EngineRegistry_Dispose_drains_active_StartCalibration_before_returning()
+    {
+        // Install an UNCALIBRATED Piper voice so StartCalibration actually launches.
+        string voice = "he_IL-uncalibrated-test";
+        string dir = Path.Combine(ModelsRoot, PiperVoiceStore.FolderName, voice);
+        Directory.CreateDirectory(dir);
+        File.WriteAllText(Path.Combine(dir, voice + ".onnx"), "fake");
+        File.WriteAllText(Path.Combine(dir, voice + ".onnx.json"), """
+            {
+              "audio": { "sample_rate": 22050, "quality": "medium" },
+              "phoneme_type": "phonikud",
+              "inference": { "noise_scale": 0.667, "length_scale": 1, "noise_w": 0.8 },
+              "phoneme_id_map": { "_": [0], "^": [1], "$": [2] },
+              "num_speakers": 1
+            }
+            """);
+
+        using var calEntered = new ManualResetEventSlim(false);
+        using var allowCalExit = new ManualResetEventSlim(false);
+        bool calCancelled = false;
+        bool calBuiltDisposed = false;
+
+        var cfg = LoadedConfig();
+        var reg = new EngineRegistry(
+            new FakeSynth(44100),
+            cfg.PiperVoices,
+            _ => new FakeSynth(
+                22050,
+                onSynthInputCt: (_, _, ct) =>
+                {
+                    calEntered.Set();
+                    ct.WaitHandle.WaitOne(TimeSpan.FromSeconds(5));
+                    Volatile.Write(ref calCancelled, ct.IsCancellationRequested);
+                    allowCalExit.Wait(TimeSpan.FromSeconds(5));
+                    ct.ThrowIfCancellationRequested();
+                },
+                onDispose: () => Volatile.Write(ref calBuiltDisposed, true)),
+            () => SpeechStateProbe.Idle,
+            _ => { },
+            startIdleTimer: false);
+
+        Assert.True(reg.StartCalibration(voice));
+        Assert.True(calEntered.Wait(TimeSpan.FromSeconds(5)), "StartCalibration should enter Synthesize.");
+
+        var disposeTask = Task.Run(() => reg.Dispose());
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref calCancelled), TimeSpan.FromSeconds(5)),
+            "Dispose() must cancel active StartCalibration.");
+        await Task.Delay(80);
+        Assert.False(disposeTask.IsCompleted, "Dispose() must wait for active StartCalibration teardown.");
+
+        allowCalExit.Set();
+        await disposeTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(Volatile.Read(ref calBuiltDisposed),
+            "Calibration's built synthesizer must be disposed before EngineRegistry.Dispose() returns.");
+    }
+
+    [Fact]
+    public async Task DaemonServer_RunAsync_drains_active_RenderAsync_before_returning_on_shutdown()
+    {
+        InstallFakeSupertonic("M1");
+        var cfg = LoadedConfig("""{ "DefaultVoice": "M1" }""");
+
+        using var renderEntered = new ManualResetEventSlim(false);
+        using var allowRenderExit = new ManualResetEventSlim(false);
+        bool renderCancelled = false;
+        bool renderFinished = false;
+
+        var stSynth = new FakeSynth(44100, onSynthInputCt: (_, _, ct) =>
+        {
+            renderEntered.Set();
+            ct.WaitHandle.WaitOne(TimeSpan.FromSeconds(5));
+            Volatile.Write(ref renderCancelled, ct.IsCancellationRequested);
+            allowRenderExit.Wait(TimeSpan.FromSeconds(5));
+            Volatile.Write(ref renderFinished, true);
+            ct.ThrowIfCancellationRequested();
+        });
+
+        using var reg = new EngineRegistry(
+            stSynth, cfg.PiperVoices, _ => new FakeSynth(22050),
+            () => SpeechStateProbe.Idle, _ => { }, startIdleTimer: false);
+        using var session = new SpeechSession(reg, new NullSink());
+        using var server = new DaemonServer(new DaemonOptions(), cfg, reg, session, engines: reg);
+
+        string sockDir = Path.Combine(Path.GetTempPath(), $"vst-s-{Guid.NewGuid():N}"[..16]);
+        Directory.CreateDirectory(sockDir);
+        string? prevXdg = Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR");
+        Environment.SetEnvironmentVariable("XDG_RUNTIME_DIR", sockDir);
+        try
+        {
+            server.Bind();
+            string sockPath = Protocol.SocketPath();
+            var runTask = server.RunAsync(CancellationToken.None);
+
+            // Start an active Render request on socket 1.
+            using var renderClient = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+            await renderClient.ConnectAsync(new UnixDomainSocketEndPoint(sockPath));
+            await using var renderStream = new NetworkStream(renderClient, ownsSocket: false);
+            await using var renderWriter = new StreamWriter(renderStream, new UTF8Encoding(false)) { AutoFlush = true };
+            await renderWriter.WriteLineAsync(Protocol.Encode(new Request
+            {
+                Verb = RequestVerb.Render,
+                Text = "Hello world from render drain test.",
+                Voice = "supertonic:M1",
+            }));
+
+            Assert.True(renderEntered.Wait(TimeSpan.FromSeconds(5)), "RenderAsync should enter Synthesize.");
+
+            // Send Shutdown on socket 2 while RenderAsync is still running.
+            using var shutClient = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+            await shutClient.ConnectAsync(new UnixDomainSocketEndPoint(sockPath));
+            await using var shutStream = new NetworkStream(shutClient, ownsSocket: false);
+            await using var shutWriter = new StreamWriter(shutStream, new UTF8Encoding(false)) { AutoFlush = true };
+            using var shutReader = new StreamReader(shutStream, new UTF8Encoding(false));
+            await shutWriter.WriteLineAsync(Protocol.Encode(new Request { Verb = RequestVerb.Shutdown }));
+            string? shutLine = await shutReader.ReadLineAsync();
+            Assert.NotNull(shutLine);
+            Assert.True(Protocol.TryDecode<Response>(shutLine!)?.Ok);
+
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref renderCancelled), TimeSpan.FromSeconds(5)),
+                "Shutdown must cancel active RenderAsync.");
+            await Task.Delay(80);
+            Assert.False(runTask.IsCompleted, "DaemonServer.RunAsync() must drain active RenderAsync before returning.");
+
+            allowRenderExit.Set();
+            await runTask.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(Volatile.Read(ref renderFinished),
+                "Active RenderAsync must have unwound before RunAsync() returned.");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("XDG_RUNTIME_DIR", prevXdg);
+            try { Directory.Delete(sockDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void BuildStartupWarmupSteps_piper_uses_filename_prefix_and_speaker_id()
+    {
+        string voice = "ru_RU-irina-medium";
+        string dir = Path.Combine(ModelsRoot, PiperVoiceStore.FolderName, voice);
+        Directory.CreateDirectory(dir);
+        File.WriteAllText(Path.Combine(dir, voice + ".onnx"), "fake");
+        // Deliberately omit `language.code` to verify LanguageForVoice fallback (filename prefix + espeak).
+        File.WriteAllText(Path.Combine(dir, voice + ".onnx.json"), """
+            {
+              "audio": { "sample_rate": 22050, "quality": "medium" },
+              "phoneme_type": "espeak",
+              "espeak": { "voice": "ru" },
+              "inference": { "noise_scale": 0.667, "length_scale": 1, "noise_w": 0.8 },
+              "phoneme_id_map": { "_": [0], "^": [1], "$": [2] },
+              "num_speakers": 8
+            }
+            """);
+
+        var cfg = LoadedConfig($$"""{ "VoiceId": "piper:{{voice}}#3" }""");
+        var steps = cfg.BuildStartupWarmupSteps(VoiceEngine.Piper, voice);
+        Assert.Single(steps);
+        Assert.Equal("Привет", steps[0].Text);
+        var po = Assert.IsType<PiperOptions>(steps[0].Options);
+        Assert.Equal(3, po.SpeakerId);
+        Assert.True(steps[0].GpuOnly);
+    }
+
+    [Fact]
+    public async Task BackgroundWorkTracker_EnterScope_and_infinite_Drain_behave_cleanly()
+    {
+        var tracker = new BackgroundWorkTracker();
+        var scope = tracker.EnterScope();
+        Assert.Equal(1, tracker.PendingCount);
+        Assert.False(tracker.Drain(TimeSpan.FromMilliseconds(30)));
+
+        var drainTask = Task.Run(() => tracker.Drain(Timeout.InfiniteTimeSpan));
+        await Task.Delay(50);
+        Assert.False(drainTask.IsCompleted, "Drain(Timeout.InfiniteTimeSpan) must wait rather than timing out immediately.");
+
+        scope.Dispose();
+        scope.Dispose(); // idempotent
+        Assert.True(await drainTask.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(0, tracker.PendingCount);
     }
 }

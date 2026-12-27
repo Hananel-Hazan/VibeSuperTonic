@@ -339,4 +339,38 @@ public sealed class MultiEngineLauncherTests
             skippedForBattery: false, threadsSetByHand: false, staleReasons: []);
         Assert.StartsWith("provider only —", blueTts);
     }
+
+    [Fact]
+    public void InferenceReport_ResolveActiveEngine_recognizes_unqualified_phonikud_piper_only()
+    {
+        string tmp = Path.Combine(Path.GetTempPath(), $"vst-ir-eng-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            string heDir = Path.Combine(tmp, "piper", "he_IL-shaul-phonikud");
+            Directory.CreateDirectory(heDir);
+            File.WriteAllBytes(Path.Combine(heDir, "he_IL-shaul-phonikud.onnx"), [1]);
+            File.WriteAllText(Path.Combine(heDir, "he_IL-shaul-phonikud.onnx.json"),
+                """{"audio":{"sample_rate":22050},"phoneme_type":"phonikud","phoneme_id_map":{"^":[1],"$":[2]}}""");
+
+            string esDir = Path.Combine(tmp, "piper", "en_US-lessac-medium");
+            Directory.CreateDirectory(esDir);
+            File.WriteAllBytes(Path.Combine(esDir, "en_US-lessac-medium.onnx"), [1]);
+            File.WriteAllText(Path.Combine(esDir, "en_US-lessac-medium.onnx.json"),
+                """{"audio":{"sample_rate":22050},"phoneme_type":"espeak","phoneme_id_map":{"^":[1],"$":[2]}}""");
+
+            Assert.Equal(VoiceEngine.Piper,
+                InferenceReport.ResolveActiveEngine(VoiceId.Parse("he_IL-shaul-phonikud"), tmp));
+            Assert.Equal(VoiceEngine.Supertonic,
+                InferenceReport.ResolveActiveEngine(VoiceId.Parse("en_US-lessac-medium"), tmp));
+            Assert.Equal(VoiceEngine.Supertonic,
+                InferenceReport.ResolveActiveEngine(VoiceId.Parse("M1"), tmp));
+            Assert.Equal(VoiceEngine.Phonon,
+                InferenceReport.ResolveActiveEngine(VoiceId.Parse("phonon:alba"), tmp));
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, recursive: true); } catch { }
+        }
+    }
 }

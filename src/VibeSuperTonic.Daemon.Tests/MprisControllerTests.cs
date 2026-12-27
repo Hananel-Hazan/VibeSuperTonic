@@ -112,7 +112,7 @@ public sealed class MprisControllerTests
             State = SpeechState.Preparing,
             Text = "Private draft email content",
         });
-        await WaitUntilAsync(async () => await GetNameOwnerAsync(client, mpris.BusName) is not null);
+        await WaitUntilAsync(async () => await GetNameOwnerAsync(client, mpris.BusName) is not null && mpris.IsOwned);
         Assert.True(mpris.IsOwned);
 
         Assert.Equal("Playing", await GetStringPropertyAsync(client, mpris.BusName, MprisController.PlayerInterface, "PlaybackStatus"));

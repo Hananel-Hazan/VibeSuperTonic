@@ -480,6 +480,7 @@ public sealed partial class DaemonServer : IDisposable
         var serving = stopping.Token;
         _ = WatchForUpdateAsync(serving);
 
+        var activeClients = new ConcurrentDictionary<Task, byte>();
         int acceptFailures = 0;
         try
         {
@@ -522,12 +523,24 @@ public sealed partial class DaemonServer : IDisposable
                     continue;
                 }
 
-                // Fire and forget: one misbehaving client must not stall accept.
-                _ = Task.Run(() => ServeAsync(client, serving), CancellationToken.None);
+                // Track active handlers without stalling accept so shutdown cancels
+                // and drains in-flight Render/Benchmark/VoiceClone work before disposal.
+                var serveDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                activeClients.TryAdd(serveDone.Task, 0);
+                _ = Task.Run(async () =>
+                {
+                    try { await ServeAsync(client, serving).ConfigureAwait(false); }
+                    finally
+                    {
+                        activeClients.TryRemove(serveDone.Task, out _);
+                        serveDone.TrySetResult();
+                    }
+                }, CancellationToken.None);
             }
         }
         finally
         {
+            try { stopping.Cancel(); } catch (ObjectDisposedException) { }
             _stopping = null;
             listener.Close();
             _listener = null;
@@ -537,6 +550,15 @@ public sealed partial class DaemonServer : IDisposable
             // so env changes during shutdown/tests cannot touch another socket.
             if (!_abstractSocket && boundPath is not null)
                 try { File.Delete(boundPath); } catch { /* going away anyway */ }
+
+            // Drain active connection handlers (especially in-flight RenderAsync holding
+            // EngineLeases on native ONNX/CUDA sessions) before returning to Program teardown.
+            var remaining = activeClients.Keys.ToArray();
+            if (remaining.Length > 0)
+            {
+                try { await Task.WhenAll(remaining).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); }
+                catch { /* bounded shutdown drain */ }
+            }
         }
     }
 
