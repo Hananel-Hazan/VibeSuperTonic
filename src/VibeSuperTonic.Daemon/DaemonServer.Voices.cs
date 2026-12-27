@@ -301,7 +301,7 @@ public sealed partial class DaemonServer
                 Installed: true,
                 IsDefault: isDefault,
                 LanguageCode: "en_US",
-                Language: "English",
+                Language: "English (General)",
                 SampleRate: entry?.SampleRate ?? PhononConstants.SampleRate,
                 Bytes: phononInstaller.BytesOnDisk(id),
                 Licence: entry?.Licence.Name ?? "Apache-2.0",
@@ -428,7 +428,7 @@ public sealed partial class DaemonServer
                     Installed: false,
                     IsDefault: false,
                     LanguageCode: "en_US",
-                    Language: "English",
+                    Language: "English (General)",
                     SampleRate: v.SampleRate,
                     Bytes: phononCatalog.EstimatedDownloadBytes(v, modelsRoot: _config.ModelsRoot, precision: prec),
                     Licence: v.Licence.Name,
@@ -1022,6 +1022,9 @@ public sealed partial class DaemonServer
                 {
                     Ok = true,
                     Voice = new VoiceActionPayload(packLabel, true, result.Path, result.Message),
+                    Notice = packId == BlueTtsCatalog.HebrewDependencyId && installer.Installed().Count == 0
+                        ? "Download any BlueTTS voice under AVAILABLE below to speak Hebrew with BlueTTS."
+                        : null,
                 });
             }
             finally

@@ -113,8 +113,14 @@ public sealed record PiperCatalogLanguage(
     [property: JsonPropertyName("country")] string Country)
 {
     /// <summary>"English (United States)" — what a language filter lists.</summary>
-    public string Display() =>
-        string.IsNullOrWhiteSpace(Country) ? English : $"{English} ({Country})";
+    public string Display()
+    {
+        if (string.IsNullOrWhiteSpace(Country)) return English;
+        string country = string.Equals(Country, "Great Britain", StringComparison.OrdinalIgnoreCase)
+            ? "United Kingdom"
+            : Country;
+        return $"{English} ({country})";
+    }
 }
 
 /// <summary>One voice at one quality tier — the unit that is installed and removed.</summary>

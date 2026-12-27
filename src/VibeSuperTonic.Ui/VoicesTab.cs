@@ -145,7 +145,12 @@ public sealed class VoicesTab : UserControl
         refresh.Click += async (_, _) => await RefreshAsync(null, force: true);
 
         _search.TextChanged += (_, _) => RenderAvailable();
-        _engineFilter.SelectionChanged += (_, _) => { if (!_loading) Render(); };
+        _engineFilter.SelectionChanged += (_, _) =>
+        {
+            if (_loading) return;
+            UpdateAvailableFilterChoices();
+            Render();
+        };
         _language.SelectionChanged += (_, _) => { if (!_loading) RenderAvailable(); };
         _quality.SelectionChanged += (_, _) => { if (!_loading) RenderAvailable(); };
 
@@ -269,14 +274,6 @@ public sealed class VoicesTab : UserControl
             _settingsPath = config?.Config is { } c ? Path.Combine(c.DataDir, "settings.json") : null;
             LoadLanguageRoutingFromSettings();
 
-            var languages = payload.Available
-                .Select(v => v.Language)
-                .Where(l => !string.IsNullOrWhiteSpace(l))
-                .Distinct()
-                .OrderBy(l => l, StringComparer.CurrentCulture)
-                .ToList();
-            languages.Insert(0, "all languages");
-
             var engines = payload.Installed.Concat(payload.Available)
                 .Select(v => v.Engine)
                 .Where(e => !string.IsNullOrWhiteSpace(e))
@@ -286,22 +283,6 @@ public sealed class VoicesTab : UserControl
                 .ToList();
             engines.Insert(0, "all engines");
 
-            var standardTiers = new[] { "high", "medium", "low", "x_low" };
-            var availableTiers = payload.Available
-                .Select(v => v.Quality)
-                .Where(q => !string.IsNullOrWhiteSpace(q))
-                .Select(q => q!)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToList();
-            var tiers = new List<string> { "any tier" };
-            foreach (string t in standardTiers)
-                if (availableTiers.Count == 0 || availableTiers.Contains(t, StringComparer.OrdinalIgnoreCase))
-                    tiers.Add(t);
-            foreach (string t in availableTiers
-                .Where(q => !standardTiers.Contains(q, StringComparer.OrdinalIgnoreCase))
-                .OrderBy(q => q, StringComparer.OrdinalIgnoreCase))
-                tiers.Add(t);
-
             _loading = true;
             try
             {
@@ -309,15 +290,7 @@ public sealed class VoicesTab : UserControl
                 _engineFilter.ItemsSource = engines;
                 _engineFilter.SelectedItem = chosenEngine is not null && engines.Contains(chosenEngine) ? chosenEngine : engines[0];
 
-                string? chosen = _language.SelectedItem as string;
-                _language.ItemsSource = languages;
-                _language.SelectedItem = chosen is not null && languages.Contains(chosen) ? chosen : languages[0];
-
-                string? chosenTier = _quality.SelectedItem as string;
-                _quality.ItemsSource = tiers;
-                _quality.SelectedItem = chosenTier is not null
-                    ? tiers.FirstOrDefault(t => string.Equals(t, chosenTier, StringComparison.OrdinalIgnoreCase)) ?? tiers[0]
-                    : tiers[0];
+                UpdateAvailableFilterChoices();
             }
             finally
             {
@@ -337,6 +310,62 @@ public sealed class VoicesTab : UserControl
         finally
         {
             if (protect && _pendingForceSeq == seq) _pendingForceSeq = 0;
+        }
+    }
+
+    private void UpdateAvailableFilterChoices()
+    {
+        if (_payload is not { } payload) return;
+
+        string selectedEngine = _engineFilter.SelectedItem as string ?? "all engines";
+        var engineVoices = payload.Available
+            .Where(v => selectedEngine == "all engines"
+                        || string.Equals(v.Engine, selectedEngine, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        var languages = engineVoices
+            .Select(v => v.Language)
+            .Where(l => !string.IsNullOrWhiteSpace(l))
+            .Distinct(StringComparer.CurrentCulture)
+            .OrderBy(l => l, StringComparer.CurrentCulture)
+            .ToList();
+        languages.Insert(0, "all languages");
+
+        var standardTiers = new[] { "high", "medium", "low", "x_low" };
+        var availableTiers = engineVoices
+            .Select(v => v.Quality)
+            .Where(q => !string.IsNullOrWhiteSpace(q))
+            .Select(q => q!)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        var tiers = new List<string> { "any tier" };
+        foreach (string t in standardTiers)
+            if (availableTiers.Contains(t, StringComparer.OrdinalIgnoreCase))
+                tiers.Add(t);
+        foreach (string t in availableTiers
+            .Where(q => !standardTiers.Contains(q, StringComparer.OrdinalIgnoreCase))
+            .OrderBy(q => q, StringComparer.OrdinalIgnoreCase))
+            tiers.Add(t);
+
+        bool wasLoading = _loading;
+        _loading = true;
+        try
+        {
+            string? chosen = _language.SelectedItem as string;
+            _language.ItemsSource = languages;
+            _language.SelectedItem = chosen is not null && languages.Contains(chosen) ? chosen : languages[0];
+            _language.IsEnabled = languages.Count > 1;
+
+            string? chosenTier = _quality.SelectedItem as string;
+            _quality.ItemsSource = tiers;
+            _quality.SelectedItem = chosenTier is not null
+                ? tiers.FirstOrDefault(t => string.Equals(t, chosenTier, StringComparison.OrdinalIgnoreCase)) ?? tiers[0]
+                : tiers[0];
+            _quality.IsEnabled = tiers.Count > 1;
+        }
+        finally
+        {
+            _loading = wasLoading;
         }
     }
 
@@ -395,6 +424,13 @@ public sealed class VoicesTab : UserControl
                 _installed.Children.Add(InstalledRow(v));
         }
 
+        if (filtered.Count == 0 && payload.Installed.Count > 0 && selectedEngine != "all engines")
+        {
+            string engineName = EngineCapabilities.For(selectedEngine).DisplayName;
+            _installed.Children.Add(Ui.Label(
+                $"No {engineName} voices installed yet — download one under AVAILABLE below."));
+        }
+
         _notes.Text = string.Join("\n", (payload.Notes ?? Array.Empty<string>())
             .Prepend($"store: {payload.StoreRoot}"));
 
@@ -413,10 +449,53 @@ public sealed class VoicesTab : UserControl
             _installBlueTtsHebrew.IsVisible = !heInstalled;
             _installBlueTtsHebrew.IsEnabled = !_tracker.IsActive;
             _cloneBlueTtsVoice.IsEnabled = hasBlueTtsInstalled && !_tracker.IsActive;
-            _blueTtsPackStatus.Text =
-                $"BlueTTS Hebrew (RenikudPlus): {(heInstalled ? "installed" : "not installed")} · "
-                + $"Voice cloner: {(clonerInstalled ? "ready" : "downloads ~129 MB on first clone")}";
+            ToolTip.SetTip(_cloneBlueTtsVoice, hasBlueTtsInstalled
+                ? "Create a local BlueTTS voice from a clean 8-10 s WAV clip"
+                : "Download any BlueTTS voice under AVAILABLE below first to enable voice cloning");
+            if (!hasBlueTtsInstalled)
+            {
+                _blueTtsPackStatus.Text = heInstalled
+                    ? "BlueTTS Hebrew add-on (RenikudPlus): installed · Download any BlueTTS voice below to use Hebrew or clone a voice."
+                    : "BlueTTS Hebrew add-on (RenikudPlus): not installed · Download any BlueTTS voice below to use BlueTTS or clone a voice.";
+            }
+            else
+            {
+                _blueTtsPackStatus.Text =
+                    $"BlueTTS Hebrew (RenikudPlus): {(heInstalled ? "installed" : "not installed")} · "
+                    + $"Voice cloner: {(clonerInstalled ? "ready" : "downloads ~129 MB on first clone")}";
+            }
         }
+    }
+
+    private static readonly string[] BlueTtsSupportedLanguagePrefixes =
+    [
+        "English",
+        "Hebrew",
+        "Spanish",
+        "Italian",
+        "German",
+        "Russian",
+    ];
+
+    private static bool MatchesLanguageFilter(VoiceEntry v, string selectedLanguage)
+    {
+        if (selectedLanguage == "all languages") return true;
+        if (string.Equals(v.Language, selectedLanguage, StringComparison.CurrentCultureIgnoreCase))
+            return true;
+        if (string.Equals(v.Engine, EngineCapabilities.BlueTts.Key, StringComparison.OrdinalIgnoreCase)
+            && (v.Language ?? "").StartsWith("Multilingual", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (string prefix in BlueTtsSupportedLanguagePrefixes)
+            {
+                if (selectedLanguage.Equals(prefix, StringComparison.OrdinalIgnoreCase)
+                    || selectedLanguage.StartsWith(prefix + " ", StringComparison.OrdinalIgnoreCase)
+                    || selectedLanguage.StartsWith(prefix + "(", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private void RenderAvailable()
@@ -433,7 +512,7 @@ public sealed class VoicesTab : UserControl
 
         var shown = payload.Available.Where(v =>
             (engineFilter == "all engines" || string.Equals(v.Engine, engineFilter, StringComparison.OrdinalIgnoreCase)) &&
-            (language == "all languages" || v.Language == language) &&
+            MatchesLanguageFilter(v, language) &&
             (quality == "any tier" || string.Equals(v.Quality, quality, StringComparison.OrdinalIgnoreCase)) &&
             (search.Length == 0
              || v.Id.Contains(search, StringComparison.OrdinalIgnoreCase)

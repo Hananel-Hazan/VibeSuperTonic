@@ -279,7 +279,7 @@ internal sealed class VoicesTab : UserControl
                     pv.Id,
                     pv.Qualified().ToString(),
                     $"{pv.Name} ({pv.Id})",
-                    "English (United States)",
+                    "English (General)",
                     "en",
                     string.IsNullOrWhiteSpace(pv.Licence.Name) ? "Apache-2.0" : pv.Licence.Name,
                     pv.Licence.Url,

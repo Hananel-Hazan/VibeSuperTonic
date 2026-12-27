@@ -134,8 +134,14 @@ public sealed record KokoroCatalogLanguage(
     [property: JsonPropertyName("native")]  string Native,
     [property: JsonPropertyName("country")] string Country)
 {
-    public string Display() =>
-        string.IsNullOrWhiteSpace(Country) ? English : $"{English} ({Country})";
+    public string Display()
+    {
+        if (string.IsNullOrWhiteSpace(Country)) return English;
+        string country = string.Equals(Country, "Great Britain", StringComparison.OrdinalIgnoreCase)
+            ? "United Kingdom"
+            : Country;
+        return $"{English} ({country})";
+    }
 }
 
 public sealed class KokoroCatalogVoice

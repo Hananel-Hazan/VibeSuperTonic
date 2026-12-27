@@ -327,8 +327,14 @@ public class PiperCatalogTests
     {
         Assert.Equal("English (United States)",
             new PiperCatalogLanguage("en_US", "English", "English", "United States").Display());
+        Assert.Equal("English (United Kingdom)",
+            new PiperCatalogLanguage("en_GB", "English", "English", "Great Britain").Display());
+        Assert.Equal("Welsh (United Kingdom)",
+            new PiperCatalogLanguage("cy_GB", "Welsh", "Cymraeg", "Great Britain").Display());
         Assert.Equal("Welsh",
             new PiperCatalogLanguage("cy_GB", "Welsh", "Cymraeg", "").Display());
+        Assert.DoesNotContain(Shipped().Voices,
+            v => v.Language.Display().Contains("Great Britain", StringComparison.OrdinalIgnoreCase));
     }
 
     [Fact]
