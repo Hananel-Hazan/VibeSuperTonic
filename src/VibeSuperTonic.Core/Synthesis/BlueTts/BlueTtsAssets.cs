@@ -41,6 +41,36 @@ public static class BlueTtsAssets
     public const float DefaultPeakLimit = 0.95f;
     public const int DefaultMaxChunkTokens = 300;
 
+    /// <summary>
+    /// Empirical stability ceiling for BlueTTS V3 (<c>bluev3-702000</c>) flow-matching
+    /// chunks. Upstream <c>tts.json</c> specifies 300 tokens, but single chunks above
+    /// ~220 IPA tokens or ~170 latent frames (~12 s) intermittently emit a loud 15–20 ms
+    /// high-frequency scratch/click impulse immediately before the model's zero-padded
+    /// end-of-utterance tail. Capping at 200 tokens keeps chunks on the clean side of
+    /// that cliff (0/140 clicks across 4 voices × 5 seeds vs 13/20 unsplit at 265 tokens).
+    /// </summary>
+    public const int SafeMaxChunkTokens = 200;
+
+    /// <summary>Minimum token ceiling when scaling down for slow <c>EngineSpeed</c>.</summary>
+    public const int MinScaledChunkTokens = 64;
+
+    /// <summary>
+    /// Compute the effective per-chunk IPA token cap for BlueTTS V3, capping
+    /// <paramref name="configuredMaxTokens"/> at <see cref="SafeMaxChunkTokens"/> and
+    /// scaling down proportionally when <paramref name="effectiveSpeed"/> is below 1.0x
+    /// so latent frame duration stays safely below the ~170-frame stability cliff.
+    /// </summary>
+    public static int EffectiveMaxChunkTokens(int configuredMaxTokens, float effectiveSpeed = 1.0f)
+    {
+        int baseCap = configuredMaxTokens > 0
+            ? Math.Min(configuredMaxTokens, SafeMaxChunkTokens)
+            : SafeMaxChunkTokens;
+        if (!float.IsFinite(effectiveSpeed) || effectiveSpeed >= 1.0f)
+            return baseCap;
+        float clamped = Math.Clamp(effectiveSpeed, 0.25f, 1.0f);
+        return Math.Clamp((int)MathF.Floor(baseCap * clamped), MinScaledChunkTokens, baseCap);
+    }
+
     /// <summary>Estimated resident RAM for BlueTTS V3 INT8 (4 graphs, EN/non-HE only).</summary>
     public const int DefaultEstimatedRamMbInt8 = 475;
 

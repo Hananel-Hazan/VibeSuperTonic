@@ -270,6 +270,36 @@ public sealed class Stage4BlueTtsTests : IDisposable
     }
 
     [Fact]
+    public void BlueTtsAssets_EffectiveMaxChunkTokens_caps_below_tail_click_cliff_and_scales_for_slow_speed()
+    {
+        // Upstream tts.json declares 300 tokens, which exceeds the ~220-token / ~170-frame
+        // end-of-chunk instability cliff. EffectiveMaxChunkTokens must cap at SafeMaxChunkTokens (200).
+        Assert.Equal(BlueTtsAssets.SafeMaxChunkTokens, BlueTtsAssets.EffectiveMaxChunkTokens(300, 1.0f));
+        Assert.Equal(BlueTtsAssets.SafeMaxChunkTokens, BlueTtsAssets.EffectiveMaxChunkTokens(0, 1.0f));
+        Assert.Equal(BlueTtsAssets.SafeMaxChunkTokens, BlueTtsAssets.EffectiveMaxChunkTokens(300, 1.4f));
+
+        // Lower configured caps are respected without inflating them.
+        Assert.Equal(150, BlueTtsAssets.EffectiveMaxChunkTokens(150, 1.0f));
+
+        // Slower engine speed expands latent frame count (~1/speed), so the token cap scales down
+        // proportionally to keep latent duration safely below ~11 s.
+        int slowCap = BlueTtsAssets.EffectiveMaxChunkTokens(300, 0.72f);
+        Assert.InRange(slowCap, 140, 146);
+        Assert.Equal(BlueTtsAssets.MinScaledChunkTokens, BlueTtsAssets.EffectiveMaxChunkTokens(300, 0.25f));
+
+        // Real 265-token semicolon sentence that reproduced the between-sentence click must split
+        // cleanly at ';' into two safe chunks under EffectiveMaxChunkTokens(300, 1.0f).
+        string longClauseIpa =
+            "aɪ ˈɔːlsoʊ θˈɪŋk sˈʌmwʌn/sˈʌmθɪŋ ˈækʧuəli hˈæz tuː ɹˈʌn ðə daɪnˈæmɪks æt sˈʌm pˈɔɪnt ɪn tˈaɪm tuː sˈiː hˈaʊ jˈuːsfəl ə pɑːɹtˈɪkjələɹ pˈætəɹn (ɔːɹ pɹˈɑːsɛs) ɪz fɔːɹ ə pɑːɹtˈɪkjələɹ tˈæsk; " +
+            "aɪ θˈɪŋk ðˈɛɹz ə stɹˈɔŋ kənˈɛkʃən tuː kˌɑːmpjutˈeɪʃənəl ˌɪɹɪdjˌuːsəbˈɪləti hˈɪɹ.";
+        Assert.True(BlueTtsIpaText.TaggedLength(longClauseIpa, "en") > BlueTtsAssets.SafeMaxChunkTokens);
+        var split = BlueTtsIpaText.ChunkPhonemes(longClauseIpa, "en", BlueTtsAssets.EffectiveMaxChunkTokens(300, 1.0f));
+        Assert.Equal(2, split.Count);
+        Assert.EndsWith(";", split[0]);
+        Assert.All(split, ch => Assert.True(BlueTtsIpaText.TaggedLength(ch, "en") <= BlueTtsAssets.SafeMaxChunkTokens));
+    }
+
+    [Fact]
     public void Inline_Hebrew_English_code_switching_preserves_SentenceChunker_TextOffsetMap_and_BoundaryPlanner_offsets()
     {
         string source =

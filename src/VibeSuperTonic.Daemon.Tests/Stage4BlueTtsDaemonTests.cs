@@ -731,6 +731,46 @@ public sealed class Stage4BlueTtsDaemonTests : IDisposable
         bw.Write(data);
     }
 
+    [Fact]
+    public void BlueTtsSynthesizer_JoinRenderedChunks_preserves_single_chunk_and_trims_only_inner_seam_silence()
+    {
+        const int sr = 44100;
+        const int ms10 = sr / 100; // 441 samples
+
+        // Single chunk returns the exact same buffer reference untouched.
+        var single = new float[100 * ms10];
+        Assert.Same(single, BlueTtsSynthesizer.JoinRenderedChunks([single], sr, joinSilenceSec: 0.3f));
+
+        // Two chunks with generous outer + inner silence (500 ms lead, 200 ms tone, 500 ms trail each).
+        float[] MakeChunk()
+        {
+            var buf = new float[120 * ms10];
+            for (int i = 50 * ms10; i < 70 * ms10; i++)
+                buf[i] = 0.25f * MathF.Sin(2f * MathF.PI * 440f * i / sr);
+            return buf;
+        }
+
+        float[] a = MakeChunk();
+        float[] b = MakeChunk();
+        float[] joined = BlueTtsSynthesizer.JoinRenderedChunks([a, b], sr, joinSilenceSec: 0.1f);
+
+        // Expected length:
+        //   chunk A: 500 ms outer lead (untouched) + 200 ms speech + 100 ms inner trail = 800 ms
+        //   join gap: 100 ms
+        //   chunk B: 100 ms inner lead + 200 ms speech + 500 ms outer trail (untouched) = 800 ms
+        //   Total: 1700 ms (vs 2500 ms without inner trimming — saves 800 ms of redundant dead air!).
+        int expected = 170 * ms10;
+        Assert.InRange(joined.Length, expected - 2 * ms10, expected + 2 * ms10);
+
+        // Verify outer leading 500 ms and outer trailing 500 ms stayed intact.
+        Assert.Equal(0f, joined[0]);
+        Assert.Equal(0f, joined[^1]);
+        // Speech tone of chunk A starts at ~500 ms.
+        float toneEnergyA = 0f;
+        for (int i = 55 * ms10; i < 65 * ms10; i++) toneEnergyA += MathF.Abs(joined[i]);
+        Assert.True(toneEnergyA > 100f);
+    }
+
     private sealed class FakeHebrewPhonemizer : IBlueTtsHebrewPhonemizer
     {
         public bool Loaded { get; set; }

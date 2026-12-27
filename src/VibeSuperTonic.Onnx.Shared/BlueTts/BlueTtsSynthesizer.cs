@@ -311,14 +311,17 @@ public sealed class BlueTtsSynthesizer : ISynthesizer
         if (string.IsNullOrWhiteSpace(ipa))
             return new SynthesisResult([], _config.SampleRate, WordTimings: null);
 
-        List<string> chunks = BlueTtsIpaText.ChunkPhonemes(ipa, modelLang, _config.MaxChunkTokens);
-        if (chunks.Count == 0)
-            return new SynthesisResult([], _config.SampleRate, WordTimings: null);
-
         int steps = Math.Clamp(opts.TotalStep > 0 ? opts.TotalStep : _config.DefaultSteps, 1, 50);
         float speed = opts.Speed > 0f && float.IsFinite(opts.Speed)
             ? Math.Clamp(opts.Speed, MinSpeed, MaxSpeed)
             : 1.0f;
+        float effectiveSpeed = Math.Clamp(speed * style.SpeedScaleFor(modelLang), MinSpeed * MinSpeed, MaxSpeed * MaxSpeed);
+        int maxChunkTokens = BlueTtsAssets.EffectiveMaxChunkTokens(_config.MaxChunkTokens, effectiveSpeed);
+
+        List<string> chunks = BlueTtsIpaText.ChunkPhonemes(ipa, modelLang, maxChunkTokens);
+        if (chunks.Count == 0)
+            return new SynthesisResult([], _config.SampleRate, WordTimings: null);
+
         float cfgScale = opts.CfgScale > 0f && float.IsFinite(opts.CfgScale)
             ? Math.Clamp(opts.CfgScale, 0.5f, 8.0f)
             : _config.DefaultCfgScale;
@@ -334,8 +337,6 @@ public sealed class BlueTtsSynthesizer : ISynthesizer
             using var _2 = reg;
 
             var rendered = new List<float[]>(chunks.Count);
-            int totalSamples = 0;
-            int gapSamples = Math.Max(0, checked((int)(joinSilence * _config.SampleRate)));
 
             for (int c = 0; c < chunks.Count; c++)
             {
@@ -346,32 +347,15 @@ public sealed class BlueTtsSynthesizer : ISynthesizer
                     bundle, chunks[c], modelLang, style, steps, speed, cfgScale, opts.Seed,
                     runOptions, cancellationToken);
                 if (wav.Length == 0) continue;
-
-                if (rendered.Count > 0 && gapSamples > 0)
-                    totalSamples = checked(totalSamples + gapSamples);
                 rendered.Add(wav);
-                totalSamples = checked(totalSamples + wav.Length);
             }
 
-            if (rendered.Count == 0 || totalSamples == 0)
+            if (rendered.Count == 0)
                 return new SynthesisResult([], _config.SampleRate, WordTimings: null);
 
-            float[] combined;
-            if (rendered.Count == 1)
-            {
-                combined = rendered[0];
-            }
-            else
-            {
-                combined = new float[totalSamples];
-                int dst = 0;
-                for (int i = 0; i < rendered.Count; i++)
-                {
-                    if (i > 0 && gapSamples > 0) dst += gapSamples;
-                    Array.Copy(rendered[i], 0, combined, dst, rendered[i].Length);
-                    dst += rendered[i].Length;
-                }
-            }
+            float[] combined = JoinRenderedChunks(rendered, _config.SampleRate, joinSilence);
+            if (combined.Length == 0)
+                return new SynthesisResult([], _config.SampleRate, WordTimings: null);
 
             LimitPeakInPlace(combined, _config.PeakLimit);
             short[] pcm = AudioBuffer.FloatToPcm16(combined);
@@ -460,6 +444,119 @@ public sealed class BlueTtsSynthesizer : ISynthesizer
             return;
         float scale = ceiling / peak;
         TensorPrimitives.Multiply(wav, scale, wav);
+    }
+
+    private const int InnerSeamKeepMs = 100;
+    private const int InnerSeamFadeMs = 3;
+    private const double InnerSilenceMeanSq = EdgeSilence.SilenceRms * EdgeSilence.SilenceRms;
+
+    /// <summary>
+    /// Concatenate rendered BlueTTS sub-chunks with <paramref name="joinSilenceSec"/> of
+    /// silence between them. Single-chunk utterances return unchanged. Multi-chunk
+    /// utterances trim excessive model-generated silence ONLY on internal seams (down to
+    /// <see cref="InnerSeamKeepMs"/> per side) with a 3 ms cosine edge taper on trimmed
+    /// edges so internal splits never sound like an unnatural ~1 s stall or step-click.
+    /// Outer leading and trailing silence stay untouched for downstream <see cref="EdgeSilence"/>.
+    /// </summary>
+    internal static float[] JoinRenderedChunks(
+        IReadOnlyList<float[]> rendered,
+        int sampleRate,
+        float joinSilenceSec)
+    {
+        if (rendered.Count == 0) return [];
+        if (rendered.Count == 1) return rendered[0];
+
+        int gapSamples = sampleRate > 0 && float.IsFinite(joinSilenceSec) && joinSilenceSec > 0f
+            ? checked((int)(Math.Clamp(joinSilenceSec, 0f, MaxJoinSilenceSec) * sampleRate))
+            : 0;
+        int fadeSamples = sampleRate > 0 ? Math.Max(1, sampleRate * InnerSeamFadeMs / 1000) : 0;
+
+        var slices = new (float[] Data, int Start, int Length, bool FadeStart, bool FadeEnd)[rendered.Count];
+        int totalSamples = 0;
+        for (int i = 0; i < rendered.Count; i++)
+        {
+            float[] wav = rendered[i];
+            int keepLead = i == 0 ? -1 : InnerSeamKeepMs;
+            int keepTrail = i == rendered.Count - 1 ? -1 : InnerSeamKeepMs;
+            var (start, length) = FindFloatSilenceBounds(wav, sampleRate, keepLead, keepTrail);
+            bool fadeStart = i > 0 && start > 0 && fadeSamples > 0;
+            bool fadeEnd = i < rendered.Count - 1 && (start + length) < wav.Length && fadeSamples > 0;
+            slices[i] = (wav, start, length, fadeStart, fadeEnd);
+            if (i > 0 && gapSamples > 0)
+                totalSamples = checked(totalSamples + gapSamples);
+            totalSamples = checked(totalSamples + length);
+        }
+
+        if (totalSamples == 0) return [];
+        var combined = new float[totalSamples];
+        int dst = 0;
+        for (int i = 0; i < slices.Length; i++)
+        {
+            if (i > 0 && gapSamples > 0) dst += gapSamples;
+            var (data, start, length, fadeStart, fadeEnd) = slices[i];
+            if (length > 0)
+            {
+                Array.Copy(data, start, combined, dst, length);
+                int fLen = Math.Min(fadeSamples, length / 2);
+                if (fadeStart && fLen > 0)
+                {
+                    for (int k = 0; k < fLen; k++)
+                    {
+                        float gain = 0.5f * (1f - MathF.Cos(MathF.PI * k / fLen));
+                        combined[dst + k] *= gain;
+                    }
+                }
+                if (fadeEnd && fLen > 0)
+                {
+                    int endBase = dst + length - fLen;
+                    for (int k = 0; k < fLen; k++)
+                    {
+                        float gain = 0.5f * (1f + MathF.Cos(MathF.PI * (k + 1) / fLen));
+                        combined[endBase + k] *= gain;
+                    }
+                }
+                dst += length;
+            }
+        }
+        return combined;
+    }
+
+    private static (int Start, int Length) FindFloatSilenceBounds(
+        ReadOnlySpan<float> wav,
+        int sampleRate,
+        int keepLeadMs,
+        int keepTrailMs)
+    {
+        if (wav.IsEmpty || sampleRate <= 0 || (keepLeadMs < 0 && keepTrailMs < 0))
+            return (0, wav.Length);
+
+        int frame = Math.Max(1, sampleRate / 100);
+        int frames = wav.Length / frame;
+        int lo = 0, hi = frames;
+        while (lo < frames && IsQuietFloat(wav.Slice(lo * frame, frame))) lo++;
+        if (lo == frames) return (0, wav.Length);
+        while (hi > lo && IsQuietFloat(wav.Slice((hi - 1) * frame, frame))) hi--;
+
+        int speechStart = lo * frame;
+        int speechEnd = hi == frames ? wav.Length : hi * frame;
+
+        long keepLeadSamples = keepLeadMs < 0 ? 0 : (long)sampleRate * keepLeadMs / 1000;
+        long keepTrailSamples = keepTrailMs < 0 ? 0 : (long)sampleRate * keepTrailMs / 1000;
+        int start = keepLeadMs < 0 ? 0 : (int)Math.Clamp((long)speechStart - keepLeadSamples, 0L, wav.Length);
+        int end = keepTrailMs < 0 ? wav.Length : (int)Math.Clamp((long)speechEnd + keepTrailSamples, 0L, wav.Length);
+        return (start, Math.Max(0, end - start));
+    }
+
+    private static bool IsQuietFloat(ReadOnlySpan<float> frame)
+    {
+        if (frame.IsEmpty) return true;
+        double sumSq = 0;
+        for (int i = 0; i < frame.Length; i++)
+        {
+            double v = frame[i];
+            sumSq += v * v;
+        }
+        return (sumSq / frame.Length) < InnerSilenceMeanSq;
     }
 
     /// <summary>Latent frame count for <paramref name="seconds"/> matching <c>blue_onnx.latent_frames_for_duration</c>.</summary>
