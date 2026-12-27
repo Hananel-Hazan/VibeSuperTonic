@@ -490,6 +490,280 @@ public sealed class Stage0BEngineRegistryTests : IDisposable
         Assert.True(File.Exists(stCacheFile));
     }
 
+    // ----------------------------- Stage 0B audit regression tests
+
+    private sealed class ThrowingRateSynth : ISynthesizer
+    {
+        public int SampleRate => throw new DirectoryNotFoundException("no Supertonic models on disk");
+        public short[] Synthesize(string text, SynthesisOptions options, CancellationToken ct = default) => [];
+        public Task PreloadAsync(CancellationToken ct = default) => Task.CompletedTask;
+        public void Dispose() { }
+    }
+
+    [Fact]
+    public void EngineRegistry_Select_never_throws_when_busy_and_Supertonic_SampleRate_fails_and_unloads_external_off_gate()
+    {
+        // 1. Busy session + warm Kokoro slot + throwing Supertonic SampleRate: Select MUST NOT throw!
+        SpeechStateProbe state = SpeechStateProbe.Idle;
+        var kokoroProvider = new FakeProvider(VoiceEngine.Kokoro, 220, 24000, (_, _) => new TrackedSynth(24000));
+        using var registry = new EngineRegistry(
+            new ThrowingRateSynth(), new PiperVoiceStore(Models), _ => new TrackedSynth(22050),
+            () => state, _ => { }, startIdleTimer: false);
+        registry.RegisterProvider(kokoroProvider);
+
+        // Warm Kokoro while idle, switch back to Supertonic, then mark Busy.
+        Assert.Null(registry.Select("kokoro:af_heart").Error);
+        Assert.True(registry.UnloadVoice("kokoro:af_heart"));
+        Assert.Null(registry.Select("kokoro:af_heart").Error);
+        // Simulate another slot warm while Supertonic is active: pin kokoro via PinVoice without making it current.
+        using (var reg2 = new EngineRegistry(
+                   new ThrowingRateSynth(), new PiperVoiceStore(Models), _ => new TrackedSynth(22050),
+                   () => state, _ => { }, startIdleTimer: false))
+        {
+            reg2.RegisterProvider(kokoroProvider);
+            using (reg2.PinVoice("kokoro:af_heart")) { } // slot is now warm while _current is ThrowingRateSynth!
+            state = SpeechStateProbe.Busy;
+
+            // Calling Select on warm slot while Busy must return an Error Selection, NEVER throw!
+            var sel = reg2.Select("kokoro:af_heart");
+            Assert.NotNull(sel.Error);
+        }
+
+        // 2. External unload during RAM-budget eviction MUST run outside _gate (querying registry.Engine from another thread inside TryUnloadExternal must not deadlock!).
+        var config = new HostConfig(Data, Models);
+        config.Reload(force: true);
+        var decision = new ExecutionDecision(2, "cpu", "test", FromProfile: false);
+        EngineRegistry? regRef = null;
+        bool checkedGateFree = false;
+        var stFirst = new TrackedSynth(44100);
+        using var switcher = new ProviderSwitchingSynthesizer(
+            config, decision, stFirst,
+            (_, _) =>
+            {
+                // Called inside TryUnloadWhenIdle: if EngineRegistry._gate were still held,
+                // reading regRef.Engine on another thread would deadlock!
+                string active = Task.Run(() => regRef!.Engine).WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
+                checkedGateFree = active == "kokoro";
+                return new TrackedSynth(44100);
+            },
+            gpuUnavailable: "none", () => SpeechStateProbe.Idle, _ => { });
+
+        using var budgetReg = regRef = new EngineRegistry(
+            switcher, config.PiperVoices, _ => new TrackedSynth(22050),
+            () => SpeechStateProbe.Idle, _ => { },
+            maxResidentModelMb: () => 500, // Supertonic (650 MB) + Kokoro (300 MB) exceeds 500 MB!
+            idleUnloadSeconds: () => 0,
+            startIdleTimer: false,
+            supertonicSwitcher: switcher);
+        budgetReg.RegisterProvider(new FakeProvider(VoiceEngine.Kokoro, 300, 24000, (_, _) => new TrackedSynth(24000)));
+
+        // Load Supertonic, then switch to Kokoro -> triggers EnforceRamBudgetLocked -> external unload off-gate!
+        budgetReg.Synthesize("hi", new SupertonicOptions("M1", "en"));
+        Assert.True(switcher.IsSessionLoaded);
+        Assert.Null(budgetReg.Select("kokoro:af_heart").Error);
+        Assert.True(checkedGateFree, "TryUnloadExternal should run outside EngineRegistry._gate without deadlocking.");
+        Assert.False(switcher.IsSessionLoaded);
+    }
+
+    private sealed class PrecisionKeyedKokoroProvider(
+        Func<VoiceId, string?, ISynthesizer> factory,
+        Func<VoiceId, bool>? owns = null) : IEngineProvider
+    {
+        public VoiceEngine Engine => VoiceEngine.Kokoro;
+        public string Key => "kokoro";
+        public bool OwnsVoice(VoiceId voice) => voice.Engine == VoiceEngine.Kokoro && (owns?.Invoke(voice) ?? true);
+        public string SlotKey(VoiceId voice, string? precision) => $"kokoro:{EngineCapabilities.Kokoro.ResolvePrecision(precision)}";
+        public int EstimatedRamMb(VoiceId voice, string? precision) => 220;
+        public int KnownSampleRate(VoiceId voice) => 24000;
+        public ISynthesizer Create(VoiceId voice, string? precision) => factory(voice, precision);
+    }
+
+    [Fact]
+    public async Task EngineRegistry_EngineLease_honors_precision_slots_and_VoiceRemove_during_cold_load_prevents_resurrection()
+    {
+        var fp32Synth = new TrackedSynth(24000);
+        var int8Synth = new TrackedSynth(24000);
+
+        using var reg = new EngineRegistry(
+            new TrackedSynth(44100), new PiperVoiceStore(Models), _ => new TrackedSynth(22050),
+            () => SpeechStateProbe.Idle, _ => { },
+            precisionForVoice: v => v.Contains("bf_emma", StringComparison.OrdinalIgnoreCase) ? "int8" : "fp32",
+            startIdleTimer: false);
+        reg.RegisterProvider(new PrecisionKeyedKokoroProvider((_, p) => p == "int8" ? int8Synth : fp32Synth));
+
+        // Pin af_heart (fp32), then synthesize bf_emma (int8) through that lease -> MUST route to int8Synth!
+        var sel = reg.Select("kokoro:af_heart", out var lease);
+        Assert.Null(sel.Error);
+        using (lease)
+        {
+            lease!.SynthesizeDetailed("hello", new KokoroOptions("af_heart"));
+            lease.SynthesizeDetailed("hello", new KokoroOptions("bf_emma"));
+        }
+
+        Assert.Equal(1, fp32Synth.SynthesizeCalls);
+        Assert.Equal(1, int8Synth.SynthesizeCalls);
+
+        // Concurrent removal while provider.Create is running must discard the built instance instead of resurrecting it!
+        using var enteredCreate = new ManualResetEventSlim(false);
+        using var allowFinish = new ManualResetEventSlim(false);
+        bool installed = true;
+        TrackedSynth? staleBuilt = null;
+
+        using var reg2 = new EngineRegistry(
+            new TrackedSynth(44100), new PiperVoiceStore(Models), _ => new TrackedSynth(22050),
+            () => SpeechStateProbe.Idle, _ => { }, startIdleTimer: false);
+        reg2.RegisterProvider(new PrecisionKeyedKokoroProvider(
+            (_, _) =>
+            {
+                enteredCreate.Set();
+                allowFinish.Wait(TimeSpan.FromSeconds(5));
+                staleBuilt = new TrackedSynth(24000);
+                return staleBuilt;
+            },
+            owns: _ => Volatile.Read(ref installed)));
+
+        var loadTask = Task.Run(() => reg2.Select("kokoro:af_heart"));
+        Assert.True(enteredCreate.Wait(TimeSpan.FromSeconds(5)));
+
+        Volatile.Write(ref installed, false);
+        reg2.UnloadVoice("kokoro:af_heart");
+        reg2.InvalidateStores();
+        allowFinish.Set();
+
+        var removedSel = await loadTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.NotNull(removedSel.Error);
+        Assert.NotNull(staleBuilt);
+        Assert.True(SpinWait.SpinUntil(() => staleBuilt!.Disposed, TimeSpan.FromSeconds(5)),
+            "Stale synthesizer built for a voice removed mid-load must be disposed.");
+        Assert.Empty(reg2.LoadedEnginesSnapshot);
+    }
+
+    private sealed class BlockingSynth : ISynthesizer
+    {
+        public readonly ManualResetEventSlim Entered = new(false);
+        public readonly ManualResetEventSlim Release = new(false);
+        public bool Disposed { get; private set; }
+        public int SampleRate => 44100;
+
+        public short[] Synthesize(string text, SynthesisOptions options, CancellationToken ct = default)
+        {
+            Entered.Set();
+            Release.Wait(TimeSpan.FromSeconds(5));
+            ObjectDisposedException.ThrowIf(Disposed, this);
+            return new short[441];
+        }
+
+        public Task PreloadAsync(CancellationToken ct = default) => Task.CompletedTask;
+        public void Dispose() => Disposed = true;
+    }
+
+    [Fact]
+    public async Task ProviderSwitchingSynthesizer_TryUnloadWhenIdle_refuses_while_call_is_active()
+    {
+        var config = new HostConfig(Data, Models);
+        config.Reload(force: true);
+        var decision = new ExecutionDecision(2, "cpu", "test", FromProfile: false);
+        var blocking = new BlockingSynth();
+
+        using var switcher = new ProviderSwitchingSynthesizer(
+            config, decision, blocking,
+            (_, _) => new TrackedSynth(44100),
+            gpuUnavailable: "none",
+            () => SpeechStateProbe.Idle, // Session is Idle, simulating a SpeechD Render call!
+            _ => { });
+
+        // First call loads the session.
+        blocking.Release.Set();
+        switcher.SynthesizeDetailed("warm", new SupertonicOptions("M1", "en"));
+        Assert.True(switcher.IsSessionLoaded);
+
+        // Second call blocks mid-synthesis while SpeechStateProbe is still Idle.
+        blocking.Entered.Reset();
+        blocking.Release.Reset();
+        var activeCall = Task.Run(() => switcher.SynthesizeDetailed("rendering", new SupertonicOptions("M1", "en")));
+        Assert.True(blocking.Entered.Wait(TimeSpan.FromSeconds(5)));
+
+        // TryUnloadWhenIdle MUST refuse while SynthesizeDetailed is active!
+        Assert.False(switcher.TryUnloadWhenIdle());
+        Assert.False(blocking.Disposed);
+
+        blocking.Release.Set();
+        await activeCall.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Once the active call completes, TryUnloadWhenIdle succeeds!
+        Assert.True(switcher.TryUnloadWhenIdle());
+        Assert.True(SpinWait.SpinUntil(() => blocking.Disposed, TimeSpan.FromSeconds(5)));
+    }
+
+    [Fact]
+    public void HostConfig_and_Voices_enforce_disk_truth_path_safety_Yiddish_preservation_and_Phonon_Apache_licence()
+    {
+        // Install ONLY Kokoro (en) + Phonon (.json voice) + BlueTTS (.bin voice) — NO Supertonic onnx/ or voice_styles/!
+        Directory.CreateDirectory(Path.Combine(Models, "kokoro", "voices"));
+        File.WriteAllText(Path.Combine(Models, "kokoro", "kokoro.onnx"), "x");
+        File.WriteAllText(Path.Combine(Models, "kokoro", "voices", "af_heart.bin"), "x");
+
+        Directory.CreateDirectory(Path.Combine(Models, "phonon", "voices"));
+        File.WriteAllText(Path.Combine(Models, "phonon", "phonon.onnx"), "x");
+        File.WriteAllText(Path.Combine(Models, "phonon", "voices", "en_speaker.json"), "{}");
+
+        Directory.CreateDirectory(Path.Combine(Models, "bluetts", "voices"));
+        File.WriteAllText(Path.Combine(Models, "bluetts", "bluetts.onnx"), "x");
+        File.WriteAllText(Path.Combine(Models, "bluetts", "voices", "he_bin.bin"), "x");
+
+        File.WriteAllText(Path.Combine(Data, "settings.json"), """
+            {
+              "DefaultVoice": "M1",
+              "VoiceId": "kokoro:af_heart",
+              "AutoDetectLanguage": true,
+              "ScriptLanguages": { "Hebr": "yi" },
+              "LanguageVoices": {
+                "yi": "bluetts:he_bin",
+                "en": "bluetts:he_bin"
+              }
+            }
+            """);
+
+        var config = new HostConfig(Data, Models);
+        config.Reload(force: true);
+
+        // Supertonic is NOT installed on disk!
+        Assert.False(config.IsVoiceInstalled("supertonic:M1"));
+        // Traversal IDs are rejected!
+        Assert.False(config.IsVoiceInstalled("kokoro:../../etc/passwd"));
+        Assert.False(config.IsVoiceInstalled("phonon:../secret"));
+        // .json Phonon and .bin BlueTTS ARE installed!
+        Assert.True(config.IsVoiceInstalled("phonon:en_speaker"));
+        Assert.True(config.IsVoiceInstalled("bluetts:he_bin"));
+
+        // BlueTTS Yiddish + English inline code-switch preserves "yi" instead of clobbering to "he"!
+        var yiRuns = config.ResolveScriptRuns("שלום עליכם hello world", null, null, 1.0, out _);
+        Assert.Single(yiRuns);
+        Assert.Equal("yi", yiRuns[0].Language);
+        Assert.True(((BlueTtsOptions)yiRuns[0].Plan.Synthesis).AllowInlineCodeSwitch);
+
+        // Unmapped Russian on Kokoro-only + BlueTTS install routes to installed BlueTTS (which speaks ru!), NOT uninstalled Supertonic!
+        var ruRuns = config.ResolveScriptRuns("Привет мир", null, null, 1.0, out _);
+        Assert.Single(ruRuns);
+        Assert.Equal("bluetts:he_bin", ruRuns[0].Voice);
+
+        // Voices() reports Phonon as Apache-2.0, discovers .json Phonon & .bin BlueTTS,
+        // and warns when default voice is uninstalled Supertonic M1!
+        File.WriteAllText(Path.Combine(Data, "settings.json"), """{ "DefaultVoice": "M1" }""");
+        config.Reload(force: true);
+        var synth = new TrackedSynth(44100);
+        using var session = new SpeechSession(synth, new NullSink(44100), new SpeechSessionOptions(PrimeMs: 0));
+        using var server = new DaemonServer(new DaemonOptions(Version: "test"), config, synth, session);
+
+        var voicesReply = server.Invoke(new Request { Verb = RequestVerb.Voices });
+        Assert.True(voicesReply.Ok);
+        var phEntry = Assert.Single(voicesReply.Voices!.Installed, v => v.Id == "phonon:en_speaker");
+        Assert.Equal("Apache-2.0", phEntry.Licence);
+        Assert.Equal("apache-2.0", phEntry.LicenceClass);
+        Assert.Contains(voicesReply.Voices.Installed, v => v.Id == "bluetts:he_bin");
+        Assert.Contains(voicesReply.Voices.Notes!, n => n.Contains("configured default voice", StringComparison.OrdinalIgnoreCase));
+    }
+
     private sealed class NullSink(int rate) : IAudioSink
     {
         public int SampleRate => rate;

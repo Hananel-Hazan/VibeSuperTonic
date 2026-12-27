@@ -119,6 +119,8 @@ public sealed class ExportTab : UserControl
         AutomationProperties.SetName(_engineFilter, "Filter voices by engine");
         AutomationProperties.SetName(_voice, "Voice");
 
+        _voice.ItemsSource = new[] { DefaultVoiceLabel };
+        _voice.SelectedIndex = 0;
         _engineFilter.SelectionChanged += (_, _) => { if (!_updatingVoices) PopulateVoiceItems(); };
         _voice.ItemTemplate = new Avalonia.Controls.Templates.FuncDataTemplate<string>(
             (id, _) => new TextBlock { Text = FormatVoiceLabel(id) });
@@ -198,12 +200,48 @@ public sealed class ExportTab : UserControl
     private async Task RefreshAsync()
     {
         int seq = ++_refreshSeq;
-        // Re-detect ffmpeg only while missing so installing it needs no restart,
-        // without spawning `ffmpeg -encoders` on every tab visit once found.
+        // Start voice discovery immediately in parallel with ffmpeg detection so
+        // slow/missing ffmpeg or rapid tab switching never leaves the voice list empty.
+        var voicesTask = _client.SendAsync(new Request { Verb = RequestVerb.Voices });
+
+        Task<(string? Bundled, FfmpegTools? Tools)>? ffmpegTask = null;
         if (_ffmpeg is null)
         {
             string? bundled = FfmpegDetector.BundledPath();
-            var ffmpeg = await Task.Run(FfmpegDetector.Detect);
+            ffmpegTask = Task.Run(() => (bundled, FfmpegDetector.Detect()));
+        }
+
+        var reply = await voicesTask;
+        if (seq == _refreshSeq && !_exporting)
+        {
+            _voices = reply?.Voices?.Installed.ToList() ?? [];
+            var engines = _voices
+                .Select(v => v.Engine)
+                .Where(e => !string.IsNullOrWhiteSpace(e))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(EngineOrder)
+                .ThenBy(e => e, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            engines.Insert(0, "all engines");
+
+            _updatingVoices = true;
+            try
+            {
+                string? prevFilter = _engineFilter.SelectedItem as string;
+                _engineFilter.ItemsSource = engines;
+                _engineFilter.SelectedItem = prevFilter is not null && engines.Contains(prevFilter) ? prevFilter : engines[0];
+            }
+            finally
+            {
+                _updatingVoices = false;
+            }
+
+            PopulateVoiceItems();
+        }
+
+        if (ffmpegTask is not null)
+        {
+            var (bundled, ffmpeg) = await ffmpegTask;
             if (seq != _refreshSeq || _exporting) return;
 
             _bundled = bundled;
@@ -216,33 +254,6 @@ public sealed class ExportTab : UserControl
             _format.SelectedIndex = keep;
             UpdateFormatNote();
         }
-
-        var reply = await _client.SendAsync(new Request { Verb = RequestVerb.Voices });
-        if (seq != _refreshSeq || _exporting) return;
-
-        _voices = reply?.Voices?.Installed.ToList() ?? [];
-        var engines = _voices
-            .Select(v => v.Engine)
-            .Where(e => !string.IsNullOrWhiteSpace(e))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .OrderBy(EngineOrder)
-            .ThenBy(e => e, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-        engines.Insert(0, "all engines");
-
-        _updatingVoices = true;
-        try
-        {
-            string? prevFilter = _engineFilter.SelectedItem as string;
-            _engineFilter.ItemsSource = engines;
-            _engineFilter.SelectedItem = prevFilter is not null && engines.Contains(prevFilter) ? prevFilter : engines[0];
-        }
-        finally
-        {
-            _updatingVoices = false;
-        }
-
-        PopulateVoiceItems();
     }
 
     private static int EngineOrder(string engineKey)

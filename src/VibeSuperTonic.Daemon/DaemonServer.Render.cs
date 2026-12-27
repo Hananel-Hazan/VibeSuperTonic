@@ -103,6 +103,7 @@ public sealed partial class DaemonServer
         int chunkCount;
         EngineRegistry.EngineLease? lease = null;
         List<EngineRegistry.EngineLease>? extraLeases = null;
+        List<string>? auxVoices = null;
         string? refusal = null;
         string? fallbackNotice = null;
         bool noEngines = false;
@@ -148,8 +149,8 @@ public sealed partial class DaemonServer
                     var selection = engines.Select(renderVoice, out lease);
                     refusal = RenderAdmission.Refuse(_session.State, selection.NeedsIdle, selection.Error);
 
-                    // Pin every additional distinct voice used in multi-run renders
-                    // so LRU eviction or idle unload cannot dispose a secondary engine mid-render.
+                    // Collect auxiliary voices for multi-run renders; pin them OUTSIDE
+                    // _utteranceGate below so cold secondary ONNX loads never stall IPC.
                     if (refusal is null && lease is not null)
                     {
                         var seenVoices = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { renderVoice };
@@ -157,17 +158,25 @@ public sealed partial class DaemonServer
                         {
                             if (s.Text is null || string.IsNullOrWhiteSpace(s.Voice)) continue;
                             if (!seenVoices.Add(s.Voice)) continue;
-                            if (engines.PinVoice(s.Voice) is { } auxLease)
-                            {
-                                extraLeases ??= [];
-                                extraLeases.Add(auxLease);
-                            }
+                            auxVoices ??= [];
+                            auxVoices.Add(s.Voice);
                         }
                     }
                 }
             }
         }
         using var engine = lease;
+        if (auxVoices is not null && _engines is { } pinEngines)
+        {
+            foreach (string auxVoice in auxVoices)
+            {
+                if (pinEngines.PinVoice(auxVoice) is { } auxLease)
+                {
+                    extraLeases ??= [];
+                    extraLeases.Add(auxLease);
+                }
+            }
+        }
         using var _auxDisposer = extraLeases is not null ? new LeaseGroupDisposer(extraLeases) : null;
         if (configReloaded) ConfigReloaded?.Invoke();
         if (fallbackNotice is { Length: > 0 })
@@ -314,22 +323,24 @@ public sealed partial class DaemonServer
                 if (engine!.CanStream(plan.Synthesis))
                 {
                     StreamingChunkPostProcessor? streamDsp = null;
-                    int activeRate = rate;
+                    int activeRate = 0;
                     await foreach (var block in engine.SynthesizeStreamAsync(chunk, plan.Synthesis, token)
                                        .WithCancellation(token))
                     {
                         if (block.SampleRate > 0) activeRate = block.SampleRate;
-                        streamDsp ??= new StreamingChunkPostProcessor(
-                            sourceRate: activeRate,
-                            targetRate: rate,
-                            stretchFactor: plan.StretchFactor,
-                            pitchSemitones: pitchSemitones,
-                            gain: baseGain * speechdGain,
-                            keepLeadMs: keepLead,
-                            keepTrailMs: keepTrail);
 
                         if (block.Pcm.Length > 0)
                         {
+                            if (activeRate <= 0) activeRate = rate;
+                            streamDsp ??= new StreamingChunkPostProcessor(
+                                sourceRate: activeRate,
+                                targetRate: rate,
+                                stretchFactor: plan.StretchFactor,
+                                pitchSemitones: pitchSemitones,
+                                gain: baseGain * speechdGain,
+                                keepLeadMs: keepLead,
+                                keepTrailMs: keepTrail);
+
                             short[] outPcm = streamDsp.ProcessBlock(block.Pcm);
                             if (outPcm.Length > 0)
                                 await WriteSamplesAsync(outPcm);

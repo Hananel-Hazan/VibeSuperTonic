@@ -1339,25 +1339,32 @@ public sealed class TuneTab : UserControl
     {
         if (!string.IsNullOrWhiteSpace(chosenVoice))
         {
+            var parsed = VoiceId.Parse(chosenVoice);
+            var desc = EngineCapabilities.For(parsed.Engine);
+
+            // Engines that take language per utterance (Supertonic, BlueTTS) honor the
+            // Language field first so testing BlueTTS in English/German speaks that language.
+            if (desc.SupportsPerUtteranceLanguage)
+            {
+                string typedLang = _fields["Language"].Text?.Trim() ?? "";
+                if (typedLang.Length > 0) return typedLang;
+            }
+
             var entry = _installedVoices.FirstOrDefault(v =>
                 string.Equals(v.Id, chosenVoice, StringComparison.OrdinalIgnoreCase)
                 || string.Equals(
                     VoiceId.Parse(v.Id).WithSpeaker(null).ToString(),
-                    VoiceId.Parse(chosenVoice).WithSpeaker(null).ToString(),
+                    parsed.WithSpeaker(null).ToString(),
                     StringComparison.OrdinalIgnoreCase));
             if (entry?.LanguageCode is { Length: > 0 } code) return code;
 
-            var parsed = VoiceId.Parse(chosenVoice);
             if (parsed.Engine == VoiceEngine.Piper)
             {
                 int dash = parsed.Bare.IndexOf('-');
                 if (dash > 0) return parsed.Bare[..dash];
             }
             if (parsed.Engine == VoiceEngine.BlueTts)
-            {
-                string typedLang = _fields["Language"].Text?.Trim() ?? "";
-                return typedLang.Length > 0 ? typedLang : "he";
-            }
+                return "he";
         }
 
         string fieldLang = _fields["Language"].Text?.Trim() ?? "";
@@ -1465,6 +1472,8 @@ public sealed class TuneTab : UserControl
 
         foreach (var (key, label, _) in Numbers)
         {
+            if (!_fields[key].IsEnabled) continue;
+
             string raw = _fields[key].Text?.Trim() ?? "";
             if (raw.Length == 0) { Offer(key, null); continue; }
 

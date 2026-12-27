@@ -269,9 +269,9 @@ public sealed class Stage0BUiTests
         var voiceCombo = TestHelpers.GetPrivateField<ComboBox>(tab, "_voice");
         var engineFilter = TestHelpers.GetPrivateField<ComboBox>(tab, "_engineFilter");
 
-        // RefreshAsync runs FfmpegDetector.Detect on Task.Run before querying Voices; wait for it.
+        // Wait for async Voices refresh to populate the combo (ItemsSource starts non-null with Default).
         var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
-        while (voiceCombo.ItemsSource is null && DateTime.UtcNow < deadline)
+        while (((voiceCombo.ItemsSource as IReadOnlyList<string>)?.Count ?? 0) < 4 && DateTime.UtcNow < deadline)
         {
             await TestHelpers.FlushAsync();
             await Task.Delay(15);
@@ -291,5 +291,83 @@ public sealed class Stage0BUiTests
         var filtered = ((IReadOnlyList<string>)voiceCombo.ItemsSource!).ToList();
         Assert.Equal(2, filtered.Count);
         Assert.Equal("kokoro:af_heart", filtered[1]);
+    }
+
+    [AvaloniaFact]
+    public async Task TuneTab_honors_typed_language_for_BlueTTS_SaveAndTest_and_skips_validation_of_disabled_fields()
+    {
+        using var tmp = new TempDirectory();
+        var recorded = new List<Request>();
+        var voices = new VoicesPayload(
+            [
+                TestHelpers.MakeVoice("bluetts:he_default", "bluetts", "he_default", isDefault: true, languageCode: "he_IL", language: "Hebrew / English", sampleRate: 44100),
+            ],
+            [],
+            "/tmp/store");
+
+        var cfg = TestHelpers.MakeConfig(tmp.Path) with { Voice = "bluetts:he_default", Language = "de" };
+        // Seed a bogus out-of-range value in RateClampCeiling (disabled on BlueTTS) to confirm Save ignores disabled boxes!
+        File.WriteAllText(Path.Combine(tmp.Path, "settings.json"), """
+            {
+              "VoiceId": "bluetts:he_default",
+              "Language": "de",
+              "RateClampCeiling": 99
+            }
+            """);
+
+        var client = TestHelpers.CreateFakeClient(req => req.Verb switch
+        {
+            RequestVerb.Voices => new Response { Ok = true, Voices = voices },
+            RequestVerb.Config => new Response { Ok = true, Config = cfg },
+            _ => new Response { Ok = true },
+        }, recorded);
+
+        var tab = new TuneTab(client);
+        using var window = TestHelpers.HostInWindow(tab);
+        await TestHelpers.FlushAsync();
+
+        var fields = TestHelpers.GetPrivateField<Dictionary<string, TextBox>>(tab, "_fields");
+        Assert.False(fields["RateClampCeiling"].IsEnabled);
+        Assert.Equal("de", fields["Language"].Text);
+
+        // Save & test must succeed despite RateClampCeiling=99 in disabled box AND speak German (not Hebrew)!
+        var testBtn = TestHelpers.FindButton(tab, "Save & test");
+        testBtn.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+        await TestHelpers.FlushAsync(8);
+
+        var seekReq = Assert.Single(recorded, r => r.Verb == RequestVerb.Seek);
+        Assert.Equal(VoiceSampleText.ForLanguage("de", tuneTest: true), seekReq.Text);
+    }
+
+    [AvaloniaFact]
+    public async Task ExportTab_initializes_voice_ItemsSource_immediately_and_survives_rapid_refreshes()
+    {
+        int voiceCalls = 0;
+        var voices = new VoicesPayload(
+            [TestHelpers.MakeVoice("kokoro:af_heart", "kokoro", "af_heart", sampleRate: 24000)],
+            [], "/tmp/store");
+
+        var client = TestHelpers.CreateFakeClient(req =>
+        {
+            if (req.Verb == RequestVerb.Voices)
+            {
+                Interlocked.Increment(ref voiceCalls);
+                return new Response { Ok = true, Voices = voices };
+            }
+            return new Response { Ok = true };
+        });
+
+        var reader = new ReaderTab(client);
+        var tab = new ExportTab(client, reader);
+        var voiceCombo = TestHelpers.GetPrivateField<ComboBox>(tab, "_voice");
+
+        // Even BEFORE attaching to visual tree or running RefreshAsync, ItemsSource is initialized (never null)!
+        Assert.NotNull(voiceCombo.ItemsSource);
+        Assert.Single((IReadOnlyList<string>)voiceCombo.ItemsSource!);
+
+        using var window = TestHelpers.HostInWindow(tab);
+        await TestHelpers.FlushAsync(6);
+        Assert.True(Volatile.Read(ref voiceCalls) >= 1);
+        Assert.Equal(2, ((IReadOnlyList<string>)voiceCombo.ItemsSource!).Count);
     }
 }

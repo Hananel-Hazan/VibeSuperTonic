@@ -1271,7 +1271,9 @@ public sealed partial class DaemonServer : IDisposable
         // for the other. Saying so beats a number that looks measured and is not.
         var exec = Execution;
         var machineNow = MachineFacts.Current(
-            _config.ModelsRoot, benchmarkTotalStep, benchmarkVoice, effectiveLanguage);
+            _config.ModelsRoot, benchmarkTotalStep, benchmarkVoice, effectiveLanguage,
+            engine: EngineCapabilities.Supertonic.Key,
+            precision: EngineCapabilities.Supertonic.DefaultPrecision);
         var storedProfile = BenchmarkStore.LoadFor(LinuxDataPaths.BenchmarkFile(_config.DataDir), machineNow);
 
         if (!string.Equals(activeEngine, EngineCapabilities.Supertonic.Key, StringComparison.Ordinal)

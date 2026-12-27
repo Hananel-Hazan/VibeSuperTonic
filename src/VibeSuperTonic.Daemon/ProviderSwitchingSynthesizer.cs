@@ -47,7 +47,8 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
     private readonly object _gate = new();
     private ISynthesizer _current;
     private ExecutionDecision _decision;
-    private bool _hasLoadedSession;
+    private volatile bool _hasLoadedSession;
+    private int _activeCalls;
 
     /// <summary>
     /// The inter-op thread count the CURRENT session was built with. Held so a
@@ -141,10 +142,7 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
     }
 
     /// <summary>True once the underlying session has been loaded/rendered and not yet idle-unloaded.</summary>
-    public bool IsSessionLoaded
-    {
-        get { lock (_gate) return _hasLoadedSession; }
-    }
+    public bool IsSessionLoaded => _hasLoadedSession;
 
     /// <summary>
     /// Release the loaded underlying ONNX session while idle by swapping in a fresh
@@ -158,7 +156,8 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
         ISynthesizer? old = null;
         lock (_gate)
         {
-            if (!_hasLoadedSession) return false;
+            if (!_hasLoadedSession || _activeCalls > 0 || _sessionIdle() != SpeechStateProbe.Idle)
+                return false;
             ISynthesizer fresh;
             try
             {
@@ -338,7 +337,9 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
         var machine = MachineFacts.Current(
             _config.ModelsRoot, _config.TotalStepFor(benchmarkVoice),
             benchmarkVoice,
-            _languageOverride ?? settings.Language);
+            _languageOverride ?? settings.Language,
+            engine: EngineCapabilities.Supertonic.Key,
+            precision: EngineCapabilities.Supertonic.DefaultPrecision);
 
         return ExecutionDecision.Decide(
             LoadProfileIfChanged(),
@@ -375,9 +376,12 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
             // are strings, and a directory simply reads back as no profile —
             // so the GPU, the battery rule and every benchmark stopped applying
             // after the first utterance, with a green build behind it.
+            string benchmarkVoice = _config.BenchmarkVoiceFor(_voiceOverride);
             _profile = BenchmarkStore.LoadFor(path, MachineFacts.Current(
-                _config.ModelsRoot, _config.TotalStepFor(_config.BenchmarkVoiceFor(_voiceOverride)),
-                _config.BenchmarkVoiceFor(_voiceOverride), _languageOverride ?? _config.Settings.Language));
+                _config.ModelsRoot, _config.TotalStepFor(benchmarkVoice),
+                benchmarkVoice, _languageOverride ?? _config.Settings.Language,
+                engine: EngineCapabilities.Supertonic.Key,
+                precision: EngineCapabilities.Supertonic.DefaultPrecision));
             return _profile;
         }
         catch
@@ -417,16 +421,29 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
         long started = Stopwatch.GetTimestamp();
         bool fellBack = false;
 
-        SynthesisResult result = WithGpuFallback(
-            s =>
-            {
-                var detailed = s.SynthesizeDetailed(text, options, cancellationToken);
-                int rate = detailed.SampleRate > 0 ? detailed.SampleRate : s.SampleRate;
-                lock (_gate) _hasLoadedSession = true;
-                return detailed.SampleRate == rate ? detailed : detailed with { SampleRate = rate };
-            },
-            cancellationToken,
-            onFallback: () => fellBack = true);
+        lock (_gate) _activeCalls++;
+        SynthesisResult result;
+        try
+        {
+            result = WithGpuFallback(
+                s =>
+                {
+                    var detailed = s.SynthesizeDetailed(text, options, cancellationToken);
+                    int rate = detailed.SampleRate > 0 ? detailed.SampleRate : s.SampleRate;
+                    lock (_gate)
+                    {
+                        if (ReferenceEquals(_current, s))
+                            _hasLoadedSession = true;
+                    }
+                    return detailed.SampleRate == rate ? detailed : detailed with { SampleRate = rate };
+                },
+                cancellationToken,
+                onFallback: () => fellBack = true);
+        }
+        finally
+        {
+            lock (_gate) _activeCalls--;
+        }
 
         // A render that had to rebuild the session mid-flight measures the
         // rebuild, not the provider: seconds of session construction attributed
@@ -451,30 +468,45 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         ISynthesizer current;
-        lock (_gate) current = _current;
-
-        if (current is not IStreamingSynthesizer streaming || !streaming.CanStream(options))
+        lock (_gate)
         {
-            var result = SynthesizeDetailed(text, options, cancellationToken);
-            yield return new StreamingAudioBlock(result.Pcm, result.SampleRate, IsFinal: true, result.WordTimings);
-            yield break;
+            current = _current;
+            _activeCalls++;
         }
 
-        long started = Stopwatch.GetTimestamp();
-        long totalSamples = 0;
-        int rate = 0;
-
-        await foreach (var block in streaming.SynthesizeStreamAsync(text, options, cancellationToken)
-                           .WithCancellation(cancellationToken))
+        try
         {
-            lock (_gate) _hasLoadedSession = true;
-            if (block.SampleRate > 0) rate = block.SampleRate;
-            totalSamples += block.Pcm.Length;
-            yield return block;
-        }
+            if (current is not IStreamingSynthesizer streaming || !streaming.CanStream(options))
+            {
+                var result = SynthesizeDetailed(text, options, cancellationToken);
+                yield return new StreamingAudioBlock(result.Pcm, result.SampleRate, IsFinal: true, result.WordTimings);
+                yield break;
+            }
 
-        if (!cancellationToken.IsCancellationRequested && totalSamples > 0 && rate > 0)
-            Record(Stopwatch.GetElapsedTime(started), (int)Math.Min(totalSamples, int.MaxValue), rate);
+            long started = Stopwatch.GetTimestamp();
+            long totalSamples = 0;
+            int rate = 0;
+
+            await foreach (var block in streaming.SynthesizeStreamAsync(text, options, cancellationToken)
+                               .WithCancellation(cancellationToken))
+            {
+                lock (_gate)
+                {
+                    if (ReferenceEquals(_current, current))
+                        _hasLoadedSession = true;
+                }
+                if (block.SampleRate > 0) rate = block.SampleRate;
+                totalSamples += block.Pcm.Length;
+                yield return block;
+            }
+
+            if (!cancellationToken.IsCancellationRequested && totalSamples > 0 && rate > 0)
+                Record(Stopwatch.GetElapsedTime(started), (int)Math.Min(totalSamples, int.MaxValue), rate);
+        }
+        finally
+        {
+            lock (_gate) _activeCalls--;
+        }
     }
 
     /// <summary>
@@ -747,6 +779,7 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
             _current = built;
             _decision = next;
             _builtInterOp = WantedInterOp;
+            _hasLoadedSession = false;
 
             // Off the gate: tearing down a session on a wedged GPU can block, and
             // this one is by definition on a GPU that has just failed.
@@ -778,12 +811,17 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
             current = _current;
             previous = _decision;
             provider = previous.Provider;
+            _activeCalls++;
         }
 
         try
         {
             await current.PreloadAsync(cancellationToken).ConfigureAwait(false);
-            lock (_gate) _hasLoadedSession = true;
+            lock (_gate)
+            {
+                if (ReferenceEquals(_current, current))
+                    _hasLoadedSession = true;
+            }
         }
         catch (Exception ex) when (
             provider != ExecutionProviders.Cpu &&
@@ -796,13 +834,21 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
             try
             {
                 await cpu.PreloadAsync(cancellationToken).ConfigureAwait(false);
-                lock (_gate) _hasLoadedSession = true;
+                lock (_gate)
+                {
+                    if (ReferenceEquals(_current, cpu))
+                        _hasLoadedSession = true;
+                }
             }
             catch (Exception again) when (again.GetType() == ex.GetType())
             {
                 Unlatch(previous, again);
                 throw;
             }
+        }
+        finally
+        {
+            lock (_gate) _activeCalls--;
         }
     }
 

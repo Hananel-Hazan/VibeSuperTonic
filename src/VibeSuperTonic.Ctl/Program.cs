@@ -939,17 +939,19 @@ static void PrintVoices(VoicesPayload list)
     {
         foreach (var v in list.Installed)
         {
+            var desc = EngineCapabilities.For(v.Engine);
             var bits = new List<string> { v.Engine };
             if (v.Quality is { } q) bits.Add(q);
             if (v.Language is { } lang) bits.Add(lang);
             if (v.SampleRate is { } rate) bits.Add($"{rate / 1000} kHz");
             if (v.Bytes is > 0) bits.Add($"{v.Bytes / (1024 * 1024)} MB");
+            if (v.EstimatedRamMb is > 0) bits.Add($"~{v.EstimatedRamMb} MB RAM");
             if (v.Licence is { } lic) bits.Add(lic);
-            // "styles" for Supertonic and "speakers" for Piper, because they are
+            // "styles" for Supertonic and "speakers" for multi-speaker voices, because they are
             // not the same thing: a style is a separate voice file, a speaker is
             // a sid inside one graph.
             if (v.Speakers is > 1)
-                bits.Add($"{v.Speakers} {(v.Engine == "supertonic" ? "styles" : "speakers")}");
+                bits.Add($"{v.Speakers} {(desc.ExpandsStylesAsVoices ? "styles" : "speakers")}");
 
             // Uncalibrated is worth a mark rather than a footnote: until the
             // curve is measured a requested rate is served by the reciprocal and

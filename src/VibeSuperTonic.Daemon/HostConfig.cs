@@ -5,6 +5,7 @@ using VibeSuperTonic.Core.Settings;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using VibeSuperTonic.Core.Audio;
+using VibeSuperTonic.Core.Models;
 using VibeSuperTonic.Core.Session;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Synthesis.Piper;
@@ -688,7 +689,7 @@ public sealed class HostConfig
                     state.Settings.LanguageVoices, detectedLang, sr.Script);
                 if (!string.IsNullOrWhiteSpace(mapped))
                 {
-                    if (IsVoiceInstalled(mapped))
+                    if (IsMappedVoiceAvailable(state, baseVoice, mapped))
                     {
                         chosenVoice = mapped.Trim();
                     }
@@ -734,17 +735,20 @@ public sealed class HostConfig
                     && IsInlineCodeSwitchScript(prev.Script)
                     && IsInlineCodeSwitchScript(cur.Script))
                 {
+                    bool hasHebr = string.Equals(prev.Script, ScriptDetector.Hebr, StringComparison.Ordinal)
+                                   || string.Equals(cur.Script, ScriptDetector.Hebr, StringComparison.Ordinal);
                     string mergedLang = string.Equals(prev.Script, ScriptDetector.Hebr, StringComparison.Ordinal)
-                                        || string.Equals(cur.Script, ScriptDetector.Hebr, StringComparison.Ordinal)
-                        ? "he"
-                        : prev.Language;
+                        ? prev.Language
+                        : string.Equals(cur.Script, ScriptDetector.Hebr, StringComparison.Ordinal)
+                            ? cur.Language
+                            : prev.Language;
                     var mergedPlan = Utterance(state, prev.Voice, mergedLang, rateScale);
                     if (mergedPlan.Synthesis is BlueTtsOptions bto)
                         mergedPlan = mergedPlan with { Synthesis = bto with { AllowInlineCodeSwitch = true } };
                     coalesced[^1] = prev with
                     {
                         Length = (cur.Start + cur.Length) - prev.Start,
-                        Script = mergedLang == "he" ? ScriptDetector.Hebr : prev.Script,
+                        Script = hasHebr ? ScriptDetector.Hebr : prev.Script,
                         Language = mergedLang,
                         Plan = mergedPlan,
                     };
@@ -834,43 +838,79 @@ public sealed class HostConfig
         "M1", "M2", "M3", "M4", "M5", "F1", "F2", "F3", "F4", "F5",
     };
 
+    private static readonly string[] BlueTtsLanguages = ["he", "en", "es", "it", "de", "ru", "yi"];
+
     /// <summary>True when <paramref name="voice"/> has its required model/voice files on disk.</summary>
     public bool IsVoiceInstalled(string voice)
     {
-        if (!VoiceId.TryParse(voice, out var parsed)) return false;
+        if (!VoiceId.TryParse(voice, out var parsed) || !StorePath.IsSafeVoiceId(parsed.Bare))
+            return false;
 
         switch (parsed.Engine)
         {
             case VoiceEngine.Piper:
                 return PiperVoices.ModelPath(parsed.Bare) is not null;
             case VoiceEngine.Kokoro:
-                return HasEngineOnnx("kokoro")
-                       && (File.Exists(Path.Combine(ModelsRoot, "kokoro", "voices", parsed.Bare + ".bin"))
-                           || File.Exists(Path.Combine(ModelsRoot, "kokoro", "voices.bin")));
+            {
+                if (!HasEngineOnnx("kokoro")) return false;
+                string voicesDir = Path.Combine(ModelsRoot, "kokoro", "voices");
+                string? voicePath = StorePath.Under(voicesDir, parsed.Bare + ".bin");
+                return (voicePath is not null && File.Exists(voicePath))
+                       || File.Exists(Path.Combine(ModelsRoot, "kokoro", "voices.bin"));
+            }
             case VoiceEngine.Phonon:
-                return HasEngineOnnx("phonon")
-                       && (File.Exists(Path.Combine(ModelsRoot, "phonon", "voices", parsed.Bare + ".bin"))
-                           || File.Exists(Path.Combine(ModelsRoot, "phonon", "voices", parsed.Bare + ".json")));
+            {
+                if (!HasEngineOnnx("phonon")) return false;
+                string voicesDir = Path.Combine(ModelsRoot, "phonon", "voices");
+                string? binPath = StorePath.Under(voicesDir, parsed.Bare + ".bin");
+                string? jsonPath = StorePath.Under(voicesDir, parsed.Bare + ".json");
+                return (binPath is not null && File.Exists(binPath))
+                       || (jsonPath is not null && File.Exists(jsonPath));
+            }
             case VoiceEngine.BlueTts:
-                return HasEngineOnnx("bluetts")
-                       && (File.Exists(Path.Combine(ModelsRoot, "bluetts", "voices", parsed.Bare + ".json"))
-                           || File.Exists(Path.Combine(ModelsRoot, "bluetts", "voices", parsed.Bare + ".bin")));
+            {
+                if (!HasEngineOnnx("bluetts")) return false;
+                string voicesDir = Path.Combine(ModelsRoot, "bluetts", "voices");
+                string? jsonPath = StorePath.Under(voicesDir, parsed.Bare + ".json");
+                string? binPath = StorePath.Under(voicesDir, parsed.Bare + ".bin");
+                return (jsonPath is not null && File.Exists(jsonPath))
+                       || (binPath is not null && File.Exists(binPath));
+            }
             case VoiceEngine.Unspecified when PiperVoices.ModelPath(parsed.Bare) is not null:
                 return true;
             default:
             {
                 string stylesDir = Path.Combine(ModelsRoot, "voice_styles");
-                if (Directory.Exists(stylesDir))
-                    return File.Exists(Path.Combine(stylesDir, parsed.Bare + ".json"));
-
-                // Synthetic test environments without a voice_styles/ directory still have
-                // standard M1..M5 / F1..F5 Supertonic styles wired to fake synthesizers.
-                return StandardSupertonicStyles.Contains(parsed.Bare);
+                if (!Directory.Exists(stylesDir)) return false;
+                string? stylePath = StorePath.Under(stylesDir, parsed.Bare + ".json");
+                return stylePath is not null && File.Exists(stylePath);
             }
         }
     }
 
-    private string? FindInstalledPiperForLanguage(string langCode)
+    /// <summary>
+    /// Like <see cref="IsVoiceInstalled"/>, plus synthetic test-environment tolerance
+    /// for explicitly mapped Supertonic styles (<c>M1..F5</c>) ONLY when the active
+    /// base voice is itself Supertonic and no <c>voice_styles/</c> directory exists.
+    /// Non-Supertonic installs never treat absent Supertonic models as installed.
+    /// </summary>
+    private bool IsMappedVoiceAvailable(ConfigState state, string baseVoice, string mapped)
+    {
+        if (IsVoiceInstalled(mapped)) return true;
+        if (!VoiceId.TryParse(mapped, out var parsed) || !StorePath.IsSafeVoiceId(parsed.Bare))
+            return false;
+
+        if (parsed.Engine is VoiceEngine.Supertonic or VoiceEngine.Unspecified
+            && ResolveEngine(state, baseVoice) == VoiceEngine.Supertonic
+            && !Directory.Exists(Path.Combine(ModelsRoot, "voice_styles")))
+        {
+            return StandardSupertonicStyles.Contains(parsed.Bare);
+        }
+
+        return false;
+    }
+
+    private string? FindInstalledVoiceForLanguage(string langCode)
     {
         foreach (string id in PiperVoices.Voices)
         {
@@ -883,13 +923,69 @@ public sealed class HostConfig
                 return VoiceId.ForPiper(id).ToString();
             }
         }
+
+        if (HasEngineOnnx("kokoro"))
+        {
+            foreach (string bare in EnumerateEngineVoiceIds("kokoro", ["*.bin"]))
+            {
+                if (PronunciationRule.MatchesLanguage(langCode, KokoroLanguageForVoice(bare)))
+                    return VoiceId.ForKokoro(bare).ToString();
+            }
+        }
+
+        if (PronunciationRule.MatchesLanguage(langCode, "en") && HasEngineOnnx("phonon"))
+        {
+            string? firstPhonon = EnumerateEngineVoiceIds("phonon", ["*.bin", "*.json"]).FirstOrDefault();
+            if (firstPhonon is not null)
+                return VoiceId.ForPhonon(firstPhonon).ToString();
+        }
+
+        if (BlueTtsSpeaksLanguage(langCode) && HasEngineOnnx("bluetts"))
+        {
+            string? firstBlue = EnumerateEngineVoiceIds("bluetts", ["*.json", "*.bin"]).FirstOrDefault();
+            if (firstBlue is not null)
+                return VoiceId.ForBlueTts(firstBlue).ToString();
+        }
+
         return null;
+    }
+
+    private IEnumerable<string> EnumerateEngineVoiceIds(string folder, string[] patterns)
+    {
+        string voicesDir = Path.Combine(ModelsRoot, folder, "voices");
+        if (!Directory.Exists(voicesDir)) yield break;
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        IEnumerable<string> files;
+        try
+        {
+            files = patterns
+                .SelectMany(p => Directory.EnumerateFiles(voicesDir, p, SearchOption.TopDirectoryOnly))
+                .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+        catch { yield break; }
+
+        foreach (string file in files)
+        {
+            string bare = Path.GetFileNameWithoutExtension(file);
+            if (StorePath.IsSafeVoiceId(bare) && seen.Add(bare))
+                yield return bare;
+        }
+    }
+
+    private static bool BlueTtsSpeaksLanguage(string langCode)
+    {
+        foreach (string lang in BlueTtsLanguages)
+            if (PronunciationRule.MatchesLanguage(langCode, lang))
+                return true;
+        return false;
     }
 
     private string ResolveFallbackVoice(ConfigState state, string baseVoice, string detectedLang)
     {
-        if (FindInstalledPiperForLanguage(detectedLang) is { } matchingPiper)
-            return matchingPiper;
+        if (FindInstalledVoiceForLanguage(detectedLang) is { } matchingVoice)
+            return matchingVoice;
         if (IsVoiceInstalled(baseVoice))
             return baseVoice;
 
@@ -915,29 +1011,24 @@ public sealed class HostConfig
             if (SupertonicLanguages.FromTag(detectedLang) is not null)
                 return baseVoice;
 
-            if (FindInstalledPiperForLanguage(detectedLang) is { } installedPiper)
-                return installedPiper;
+            if (FindInstalledVoiceForLanguage(detectedLang) is { } installedOther)
+                return installedOther;
 
             if (seenNoticeKeys.Add("unmapped:" + detectedLang))
                 notices.Add($"no installed voice speaks '{detectedLang}'; using '{baseVoice}' instead.");
             return baseVoice;
         }
 
-        if (baseEngine == VoiceEngine.BlueTts)
-        {
-            // BlueTTS speaks Hebrew and inline English natively.
-            if (PronunciationRule.MatchesLanguage(detectedLang, "he")
-                || PronunciationRule.MatchesLanguage(detectedLang, "en"))
-                return baseVoice;
-        }
+        if (baseEngine == VoiceEngine.BlueTts && BlueTtsSpeaksLanguage(detectedLang))
+            return baseVoice;
 
         // Base voice is single-language (Piper, Kokoro, Phonon) or another non-Supertonic engine.
         string baseLang = LanguageForVoice(state, baseVoice, state.Settings);
         if (PronunciationRule.MatchesLanguage(detectedLang, baseLang))
             return baseVoice;
 
-        if (FindInstalledPiperForLanguage(detectedLang) is { } otherPiper)
-            return otherPiper;
+        if (FindInstalledVoiceForLanguage(detectedLang) is { } otherVoice)
+            return otherVoice;
 
         if (SupertonicLanguages.FromTag(detectedLang) is not null)
         {

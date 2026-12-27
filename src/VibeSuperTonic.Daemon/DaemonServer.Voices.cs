@@ -104,6 +104,8 @@ public sealed partial class DaemonServer
 
         bool defaultIsStyle = defEngine == VoiceEngine.Supertonic
             && styles.Contains(def.Bare, StringComparer.OrdinalIgnoreCase);
+        if (defEngine == VoiceEngine.Supertonic)
+            defaultInstalled = defaultIsStyle;
 
         if (styles.Count > 0)
         {
@@ -166,9 +168,9 @@ public sealed partial class DaemonServer
         }
 
         // Discover any installed Kokoro, Phonon, and BlueTTS voices under models/<engine>/voices/.
-        AppendInstalledEngineVoices(installed, VoiceEngine.Kokoro, "kokoro", "*.bin", "Apache-2.0", "apache-2.0", def, defEngine);
-        AppendInstalledEngineVoices(installed, VoiceEngine.Phonon, "phonon", "*.bin", "MIT", "mit", def, defEngine);
-        AppendInstalledEngineVoices(installed, VoiceEngine.BlueTts, "bluetts", "*.json", "MIT", "mit", def, defEngine);
+        AppendInstalledEngineVoices(installed, VoiceEngine.Kokoro, "kokoro", ["*.bin"], "Apache-2.0", "apache-2.0", def, defEngine);
+        AppendInstalledEngineVoices(installed, VoiceEngine.Phonon, "phonon", ["*.bin", "*.json"], "Apache-2.0", "apache-2.0", def, defEngine);
+        AppendInstalledEngineVoices(installed, VoiceEngine.BlueTts, "bluetts", ["*.json", "*.bin"], "MIT", "mit", def, defEngine);
 
         var available = new List<VoiceEntry>();
         if (catalog is null)
@@ -217,7 +219,7 @@ public sealed partial class DaemonServer
         List<VoiceEntry> installed,
         VoiceEngine engine,
         string folder,
-        string voicePattern,
+        string[] voicePatterns,
         string licenceName,
         string licenceClass,
         VoiceId def,
@@ -231,11 +233,15 @@ public sealed partial class DaemonServer
             if (!Directory.EnumerateFiles(engineDir, "*.onnx", SearchOption.TopDirectoryOnly).Any()) return;
 
             var desc = EngineCapabilities.For(engine);
-            foreach (string file in Directory.EnumerateFiles(voicesDir, voicePattern, SearchOption.TopDirectoryOnly)
-                         .OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var files = voicePatterns
+                .SelectMany(p => Directory.EnumerateFiles(voicesDir, p, SearchOption.TopDirectoryOnly))
+                .OrderBy(f => f, StringComparer.OrdinalIgnoreCase);
+
+            foreach (string file in files)
             {
                 string bare = Path.GetFileNameWithoutExtension(file);
-                if (string.IsNullOrWhiteSpace(bare)) continue;
+                if (!StorePath.IsSafeVoiceId(bare) || !seen.Add(bare)) continue;
                 var vid = new VoiceId(engine, bare);
                 string langCode = engine switch
                 {

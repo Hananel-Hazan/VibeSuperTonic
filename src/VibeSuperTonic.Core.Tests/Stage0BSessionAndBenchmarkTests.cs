@@ -377,4 +377,207 @@ public sealed class Stage0BSessionAndBenchmarkTests : IDisposable
         Assert.Equal(["kokoro:fp32"], decoded.Status.LoadedEngines);
         Assert.Equal(710, decoded.Voices!.Installed[0].EstimatedRamMb);
     }
+
+    // ----------------------------- Stage 0B audit regression tests
+
+    private sealed class StreamingTimingsAndMixedSynth : IStreamingSynthesizer
+    {
+        public int SampleRate
+        {
+            get
+            {
+                Interlocked.Increment(ref SampleRateAccessCount);
+                return 44100;
+            }
+        }
+        public int SampleRateAccessCount;
+
+        public bool CanStream(SynthesisOptions options) => options is PhononOptions;
+
+        public short[] Synthesize(string text, SynthesisOptions options, CancellationToken cancellationToken = default) =>
+            SynthesizeDetailed(text, options, cancellationToken).Pcm;
+
+        public SynthesisResult SynthesizeDetailed(string text, SynthesisOptions options, CancellationToken cancellationToken = default)
+        {
+            if (options is KokoroOptions)
+            {
+                return new SynthesisResult(
+                    Tone(24000),
+                    24000,
+                    [new WordTiming(0, Math.Min(text.Length, 5), 12000, 24000)]);
+            }
+            return new SynthesisResult(Tone(22050), 44100, WordTimings: null);
+        }
+
+        public async IAsyncEnumerable<StreamingAudioBlock> SynthesizeStreamAsync(
+            string text,
+            SynthesisOptions options,
+            [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            // Block 0: 300 ms of pure silence + WordTiming for word 0!
+            // With TrimLeadingSilence = true, StreamingChunkPostProcessor holds block 0 (outPcm = []).
+            await Task.Yield();
+            yield return new StreamingAudioBlock(
+                new short[7200],
+                24000,
+                IsFinal: false,
+                WordTimings: [new WordTiming(0, 5, 1000, 5000)]);
+
+            // Block 1: 500 ms of tone + WordTiming for word 1.
+            await Task.Yield();
+            yield return new StreamingAudioBlock(
+                Tone(12000),
+                24000,
+                IsFinal: true,
+                WordTimings: [new WordTiming(6, 5, 2000, 10000)]);
+        }
+
+        public Task PreloadAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public void Dispose() { }
+    }
+
+    [Fact]
+    public async Task Streaming_SpeechSession_preserves_WordTimings_held_across_lead_silence_and_supports_mixed_streaming_and_batch_runs()
+    {
+        var synth = new StreamingTimingsAndMixedSynth();
+        var sink = new ImmediateSink(44100);
+        var words = new List<SessionEvent>();
+
+        // 1. Lead silence holds block 0 -> word 0 timing must NOT be dropped when block 1 releases audio!
+        var opts = new SpeechSessionOptions(PrimeMs: 0, TrimLeadingSilence: true);
+        using (var session = new SpeechSession(synth, sink, opts))
+        {
+            session.Emitted += e =>
+            {
+                if (e.Kind == SessionEventKind.WordBoundary)
+                    lock (words) words.Add(e);
+            };
+            Assert.True(session.Speak("Alpha bravo", new PhononOptions("en_default")));
+            await session.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        lock (words)
+        {
+            Assert.Equal(2, words.Count);
+            Assert.Equal(0, words[0].SourceOffset);
+            Assert.Equal(6, words[1].SourceOffset);
+            Assert.True(words[1].AudioSeconds >= words[0].AudioSeconds);
+        }
+        Assert.Equal(0, Volatile.Read(ref synth.SampleRateAccessCount));
+
+        // 2. Mixed streaming (Phonon 24 kHz) + batch Kokoro (24 kHz + WordTimings) + batch Supertonic (44.1 kHz) in ONE utterance!
+        var mixedWords = new List<SessionEvent>();
+        const string mixedText = "Alpha bravo. Gamma. Delta.";
+        var mixedOpts = new SpeechSessionOptions(
+            PrimeMs: 0,
+            TrimLeadingSilence: false,
+            PlanRuns: _ =>
+            [
+                new SpeechUtteranceRun(0, 13, new PhononOptions("en_default"), "en", 1.0, 0, 1f, 0, false, false, 24000),
+                new SpeechUtteranceRun(13, 7, new KokoroOptions("af_heart"), "en", 1.0, 0, 1f, 0, false, false, 24000),
+                new SpeechUtteranceRun(20, 6, new SupertonicOptions("M1", "en"), "en", 1.0, 0, 1f, 0, false, false, 44100),
+            ]);
+
+        var mixedSink = new ImmediateSink(44100);
+        using (var session2 = new SpeechSession(synth, mixedSink, mixedOpts))
+        {
+            session2.Emitted += e =>
+            {
+                if (e.Kind == SessionEventKind.WordBoundary)
+                    lock (mixedWords) mixedWords.Add(e);
+            };
+            Assert.True(session2.Speak(mixedText, new PhononOptions("en_default")));
+            await session2.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        Assert.True(mixedSink.WrittenFrames > 44100, "Expected combined resampled audio from all three runs.");
+        lock (mixedWords)
+        {
+            Assert.True(mixedWords.Count >= 4);
+            for (int i = 1; i < mixedWords.Count; i++)
+            {
+                Assert.True(mixedWords[i].SourceOffset >= mixedWords[i - 1].SourceOffset);
+                Assert.True(mixedWords[i].AudioSeconds >= mixedWords[i - 1].AudioSeconds);
+            }
+        }
+    }
+
+    private sealed class ThrowingDisposeStreamSynth : IStreamingSynthesizer
+    {
+        public int SampleRate => 24000;
+        public bool DisposeAsyncCalled { get; private set; }
+        public bool CanStream(SynthesisOptions options) => true;
+        public short[] Synthesize(string text, SynthesisOptions options, CancellationToken ct = default) => [];
+        public Task PreloadAsync(CancellationToken ct = default) => Task.CompletedTask;
+        public void Dispose() { }
+
+        public IAsyncEnumerable<StreamingAudioBlock> SynthesizeStreamAsync(
+            string text, SynthesisOptions options, CancellationToken cancellationToken = default) =>
+            new FaultingEnumerable(this);
+
+        private sealed class FaultingEnumerable(ThrowingDisposeStreamSynth owner) : IAsyncEnumerable<StreamingAudioBlock>
+        {
+            public IAsyncEnumerator<StreamingAudioBlock> GetAsyncEnumerator(CancellationToken cancellationToken = default) =>
+                new FaultingEnumerator(owner);
+        }
+
+        private sealed class FaultingEnumerator(ThrowingDisposeStreamSynth owner) : IAsyncEnumerator<StreamingAudioBlock>
+        {
+            private int _step;
+            public StreamingAudioBlock Current { get; private set; } = null!;
+
+            public ValueTask<bool> MoveNextAsync()
+            {
+                if (_step++ == 0)
+                {
+                    Current = new StreamingAudioBlock(Tone(4800), 24000, IsFinal: false);
+                    return ValueTask.FromResult(true);
+                }
+                throw new InvalidOperationException("primary streaming synthesis failure");
+            }
+
+            public ValueTask DisposeAsync()
+            {
+                owner.DisposeAsyncCalled = true;
+                throw new IOException("secondary dispose failure that must not mask primary error");
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Streaming_SpeechSession_reports_primary_error_when_stream_throws_mid_block_even_if_dispose_throws()
+    {
+        var synth = new ThrowingDisposeStreamSynth();
+        var sink = new ImmediateSink(24000);
+        var errors = new List<string>();
+
+        using var session = new SpeechSession(synth, sink, new SpeechSessionOptions(PrimeMs: 0));
+        session.Emitted += e =>
+        {
+            if (e.Kind == SessionEventKind.Error && e.Message is not null)
+                lock (errors) errors.Add(e.Message);
+        };
+
+        Assert.True(session.Speak("Alpha bravo", new PhononOptions("en_default")));
+        await session.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.True(synth.DisposeAsyncCalled);
+        Assert.Equal(SpeechState.Idle, session.State);
+        var err = Assert.Single(errors);
+        Assert.Contains("primary streaming synthesis failure", err);
+    }
+
+    [Fact]
+    public void ModelSet_FingerprintFor_ignores_path_traversal_voice_ids()
+    {
+        string models = Path.Combine(_dir, "models-sec");
+        string escaped = Path.Combine(models, "escaped");
+        Directory.CreateDirectory(escaped);
+        File.WriteAllText(Path.Combine(escaped, "secret.onnx"), "secret-weights");
+        Directory.CreateDirectory(Path.Combine(models, "piper"));
+
+        // Must NOT traverse out of models/piper/ to fingerprint models/escaped/!
+        Assert.Equal("none", ModelSet.FingerprintFor(models, VoiceEngine.Piper, "piper:../escaped"));
+        Assert.Equal("none", ModelSet.FingerprintFor(models, VoiceEngine.Piper, "piper:/etc"));
+    }
 }

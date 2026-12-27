@@ -677,7 +677,11 @@ public sealed class SpeechSession : IDisposable
                         if (streamingSynth is not null && streamingSynth.CanStream(current.Run.Synthesis))
                         {
                             StreamingChunkPostProcessor? streamDsp = null;
-                            int activeRate = current.Run.SampleRate > 0 ? current.Run.SampleRate : _synth.SampleRate;
+                            int activeRate = current.Run.SampleRate;
+                            List<WordTiming>? pendingTimings = null;
+                            int pendingInputSamples = 0;
+                            int prevTrimmedLead = 0;
+                            bool streamFailed = false;
                             var enumerator = streamingSynth
                                 .SynthesizeStreamAsync(current.Text, current.Run.Synthesis, token)
                                 .GetAsyncEnumerator(token);
@@ -688,25 +692,48 @@ public sealed class SpeechSession : IDisposable
                                     token.ThrowIfCancellationRequested();
                                     var block = enumerator.Current;
                                     if (block.SampleRate > 0) activeRate = block.SampleRate;
-                                    streamDsp ??= new StreamingChunkPostProcessor(
-                                        sourceRate: activeRate,
-                                        targetRate: sinkRate,
-                                        stretchFactor: current.Run.StretchFactor,
-                                        pitchSemitones: current.Run.PitchSemitones,
-                                        gain: current.Run.VolumeScale,
-                                        keepLeadMs: keepLead,
-                                        keepTrailMs: keepTrail);
+
+                                    if (block.WordTimings is { Count: > 0 })
+                                    {
+                                        pendingTimings ??= new List<WordTiming>(block.WordTimings.Count);
+                                        foreach (var wt in block.WordTimings)
+                                        {
+                                            pendingTimings.Add(new WordTiming(
+                                                wt.CharOffset,
+                                                wt.CharLength,
+                                                wt.StartFrame + pendingInputSamples,
+                                                wt.EndFrame + pendingInputSamples));
+                                        }
+                                    }
 
                                     if (block.Pcm.Length > 0)
                                     {
-                                        short[] outPcm = streamDsp.ProcessBlock(block.Pcm);
-                                        IReadOnlyList<WordTiming>? mapped = block.WordTimings is { Count: > 0 }
-                                            ? ChunkPostProcessor.TransformWordTimings(
-                                                block.WordTimings, 0, block.Pcm.Length, outPcm.Length)
-                                            : null;
+                                        if (activeRate <= 0) activeRate = _synth.SampleRate;
+                                        streamDsp ??= new StreamingChunkPostProcessor(
+                                            sourceRate: activeRate,
+                                            targetRate: sinkRate,
+                                            stretchFactor: current.Run.StretchFactor,
+                                            pitchSemitones: current.Run.PitchSemitones,
+                                            gain: current.Run.VolumeScale,
+                                            keepLeadMs: keepLead,
+                                            keepTrailMs: keepTrail);
 
-                                        if (outPcm.Length > 0 || mapped is { Count: > 0 })
+                                        pendingInputSamples += block.Pcm.Length;
+
+                                        short[] outPcm = streamDsp.ProcessBlock(block.Pcm);
+                                        if (outPcm.Length > 0)
                                         {
+                                            int leadDelta = streamDsp.TrimmedLeadSamples - prevTrimmedLead;
+                                            prevTrimmedLead = streamDsp.TrimmedLeadSamples;
+                                            int trimmedIn = Math.Max(0, pendingInputSamples - leadDelta);
+
+                                            IReadOnlyList<WordTiming>? mapped = pendingTimings is { Count: > 0 }
+                                                ? ChunkPostProcessor.TransformWordTimings(
+                                                    pendingTimings, leadDelta, trimmedIn, outPcm.Length)
+                                                : null;
+                                            pendingTimings?.Clear();
+                                            pendingInputSamples = 0;
+
                                             rendered.Add(new RenderedItem(
                                                 i, outPcm, mapped, IsStreaming: true, IsChunkFinal: false), token);
                                         }
@@ -715,16 +742,30 @@ public sealed class SpeechSession : IDisposable
                                     if (block.IsFinal) break;
                                 }
                             }
+                            catch
+                            {
+                                streamFailed = true;
+                                throw;
+                            }
                             finally
                             {
                                 try { enumerator.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
                                 catch (OperationCanceledException) { }
+                                catch when (streamFailed) { /* preserve the primary synthesis failure */ }
                             }
 
                             token.ThrowIfCancellationRequested();
                             short[] tail = streamDsp is not null ? streamDsp.Flush() : [];
+                            IReadOnlyList<WordTiming>? tailTimings = null;
+                            if (pendingTimings is { Count: > 0 })
+                            {
+                                int leadDelta = (streamDsp?.TrimmedLeadSamples ?? 0) - prevTrimmedLead;
+                                int trimmedIn = Math.Max(0, pendingInputSamples - leadDelta);
+                                tailTimings = ChunkPostProcessor.TransformWordTimings(
+                                    pendingTimings, leadDelta, trimmedIn, tail.Length);
+                            }
                             rendered.Add(new RenderedItem(
-                                i, tail, WordTimings: null, IsStreaming: true, IsChunkFinal: true), token);
+                                i, tail, WordTimings: tailTimings, IsStreaming: true, IsChunkFinal: true), token);
                         }
                         else
                         {

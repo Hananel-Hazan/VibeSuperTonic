@@ -6,6 +6,7 @@ using VibeSuperTonic.Daemon.Tray;
 using VibeSuperTonic.Core.Audio;
 using VibeSuperTonic.Core.Ipc;
 using VibeSuperTonic.Core.Session;
+using VibeSuperTonic.Core.Settings;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Telemetry;
 using VibeSuperTonic.Daemon;
@@ -290,7 +291,7 @@ foreach (string program in installCheck.BrokenLaunchers)
     DaemonLog.Write($"install: a desktop shortcut runs {program}, which is not there");
 
 string optCacheDir = OptCacheManager.CacheDirectoryFor(modelsRoot);
-long MaxOptCacheBytes() => Math.Clamp(config.Settings.MaxOptCacheMb, 0, 8192) * 1024L * 1024L;
+long MaxOptCacheBytes() => Math.Clamp(config.Settings.MaxOptCacheMb, 0, KnobRanges.MaxOptCacheMbMax) * 1024L * 1024L;
 
 // The factory the benchmark verb sweeps with, and the one the provider switch
 // rebuilds through — the same constructor the daemon's own session uses, so a

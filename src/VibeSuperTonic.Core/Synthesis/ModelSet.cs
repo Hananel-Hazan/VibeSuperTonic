@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using VibeSuperTonic.Core.Models;
 
 namespace VibeSuperTonic.Core.Synthesis;
 
@@ -69,9 +70,9 @@ public static class ModelSet
         string piperRoot = Path.Combine(modelsRoot, "piper");
         if (string.IsNullOrWhiteSpace(voiceId)) return piperRoot;
         string name = VoiceId.Parse(voiceId).Bare;
-        if (string.IsNullOrWhiteSpace(name)) return piperRoot;
-        string voiceDir = Path.Combine(piperRoot, name);
-        return Directory.Exists(voiceDir) ? voiceDir : piperRoot;
+        if (!StorePath.IsSafeVoiceId(name)) return piperRoot;
+        string? voiceDir = StorePath.Under(piperRoot, name);
+        return voiceDir is not null && Directory.Exists(voiceDir) ? voiceDir : piperRoot;
     }
 
     private static string FingerprintDirectory(string dir)
