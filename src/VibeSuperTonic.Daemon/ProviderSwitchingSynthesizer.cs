@@ -514,7 +514,32 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
             {
                 if (current is not IStreamingSynthesizer streaming || !streaming.CanStream(options))
                 {
-                    var result = SynthesizeDetailed(text, options, cancellationToken);
+                    SynthesisResult result;
+                    if (!fellBack)
+                    {
+                        result = SynthesizeDetailed(text, options, cancellationToken);
+                    }
+                    else
+                    {
+                        try
+                        {
+                            var detailed = current.SynthesizeDetailed(text, options, cancellationToken);
+                            int fallbackRate = detailed.SampleRate > 0 ? detailed.SampleRate : current.SampleRate;
+                            lock (_gate)
+                            {
+                                if (ReferenceEquals(_current, current))
+                                    _hasLoadedSession = true;
+                            }
+                            result = detailed.SampleRate == fallbackRate
+                                ? detailed
+                                : detailed with { SampleRate = fallbackRate };
+                        }
+                        catch (Exception again) when (again.GetType() == gpuFailureType)
+                        {
+                            Unlatch(previous, again);
+                            throw;
+                        }
+                    }
                     yield return new StreamingAudioBlock(result.Pcm, result.SampleRate, IsFinal: true, result.WordTimings);
                     yield break;
                 }
@@ -533,9 +558,12 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
                         enumerator = streaming.SynthesizeStreamAsync(text, options, cancellationToken)
                             .GetAsyncEnumerator(cancellationToken);
                     }
-                    catch (ObjectDisposedException) when (!retriedReplacement && Replaced(current) is { } replacement)
+                    catch (ObjectDisposedException) when (
+                        !retriedReplacement && TryGetReplacement(current, out var replacement, out var newDecision))
                     {
                         current = replacement;
+                        previous = newDecision;
+                        provider = newDecision.Provider;
                         retriedReplacement = true;
                         shouldRetry = true;
                     }
@@ -570,9 +598,12 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
                         {
                             hasNext = await enumerator!.MoveNextAsync().ConfigureAwait(false);
                         }
-                        catch (ObjectDisposedException) when (!yieldedAny && !retriedReplacement && Replaced(current) is { } replacement)
+                        catch (ObjectDisposedException) when (
+                            !yieldedAny && !retriedReplacement && TryGetReplacement(current, out var replacement, out var newDecision))
                         {
                             current = replacement;
+                            previous = newDecision;
+                            provider = newDecision.Provider;
                             retriedReplacement = true;
                             shouldRetry = true;
                             break;
@@ -766,6 +797,23 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
     private ISynthesizer? Replaced(ISynthesizer captured)
     {
         lock (_gate) return ReferenceEquals(_current, captured) ? null : _current;
+    }
+
+    private bool TryGetReplacement(
+        ISynthesizer captured, out ISynthesizer replacement, out ExecutionDecision decision)
+    {
+        lock (_gate)
+        {
+            if (ReferenceEquals(_current, captured))
+            {
+                replacement = null!;
+                decision = null!;
+                return false;
+            }
+            replacement = _current;
+            decision = _decision;
+            return true;
+        }
     }
 
     /// <summary>

@@ -355,6 +355,7 @@ public sealed class StreamingBoundaryPlanner
         if (wordTimings is { Count: > 0 })
         {
             int emitted = 0;
+            int validTimings = 0;
             for (int i = 0; i < wordTimings.Count; i++)
             {
                 var wt = wordTimings[i];
@@ -366,6 +367,7 @@ public sealed class StreamingBoundaryPlanner
                 int charEnd = (int)Math.Clamp(rawEnd, charOffset, n);
                 int charLen = charEnd - charOffset;
                 if (charLen <= 0) continue;
+                validTimings++;
 
                 // Never emit a duplicate or backward word when late model timings arrive
                 // after an earlier untimed block already emitted word(s) proportionally.
@@ -392,7 +394,7 @@ public sealed class StreamingBoundaryPlanner
                     _nextWordIndex++;
             }
 
-            if (emitted > 0 || suppressProportional)
+            if (emitted > 0 || validTimings > 0 || suppressProportional)
             {
                 _usedModelTimings = true;
                 return;

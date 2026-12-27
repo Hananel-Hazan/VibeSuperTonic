@@ -451,4 +451,70 @@ public sealed class DaemonVoiceTests : IDisposable
             try { await serving; } catch (OperationCanceledException) { }
         }
     }
+
+    [Fact]
+    public async Task VoiceInstall_over_IPC_rejects_non_Piper_explicit_prefixes()
+    {
+        Environment.SetEnvironmentVariable("XDG_RUNTIME_DIR", _socketDir);
+
+        var config = new HostConfig(Data, Models);
+        config.Reload(force: true);
+
+        using var engines = new EngineRegistry(
+            new SilentSynth(44100), config.PiperVoices, _ => new SilentSynth(22050),
+            () => SpeechStateProbe.Idle, _ => { }, startIdleTimer: false);
+        using var session = new SpeechSession(engines, new NoDevice());
+        using var server = new DaemonServer(new DaemonOptions(Version: "test"), config, engines, session, engines: engines);
+        server.SetCatalogForTest(new PiperCatalog
+        {
+            Voices =
+            [
+                new PiperCatalogVoice
+                {
+                    Id = "en_US-lessac-medium",
+                    Name = "lessac",
+                    Quality = "medium",
+                    SampleRate = 22050,
+                    Language = new PiperCatalogLanguage("en_US", "English", "English", "United States"),
+                    Licence = new PiperLicence("MIT", "public", "https://example.com"),
+                    Files =
+                    [
+                        new PiperCatalogFile { Name = "en_US-lessac-medium.onnx", Url = "https://127.0.0.1:1/a.onnx", Sha256 = "aa", Bytes = 10 },
+                    ],
+                },
+            ],
+        });
+
+        server.Bind();
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var serving = server.RunAsync(serverCts.Token);
+
+        try
+        {
+            using var sock = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+            sock.Connect(new UnixDomainSocketEndPoint(Protocol.SocketPath()));
+            await using var stream = new NetworkStream(sock, ownsSocket: false);
+            using var writer = new StreamWriter(stream) { AutoFlush = true };
+            using var reader = new StreamReader(stream);
+
+            foreach (string badId in new[] { "kokoro:en_US-lessac-medium", "supertonic:en_US-lessac-medium", "phonon:en_default" })
+            {
+                await writer.WriteLineAsync(Protocol.Encode(new Request
+                {
+                    Verb = RequestVerb.VoiceInstall,
+                    Voice = badId,
+                    AcceptLicence = true,
+                }));
+                var reply = Protocol.TryDecode<Response>((await reader.ReadLineAsync(serverCts.Token))!);
+                Assert.NotNull(reply);
+                Assert.False(reply!.Ok, $"Expected VoiceInstall to reject '{badId}'");
+                Assert.Contains("not a Piper catalog voice", reply.Error ?? "", StringComparison.OrdinalIgnoreCase);
+            }
+        }
+        finally
+        {
+            serverCts.Cancel();
+            try { await serving; } catch (OperationCanceledException) { }
+        }
+    }
 }

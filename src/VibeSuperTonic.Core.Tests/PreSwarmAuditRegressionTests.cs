@@ -277,6 +277,49 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
             Assert.True(events[i].Frame >= events[i - 1].Frame);
     }
 
+    [Fact]
+    public void StreamingBoundaryPlanner_does_not_jump_ahead_proportionally_when_late_timing_block_contains_only_already_emitted_word()
+    {
+        const string text = "Alpha bravo charlie";
+        var map = TextOffsetMap.Identity(text.Length);
+        var planner = new StreamingBoundaryPlanner(text, map, sourceBase: 0, chunkStartFrame: 0, sampleRate: 24000);
+        var events = new List<BoundaryEvent>();
+
+        // Block 0 arrives untimed -> proportional emits word 0 ("Alpha", offset 0).
+        planner.PlanBlock(events, blockStartFrame: 0, blockFrames: 8000, isFinal: false, wordTimings: null);
+        Assert.Equal([0], events.Where(e => e.Kind == BoundaryKind.Word).Select(e => e.SourceOffset).ToArray());
+
+        // Block 1 arrives with model timing for word 0 only (already emitted). Even when direct caller
+        // leaves suppressProportional=false, receiving valid model timings must engage model-timing mode
+        // rather than falling back to proportional and emitting word 1 prematurely at block 1's frame.
+        planner.PlanBlock(
+            events,
+            blockStartFrame: 8000,
+            blockFrames: 12000,
+            isFinal: false,
+            wordTimings: [new WordTiming(0, 5, 0, 2000)]);
+
+        // Word 1 must NOT have been emitted proportionally during block 1!
+        Assert.Equal([0], events.Where(e => e.Kind == BoundaryKind.Word).Select(e => e.SourceOffset).ToArray());
+
+        // Block 2 delivers true model timings for word 1 ("bravo") and word 2 ("charlie") at frame 24000 / 28000.
+        planner.PlanBlock(
+            events,
+            blockStartFrame: 20000,
+            blockFrames: 12000,
+            isFinal: true,
+            wordTimings:
+            [
+                new WordTiming(6, 5, 4000, 8000),
+                new WordTiming(12, 7, 8000, 11000),
+            ]);
+
+        var wordEvents = events.Where(e => e.Kind == BoundaryKind.Word).ToList();
+        Assert.Equal([0, 6, 12], wordEvents.Select(e => e.SourceOffset).ToArray());
+        Assert.Equal(24000, wordEvents[1].Frame);
+        Assert.Equal(28000, wordEvents[2].Frame);
+    }
+
     // ----------------------------- MEDIUM-9: Clean-room Hebrew number coverage
 
     [Theory]
@@ -295,10 +338,21 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
     [InlineData("2000", "ʔalpˈajim")]
     [InlineData("3000", "ʃlˈoʃet ʔalafˈim")]
     [InlineData("10000", "ʔasˈeʁet ʔalafˈim")]
+    [InlineData("21000", "ʔesʁˈim veʔeχˈad ʔˈelef")]
+    [InlineData("101000", "mˈeʔa veʔeχˈad ʔˈelef")]
     [InlineData("2026", "ʔalpˈajim ʔesʁˈim veʃˈeʃ")]
     [InlineData("12345", "ʃˈnm ʔˈeseʁ ʔˈelef ʃalˈoʃ meʔˈot ʔaʁbaʔˈim veχamˈeʃ")]
     [InlineData("1000000", "miljˈon")]
+    [InlineData("2000000", "ʃnˈej miljˈon")]
+    [InlineData("1001000", "miljˈon veʔˈelef")]
+    [InlineData("1001001", "miljˈon ʔˈelef veʔaχˈat")]
+    [InlineData("1001345", "miljˈon ʔˈelef ʃalˈoʃ meʔˈot ʔaʁbaʔˈim veχamˈeʃ")]
+    [InlineData("1020500", "miljˈon ʔesʁˈim ʔˈelef veχamˈeʃ meʔˈot")]
+    [InlineData("1001001001", "miljˈaʁd miljˈon ʔˈelef veʔaχˈat")]
     [InlineData("-5", "mˈinus χamˈeʃ")]
+    [InlineData("-0.0", "ʔˈefes")]
+    [InlineData("-0.5", "mˈinus ʔˈefes nekudˈa χamˈeʃ")]
+    [InlineData("0.05", "ʔˈefes nekudˈa ʔˈefes χamˈeʃ")]
     [InlineData("3.0", "ʃalˈoʃ")]
     [InlineData("3.14", "ʃalˈoʃ nekudˈa ʔaχˈat ʔˈaʁba")]
     [InlineData("0.5", "ʔˈefes nekudˈa χamˈeʃ")]
@@ -307,7 +361,59 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
         Assert.Equal(expected, PhonikudG2p.Phonemize(input));
     }
 
+    [Fact]
+    public void PhonikudG2p_clean_room_Hebrew_number_speller_handles_extreme_scale_bounds_safely()
+    {
+        // 10^65 (100 vigintillion) is the highest supported triad — must succeed cleanly without IndexOutOfRangeException.
+        string maxScale = "1" + new string('0', 65);
+        string maxIpa = PhonikudG2p.Phonemize(maxScale);
+        Assert.NotEmpty(maxIpa);
+        Assert.Contains("mˈeʔa", maxIpa);
+
+        // 10^66 exceeds MaxHebrewNumber — caught cleanly by ExpandText without crashing.
+        string overScale = "1" + new string('0', 66);
+        _ = PhonikudG2p.Phonemize(overScale);
+    }
+
     // ----------------------------- LOW-9: PiperCatalog.Sanitised hardening
+
+    [Fact]
+    public void PiperCatalog_Sanitised_skips_null_entries_without_dropping_valid_voices()
+    {
+        const string jsonWithNulls = """
+        {
+          "version": "1",
+          "voices": [
+            null,
+            {
+              "id": "en_US-broken-medium",
+              "name": "broken",
+              "quality": "medium",
+              "language": { "code": "en_US", "english": "English", "native": "English", "country": "US" },
+              "sampleRate": 22050,
+              "licence": { "name": "MIT", "class": "public", "url": "https://example.com" },
+              "files": [ null ]
+            },
+            {
+              "id": "en_US-valid-medium",
+              "name": "valid",
+              "quality": "medium",
+              "language": { "code": "en_US", "english": "English", "native": "English", "country": "US" },
+              "sampleRate": 22050,
+              "licence": { "name": "MIT", "class": "public", "url": "https://example.com" },
+              "files": [
+                { "name": "en_US-valid-medium.onnx", "url": "https://example.com/a.onnx", "sha256": "aa", "bytes": 10 }
+              ]
+            }
+          ]
+        }
+        """;
+
+        var catalog = PiperCatalog.TryParse(jsonWithNulls);
+        Assert.NotNull(catalog);
+        var voice = Assert.Single(catalog!.Voices);
+        Assert.Equal("en_US-valid-medium", voice.Id);
+    }
 
     [Fact]
     public void PiperCatalog_Sanitised_rejects_unsafe_voice_ids_and_non_http_urls()

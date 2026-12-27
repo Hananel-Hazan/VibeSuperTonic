@@ -1124,6 +1124,9 @@ public static class PhonikudG2p
         string digits = value.ToString(CultureInfo.InvariantCulture);
         int groupCount = (digits.Length + 2) / 3;
         var tokens = new List<string>(groupCount * 3);
+        var triadTokens = new List<string>(4);
+        int nonZeroTriads = 0;
+        bool lastTriadHadConjunction = false;
 
         int pos = 0;
         int firstLen = digits.Length % 3;
@@ -1136,14 +1139,26 @@ public static class PhonikudG2p
             pos += len;
             if (triad == 0) continue;
 
+            triadTokens.Clear();
             int scaleIndex = groupCount - 1 - g;
-            AppendTriad(tokens, triad, scaleIndex);
+            AppendTriad(triadTokens, triad, scaleIndex);
 
-            // Standard Modern Hebrew conjunction ("ו") attaches to the final phrase
-            // whenever a compound cardinal combines multiple components.
-            if (tokens.Count > 1)
-                tokens[^1] = "ו" + tokens[^1];
+            // Within a multi-part triad (e.g. 21, 105, 125, 21000), Modern Hebrew attaches
+            // the conjunction ("ו") to the final component of that triad.
+            bool triadHasConjunction = triadTokens.Count > 1;
+            if (triadHasConjunction)
+                triadTokens[^1] = "ו" + triadTokens[^1];
+
+            tokens.AddRange(triadTokens);
+            nonZeroTriads++;
+            lastTriadHadConjunction = triadHasConjunction;
         }
+
+        // Across multiple non-zero triads (e.g. 1,001 or 1,001,001 or 1,020,500), attach
+        // "ו" ONLY to the final triad when it did not already receive an internal conjunction,
+        // never to intermediate single-component triads ("מיליון אלף ואחת").
+        if (nonZeroTriads > 1 && !lastTriadHadConjunction && tokens.Count > 1)
+            tokens[^1] = "ו" + tokens[^1];
 
         return string.Join(' ', tokens);
     }

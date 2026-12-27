@@ -1112,6 +1112,12 @@ public sealed partial class DaemonServer : IDisposable
                 plan = _config.Utterance(requestedVoice, requestedLanguage, rateScale);
                 baseSessionOptions = _config.SessionOptionsFor(requestedVoice);
                 effectiveVoice = requestedVoice ?? _config.ConfiguredVoice;
+                if (!hasSupertonicOnnx)
+                {
+                    var effEngine = _config.ResolveEngine(effectiveVoice);
+                    if (effEngine == VoiceEngine.Supertonic || !_config.IsVoiceInstalled(effectiveVoice))
+                        missingModels = true;
+                }
             }
         }
         note = Combine(routeNotice, plan.Note);

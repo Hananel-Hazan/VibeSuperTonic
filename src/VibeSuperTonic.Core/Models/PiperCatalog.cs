@@ -282,7 +282,7 @@ public sealed class PiperCatalog
                 if (dep is null || string.IsNullOrWhiteSpace(key)) continue;
                 if (!StorePath.IsSafeVoiceId(dep.Folder)) continue;
                 if (dep.Files is null || dep.Files.Count == 0) continue;
-                if (!dep.Files.All(f => StorePath.IsSafeFileName(f.Name) && IsHttpOrHttpsUrl(f.Url)))
+                if (!dep.Files.All(f => f is not null && StorePath.IsSafeFileName(f.Name) && IsHttpOrHttpsUrl(f.Url)))
                     continue;
                 foreach (var f in dep.Files)
                     f.Mirrors = f.Mirrors?.Where(IsHttpOrHttpsUrl).ToList() ?? [];
@@ -292,12 +292,13 @@ public sealed class PiperCatalog
         }
         c.SharedDependencies = cleanDeps;
 
-        c.Voices = c.Voices
-            .Where(v => StorePath.IsSafeVoiceId(v.Id)
-                        && v.Files.Count > 0
-                        && v.Files.All(f => StorePath.IsSafeFileName(f.Name) && IsHttpOrHttpsUrl(f.Url))
+        c.Voices = (c.Voices ?? [])
+            .Where(v => v is not null
+                        && StorePath.IsSafeVoiceId(v.Id)
+                        && v.Files is { Count: > 0 }
+                        && v.Files.All(f => f is not null && StorePath.IsSafeFileName(f.Name) && IsHttpOrHttpsUrl(f.Url))
                         && (v.SharedDependencies is null
-                            || v.SharedDependencies.All(depId => cleanDeps.ContainsKey(depId))))
+                            || v.SharedDependencies.All(depId => !string.IsNullOrWhiteSpace(depId) && cleanDeps.ContainsKey(depId))))
             .ToList();
         foreach (var v in c.Voices)
         {

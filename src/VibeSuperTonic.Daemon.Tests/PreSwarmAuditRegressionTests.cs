@@ -841,6 +841,401 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
         Assert.Equal(ToggleAction.Speak, nextReply.Action);
     }
 
+    // --------------------- Follow-up Audit Regression Tests (Bugs 2, 3, 4, 5, LOW-10)
+
+    [Fact]
+    public void EngineRegistry_warm_hit_on_Phonikud_slot_enforces_ram_budget_for_cold_external_resource()
+    {
+        InstallPiperVoice("he_IL-shaul-phonikud", phonikud: true);
+
+        var config = new HostConfig(Data, Models);
+        config.Reload(force: true);
+        var decision = new ExecutionDecision(2, "cpu", "test", FromProfile: false);
+
+        void AssertWarmHitEvictsSupertonic(string mode)
+        {
+            using var switcher = new ProviderSwitchingSynthesizer(
+                config, decision, new TrackedSynth(44100),
+                (_, _) => new TrackedSynth(44100),
+                gpuUnavailable: "none", () => SpeechStateProbe.Idle, _ => { });
+
+            using var registry = new EngineRegistry(
+                switcher,
+                config.PiperVoices,
+                _ => new TrackedSynth(22050),
+                () => SpeechStateProbe.Idle,
+                _ => { },
+                maxResidentModelMb: () => 900,
+                idleUnloadSeconds: () => 0,
+                startIdleTimer: false,
+                supertonicSwitcher: switcher,
+                isPhonikudResident: () => false, // Phonikud is still cold (640 MB prospective)!
+                phonikudRamMb: () => 640);
+
+            // Step 1: Select Phonikud Piper slot (180 MB slot + 640 MB prospective = 820 <= 900 MB).
+            Assert.Null(registry.Select("piper:he_IL-shaul-phonikud").Error);
+
+            // Step 2: Load Supertonic via PinVoice (180 MB Piper + 650 MB Supertonic = 830 <= 900 MB -> both survive!).
+            using (var stLease = registry.PinVoice("supertonic:M1"))
+            {
+                Assert.NotNull(stLease);
+                stLease!.Synthesize("hi", new SupertonicOptions("M1", "en"));
+            }
+            Assert.True(switcher.IsSessionLoaded, $"[{mode}] Supertonic should stay loaded while Phonikud is cold (180+650=830<=900).");
+
+            // Step 3: Warm hit on the already-resident Phonikud slot!
+            // 180 MB Piper + 650 MB Supertonic + 640 MB cold Phonikud = 1470 > 900 MB -> MUST unload idle Supertonic!
+            if (mode == "alreadyCurrent-Select")
+            {
+                Assert.Null(registry.Select("piper:he_IL-shaul-phonikud").Error);
+            }
+            else
+            {
+                using var pLease = registry.PinVoice("piper:he_IL-shaul-phonikud");
+                Assert.NotNull(pLease);
+            }
+
+            Assert.False(switcher.IsSessionLoaded,
+                $"[{mode}] Warm hit on Phonikud slot bypassed EnforceRamBudgetLocked and left 650 MB Supertonic resident!");
+        }
+
+        AssertWarmHitEvictsSupertonic("alreadyCurrent-Select");
+        AssertWarmHitEvictsSupertonic("warm-PinVoice");
+    }
+
+    [Fact]
+    public void EngineRegistry_evictPreviousPiperOnSelect_still_enforces_ram_budget_for_auxiliary_slots()
+    {
+        InstallPiperVoice("en_US-first-medium");
+        InstallPiperVoice("en_US-second-medium");
+        var built = new Dictionary<string, TrackedSynth>(StringComparer.OrdinalIgnoreCase);
+
+        using var registry = new EngineRegistry(
+            new TrackedSynth(44100),
+            new PiperVoiceStore(Models),
+            modelPath =>
+            {
+                string id = Path.GetFileNameWithoutExtension(modelPath);
+                var s = new TrackedSynth(22050);
+                built[id] = s;
+                return s;
+            },
+            () => SpeechStateProbe.Idle,
+            _ => { },
+            maxResidentModelMb: () => 750,
+            idleUnloadSeconds: () => 0,
+            evictPreviousPiperOnSelect: true,
+            startIdleTimer: false);
+
+        // Current slot = first (180 MB); auxiliary slot = second (180 MB, pinned then released).
+        Assert.Null(registry.Select("piper:en_US-first-medium").Error);
+        using (var aux = registry.PinVoice("piper:en_US-second-medium"))
+            Assert.NotNull(aux);
+
+        // Switching to cold Supertonic (~650 MB) with evictPreviousPiperOnSelect=true removes 'first',
+        // AND must STILL run EnforceRamBudgetLocked to evict 'second' (650 + 180 = 830 > 750 MB)!
+        Assert.Null(registry.Select("supertonic:M1").Error);
+
+        Assert.True(SpinWait.SpinUntil(() => built["en_US-first-medium"].Disposed, TimeSpan.FromSeconds(2)));
+        Assert.True(SpinWait.SpinUntil(() => built["en_US-second-medium"].Disposed, TimeSpan.FromSeconds(2)),
+            "evictPreviousPiperOnSelect skipped EnforceRamBudgetLocked and left auxiliary Piper slot over budget!");
+    }
+
+    private sealed class ThrowingMetadataProvider(
+        VoiceEngine engine,
+        Func<TrackedSynth> create,
+        bool throwInUsesExternal = false,
+        Action? onOwnsVoice = null) : IEngineProvider
+    {
+        public VoiceEngine Engine { get; } = engine;
+        public string Key => EngineCapabilities.KeyFor(Engine);
+        public bool OwnsVoice(VoiceId voice)
+        {
+            onOwnsVoice?.Invoke();
+            return voice.Engine == Engine;
+        }
+        public string SlotKey(VoiceId voice, string? precision) => $"{Key}:{voice.Bare.ToLowerInvariant()}";
+        public int EstimatedRamMb(VoiceId voice, string? precision) => 200;
+        public int KnownSampleRate(VoiceId voice) => 24000;
+        public bool UsesExternalResource(VoiceId voice) =>
+            throwInUsesExternal ? throw new InvalidDataException("corrupt config") : false;
+        public ISynthesizer Create(VoiceId voice, string? precision) => create();
+    }
+
+    [Fact]
+    public void EngineRegistry_cold_load_disposes_built_synth_when_post_Create_metadata_throws()
+    {
+        TrackedSynth? created1 = null;
+        using (var reg = new EngineRegistry(
+            new TrackedSynth(44100), new PiperVoiceStore(Models), _ => new TrackedSynth(22050),
+            () => SpeechStateProbe.Idle, _ => { }, startIdleTimer: false))
+        {
+            reg.RegisterProvider(new ThrowingMetadataProvider(
+                VoiceEngine.Kokoro,
+                () => created1 = new TrackedSynth(24000),
+                throwInUsesExternal: true));
+
+            var sel = reg.Select("kokoro:af_heart");
+            Assert.NotNull(sel.Error);
+            Assert.NotNull(created1);
+            Assert.True(created1!.Disposed, "SelectCore leaked newly built synthesizer when UsesExternalResource threw!");
+        }
+
+        TrackedSynth? created2 = null;
+        using (var reg2 = new EngineRegistry(
+            new TrackedSynth(44100), new PiperVoiceStore(Models), _ => new TrackedSynth(22050),
+            () => SpeechStateProbe.Idle, _ => { }, startIdleTimer: false))
+        {
+            reg2.RegisterProvider(new ThrowingMetadataProvider(
+                VoiceEngine.Kokoro,
+                () => created2 = new TrackedSynth(24000),
+                throwInUsesExternal: true));
+
+            Assert.Null(reg2.PinVoice("kokoro:af_heart"));
+            Assert.NotNull(created2);
+            Assert.True(created2!.Disposed, "GetOrLoadSlotAndPin leaked newly built synthesizer when UsesExternalResource threw!");
+        }
+    }
+
+    [Fact]
+    public async Task EngineRegistry_cold_load_bounds_store_mutation_commit_retries_and_disposes_built_synth()
+    {
+        EngineRegistry? regRef = null;
+        TrackedSynth? created = null;
+        int ownsCalls = 0;
+        bool stormActive = false;
+
+        var provider = new ThrowingMetadataProvider(
+            VoiceEngine.Kokoro,
+            create: () =>
+            {
+                created = new TrackedSynth(24000, rateGetter: () =>
+                {
+                    // Trigger first mutation during SampleRate so the commit loop enters re-verification.
+                    stormActive = true;
+                    regRef!.InvalidateStores();
+                    return 24000;
+                });
+                return created;
+            },
+            onOwnsVoice: () =>
+            {
+                // Keep mutating the store on every OwnsVoice check while commit loop retries!
+                if (stormActive && Interlocked.Increment(ref ownsCalls) <= 50)
+                    regRef!.InvalidateStores();
+            });
+
+        using var reg = regRef = new EngineRegistry(
+            new TrackedSynth(44100), new PiperVoiceStore(Models), _ => new TrackedSynth(22050),
+            () => SpeechStateProbe.Idle, _ => { }, startIdleTimer: false);
+        reg.RegisterProvider(provider);
+
+        var selTask = Task.Run(() => reg.Select("kokoro:storm"));
+        var finished = await Task.WhenAny(selTask, Task.Delay(TimeSpan.FromSeconds(3)));
+        Assert.Same(selTask, finished);
+
+        var sel = await selTask;
+        Assert.NotNull(sel.Error);
+        Assert.True(ownsCalls < 20, $"Commit retry loop spun {ownsCalls} times without a retry cap!");
+        Assert.True(SpinWait.SpinUntil(() => created is { Disposed: true }, TimeSpan.FromSeconds(2)),
+            "Built synthesizer was not disposed when commit retry budget exhausted!");
+    }
+
+    private sealed class BlockingCanStreamAndPreloadSynth(
+        ManualResetEventSlim entered,
+        ManualResetEventSlim allowExit) : IStreamingSynthesizer
+    {
+        public int SampleRate => 24000;
+        public bool Disposed { get; private set; }
+        public bool DisposedWhileInside { get; private set; }
+        private volatile bool _inside;
+
+        public bool CanStream(SynthesisOptions options)
+        {
+            _inside = true;
+            try
+            {
+                entered.Set();
+                allowExit.Wait(TimeSpan.FromSeconds(5));
+                return true;
+            }
+            finally
+            {
+                _inside = false;
+            }
+        }
+
+        public short[] Synthesize(string text, SynthesisOptions options, CancellationToken ct = default) => [1];
+
+        public async IAsyncEnumerable<StreamingAudioBlock> SynthesizeStreamAsync(
+            string text, SynthesisOptions options, [EnumeratorCancellation] CancellationToken ct = default)
+        {
+            await Task.Yield();
+            yield return new StreamingAudioBlock([1], 24000, IsFinal: true);
+        }
+
+        public Task PreloadAsync(CancellationToken ct = default) => Task.Run(() =>
+        {
+            _inside = true;
+            try
+            {
+                entered.Set();
+                allowExit.Wait(TimeSpan.FromSeconds(5));
+            }
+            finally
+            {
+                _inside = false;
+            }
+        }, ct);
+
+        public void Dispose()
+        {
+            if (_inside) DisposedWhileInside = true;
+            Disposed = true;
+        }
+    }
+
+    [Fact]
+    public async Task EngineRegistry_CanStream_and_PreloadAsync_pin_slot_against_concurrent_eviction()
+    {
+        using var csEntered = new ManualResetEventSlim(false);
+        using var csExit = new ManualResetEventSlim(false);
+        var csSynth = new BlockingCanStreamAndPreloadSynth(csEntered, csExit);
+
+        using var reg1 = new EngineRegistry(
+            new TrackedSynth(44100), new PiperVoiceStore(Models), _ => new TrackedSynth(22050),
+            () => SpeechStateProbe.Idle, _ => { }, startIdleTimer: false);
+        reg1.RegisterProvider(new DynamicProvider(VoiceEngine.Phonon, 140, 24000, (_, _) => csSynth));
+        Assert.Null(reg1.Select("phonon:en_default").Error);
+
+        var csTask = Task.Run(() => reg1.CanStream(new PhononOptions("en_default")));
+        Assert.True(csEntered.Wait(TimeSpan.FromSeconds(3)));
+
+        // Evict while CanStream is executing inside the slot!
+        Assert.True(reg1.UnloadVoice("phonon:en_default"));
+        await Task.Delay(60);
+        Assert.False(csSynth.Disposed, "CanStream did not pin slot — concurrent UnloadVoice disposed it mid-call!");
+
+        csExit.Set();
+        Assert.True(await csTask);
+        Assert.True(SpinWait.SpinUntil(() => csSynth.Disposed, TimeSpan.FromSeconds(2)));
+        Assert.False(csSynth.DisposedWhileInside);
+
+        // Now verify PreloadAsync pins the active slot against concurrent UnloadVoice!
+        using var plEntered = new ManualResetEventSlim(false);
+        using var plExit = new ManualResetEventSlim(false);
+        var plSynth = new BlockingCanStreamAndPreloadSynth(plEntered, plExit);
+
+        using var reg2 = new EngineRegistry(
+            new TrackedSynth(44100), new PiperVoiceStore(Models), _ => new TrackedSynth(22050),
+            () => SpeechStateProbe.Idle, _ => { }, startIdleTimer: false);
+        reg2.RegisterProvider(new DynamicProvider(VoiceEngine.Phonon, 140, 24000, (_, _) => plSynth));
+        Assert.Null(reg2.Select("phonon:en_default").Error);
+
+        var plTask = reg2.PreloadAsync();
+        Assert.True(plEntered.Wait(TimeSpan.FromSeconds(3)));
+
+        Assert.True(reg2.UnloadVoice("phonon:en_default"));
+        await Task.Delay(60);
+        Assert.False(plSynth.Disposed, "PreloadAsync did not pin active slot — concurrent UnloadVoice disposed it mid-preload!");
+
+        plExit.Set();
+        await plTask;
+        Assert.True(SpinWait.SpinUntil(() => plSynth.Disposed, TimeSpan.FromSeconds(2)));
+        Assert.False(plSynth.DisposedWhileInside);
+    }
+
+    private sealed class FailingBatchCpuSynth : ISynthesizer
+    {
+        public int SampleRate => 24000;
+        public short[] Synthesize(string text, SynthesisOptions options, CancellationToken ct = default) =>
+            throw new InvalidOperationException("bad input on CPU too");
+        public Task PreloadAsync(CancellationToken ct = default) => Task.CompletedTask;
+        public void Dispose() { }
+    }
+
+    [Fact]
+    public async Task ProviderSwitchingSynthesizer_SynthesizeStreamAsync_unlatches_GPU_when_non_streaming_CPU_fallback_fails_identically()
+    {
+        var config = new HostConfig(Data, Models);
+        config.Reload(force: true);
+        var gpuDecision = new ExecutionDecision(2, ExecutionProviders.Cuda, "gpu", FromProfile: false);
+
+        using var switcher = new ProviderSwitchingSynthesizer(
+            config,
+            gpuDecision,
+            new FailingGpuStreamSynth(failFirstBlock: true),
+            (_, _) => new FailingBatchCpuSynth(),
+            gpuUnavailable: null,
+            () => SpeechStateProbe.Idle,
+            _ => { });
+
+        // Both GPU (streaming) and CPU (non-streaming batch fallback) throw InvalidOperationException:
+        // that proves the GPU was NOT the problem, so Unlatch MUST restore SweepableGpuProviders!
+        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        {
+            await foreach (var _ in switcher.SynthesizeStreamAsync("hello", new PhononOptions("en_default")))
+            {
+            }
+        });
+
+        Assert.Contains(ExecutionProviders.Cuda, switcher.SweepableGpuProviders);
+    }
+
+    private sealed class ReplacedMidStreamCpuSynth(Action triggerReplace) : IStreamingSynthesizer
+    {
+        public int SampleRate => 24000;
+        public bool CanStream(SynthesisOptions options) => true;
+        public short[] Synthesize(string text, SynthesisOptions options, CancellationToken ct = default) => [1];
+
+        public async IAsyncEnumerable<StreamingAudioBlock> SynthesizeStreamAsync(
+            string text, SynthesisOptions options, [EnumeratorCancellation] CancellationToken ct = default)
+        {
+            await Task.Yield();
+            triggerReplace();
+            throw new ObjectDisposedException("old CPU session swapped out");
+#pragma warning disable CS0162
+            yield break;
+#pragma warning restore CS0162
+        }
+
+        public Task PreloadAsync(CancellationToken ct = default) => Task.CompletedTask;
+        public void Dispose() { }
+    }
+
+    [Fact]
+    public async Task ProviderSwitchingSynthesizer_SynthesizeStreamAsync_updates_provider_on_idle_replacement_for_GPU_fallback()
+    {
+        File.WriteAllText(Path.Combine(Data, "settings.json"), """{"Provider": "gpu"}""");
+        var config = new HostConfig(Data, Models);
+        config.Reload(force: true);
+        var initialCpu = new ExecutionDecision(2, ExecutionProviders.Cpu, "cpu", FromProfile: false);
+        ProviderSwitchingSynthesizer? switcherRef = null;
+        var builtProviders = new List<string>();
+
+        using var switcher = switcherRef = new ProviderSwitchingSynthesizer(
+            config,
+            initialCpu,
+            new ReplacedMidStreamCpuSynth(() => switcherRef!.ReevaluateWhenIdle()),
+            (_, prov) =>
+            {
+                builtProviders.Add(prov);
+                // First replacement is CUDA (fails on first block); fallback CPU succeeds!
+                return new FailingGpuStreamSynth(failFirstBlock: prov == ExecutionProviders.Cuda);
+            },
+            gpuUnavailable: null,
+            () => SpeechStateProbe.Idle,
+            _ => { });
+
+        var blocks = new List<StreamingAudioBlock>();
+        await foreach (var b in switcher.SynthesizeStreamAsync("hello", new PhononOptions("en_default")))
+            blocks.Add(b);
+
+        Assert.Single(blocks);
+        Assert.Equal([10, 20, 30, 40], blocks[0].Pcm);
+        Assert.Equal([ExecutionProviders.Cuda, ExecutionProviders.Cpu], builtProviders);
+    }
+
     // ----------------------------------------- Tiny synthetic ONNX helper
 
     private static void WriteTinySupertonicModels(string root)

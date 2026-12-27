@@ -208,6 +208,7 @@ public class EngineRegistry : IStreamingSynthesizer
     public const int DefaultIdleUnloadSeconds = 300;
     public static readonly TimeSpan SpeechdSuppressionWindow = TimeSpan.FromMinutes(10);
     private static readonly TimeSpan IdleSweepInterval = TimeSpan.FromSeconds(30);
+    private const int MaxCommitStoreRetries = 8;
 
     public static int DefaultMaxResidentModelMb =>
         Environment.Is64BitProcess ? DefaultMaxResidentModelMb64 : DefaultMaxResidentModelMb32;
@@ -705,110 +706,139 @@ public class EngineRegistry : IStreamingSynthesizer
                     $"the voice '{effectiveId.Bare}' could not be loaded — {why}");
             }
 
-            // If VoiceRemove deleted this voice from disk while provider.Create ran
-            // outside _gate, discard the newly created instance instead of resurrecting it.
-            if (Volatile.Read(ref _storeMutationGeneration) != genBeforeLoad && !provider.OwnsVoice(effectiveId))
-            {
-                if (provider.OwnsInstances)
-                    DisposeAsyncOffGate(built, $"removed {targetSlotKey}");
-                return new Selection(false, 0,
-                    $"{EngineCapabilities.For(provider.Engine).DisplayName} voice '{effectiveId.Bare}' is no longer installed.");
-            }
-
-            int builtRate;
+            bool ownsBuilt = provider.OwnsInstances;
             try
             {
-                builtRate = built.SampleRate;
+                // If VoiceRemove deleted this voice from disk while provider.Create ran
+                // outside _gate, discard the newly created instance instead of resurrecting it.
+                if (Volatile.Read(ref _storeMutationGeneration) != genBeforeLoad && !provider.OwnsVoice(effectiveId))
+                {
+                    if (ownsBuilt)
+                    {
+                        ownsBuilt = false;
+                        DisposeAsyncOffGate(built, $"removed {targetSlotKey}");
+                    }
+                    return new Selection(false, 0,
+                        $"{EngineCapabilities.For(provider.Engine).DisplayName} voice '{effectiveId.Bare}' is no longer installed.");
+                }
+
+                int builtRate = built.SampleRate;
+                var desc = EngineCapabilities.For(provider.Engine);
+                bool usesExternal = provider.UsesExternalResource(effectiveId);
+                var slot = new LoadedSlot
+                {
+                    SlotKey = targetSlotKey,
+                    Engine = provider.Engine,
+                    BareVoice = effectiveId.Bare,
+                    Synth = built,
+                    SampleRate = builtRate,
+                    EstimatedRamMb = provider.EstimatedRamMb(effectiveId, precision),
+                    OwnedByRegistry = provider.OwnsInstances,
+                    UsesExternalResource = usesExternal,
+                    Precision = desc.ResolvePrecision(precision),
+                    LastUsedMs = _nowMs(),
+                };
+
+                busyCurrent = null;
+                busyCachedRate = 0;
+                externalsToUnload = null;
+                prevCalToCancel = null;
+                bool disposedDuringLoad = false;
+                bool exhaustedRetries = false;
+                Selection committed = default;
+
+                for (int attempt = 0; attempt < MaxCommitStoreRetries; attempt++)
+                {
+                    long currentGen = Volatile.Read(ref _storeMutationGeneration);
+                    if (currentGen != genBeforeLoad)
+                    {
+                        if (!provider.OwnsVoice(effectiveId))
+                        {
+                            if (ownsBuilt)
+                            {
+                                ownsBuilt = false;
+                                DisposeAsyncOffGate(built, $"removed {targetSlotKey}");
+                            }
+                            return new Selection(false, 0,
+                                $"{EngineCapabilities.For(provider.Engine).DisplayName} voice '{effectiveId.Bare}' is no longer installed.");
+                        }
+                        genBeforeLoad = currentGen;
+                    }
+
+                    bool mutatedBeforeCommit = false;
+                    lock (_gate)
+                    {
+                        if (_disposed)
+                        {
+                            disposedDuringLoad = true;
+                        }
+                        else if (Volatile.Read(ref _storeMutationGeneration) != genBeforeLoad)
+                        {
+                            mutatedBeforeCommit = true;
+                        }
+                        else
+                        {
+                            // Insert into _slots ONLY inside ActivateSlotLocked after its single
+                            // _sessionIdle() check passes so a NeedsIdle flip never caches a disposed slot.
+                            committed = ActivateSlotLocked(
+                                slot, provider, effectiveId, pin, out lease,
+                                out busyCurrent, out busyCachedRate, out externalsToUnload,
+                                out prevCalToCancel, insertOnCommit: true);
+                            if (busyCurrent is null)
+                                ownsBuilt = false;
+                        }
+                    }
+
+                    if (!mutatedBeforeCommit)
+                        break;
+                    if (attempt + 1 == MaxCommitStoreRetries)
+                        exhaustedRetries = true;
+                }
+
+                CancelCalibrationOffGate(prevCalToCancel);
+                if (disposedDuringLoad)
+                {
+                    if (ownsBuilt)
+                    {
+                        ownsBuilt = false;
+                        DisposeAsyncOffGate(built, $"disposed {slot.SlotKey}");
+                    }
+                    return new Selection(false, 0, "the engine registry has been shut down");
+                }
+
+                if (exhaustedRetries)
+                {
+                    if (ownsBuilt)
+                    {
+                        ownsBuilt = false;
+                        DisposeAsyncOffGate(built, $"retry-exhausted {slot.SlotKey}");
+                    }
+                    return new Selection(false, 0,
+                        $"the voice store kept changing while loading '{effectiveId.Bare}'; please retry.");
+                }
+
+                if (busyCurrent is not null)
+                {
+                    if (ownsBuilt)
+                    {
+                        ownsBuilt = false;
+                        DisposeAsyncOffGate(built, $"unused {slot.SlotKey}");
+                    }
+                    return NeedsIdleSelection(busyCurrent, busyCachedRate, requestedId);
+                }
+
+                UnloadExternals(externalsToUnload);
+                return committed;
             }
             catch (Exception ex)
             {
-                if (provider.OwnsInstances)
+                if (ownsBuilt)
+                {
+                    ownsBuilt = false;
                     try { built.Dispose(); } catch { }
+                }
                 return SelectError(requestedId, ex);
             }
-
-            var desc = EngineCapabilities.For(provider.Engine);
-            bool usesExternal = provider.UsesExternalResource(effectiveId);
-            var slot = new LoadedSlot
-            {
-                SlotKey = targetSlotKey,
-                Engine = provider.Engine,
-                BareVoice = effectiveId.Bare,
-                Synth = built,
-                SampleRate = builtRate,
-                EstimatedRamMb = provider.EstimatedRamMb(effectiveId, precision),
-                OwnedByRegistry = provider.OwnsInstances,
-                UsesExternalResource = usesExternal,
-                Precision = desc.ResolvePrecision(precision),
-                LastUsedMs = _nowMs(),
-            };
-
-            busyCurrent = null;
-            busyCachedRate = 0;
-            externalsToUnload = null;
-            prevCalToCancel = null;
-            bool disposedDuringLoad = false;
-            Selection committed = default;
-
-            while (true)
-            {
-                long currentGen = Volatile.Read(ref _storeMutationGeneration);
-                if (currentGen != genBeforeLoad)
-                {
-                    if (!provider.OwnsVoice(effectiveId))
-                    {
-                        if (slot.OwnedByRegistry)
-                            DisposeAsyncOffGate(built, $"removed {targetSlotKey}");
-                        return new Selection(false, 0,
-                            $"{EngineCapabilities.For(provider.Engine).DisplayName} voice '{effectiveId.Bare}' is no longer installed.");
-                    }
-                    genBeforeLoad = currentGen;
-                }
-
-                bool mutatedBeforeCommit = false;
-                lock (_gate)
-                {
-                    if (_disposed)
-                    {
-                        disposedDuringLoad = true;
-                    }
-                    else if (Volatile.Read(ref _storeMutationGeneration) != genBeforeLoad)
-                    {
-                        mutatedBeforeCommit = true;
-                    }
-                    else
-                    {
-                        // Insert into _slots ONLY inside ActivateSlotLocked after its single
-                        // _sessionIdle() check passes so a NeedsIdle flip never caches a disposed slot.
-                        committed = ActivateSlotLocked(
-                            slot, provider, effectiveId, pin, out lease,
-                            out busyCurrent, out busyCachedRate, out externalsToUnload,
-                            out prevCalToCancel, insertOnCommit: true);
-                    }
-                }
-
-                if (mutatedBeforeCommit)
-                    continue;
-                break;
-            }
-
-            CancelCalibrationOffGate(prevCalToCancel);
-            if (disposedDuringLoad)
-            {
-                if (slot.OwnedByRegistry)
-                    DisposeAsyncOffGate(built, $"disposed {slot.SlotKey}");
-                return new Selection(false, 0, "the engine registry has been shut down");
-            }
-
-            if (busyCurrent is not null)
-            {
-                if (slot.OwnedByRegistry)
-                    DisposeAsyncOffGate(built, $"unused {slot.SlotKey}");
-                return NeedsIdleSelection(busyCurrent, busyCachedRate, requestedId);
-            }
-
-            UnloadExternals(externalsToUnload);
-            return committed;
         }
         finally
         {
@@ -883,10 +913,9 @@ public class EngineRegistry : IStreamingSynthesizer
                         externalsToUnload.Add(CreateEvictionUnloadRequestLocked(prevProv));
                     }
                 }
-                else
-                {
-                    EnforceRamBudgetLocked(protectedSlotKey: null, out externalsToUnload, protectedEngine: VoiceEngine.Supertonic);
-                }
+
+                EnforceRamBudgetLocked(protectedSlotKey: null, out var budgetExternals, protectedEngine: VoiceEngine.Supertonic);
+                MergeExternalUnloads(ref externalsToUnload, budgetExternals);
 
                 if (pin) lease = PinSpecificLocked(_supertonic, VoiceEngine.Supertonic, null, supertonicRate, slotKey: null, usesExternal: true);
                 _log($"engine: {prevEngineKey} -> supertonic, {supertonicRate} Hz");
@@ -925,7 +954,10 @@ public class EngineRegistry : IStreamingSynthesizer
         if (alreadyCurrent)
         {
             slot.LastUsedMs = BumpActivityLocked(externalEngine: slot.UsesExternalResource ? slot.Engine : null);
+            if (slot.UsesExternalResource)
+                _retiredExternals.Remove(slot.Engine);
             if (pin) lease = PinSpecificLocked(slot.Synth, slot.Engine, slot.BareVoice, slot.SampleRate, slot.SlotKey, slot.UsesExternalResource);
+            EnforceRamBudgetLocked(protectedSlotKey: slot.SlotKey, out externalsToUnload);
             return new Selection(false, slot.SampleRate, null);
         }
 
@@ -967,10 +999,9 @@ public class EngineRegistry : IStreamingSynthesizer
                 externalsToUnload.Add(CreateEvictionUnloadRequestLocked(evictedProv));
             }
         }
-        else
-        {
-            EnforceRamBudgetLocked(protectedSlotKey: slot.SlotKey, out externalsToUnload);
-        }
+
+        EnforceRamBudgetLocked(protectedSlotKey: slot.SlotKey, out var budgetExternals);
+        MergeExternalUnloads(ref externalsToUnload, budgetExternals);
 
         if (pin)
             lease = PinSpecificLocked(slot.Synth, slot.Engine, slot.BareVoice, slot.SampleRate, slot.SlotKey, slot.UsesExternalResource);
@@ -1014,14 +1045,24 @@ public class EngineRegistry : IStreamingSynthesizer
     {
         string slotKey = provider.SlotKey(voice, precision);
 
+        EngineLease? warmLease = null;
+        List<ExternalUnloadRequest>? warmExternals = null;
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (_slots.TryGetValue(slotKey, out var existing))
             {
                 existing.LastUsedMs = BumpActivityLocked(externalEngine: existing.UsesExternalResource ? existing.Engine : null);
-                return PinSpecificLocked(existing.Synth, existing.Engine, pinVoice ? existing.BareVoice : null, existing.SampleRate, existing.SlotKey, existing.UsesExternalResource);
+                if (existing.UsesExternalResource)
+                    _retiredExternals.Remove(existing.Engine);
+                warmLease = PinSpecificLocked(existing.Synth, existing.Engine, pinVoice ? existing.BareVoice : null, existing.SampleRate, existing.SlotKey, existing.UsesExternalResource);
+                EnforceRamBudgetLocked(protectedSlotKey: existing.SlotKey, out warmExternals);
             }
+        }
+        if (warmLease is not null)
+        {
+            UnloadExternals(warmExternals);
+            return warmLease;
         }
 
         var loadGate = _slotLoadGates.GetOrAdd(slotKey, static _ => new SemaphoreSlim(1, 1));
@@ -1029,6 +1070,8 @@ public class EngineRegistry : IStreamingSynthesizer
         try
         {
             long genBeforeLoad;
+            EngineLease? racedLease = null;
+            List<ExternalUnloadRequest>? racedExternals = null;
             lock (_gate)
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
@@ -1036,106 +1079,139 @@ public class EngineRegistry : IStreamingSynthesizer
                 if (_slots.TryGetValue(slotKey, out var raced))
                 {
                     raced.LastUsedMs = BumpActivityLocked(externalEngine: raced.UsesExternalResource ? raced.Engine : null);
-                    return PinSpecificLocked(raced.Synth, raced.Engine, pinVoice ? raced.BareVoice : null, raced.SampleRate, raced.SlotKey, raced.UsesExternalResource);
+                    if (raced.UsesExternalResource)
+                        _retiredExternals.Remove(raced.Engine);
+                    racedLease = PinSpecificLocked(raced.Synth, raced.Engine, pinVoice ? raced.BareVoice : null, raced.SampleRate, raced.SlotKey, raced.UsesExternalResource);
+                    EnforceRamBudgetLocked(protectedSlotKey: raced.SlotKey, out racedExternals);
                 }
+            }
+            if (racedLease is not null)
+            {
+                UnloadExternals(racedExternals);
+                return racedLease;
             }
 
             ISynthesizer built = provider.Create(voice, precision);
-            if (Volatile.Read(ref _storeMutationGeneration) != genBeforeLoad && !provider.OwnsVoice(voice))
-            {
-                if (provider.OwnsInstances)
-                    DisposeAsyncOffGate(built, $"removed {slotKey}");
-                throw new InvalidOperationException(
-                    $"{EngineCapabilities.For(provider.Engine).DisplayName} voice '{voice.Bare}' is no longer installed.");
-            }
-
-            int builtRate;
+            bool ownsBuilt = provider.OwnsInstances;
             try
             {
-                builtRate = built.SampleRate;
+                if (Volatile.Read(ref _storeMutationGeneration) != genBeforeLoad && !provider.OwnsVoice(voice))
+                {
+                    if (ownsBuilt)
+                    {
+                        ownsBuilt = false;
+                        DisposeAsyncOffGate(built, $"removed {slotKey}");
+                    }
+                    throw new InvalidOperationException(
+                        $"{EngineCapabilities.For(provider.Engine).DisplayName} voice '{voice.Bare}' is no longer installed.");
+                }
+
+                int builtRate = built.SampleRate;
+                var desc = EngineCapabilities.For(provider.Engine);
+                bool usesExternal = provider.UsesExternalResource(voice);
+                var slot = new LoadedSlot
+                {
+                    SlotKey = slotKey,
+                    Engine = provider.Engine,
+                    BareVoice = voice.Bare,
+                    Synth = built,
+                    SampleRate = builtRate,
+                    EstimatedRamMb = provider.EstimatedRamMb(voice, precision),
+                    OwnedByRegistry = provider.OwnsInstances,
+                    UsesExternalResource = usesExternal,
+                    Precision = desc.ResolvePrecision(precision),
+                    LastUsedMs = _nowMs(),
+                };
+
+                bool disposedDuringLoad = false;
+                bool exhaustedRetries = false;
+                List<ExternalUnloadRequest>? externalsToUnload = null;
+                CancellationTokenSource? prevCalToCancel = null;
+                EngineLease? lease = null;
+
+                for (int attempt = 0; attempt < MaxCommitStoreRetries; attempt++)
+                {
+                    long currentGen = Volatile.Read(ref _storeMutationGeneration);
+                    if (currentGen != genBeforeLoad)
+                    {
+                        if (!provider.OwnsVoice(voice))
+                        {
+                            if (ownsBuilt)
+                            {
+                                ownsBuilt = false;
+                                DisposeAsyncOffGate(built, $"removed {slotKey}");
+                            }
+                            throw new InvalidOperationException(
+                                $"{EngineCapabilities.For(provider.Engine).DisplayName} voice '{voice.Bare}' is no longer installed.");
+                        }
+                        genBeforeLoad = currentGen;
+                    }
+
+                    bool mutatedBeforeCommit = false;
+                    lock (_gate)
+                    {
+                        if (_disposed)
+                        {
+                            disposedDuringLoad = true;
+                        }
+                        else if (Volatile.Read(ref _storeMutationGeneration) != genBeforeLoad)
+                        {
+                            mutatedBeforeCommit = true;
+                        }
+                        else
+                        {
+                            _slots[slotKey] = slot;
+                            ownsBuilt = false;
+                            if (slot.UsesExternalResource)
+                                _retiredExternals.Remove(slot.Engine);
+                            slot.LastUsedMs = BumpActivityLocked(externalEngine: slot.UsesExternalResource ? slot.Engine : null);
+                            lease = PinSpecificLocked(slot.Synth, slot.Engine, pinVoice ? slot.BareVoice : null, slot.SampleRate, slot.SlotKey, slot.UsesExternalResource);
+                            EnforceRamBudgetLocked(protectedSlotKey: slotKey, out externalsToUnload);
+                            if (startCalibration && slot.Engine == VoiceEngine.Piper && slot.BareVoice is not null)
+                                StartCalibrationIfNeededLocked(slot.BareVoice, slot.Synth, out prevCalToCancel);
+                        }
+                    }
+
+                    if (!mutatedBeforeCommit)
+                        break;
+                    if (attempt + 1 == MaxCommitStoreRetries)
+                        exhaustedRetries = true;
+                }
+
+                CancelCalibrationOffGate(prevCalToCancel);
+                if (disposedDuringLoad)
+                {
+                    if (ownsBuilt)
+                    {
+                        ownsBuilt = false;
+                        DisposeAsyncOffGate(built, $"disposed {slot.SlotKey}");
+                    }
+                    throw new ObjectDisposedException(nameof(EngineRegistry));
+                }
+
+                if (exhaustedRetries)
+                {
+                    if (ownsBuilt)
+                    {
+                        ownsBuilt = false;
+                        DisposeAsyncOffGate(built, $"retry-exhausted {slot.SlotKey}");
+                    }
+                    throw new InvalidOperationException(
+                        $"The voice store kept changing while loading '{voice.Bare}'; please retry.");
+                }
+
+                UnloadExternals(externalsToUnload);
+                return lease!;
             }
             catch
             {
-                if (provider.OwnsInstances)
+                if (ownsBuilt)
+                {
+                    ownsBuilt = false;
                     try { built.Dispose(); } catch { }
+                }
                 throw;
             }
-
-            var desc = EngineCapabilities.For(provider.Engine);
-            bool usesExternal = provider.UsesExternalResource(voice);
-            var slot = new LoadedSlot
-            {
-                SlotKey = slotKey,
-                Engine = provider.Engine,
-                BareVoice = voice.Bare,
-                Synth = built,
-                SampleRate = builtRate,
-                EstimatedRamMb = provider.EstimatedRamMb(voice, precision),
-                OwnedByRegistry = provider.OwnsInstances,
-                UsesExternalResource = usesExternal,
-                Precision = desc.ResolvePrecision(precision),
-                LastUsedMs = _nowMs(),
-            };
-
-            bool disposedDuringLoad = false;
-            List<ExternalUnloadRequest>? externalsToUnload = null;
-            CancellationTokenSource? prevCalToCancel = null;
-            EngineLease? lease = null;
-
-            while (true)
-            {
-                long currentGen = Volatile.Read(ref _storeMutationGeneration);
-                if (currentGen != genBeforeLoad)
-                {
-                    if (!provider.OwnsVoice(voice))
-                    {
-                        if (slot.OwnedByRegistry)
-                            DisposeAsyncOffGate(built, $"removed {slotKey}");
-                        throw new InvalidOperationException(
-                            $"{EngineCapabilities.For(provider.Engine).DisplayName} voice '{voice.Bare}' is no longer installed.");
-                    }
-                    genBeforeLoad = currentGen;
-                }
-
-                bool mutatedBeforeCommit = false;
-                lock (_gate)
-                {
-                    if (_disposed)
-                    {
-                        disposedDuringLoad = true;
-                    }
-                    else if (Volatile.Read(ref _storeMutationGeneration) != genBeforeLoad)
-                    {
-                        mutatedBeforeCommit = true;
-                    }
-                    else
-                    {
-                        _slots[slotKey] = slot;
-                        if (slot.UsesExternalResource)
-                            _retiredExternals.Remove(slot.Engine);
-                        slot.LastUsedMs = BumpActivityLocked(externalEngine: slot.UsesExternalResource ? slot.Engine : null);
-                        lease = PinSpecificLocked(slot.Synth, slot.Engine, pinVoice ? slot.BareVoice : null, slot.SampleRate, slot.SlotKey, slot.UsesExternalResource);
-                        EnforceRamBudgetLocked(protectedSlotKey: slotKey, out externalsToUnload);
-                        if (startCalibration && slot.Engine == VoiceEngine.Piper && slot.BareVoice is not null)
-                            StartCalibrationIfNeededLocked(slot.BareVoice, slot.Synth, out prevCalToCancel);
-                    }
-                }
-
-                if (mutatedBeforeCommit)
-                    continue;
-                break;
-            }
-
-            CancelCalibrationOffGate(prevCalToCancel);
-            if (disposedDuringLoad)
-            {
-                if (slot.OwnedByRegistry)
-                    DisposeAsyncOffGate(built, $"disposed {slot.SlotKey}");
-                throw new ObjectDisposedException(nameof(EngineRegistry));
-            }
-
-            UnloadExternals(externalsToUnload);
-            return lease!;
         }
         finally
         {
@@ -1217,6 +1293,31 @@ public class EngineRegistry : IStreamingSynthesizer
 
     private bool TryUnloadExternalGuarded(ExternalUnloadRequest req) =>
         req.Provider.TryUnloadExternal(() => CanStillUnloadExternal(req));
+
+    private static void MergeExternalUnloads(
+        ref List<ExternalUnloadRequest>? target,
+        List<ExternalUnloadRequest>? extra)
+    {
+        if (extra is null || extra.Count == 0) return;
+        if (target is null)
+        {
+            target = extra;
+            return;
+        }
+        foreach (var req in extra)
+        {
+            bool exists = false;
+            for (int i = 0; i < target.Count; i++)
+            {
+                if (target[i].Provider.Engine == req.Provider.Engine)
+                {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) target.Add(req);
+        }
+    }
 
     private void UnloadExternals(List<ExternalUnloadRequest>? externals)
     {
@@ -2058,22 +2159,42 @@ public class EngineRegistry : IStreamingSynthesizer
         {
             ISynthesizer current;
             int cachedRate;
+            bool pinnedForRate = false;
             lock (_gate)
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
                 current = _current;
                 cachedRate = _currentSampleRate;
+                if (cachedRate <= 0)
+                {
+                    _pins[current] = _pins.GetValueOrDefault(current) + 1;
+                    pinnedForRate = true;
+                }
             }
 
-            int rate = cachedRate > 0 ? cachedRate : current.SampleRate;
+            int rate;
+            if (pinnedForRate)
+            {
+                try { rate = current.SampleRate; }
+                finally { Release(current, voice: null); }
+            }
+            else
+            {
+                rate = cachedRate;
+            }
+
             lock (_gate)
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
-                BumpActivityLocked();
+                bool curUsesExternal = _currentEngine == VoiceEngine.Supertonic
+                    || (_currentSlotKey is not null
+                        && _slots.TryGetValue(_currentSlotKey, out var curSlot)
+                        && curSlot.UsesExternalResource);
+                BumpActivityLocked(externalEngine: curUsesExternal ? _currentEngine : null);
                 if (ReferenceEquals(_current, current))
-                    return PinSpecificLocked(current, _currentEngine, _currentVoiceBare, rate, _currentSlotKey);
+                    return PinSpecificLocked(current, _currentEngine, _currentVoiceBare, rate, _currentSlotKey, curUsesExternal);
                 int freshRate = _currentSampleRate > 0 ? _currentSampleRate : rate;
-                return PinSpecificLocked(_current, _currentEngine, _currentVoiceBare, freshRate, _currentSlotKey);
+                return PinSpecificLocked(_current, _currentEngine, _currentVoiceBare, freshRate, _currentSlotKey, curUsesExternal);
             }
         }
 
@@ -2107,13 +2228,23 @@ public class EngineRegistry : IStreamingSynthesizer
     public async Task PreloadAsync(CancellationToken cancellationToken = default)
     {
         ISynthesizer current;
+        VoiceEngine? pinnedExternal = null;
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             current = _current;
             _pins[current] = _pins.GetValueOrDefault(current) + 1;
-            if (_currentEngine == VoiceEngine.Supertonic)
-                _externalUseGeneration[VoiceEngine.Supertonic] = _externalUseGeneration.GetValueOrDefault(VoiceEngine.Supertonic) + 1;
+            bool usesExternal = _currentEngine == VoiceEngine.Supertonic
+                || (_currentSlotKey is not null
+                    && _slots.TryGetValue(_currentSlotKey, out var curSlot)
+                    && curSlot.UsesExternalResource);
+            BumpActivityLocked(externalEngine: usesExternal ? _currentEngine : null);
+            if (usesExternal && _currentEngine != VoiceEngine.Supertonic)
+            {
+                _pinnedExternals[_currentEngine] = _pinnedExternals.GetValueOrDefault(_currentEngine) + 1;
+                _retiredExternals.Remove(_currentEngine);
+                pinnedExternal = _currentEngine;
+            }
         }
 
         try
@@ -2122,7 +2253,7 @@ public class EngineRegistry : IStreamingSynthesizer
         }
         finally
         {
-            Release(current, voice: null);
+            Release(current, voice: null, pinnedExternal);
         }
     }
 
