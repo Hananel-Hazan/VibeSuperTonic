@@ -1,5 +1,7 @@
 using System.Media;
 using System.Windows.Forms;
+using VibeSuperTonic.Core.Models;
+using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Launcher.Export;
 
 namespace VibeSuperTonic.Launcher.Ui;
@@ -39,6 +41,7 @@ internal sealed class ExportTab : UserControl
     private string? _controlFile;          // pause/resume channel to the render helper
     private IProgress<int>? _renderProgress; // determinate progress sink for the active render
     private bool _paused;
+    private IReadOnlyList<Voice> _voices = Array.Empty<Voice>();
 
     public ExportTab()
     {
@@ -87,10 +90,8 @@ internal sealed class ExportTab : UserControl
 
         // Row 0: Voice + Format
         grid.Controls.Add(MakeLabel("Voice:"), 0, 0);
-        _voicePicker = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 220 };
-        foreach (var v in Voices.All) _voicePicker.Items.Add(v.DisplayName);
-        int defIdx = Array.FindIndex(Voices.All, v => v.Id == settings.DefaultVoice);
-        _voicePicker.SelectedIndex = Math.Max(0, defIdx);
+        _voicePicker = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 260 };
+        _voicePicker.SelectedIndexChanged += (_, _) => UpdateEngineControls();
         grid.Controls.Add(_voicePicker, 1, 0);
 
         grid.Controls.Add(MakeLabel("Format:"), 2, 0);
@@ -230,6 +231,7 @@ internal sealed class ExportTab : UserControl
         Controls.Add(banner);
 
         RefreshBitrateChoices();
+        RefreshVoices(settings.DefaultVoice);
         Disposed += (_, _) =>
         {
             try { _cts?.Cancel(); } catch { }
@@ -315,18 +317,98 @@ internal sealed class ExportTab : UserControl
     /// of a silent empty WAV (engine throws, SAPI swallows the error) or — when
     /// they hit Save — a walk into the crashy shell dialog for nothing.
     /// </summary>
-    private static List<string> MissingModelFiles(string voiceId)
+    public void RefreshVoices(string? preferVoiceId = null)
+    {
+        string? prev = preferVoiceId ?? SelectedVoice()?.QualifiedId;
+        _voices = Voices.ForRegistration(DataPaths.BaseDir);
+        _voicePicker.Items.Clear();
+        foreach (var v in _voices) _voicePicker.Items.Add(v.DisplayName);
+        int idx = 0;
+        if (!string.IsNullOrWhiteSpace(prev))
+        {
+            for (int i = 0; i < _voices.Count; i++)
+            {
+                if (_voices[i].QualifiedId.Equals(prev, StringComparison.OrdinalIgnoreCase)
+                    || _voices[i].Id.Equals(prev, StringComparison.OrdinalIgnoreCase))
+                { idx = i; break; }
+            }
+        }
+        if (_voicePicker.Items.Count > 0) _voicePicker.SelectedIndex = idx;
+        UpdateEngineControls();
+    }
+
+    private Voice? SelectedVoice() =>
+        _voices.Count > 0 && _voicePicker.SelectedIndex >= 0 && _voicePicker.SelectedIndex < _voices.Count
+            ? _voices[_voicePicker.SelectedIndex]
+            : null;
+
+    private void UpdateEngineControls()
+    {
+        var v = SelectedVoice();
+        bool steps = v is null || EngineCapabilities.For(v.Engine).SupportsDiffusionSteps;
+        _totalStep.Enabled = steps;
+    }
+
+    private static List<string> MissingModelFiles(Voice voice)
     {
         string baseDir = DataPaths.BaseDir;
-        var required = new List<string>
+        string modelsRoot = Path.Combine(baseDir, "models");
+        var missing = new List<string>();
+        switch (voice.Engine)
         {
-            Path.Combine(baseDir, "models", "voice_styles", $"{voiceId}.json"),
-            Path.Combine(baseDir, "models", "onnx", "text_encoder.onnx"),
-            Path.Combine(baseDir, "models", "onnx", "duration_predictor.onnx"),
-            Path.Combine(baseDir, "models", "onnx", "vector_estimator.onnx"),
-            Path.Combine(baseDir, "models", "onnx", "vocoder.onnx"),
-        };
-        return required.Where(p => !File.Exists(p)).ToList();
+            case VoiceEngine.Supertonic:
+            {
+                var req = new[]
+                {
+                    Path.Combine(modelsRoot, "voice_styles", $"{voice.Id}.json"),
+                    Path.Combine(modelsRoot, "onnx", "text_encoder.onnx"),
+                    Path.Combine(modelsRoot, "onnx", "duration_predictor.onnx"),
+                    Path.Combine(modelsRoot, "onnx", "vector_estimator.onnx"),
+                    Path.Combine(modelsRoot, "onnx", "vocoder.onnx"),
+                };
+                missing.AddRange(req.Where(p => !File.Exists(p)));
+                break;
+            }
+            case VoiceEngine.Piper:
+            {
+                if (!PhonikudAssets.IsInstalled(modelsRoot))
+                    missing.Add(PhonikudAssets.ModelPathFor(modelsRoot));
+                string? voiceDir = StorePath.Under(Path.Combine(modelsRoot, "piper"), voice.Id);
+                if (voiceDir is null)
+                {
+                    missing.Add($"(invalid Piper voice id: {voice.Id})");
+                    break;
+                }
+                string onnx = Path.Combine(voiceDir, voice.Id + ".onnx");
+                if (!File.Exists(onnx)) missing.Add(onnx);
+                if (!File.Exists(onnx + ".json")) missing.Add(onnx + ".json");
+                break;
+            }
+            case VoiceEngine.Kokoro:
+            {
+                if (!KokoroAssets.HasModelOnDisk(modelsRoot))
+                    missing.Add(KokoroAssets.ModelPathFor(modelsRoot));
+                string? vp = KokoroAssets.VoicePathFor(modelsRoot, voice.Id);
+                if (vp is null || !File.Exists(vp))
+                    missing.Add(vp ?? Path.Combine(KokoroAssets.VoicesDirectoryFor(modelsRoot), voice.Id + ".bin"));
+                break;
+            }
+            case VoiceEngine.Phonon:
+            {
+                if (!new PhononVoiceInstaller(modelsRoot).IsInstalled(voice.Id))
+                    missing.Add(Path.Combine(modelsRoot, "phonon", "voices", voice.Id + ".bin"));
+                break;
+            }
+            case VoiceEngine.BlueTts:
+            {
+                if (!new BlueTtsVoiceInstaller(modelsRoot).IsInstalled(voice.Id))
+                    missing.Add(Path.Combine(modelsRoot, "bluetts", "voices", voice.Id + ".json"));
+                string dll = Path.Combine(baseDir, "engine", "x64", "polyg2p.dll");
+                if (!File.Exists(dll)) missing.Add(dll);
+                break;
+            }
+        }
+        return missing;
     }
 
     /// <summary>
@@ -335,17 +417,16 @@ internal sealed class ExportTab : UserControl
     /// </summary>
     private bool BlockedByMissingModels(string title)
     {
-        string voiceId = Voices.All[Math.Max(0, _voicePicker.SelectedIndex)].Id;
-        var missing = MissingModelFiles(voiceId);
+        var voice = SelectedVoice() ?? Voices.All[0];
+        var missing = MissingModelFiles(voice);
         if (missing.Count == 0) return false;
 
         string list = string.Join(Environment.NewLine, missing.Select(p => "  • " + p));
         string msg =
-            $"This install is missing the model data the engine needs to synthesize voice “{voiceId}”.\n\n" +
+            $"This install is missing the model data needed to synthesize “{voice.DisplayName}”.\n\n" +
             "Synthesis cannot run until these files are present:\n\n" + list + "\n\n" +
-            "Place the model files under the install's models\\ folder (models\\onnx and " +
-            "models\\voice_styles), then try again. See the Status tab → Repair for details.";
-        DiagLog.Write($"[Export] Blocked: {missing.Count} model file(s) missing for voice {voiceId}.");
+            "Install this voice on the Voices tab (or run Repair on the Status tab), then try again.";
+        DiagLog.Write($"[Export] Blocked: {missing.Count} model file(s) missing for voice {voice.QualifiedId}.");
         foreach (var p in missing) DiagLog.Write($"[Export]   missing: {p}");
         MessageBox.Show(this, msg, title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
         _status.Text = "Model data missing — synthesis blocked.";
@@ -480,7 +561,7 @@ internal sealed class ExportTab : UserControl
 
     private ExportRequest BuildRequest(string text, string outPath, int? previewSec)
     {
-        string voiceId = Voices.All[Math.Max(0, _voicePicker.SelectedIndex)].Id;
+        string voiceId = (SelectedVoice() ?? Voices.All[0]).QualifiedId;
         return new ExportRequest
         {
             Text = text,

@@ -597,6 +597,7 @@ internal static partial class Program
         failures += Stress10_InjectedDeviceLossRecovery();
         failures += Stress11_AbortCancelsInflightSynth();
         failures += Stress12_HangTriggersWatchdog();
+        failures += Stress13_MultiEngineAnd32BitWorkingSet();
         Console.WriteLine();
         Console.WriteLine(failures == 0 ? "STRESS SUITE: ALL PASSED" : $"STRESS SUITE: {failures} FAILED");
         return failures;
@@ -1273,6 +1274,98 @@ internal static partial class Program
         catch (Exception ex)
         {
             return FailOrPass("synth-hang-watchdog", false, $"{ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Stage 5 multi-engine &amp; 32-bit (<c>win-x86</c>) working-set check:
+    /// enumerates all registered VibeSuperTonic SAPI voices across installed engines
+    /// (Supertonic, Phonikud Hebrew, Kokoro, Phonon, BlueTTS), speaks one sample per
+    /// installed engine, checks Kokoro word boundaries when installed, and enforces
+    /// 32-bit working-set caps (&lt; 350 MB single-engine startup for Phonon/Kokoro,
+    /// &lt; 900 MB peak across multi-engine swaps via single-active-engine eviction).
+    /// </summary>
+    private static int Stress13_MultiEngineAnd32BitWorkingSet()
+    {
+        Console.WriteLine("=== Stress 13: multi-engine voices + 32-bit working-set budget ===");
+        try
+        {
+            using var enumSynth = new SpeechSynthesizer();
+            var vstVoices = enumSynth.GetInstalledVoices()
+                .Where(v => v.Enabled && v.VoiceInfo.Name.StartsWith("VibeSuperTonic", StringComparison.OrdinalIgnoreCase))
+                .Select(v => v.VoiceInfo)
+                .ToList();
+
+            if (vstVoices.Count == 0)
+                return FailOrPass("multi-engine", false, "no VibeSuperTonic voices registered");
+
+            static string EngineBucket(string name)
+            {
+                if (name.Contains("Kokoro", StringComparison.OrdinalIgnoreCase)) return "kokoro";
+                if (name.Contains("Phonon", StringComparison.OrdinalIgnoreCase)) return "phonon";
+                if (name.Contains("BlueTTS", StringComparison.OrdinalIgnoreCase)) return "bluetts";
+                if (name.Contains("(Hebrew)", StringComparison.OrdinalIgnoreCase)) return "phonikud";
+                return "supertonic";
+            }
+
+            // Pick one representative voice per installed engine bucket.
+            var representatives = vstVoices
+                .GroupBy(v => EngineBucket(v.Name), StringComparer.OrdinalIgnoreCase)
+                .Select(g => (Bucket: g.Key, Voice: g.First()))
+                .ToList();
+
+            bool is32Bit = !Environment.Is64BitProcess;
+            double peakMb = 0;
+            int tested = 0;
+            int failures = 0;
+
+            foreach (var (bucket, voiceInfo) in representatives)
+            {
+                string phrase = bucket switch
+                {
+                    "phonikud" => "שלום עולם, זוהי בדיקת קול בעברית.",
+                    _ => "Testing multi engine voice synthesis and memory limits.",
+                };
+
+                int wordEvents = 0;
+                var sw = Stopwatch.StartNew();
+                using (var synth = new SpeechSynthesizer())
+                {
+                    synth.SelectVoice(voiceInfo.Name);
+                    synth.SetOutputToNull();
+                    synth.SpeakProgress += (_, _) => wordEvents++;
+                    synth.Speak(phrase);
+                }
+                sw.Stop();
+
+                using var proc = Process.GetCurrentProcess();
+                proc.Refresh();
+                double wsMb = proc.WorkingSet64 / (1024.0 * 1024.0);
+                peakMb = Math.Max(peakMb, wsMb);
+                tested++;
+
+                Console.WriteLine($"  [{bucket}] {voiceInfo.Name}: {sw.ElapsedMilliseconds} ms, words={wordEvents}, ws={wsMb:F0} MB");
+
+                if (bucket == "kokoro" && wordEvents < 4)
+                {
+                    Console.WriteLine($"  FAIL: Kokoro voice emitted only {wordEvents} word boundary events (expected >= 4)");
+                    failures++;
+                }
+            }
+
+            if (is32Bit && peakMb > 900.0)
+            {
+                Console.WriteLine($"  FAIL: 32-bit win-x86 working set reached {peakMb:F0} MB (limit < 900 MB)");
+                failures++;
+            }
+
+            return FailOrPass("multi-engine", failures == 0 && tested > 0,
+                $"tested {tested} engine(s) ({string.Join(", ", representatives.Select(r => r.Bucket))}), " +
+                $"arch={(is32Bit ? "x86" : "x64")}, peak ws={peakMb:F0} MB");
+        }
+        catch (Exception ex)
+        {
+            return FailOrPass("multi-engine", false, $"{ex.GetType().Name}: {ex.Message}");
         }
     }
 

@@ -15,20 +15,15 @@ namespace VibeSuperTonic.Engine.Settings;
 /// <c>FileInfo.LastWriteTimeUtc</c> stat (microseconds), and reparses only
 /// when the timestamp moves.
 ///
-/// Pre-data-folder installs kept these values in
-/// <c>HKCU\SOFTWARE\VibeSuperTonic\Settings</c> with a <c>Version</c> DWORD as
-/// the cache key. The reload path falls back to that registry layout when
-/// <c>settings.json</c> is missing — covers the window after an upgrade but
-/// before the launcher has run its migration.
+/// <para>Schema v10 supports cross-platform multi-engine configuration:
+/// global defaults, <see cref="PerEngine"/> overlays (keyed by canonical engine
+/// name: <c>supertonic</c>, <c>piper</c>, <c>kokoro</c>, <c>phonon</c>,
+/// <c>bluetts</c>), and <see cref="PerVoice"/> overlays (bare <c>M1..F5</c> for
+/// Supertonic, qualified <c>engine:bare</c> for all other engines).</para>
 /// </summary>
 internal sealed class EngineSettings
 {
     public int    TotalStep           { get; set; } = 8;
-    /// <summary>
-    /// Supertonic language code used when the SAPI client doesn't tag the text
-    /// with a language of its own. A fragment carrying an <c>xml:lang</c> (which
-    /// reaches us as <c>SPVSTATE.LangID</c>) overrides this per fragment.
-    /// </summary>
     public string Language            { get; set; } = SupertonicLanguages.Default;
     public float  EngineSpeed         { get; set; } = 1.05f;
     public float  DspRate             { get; set; } = 1.0f;
@@ -42,19 +37,8 @@ internal sealed class EngineSettings
     public int    OnnxThreads         { get; set; } = 0;
     public int    OnnxInterOpThreads  { get; set; } = 1;
     public bool   UseDirectML         { get; set; } = true;
-    /// <summary>
-    /// Keep DirectML on battery. Off by default: the CPU path runs several times
-    /// faster than real time, and a GPU on a laptop is the difference between an
-    /// afternoon and a lunch break. Global only — it is not a per-voice knob, so
-    /// <see cref="ResolveFor"/> does not carry it. Same key as the Linux daemon's.
-    /// </summary>
     public bool   GpuOnBattery        { get; set; } = false;
     public int    DirectMLDeviceId    { get; set; } = 0;
-    /// <summary>
-    /// Silence appended after each utterance, in ms. Negative (the default)
-    /// scales it to the utterance, 150–700 ms; see <c>SapiEngine.TailPadMs</c>.
-    /// Global only. Review item 51.
-    /// </summary>
     public int    TailSilenceMs       { get; set; } = -1;
 
     // --- Schema v9 multilingual & audio parity settings ---
@@ -66,50 +50,57 @@ internal sealed class EngineSettings
     public bool?  TrimLeadingSilence  { get; set; }
     public TextCleanupOptions? TextCleanup { get; set; }
 
-    public Dictionary<string, VoiceOverride> PerVoice { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    // --- Schema v10 multi-engine additive settings ---
+    public int?    MaxResidentModelMb { get; set; }
+    public int?    IdleUnloadSeconds  { get; set; }
+    public int?    MaxOptCacheMb      { get; set; }
+    public string? Precision          { get; set; }
+    public float?  CfgScale           { get; set; }
 
-    /// <summary>
-    /// Keys this build does not know about, carried through a read/write cycle
-    /// unchanged.
-    ///
-    /// Without it, the deserializer drops unrecognised properties and whichever
-    /// host saves last erases everything the other one added — the data folder is
-    /// portable by design, so a USB stick, a dual-boot mount or a synced
-    /// directory puts the Windows Control Panel and the Linux daemon on the same
-    /// <c>settings.json</c>. It also protects a downgrade: an older build no
-    /// longer silently strips a newer one's settings.
-    ///
-    /// <see cref="PerVoice"/> nests this same type, so per-voice overrides
-    /// inherit the behaviour.
-    /// </summary>
+    public Dictionary<string, VoiceOverride> PerEngine { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, VoiceOverride> PerVoice  { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? Extra { get; set; }
 
-    /// <summary>Per-voice resolution: <c>PerVoice[id].Knob</c> if set, else <c>this.Knob</c>.</summary>
+    /// <summary>
+    /// Resolve effective settings for <paramref name="voiceId"/> in canonical
+    /// precedence order: Global -&gt; <see cref="PerEngine"/>[engine] -&gt;
+    /// <see cref="PerVoice"/>[qualified/bare]. Engine-inapplicable keys
+    /// (per <see cref="SettingsScope.AppliesTo"/>) are filtered out of scoped overlays.
+    /// </summary>
     public EngineSettings ResolveFor(string voiceId)
     {
-        if (string.IsNullOrEmpty(voiceId) || PerVoice is null || PerVoice.Count == 0) return this;
-        if (!TryGetVoiceOverride(voiceId, out var pv)) return this;
-        return new EngineSettings
+        if (string.IsNullOrWhiteSpace(voiceId)) return this;
+        var parsed = VoiceId.Parse(voiceId);
+        string engineKey = SettingsScope.EngineNameFor(parsed);
+        string voiceKey = SettingsScope.KeyFor(parsed);
+
+        VoiceOverride? engOv = null;
+        VoiceOverride? voiceOv = null;
+        bool hasEngine = PerEngine is { Count: > 0 } && TryGetOverride(PerEngine, engineKey, out engOv);
+        bool hasVoice = PerVoice is { Count: > 0 }
+            && (TryGetOverride(PerVoice, voiceKey, out voiceOv)
+                || TryGetOverride(PerVoice, parsed.ToString(), out voiceOv)
+                || (parsed.Engine is VoiceEngine.Supertonic or VoiceEngine.Unspecified
+                    && TryGetOverride(PerVoice, parsed.Bare, out voiceOv)));
+        if (!hasEngine && !hasVoice) return this;
+
+        var merged = new EngineSettings
         {
-            TotalStep           = pv.TotalStep != 0 ? pv.TotalStep : TotalStep,
-            Language            = !string.IsNullOrWhiteSpace(pv.Language) ? pv.Language : Language,
-            EngineSpeed         = pv.EngineSpeed > 0 ? pv.EngineSpeed : EngineSpeed,
-            DspRate             = pv.DspRate > 0 ? pv.DspRate : DspRate,
-            DefaultVoice        = pv.DefaultVoice ?? DefaultVoice,
-            VolumeTrimDb        = pv.VolumeTrimDb ?? VolumeTrimDb,
-            // Tier B: the voice's value only when it names one. A voice entry
-            // used to be a whole EngineSettings, whose initialisers supplied
-            // MaxChunkChars = 200 for a key the file did not have — so every
-            // voice with a Tune-tab preset pinned the Advanced tab's knobs to
-            // their defaults (review item 32).
-            MaxChunkChars       = pv.MaxChunkChars is > 0 and var mx ? mx : MaxChunkChars,
-            MinChunkChars       = pv.MinChunkChars is > 0 and var mn ? mn : MinChunkChars,
-            InterChunkSilenceMs = pv.InterChunkSilenceMs is >= 0 and var ic ? ic : InterChunkSilenceMs,
-            SynthesisSilenceSec = pv.SynthesisSilenceSec is >= 0 and var ss ? ss : SynthesisSilenceSec,
-            RateClampCeiling    = pv.RateClampCeiling is > 0 and var rc ? rc : RateClampCeiling,
-            OnnxThreads         = pv.OnnxThreads ?? OnnxThreads,
-            OnnxInterOpThreads  = pv.OnnxInterOpThreads is > 0 and var io ? io : OnnxInterOpThreads,
+            TotalStep           = TotalStep,
+            Language            = Language,
+            EngineSpeed         = EngineSpeed,
+            DspRate             = DspRate,
+            DefaultVoice        = DefaultVoice,
+            VolumeTrimDb        = VolumeTrimDb,
+            MaxChunkChars       = MaxChunkChars,
+            MinChunkChars       = MinChunkChars,
+            InterChunkSilenceMs = InterChunkSilenceMs,
+            SynthesisSilenceSec = SynthesisSilenceSec,
+            RateClampCeiling    = RateClampCeiling,
+            OnnxThreads         = OnnxThreads,
+            OnnxInterOpThreads  = OnnxInterOpThreads,
             UseDirectML         = UseDirectML,
             GpuOnBattery        = GpuOnBattery,
             DirectMLDeviceId    = DirectMLDeviceId,
@@ -117,34 +108,78 @@ internal sealed class EngineSettings
             AutoDetectLanguage  = AutoDetectLanguage,
             LanguageVoices      = LanguageVoices,
             ScriptLanguages     = ScriptLanguages,
-            PitchSemitones      = pv.PitchSemitones ?? PitchSemitones,
-            TrimChunkEdges      = pv.TrimChunkEdges ?? TrimChunkEdges,
-            TrimLeadingSilence  = pv.TrimLeadingSilence ?? TrimLeadingSilence,
+            PitchSemitones      = PitchSemitones,
+            TrimChunkEdges      = TrimChunkEdges,
+            TrimLeadingSilence  = TrimLeadingSilence,
             TextCleanup         = TextCleanup,
+            MaxResidentModelMb  = MaxResidentModelMb,
+            IdleUnloadSeconds   = IdleUnloadSeconds,
+            MaxOptCacheMb       = MaxOptCacheMb,
+            Precision           = Precision,
+            CfgScale            = CfgScale,
         };
+
+        if (hasEngine) ApplyOverlay(merged, engOv!, engineKey);
+        if (hasVoice) ApplyOverlay(merged, voiceOv!, engineKey);
+        return merged;
     }
 
-    private bool TryGetVoiceOverride(string voiceId, out VoiceOverride pv)
+    private static void ApplyOverlay(EngineSettings target, VoiceOverride pv, string engineKey)
     {
-        if (PerVoice.TryGetValue(voiceId, out pv!)) return true;
-        foreach (var kv in PerVoice)
+        if (pv.TotalStep != 0 && SettingsScope.AppliesTo("TotalStep", engineKey))
+            target.TotalStep = pv.TotalStep;
+        if (!string.IsNullOrWhiteSpace(pv.Language) && SettingsScope.AppliesTo("Language", engineKey))
+            target.Language = pv.Language;
+        if (pv.EngineSpeed > 0)
+            target.EngineSpeed = pv.EngineSpeed;
+        if (pv.DspRate > 0)
+            target.DspRate = pv.DspRate;
+        if (pv.VolumeTrimDb is { } vt)
+            target.VolumeTrimDb = vt;
+        if (pv.MaxChunkChars is > 0 and var mx)
+            target.MaxChunkChars = mx;
+        if (pv.MinChunkChars is > 0 and var mn)
+            target.MinChunkChars = mn;
+        if (pv.InterChunkSilenceMs is >= 0 and var ic)
+            target.InterChunkSilenceMs = ic;
+        if (pv.SynthesisSilenceSec is >= 0 and var ss)
+            target.SynthesisSilenceSec = ss;
+        if (pv.RateClampCeiling is > 0 and var rc && SettingsScope.AppliesTo("RateClampCeiling", engineKey))
+            target.RateClampCeiling = rc;
+        if (pv.OnnxThreads is { } ot)
+            target.OnnxThreads = ot;
+        if (pv.OnnxInterOpThreads is > 0 and var io)
+            target.OnnxInterOpThreads = io;
+        if (pv.PitchSemitones is { } ps)
+            target.PitchSemitones = ps;
+        if (pv.TrimChunkEdges is { } tce)
+            target.TrimChunkEdges = tce;
+        if (pv.TrimLeadingSilence is { } tls)
+            target.TrimLeadingSilence = tls;
+        if (!string.IsNullOrWhiteSpace(pv.Precision) && SettingsScope.AppliesTo("Precision", engineKey))
+            target.Precision = pv.Precision;
+        if (pv.CfgScale is > 0 and var cfg && SettingsScope.AppliesTo("CfgScale", engineKey))
+            target.CfgScale = cfg;
+    }
+
+    private static bool TryGetOverride(Dictionary<string, VoiceOverride> map, string key, out VoiceOverride? ov)
+    {
+        if (map.TryGetValue(key, out ov) && ov is not null) return true;
+        foreach (var kv in map)
         {
-            if (string.Equals(kv.Key, voiceId, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(kv.Key, key, StringComparison.OrdinalIgnoreCase) && kv.Value is not null)
             {
-                pv = kv.Value;
+                ov = kv.Value;
                 return true;
             }
         }
-        pv = null!;
+        ov = null;
         return false;
     }
 }
 
 /// <summary>
-/// One voice's entry under <c>PerVoice</c>. The Tune-tab (Tier A) knobs keep
-/// the shapes they always had; the Advanced-tab (Tier B) knobs are nullable,
-/// because a voice that does not name one has not chosen one, and a value type
-/// cannot say so. The launcher writes the same shape.
+/// One engine or voice entry under <c>PerEngine</c> or <c>PerVoice</c>.
 /// </summary>
 internal sealed class VoiceOverride
 {
@@ -165,16 +200,12 @@ internal sealed class VoiceOverride
     public float?  PitchSemitones      { get; set; }
     public bool?   TrimChunkEdges      { get; set; }
     public bool?   TrimLeadingSilence  { get; set; }
+    public string? Precision           { get; set; }
+    public float?  CfgScale            { get; set; }
 
-    /// <summary>Carried through unchanged; see <see cref="EngineSettings.Extra"/>.</summary>
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? Extra { get; set; }
 
-    /// <summary>
-    /// A pre-portable registry entry. Its Tier B values are dropped: the Tune
-    /// tab that wrote them copied the globals into every voice, so they record
-    /// nothing the user chose for that voice.
-    /// </summary>
     public static VoiceOverride FromLegacy(EngineSettings s) => new()
     {
         TotalStep = s.TotalStep, Language = s.Language, EngineSpeed = s.EngineSpeed,
@@ -202,10 +233,6 @@ internal static class EngineSettingsCache
     private static readonly object _gate = new();
     private static CachedState? _state;
 
-    /// <summary>
-    /// Returns the latest settings, reloading only when <c>settings.json</c>'s
-    /// path or mtime has moved (or on first call).
-    /// </summary>
     public static EngineSettings Resolve()
     {
         string path = DataPaths.SettingsFilePath;
@@ -213,8 +240,6 @@ internal static class EngineSettingsCache
         try { mtimeTicks = File.Exists(path) ? File.GetLastWriteTimeUtc(path).Ticks : DateTime.MinValue.Ticks; }
         catch { mtimeTicks = DateTime.MinValue.Ticks; }
 
-        // Single atomic immutable snapshot read: prevents torn (path, mtime, settings)
-        // observations across both x86 and x64 hosts.
         var snap = Volatile.Read(ref _state);
         if (snap is not null
             && snap.MtimeTicks == mtimeTicks
@@ -234,9 +259,6 @@ internal static class EngineSettingsCache
             {
                 if (transientIoError)
                 {
-                    // Transient I/O lock (e.g. anti-virus scan or concurrent replace):
-                    // keep current settings AND do NOT advance mtime so the next Speak
-                    // retries once the lock clears (#144).
                     if (snap is not null) return snap.Settings;
                     var fallback = ReadFromLegacyRegistry();
                     Volatile.Write(ref _state, new CachedState(path, DateTime.MinValue.Ticks, false, fallback));
@@ -245,10 +267,6 @@ internal static class EngineSettingsCache
                 if (snap is { LoadedFromFile: true }
                     && string.Equals(snap.Path, path, StringComparison.OrdinalIgnoreCase))
                 {
-                    // A file this process read successfully is now missing or
-                    // malformed JSON. Keep the settings in force rather than dropping
-                    // every voice to built-in defaults mid-session (review item 66).
-                    // Remember the mtime so the broken file is not re-parsed on every Speak.
                     var kept = snap with { MtimeTicks = mtimeTicks };
                     Volatile.Write(ref _state, kept);
                     return kept.Settings;
@@ -262,7 +280,6 @@ internal static class EngineSettingsCache
         }
     }
 
-    /// <summary>The parsed file, or null when it is absent or does not parse.</summary>
     private static EngineSettings? TryLoadFile(string path, out bool transientIoError)
     {
         transientIoError = false;
@@ -274,6 +291,9 @@ internal static class EngineSettingsCache
             var parsed = JsonSerializer.Deserialize(fs, EngineSettingsJsonContext.Default.EngineSettings);
             if (parsed is not null)
             {
+                parsed.PerEngine = parsed.PerEngine is null
+                    ? new Dictionary<string, VoiceOverride>(StringComparer.OrdinalIgnoreCase)
+                    : new Dictionary<string, VoiceOverride>(parsed.PerEngine, StringComparer.OrdinalIgnoreCase);
                 parsed.PerVoice = parsed.PerVoice is null
                     ? new Dictionary<string, VoiceOverride>(StringComparer.OrdinalIgnoreCase)
                     : new Dictionary<string, VoiceOverride>(parsed.PerVoice, StringComparer.OrdinalIgnoreCase);
@@ -286,11 +306,6 @@ internal static class EngineSettingsCache
         return null;
     }
 
-    /// <summary>
-    /// Read the pre-portable layout from <c>HKCU\SOFTWARE\VibeSuperTonic\Settings</c>.
-    /// Engaged only when the JSON file is missing — used during the upgrade
-    /// window before the launcher has run its registry → file migration.
-    /// </summary>
     private static EngineSettings ReadFromLegacyRegistry()
     {
         var s = new EngineSettings();
@@ -319,9 +334,6 @@ internal static class EngineSettingsCache
 
     private static void ReadInto(EngineSettings s, RegistryKey k)
     {
-        // No Language here on purpose: this reader only serves pre-portable
-        // installs (settings.json missing), and the registry layout predates
-        // multilingual support — the value can never be present.
         if (k.GetValue("TotalStep")           is int    ts)  s.TotalStep = ts;
         if (k.GetValue("EngineSpeed")         is string es)  s.EngineSpeed = ParseFloat(es, s.EngineSpeed);
         if (k.GetValue("DspRate")             is string dr)  s.DspRate = ParseFloat(dr, s.DspRate);

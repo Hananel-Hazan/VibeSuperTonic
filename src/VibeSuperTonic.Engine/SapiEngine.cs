@@ -1,14 +1,16 @@
 using System.Runtime.InteropServices;
 using System.Text;
+using VibeSuperTonic.Core.Audio;
+using VibeSuperTonic.Core.Diagnostics;
+using VibeSuperTonic.Core.Settings;
+using VibeSuperTonic.Core.Synthesis;
+using VibeSuperTonic.Core.Synthesis.BlueTts;
+using VibeSuperTonic.Core.Synthesis.Kokoro;
 using VibeSuperTonic.Core.Text;
 using VibeSuperTonic.Engine.Interop;
 using VibeSuperTonic.Engine.Settings;
 using VibeSuperTonic.Engine.Synth;
 using VibeSuperTonic.Engine.Telemetry;
-using VibeSuperTonic.Core.Audio;
-using VibeSuperTonic.Core.Diagnostics;
-using VibeSuperTonic.Core.Settings;
-using VibeSuperTonic.Core.Synthesis;
 
 namespace VibeSuperTonic.Engine;
 
@@ -19,44 +21,23 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
 {
     public const string EngineClsid = "F2A8C7B1-1234-5678-9ABC-DEF012345678";
 
-    // Must match Supertonic's actual output sample rate (read from tts.json: 44100 for supertonic-3).
-    // Mismatch makes SAPI play audio at the wrong speed AND wrong pitch.
-    private const int SampleRate = 44100;
     private const int Channels = 1;
     private const int BitsPerSample = 16;
     private const int BlockAlign = Channels * BitsPerSample / 8;
-    private const int BytesPerSecond = SampleRate * BlockAlign;
     private const int ChunkBytes = 4096;
 
     // Per-chunk synth wait budget: "the driver is wedged, not slow." Past this we
     // force a session rebuild and surface E_FAIL instead of holding the COM
     // thread. Stop stays responsive throughout — the wait polls SPVES_ABORT.
-    //
-    // It has to outlast everything the adapter's own recovery may legitimately
-    // spend on one chunk: a GPU call its watchdog gives up on, a CPU session
-    // reload, and the CPU retry under the same watchdog. At 45 s it did not
-    // (30 + up to 20 for the reload): the ceiling fired while a working CPU
-    // retry was still running, threw it away, and its reset re-enabled the GPU
-    // the watchdog had just latched off (review item 34).
     private const int SynthHardTimeoutMs =
         2 * SupertonicAdapter.SynthCallWatchdogMs + SupertonicAdapter.CpuReloadBudgetMs + 5_000;
-    // Grace window after we cancel speakCts so cancellation can propagate
-    // through the totalStep loop in _Infer. One iteration is ~200 ms at
-    // totalStep=8; give it ~3× that before we give up on graceful unwind.
     private const int SynthCancelGraceMs = 750;
 
-    // Test hook: a nonzero value replaces SynthHardTimeoutMs for the next waits,
-    // so the harness can drive the hang path in seconds rather than 85 (Step 12,
-    // item 34). Zero in production; set only by reflection.
+    // Test hook: a nonzero value replaces SynthHardTimeoutMs for the next waits
+    // (Step 12, item 34). Zero in production; set only by reflection.
     internal static int _testSynthHardTimeoutMs;
 
-    // Ultimate-fallback voice id when neither the SAPI token nor the Control Panel
-    // setting provides one. SetObjectToken normally beats this; the Control Panel's
-    // Default\DefaultVoice setting is the second-tier fallback.
     private const string DefaultVoiceId = "M1";
-
-    private static readonly Dictionary<string, SupertonicAdapter> _adapters = new(StringComparer.OrdinalIgnoreCase);
-    private static readonly object _adaptersLock = new();
 
     private object? _token;
     private string _voiceId = ResolveInitialVoiceId();
@@ -73,13 +54,11 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
 
     static SapiEngine()
     {
-        Trace("static-ctor", "engine assembly loaded — kicking off background ONNX preload");
-        // The SDK's progress lines ("DirectML provider appended", "Loaded N voice
-        // styles") used to go to Console.Out — the HOST's stdout, which a console
-        // SAPI client may be streaming audio to (review item 67). They go to
-        // engine.log instead, and to stdout only inside a benchmark render,
-        // where the launcher's sweep reads the provider line from the helper.
-        // Set before the preload below, which is what prints them.
+        // Deliberately NO eager Supertonic ONNX preload here: eagerly loading
+        // 641 MB of Supertonic weights in static init causes 32-bit win-x86 OOM
+        // even when the user chose Phonon (~140 MB) or Kokoro INT8 (~215 MB).
+        // SetObjectToken preloads ONLY the active voice's engine instead.
+        Trace("static-ctor", "engine assembly loaded (lazy per-voice preload deferred to SetObjectToken)");
         Supertonic.Helper.Diagnostic = msg =>
         {
             Trace("sdk", msg);
@@ -87,12 +66,8 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
                     Environment.GetEnvironmentVariable(BenchSwitches.UnpacedVariable), Environment.ProcessId))
                 Console.WriteLine(msg);
         };
-        // Eager pre-warm. The DLL is loaded by SAPI well before any Speak; trigger model
-        // load right now on a background thread so the first synthesis doesn't pay the
-        // 2-5s ONNX load cost on top of its own 3-7s synth time.
-        try { _ = SupertonicAdapter.PreloadSharedAsync(); }
-        catch (Exception ex) { Log("static-ctor.Preload", ex); }
     }
+
     public SapiEngine() { Trace("ctor", "instance created"); }
 
     public int SetObjectToken(object pToken)
@@ -103,12 +78,9 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
         {
             _token = pToken;
             _voiceId = TryReadVoiceIdFromToken(pToken) ?? ResolveInitialVoiceId();
-            Trace("SetObjectToken", $"voiceId={_voiceId}");
-            // Kick off ONNX model + voice style preload on a background thread so that the
-            // first Speak doesn't pay the cold-start cost (~2-5s for the 380MB ONNX models).
-            // Most SAPI clients call SetObjectToken when the user picks a voice from the UI
-            // — well before the first Speak — giving us a free head start.
-            try { _ = GetAdapter(_voiceId).PreloadAsync(); }
+            Trace("SetObjectToken", $"voiceId={_voiceId} engine={WindowsEngineManager.ResolveVoiceEngine(_voiceId)}");
+            // Preload ONLY the chosen voice's engine on a background thread.
+            try { _ = WindowsEngineManager.PreloadVoiceAsync(_voiceId); }
             catch (Exception ex) { Log("SetObjectToken.Preload", ex); /* non-fatal */ }
             return SapiConstants.S_OK;
         }
@@ -121,18 +93,13 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
         IntPtr unk = IntPtr.Zero;
         IntPtr tokenPtr = IntPtr.Zero;
         IntPtr attrsKey = IntPtr.Zero;
-        IntPtr resultStr = IntPtr.Zero;
         try
         {
             unk = Marshal.GetIUnknownForObject(token);
-            // ISpObjectToken IID
             Guid iidSpObjectToken = new("14056589-E16C-11D2-BB90-00C04F8EE6C0");
             if (Marshal.QueryInterface(unk, iidSpObjectToken, out tokenPtr) != 0) return null;
 
-            // Vtable layout (ISpObjectToken : ISpDataKey):
-            //   IUnknown = 0..2
-            //   ISpDataKey: SetData=3, GetData=4, SetStringValue=5, GetStringValue=6,
-            //               SetDWORD=7, GetDWORD=8, OpenKey=9, ...
+            // ISpDataKey vtable: OpenKey=9, GetStringValue=6
             void** vtbl = *(void***)tokenPtr;
             var openKey = (delegate* unmanaged[Stdcall]<IntPtr, char*, IntPtr*, int>)vtbl[9];
 
@@ -145,23 +112,41 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
 
             void** akVtbl = *(void***)attrsKey;
             var getStringValue = (delegate* unmanaged[Stdcall]<IntPtr, char*, IntPtr*, int>)akVtbl[6];
-            fixed (char* pName = "SupertonicVoiceId")
-            {
-                IntPtr str;
-                if (getStringValue(attrsKey, pName, &str) != 0) return null;
-                resultStr = str;
-            }
 
-            string? voiceId = Marshal.PtrToStringUni(resultStr);
-            return string.IsNullOrWhiteSpace(voiceId) ? null : voiceId;
+            // Prefer multi-engine canonical attribute ("VibeSuperTonicVoiceId"), falling back
+            // to legacy "SupertonicVoiceId" so existing Supertonic tokens keep working untouched.
+            return TryReadAttribute(attrsKey, getStringValue, "VibeSuperTonicVoiceId")
+                   ?? TryReadAttribute(attrsKey, getStringValue, "SupertonicVoiceId");
         }
         catch (Exception ex) { Log("TryReadVoiceIdFromToken", ex); return null; }
         finally
         {
-            if (resultStr != IntPtr.Zero) Marshal.FreeCoTaskMem(resultStr);
             if (attrsKey != IntPtr.Zero) Marshal.Release(attrsKey);
             if (tokenPtr != IntPtr.Zero) Marshal.Release(tokenPtr);
             if (unk != IntPtr.Zero) Marshal.Release(unk);
+        }
+
+        static string? TryReadAttribute(
+            IntPtr attrsKey,
+            delegate* unmanaged[Stdcall]<IntPtr, char*, IntPtr*, int> getStringValue,
+            string name)
+        {
+            IntPtr resultStr = IntPtr.Zero;
+            try
+            {
+                fixed (char* pName = name)
+                {
+                    IntPtr str;
+                    if (getStringValue(attrsKey, pName, &str) != 0) return null;
+                    resultStr = str;
+                }
+                string? val = Marshal.PtrToStringUni(resultStr);
+                return string.IsNullOrWhiteSpace(val) ? null : val.Trim();
+            }
+            finally
+            {
+                if (resultStr != IntPtr.Zero) Marshal.FreeCoTaskMem(resultStr);
+            }
         }
     }
 
@@ -181,14 +166,35 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
         ppCoMemDesiredWaveFormatEx = IntPtr.Zero;
         try
         {
+            int nativeRate = WindowsEngineManager.SampleRateHintFor(_voiceId);
+            if (nativeRate <= 0) nativeRate = EngineCapabilities.Supertonic.DefaultSampleRate;
+            int desiredRate = nativeRate;
+
+            // Keep the voice's native sample rate as the quality floor so default SAPI
+            // hosts probing with a 22.05 kHz target never silently downsample 44.1 kHz
+            // (Supertonic / BlueTTS) or 24 kHz (Kokoro / Phonon) voices. Only adopt a
+            // client-requested rate when >= nativeRate (for example RenderHost's 44.1 kHz
+            // SpFileStream for 22.05 / 24 kHz voices) so Speak upsamples cleanly once
+            // via Catmull-Rom rather than triggering SAPI's linear resampler.
+            if (pTargetWaveFormatEx != IntPtr.Zero)
+            {
+                var target = Marshal.PtrToStructure<WAVEFORMATEX>(pTargetWaveFormatEx);
+                if (target.wFormatTag == SapiConstants.WAVE_FORMAT_PCM
+                    && target.nSamplesPerSec >= (uint)nativeRate
+                    && target.nSamplesPerSec <= 192000)
+                {
+                    desiredRate = (int)target.nSamplesPerSec;
+                }
+            }
+
             var wfx = new WAVEFORMATEX
             {
                 wFormatTag = SapiConstants.WAVE_FORMAT_PCM,
                 nChannels = Channels,
-                nSamplesPerSec = SampleRate,
+                nSamplesPerSec = (uint)desiredRate,
                 wBitsPerSample = BitsPerSample,
                 nBlockAlign = BlockAlign,
-                nAvgBytesPerSec = BytesPerSecond,
+                nAvgBytesPerSec = (uint)(desiredRate * BlockAlign),
                 cbSize = 0,
             };
             int size = Marshal.SizeOf<WAVEFORMATEX>();
@@ -208,23 +214,26 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
         object pOutputSite)
     {
         Trace("Speak", $"flags={dwSpeakFlags:X}, fragList={pTextFragList:X}, formatId={rguidFormatId}, pWfx={pWaveFormatEx:X}");
-        _firstWriteTickMs = 0; // reset; StreamPcm will set on first successful Write
+        _firstWriteTickMs = 0;
         _bytesWrittenThisSpeak = 0;
-        // Re-read per Speak rather than caching at type load. The value cannot
-        // change within a process, but the ORDER in which it is first read can:
-        // the benchmark helper sets the variable and then activates the COM
-        // engine, and a static initialiser that happened to run earlier — for
-        // any reason, in any future refactor — would cache "paced" and silently
-        // measure the thing this exists to stop measuring. A dictionary lookup
-        // per utterance is not worth defending against that.
+
         UnpacedActive = BenchSwitches.IsAuthorised(
             Environment.GetEnvironmentVariable(BenchSwitches.UnpacedVariable), Environment.ProcessId);
         if (UnpacedActive) Trace("Speak", "real-time pacing and drain disabled for this process (benchmark)");
+
+        // Negotiate output sample rate dynamically from pWaveFormatEx so 22.05 / 24 / 44.1 kHz
+        // voices and mixed-engine utterances never play at the wrong speed or pitch.
+        int targetRate = WindowsEngineManager.SampleRateHintFor(_voiceId);
+        if (targetRate <= 0) targetRate = EngineCapabilities.Supertonic.DefaultSampleRate;
         if (pWaveFormatEx != IntPtr.Zero)
         {
             var wfx = Marshal.PtrToStructure<WAVEFORMATEX>(pWaveFormatEx);
             Trace("Speak", $"  WFX: tag={wfx.wFormatTag} channels={wfx.nChannels} rate={wfx.nSamplesPerSec} bits={wfx.wBitsPerSample} blockAlign={wfx.nBlockAlign}");
+            if (wfx.nSamplesPerSec is >= 8000 and <= 192000)
+                targetRate = (int)wfx.nSamplesPerSec;
         }
+        int bytesPerSecond = targetRate * BlockAlign;
+
         IntPtr sitePtr = IntPtr.Zero;
         IntPtr unkPtr = IntPtr.Zero;
         try
@@ -235,9 +244,6 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
             if (qi != 0) { Trace("Speak", $"QI ISpTTSEngineSite failed 0x{qi:X8}"); return qi; }
 
             void** vtbl = *(void***)sitePtr;
-            // ISpTTSEngineSite vtable layout (after IUnknown's 3 IUnknown slots):
-            //   3=AddEvents, 4=GetEventInterest, 5=GetActions, 6=Write,
-            //   7=GetRate, 8=GetVolume, 9=GetSkipInfo, 10=CompleteSkip
             var addEvents = (delegate* unmanaged[Stdcall]<IntPtr, SPEVENT*, uint, int>)vtbl[3];
             var getActions = (delegate* unmanaged[Stdcall]<IntPtr, uint>)vtbl[5];
             var write = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, uint*, int>)vtbl[6];
@@ -249,37 +255,24 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
             ushort siteVolumePct = 100;
             if (getVolume(sitePtr, &siteVolumePct) < 0) siteVolumePct = 100;
 
-            // Resolve per-Speak settings snapshot (cached by Settings\Version DWORD).
-            // Per-voice override beats global default. Engine keeps reading the same snapshot
-            // for the duration of this Speak — knob changes mid-stream pick up on the next call.
             var globalSettings = EngineSettingsCache.Resolve();
             var resolved = globalSettings.ResolveFor(_voiceId);
             float volTrimLinear = SpeechRate.VolumeScale(resolved.VolumeTrimDb);
             float SiteVolumeScale(ushort pct) => Math.Clamp(pct / 100f * volTrimLinear, 0f, 4f);
             float volumeScale = SiteVolumeScale(siteVolumePct);
-            uint interChunkSilenceMs = (uint)Math.Max(0, resolved.InterChunkSilenceMs);
 
-            string defaultLang = SupertonicLanguages.Normalize(resolved.Language);
+            var baseEngine = WindowsEngineManager.ResolveVoiceEngine(_voiceId);
+            string defaultLang = NormalizeLanguageForEngine(baseEngine, resolved.Language, _voiceId);
             bool speakPunctuation = (dwSpeakFlags & SapiConstants.SPF_NLP_SPEAK_PUNC) != 0;
             var planItems = BuildSpeakPlan(pTextFragList, globalSettings, _voiceId, defaultLang, speakPunctuation);
-            Trace("Speak", $"siteRate={siteRate}, voiceId={_voiceId}, lang={defaultLang}, autoLang={globalSettings.AutoDetectLanguage}, pitchSt={resolved.PitchSemitones:F1}, volume={siteVolumePct}%×{volTrimLinear:F2}, totalStep={resolved.TotalStep}, engSpeed={resolved.EngineSpeed:F2}, dspRate={resolved.DspRate:F2}, punctuation={(speakPunctuation ? "all" : "default")}, plan: {planItems.Count} item(s)");
+            Trace("Speak", $"siteRate={siteRate}, voiceId={_voiceId}, engine={baseEngine}, targetRate={targetRate}, lang={defaultLang}, autoLang={globalSettings.AutoDetectLanguage}, pitchSt={resolved.PitchSemitones:F1}, volume={siteVolumePct}%×{volTrimLinear:F2}, totalStep={resolved.TotalStep}, engSpeed={resolved.EngineSpeed:F2}, dspRate={resolved.DspRate:F2}, punctuation={(speakPunctuation ? "all" : "default")}, plan: {planItems.Count} item(s)");
 
-            // Telemetry: announce we're starting work. BeginUtterance first, so
-            // the figures MarkIdle publishes at the end belong to THIS utterance
-            // and cannot be the previous one's left in a latch.
-            try { TelemetryWriter.BeginUtterance(); } catch { /* swallow */ }
+            try { TelemetryWriter.BeginUtterance(); } catch { }
             try { TelemetryWriter.Update(true, _voiceId, "(starting)", resolved.TotalStep, resolved.EngineSpeed, resolved.DspRate, 0, double.NaN, 1, 0, TelemetryThreads(resolved), 0, ""); }
-            catch { /* swallow */ }
+            catch { }
 
             if (planItems.Count == 0) return SapiConstants.S_OK;
 
-            SupertonicAdapter adapter;
-            try { adapter = GetAdapter(_voiceId); }
-            catch (Exception ex) { Log("Speak.GetAdapter", ex); return SapiConstants.E_FAIL; }
-
-            // Pre-flatten Speak items into per-synthesis chunks. Each chunk inherits
-            // its parent SpeakTextItem's RateAdj so SSML <prosody rate=...> tags
-            // affect only their own enclosed text.
             var execPlan = new List<object>(); // SpeakChunkExec | SpeakSilenceItem | SpeakBookmarkItem
             bool seenFirstChunk = false;
             foreach (var item in planItems)
@@ -302,7 +295,8 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
                             TextOffsetMap.Chain(chunk.Map, speakItem.Offsets),
                             speakItem.RateAdj, speakItem.Lang,
                             speakItem.Gain, speakItem.PitchFactor,
-                            speakItem.VoiceId));
+                            speakItem.VoiceId,
+                            AllowInlineCodeSwitch: speakItem.AllowInlineCodeSwitch));
                     }
                 }
                 else
@@ -362,19 +356,18 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
             }
             Trace("Speak", $"flattened to {execPlan.Count} exec item(s)");
 
-            // Find indices of synth chunks so we can pipeline ahead.
             var synthIndices = new List<int>();
             for (int i = 0; i < execPlan.Count; i++)
                 if (execPlan[i] is SpeakChunkExec) synthIndices.Add(i);
+
             if (synthIndices.Count == 0)
             {
-                // Only bookmarks/silence in plan → emit and return.
                 ulong streamOffset = 0;
                 foreach (var item in execPlan)
                 {
                     if (item is SpeakSilenceItem sil)
                     {
-                        int silHr = WriteSilence(sil.Milliseconds, sitePtr, getActions, write, out ulong silBytes);
+                        int silHr = WriteSilence(sil.Milliseconds, targetRate, bytesPerSecond, sitePtr, getActions, write, out ulong silBytes);
                         streamOffset += silBytes;
                         if (silHr < 0) return silHr;
                     }
@@ -385,44 +378,26 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
                 return SapiConstants.S_OK;
             }
 
-            // Vtable function pointers for skip handling (used inside the loop)
             var getSkipInfo = (delegate* unmanaged[Stdcall]<IntPtr, int*, int*, int>)vtbl[9];
             var completeSkip = (delegate* unmanaged[Stdcall]<IntPtr, int, int>)vtbl[10];
 
-            // Pre-flight abort check: a SAPI client that calls SpeakAsync and then
-            // SpeakAsyncCancelAll before the engine has spun up will have already
-            // signaled ABORT. Launching the first synth task in that window creates
-            // an orphan — its result is discarded but it still holds the adapter's
-            // _ttsGate for the full synth duration, blocking the next Speak the
-            // client is presumably about to start. That's a major contributor to
-            // "engine doesn't respond after I clicked play twice in a row."
             if ((getActions(sitePtr) & SapiConstants.SPVES_ABORT) != 0)
             {
                 Trace("Speak", "abort before first synth launch");
                 return SapiConstants.S_OK;
             }
 
-            // Per-Speak CancellationTokenSource. Cancelled when we detect SAPI
-            // ABORT (or when Speak unwinds via exception). Plumbed into every
-            // adapter.Synthesize call, which propagates it through tts.Call and
-            // into the totalStep loop inside _Infer — so a SAPI Stop cuts the
-            // in-flight synth within ~200 ms (one totalStep iteration) instead
-            // of letting it run to completion and stall the next Speak behind
-            // _ttsGate.
             using var speakCts = new CancellationTokenSource();
             var speakToken = speakCts.Token;
             CancellationTokenSource? prefetchCts = CancellationTokenSource.CreateLinkedTokenSource(speakToken);
 
-            // Kick off synthesis of the first chunk on a background thread.
-            // Synthesis + DSP time-stretch run together on the worker thread so both
-            // fall under the same pipeline cover, hiding the stretch cost behind the
-            // next chunk's synthesis.
+            // Start first chunk prefetch ONLY for non-streaming chunks; streaming Phonon chunks
+            // stream incrementally inline so first audio lands in ~25-50 ms without waiting for EOS.
             int nextSynthIdx = 1;
             var firstChunkExec = (SpeakChunkExec)execPlan[synthIndices[0]];
-            Task<short[]> currentSynth = StartSynthForChunk(firstChunkExec, adapter, _voiceId, globalSettings, resolved, siteRate, prefetchCts.Token);
-            // The site rate the in-flight synthesis was started at. SPVES_RATE can
-            // move siteRate while it runs; the result is then re-stretched to the
-            // new rate rather than played at the old one (review item 49).
+            Task<ProcessedChunk>? currentSynth = WindowsEngineManager.IsStreamingVoice(firstChunkExec.VoiceId)
+                ? null
+                : StartSynthForChunk(firstChunkExec, _voiceId, globalSettings, resolved, siteRate, targetRate, prefetchCts.Token);
             int currentSynthRate = siteRate;
             var firstSynthStartMs = Environment.TickCount64;
             double rollingRtf = double.NaN;
@@ -436,11 +411,6 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
             {
                 uint actions = getActions(sitePtr);
 
-                // Rate and volume can change while a long passage is spoken — a
-                // screen reader's rate keys, a client's volume slider. SAPI raises
-                // these bits and expects the engine to re-read; until 0.3.0 both
-                // were read once per Speak and a change waited for the next one
-                // (review item 49). Read here, they take effect at the next chunk.
                 if ((actions & SapiConstants.SPVES_RATE) != 0)
                 {
                     int newRate = siteRate;
@@ -464,9 +434,6 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
                 if ((actions & SapiConstants.SPVES_ABORT) != 0)
                 {
                     Trace("Speak", $"abort before exec item {i}/{execPlan.Count}");
-                    // Cancel any in-flight prefetch so it unwinds within one
-                    // totalStep iteration (~200 ms) instead of holding _ttsGate
-                    // for the rest of the synth and stalling the next Speak.
                     abortedSpeak = true;
                     try { speakCts.Cancel(); } catch { }
                     break;
@@ -477,11 +444,11 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
                     if (getSkipInfo(sitePtr, &skipType, &skipCount) >= 0 && skipCount != 0)
                     {
                         int skipped = ApplySkip(execPlan, ref i, skipCount, ref nextSynthIdx, synthIndices,
-                            adapter, _voiceId, globalSettings, siteRate, ref currentSynth, ref currentSynthRate,
+                            _voiceId, globalSettings, siteRate, targetRate, ref currentSynth, ref currentSynthRate,
                             ref prefetchCts, resolved, speakToken);
                         Trace("Speak", $"skip {skipCount} requested, {skipped} applied (i={i})");
                         completeSkip(sitePtr, skipped);
-                        continue; // re-evaluate from new i
+                        continue;
                     }
                 }
 
@@ -492,180 +459,189 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
                         var chunkResolved = string.Equals(chunk.VoiceId, _voiceId, StringComparison.OrdinalIgnoreCase)
                             ? resolved
                             : globalSettings.ResolveFor(chunk.VoiceId);
-                        short[] pcm;
-                        long synthEndMs;
-                        try
-                        {
-                            var sw = System.Diagnostics.Stopwatch.StartNew();
-
-                            // Polling wait on the prefetched synth. We CANNOT use
-                            // .Result here: ONNX Run() under a sick DirectML driver
-                            // can hang indefinitely, and .Result would wedge this COM
-                            // thread — SAPI's Stop signal would be ignored, and the
-                            // client's next Speak would block on the marshaller. Poll
-                            // SPVES_ABORT every 50 ms (matches StreamPcm/drain pattern)
-                            // and bail to a hard ceiling at SynthHardTimeoutMs.
-                            int waitedMs = 0;
-                            bool completed = false;
-                            bool aborted = false;
-                            int ceilingMs = _testSynthHardTimeoutMs > 0 ? _testSynthHardTimeoutMs : SynthHardTimeoutMs;
-                            while (waitedMs < ceilingMs)
-                            {
-                                if (currentSynth.Wait(50)) { completed = true; break; }
-                                waitedMs += 50;
-                                if ((getActions(sitePtr) & SapiConstants.SPVES_ABORT) != 0)
-                                {
-                                    Trace("Speak", $"abort observed during synth wait ({waitedMs}ms)");
-                                    try { speakCts.Cancel(); } catch { }
-                                    try { currentSynth.Wait(SynthCancelGraceMs); } catch { /* expected */ }
-                                    aborted = true;
-                                    abortedSpeak = true;
-                                    break;
-                                }
-                            }
-
-                            if (aborted) goto AfterSpeakLoop;
-
-                            if (!completed)
-                            {
-                                // Hard timeout: ONNX is wedged. Cancel the token
-                                // (best-effort), queue a session reset so the next
-                                // Speak gets a fresh load, log, return E_FAIL so the
-                                // COM thread is released. The orphan Task is left to
-                                // unwind on its own — the adapter watchdog should
-                                // already have fired and disposed the session.
-                                try { speakCts.Cancel(); } catch { }
-                                string hangPreview = chunk.Text.Length > 60
-                                    ? chunk.Text.Substring(0, 60) + "…" : chunk.Text;
-                                string hangCodePoints = string.Concat(chunk.Text.Take(60).Select(c =>
-                                    c < 0x20 || c == 0x7F || (c >= 0x80 && c <= 0x9F)
-                                        ? $"\\u{(int)c:X4}"
-                                        : c.ToString()));
-                                Log("Speak.SynthHang", new TimeoutException(
-                                    $"Synth wait exceeded {SynthHardTimeoutMs} ms for '{hangPreview}' " +
-                                    $"(first 60 with escapes: [{hangCodePoints}]). Forcing session rebuild."));
-                                // A rebuild, not RequestReset: that one also clears the
-                                // DirectML latch, and a hang is exactly the evidence the
-                                // latch records — clearing it here re-enabled the GPU the
-                                // watchdog had just turned off (review item 34).
-                                try { SupertonicAdapter.RequestSessionRebuild(); } catch { }
-                                try
-                                {
-                                    TelemetryWriter.Update(false, chunk.VoiceId, "",
-                                        chunkResolved.TotalStep, chunkResolved.EngineSpeed, chunkResolved.DspRate,
-                                        0, double.NaN, 0, 0, TelemetryThreads(chunkResolved), 0,
-                                        $"Synth hang > {SynthHardTimeoutMs / 1000}s — session reset queued");
-                                }
-                                catch { }
-                                return SapiConstants.E_FAIL;
-                            }
-
-                            pcm = currentSynth.Result; // safe: completed == true
-                            synthEndMs = Environment.TickCount64;
-                            chunksDone++;
-                            if (currentSynthRate != siteRate)
-                            {
-                                pcm = Restretch(pcm, currentSynthRate, siteRate, chunk.RateAdj, chunkResolved);
-                                Trace("Speak", $"chunk {chunksDone} was synthesised at rate {currentSynthRate}; re-stretched to {siteRate}");
-                            }
-                            var (s, st) = ComputeSpeed(siteRate, chunk.RateAdj, chunkResolved);
-                            // Rolling RTF over this chunk: synth time / produced audio time.
-                            double audioSec = (double)pcm.Length / SampleRate;
-                            double synthSec = sw.ElapsedMilliseconds / 1000.0;
-                            double chunkRtf = audioSec > 0 ? synthSec / audioSec : double.NaN;
-                            rollingRtf = double.IsNaN(rollingRtf) ? chunkRtf : rollingRtf * 0.7 + chunkRtf * 0.3;
-                            Trace("Speak", $"chunk {chunksDone}: {pcm.Length} samples ({audioSec:F2}s) [synth wait {sw.ElapsedMilliseconds}ms, synth={s:F2} stretch={st:F2} rtf={chunkRtf:F2}]");
-                            try
-                            {
-                                double firstByte = chunksDone == 1 ? (synthEndMs - firstSynthStartMs) : 0;
-                                // Send the full chunk text — the Monitor tab's "Currently
-                                // synthesizing" pane is multi-line and scrollable, so there's
-                                // no UI reason to truncate. (Earlier MMF telemetry had a 4 KB
-                                // segment ceiling that made truncation necessary; the JSON
-                                // file backend has no such limit.)
-                                TelemetryWriter.Update(true, chunk.VoiceId, chunk.Text ?? "",
-                                    chunkResolved.TotalStep, chunkResolved.EngineSpeed, chunkResolved.DspRate,
-                                    firstByte, rollingRtf, 1, 0, TelemetryThreads(chunkResolved), 0, "");
-                            }
-                            catch { /* swallow */ }
-                        }
-                        catch (Exception ex)
-                        {
-                            // Cancellation is a graceful abort — the SAPI client
-                            // already signaled SPVES_ABORT (which is what cancelled
-                            // the token). Don't return E_FAIL or log this as a
-                            // synth failure; just break to the post-loop drain.
-                            if (IsCancellation(ex, speakCts))
-                            {
-                                abortedSpeak = true;
-                                Trace("Speak", "synth cancelled by abort — breaking to drain");
-                                goto AfterSpeakLoop;
-                            }
-                            // Log the offending chunk text — invisible characters
-                            // (control chars, zero-width marks) appear as escape
-                            // sequences so the user can identify the trigger when
-                            // the bug recurs. Sanitization in BuildSpeakPlan should
-                            // already strip the known classes, but field reports of
-                            // non-deterministic stalls justify keeping the forensic.
-                            string failPreview = chunk.Text.Length > 200
-                                ? chunk.Text.Substring(0, 200) + "…" : chunk.Text;
-                            string codePoints = string.Concat(chunk.Text.Take(60).Select(c =>
-                                c < 0x20 || c == 0x7F || (c >= 0x80 && c <= 0x9F)
-                                    ? $"\\u{(int)c:X4}"
-                                    : c.ToString()));
-                            Log("Speak.Synthesize",
-                                new Exception($"Failed chunk text (first 60 with escapes): [{codePoints}] " +
-                                              $"| preview: \"{failPreview}\"", ex));
-                            try { TelemetryWriter.Update(false, chunk.VoiceId, "", chunkResolved.TotalStep, chunkResolved.EngineSpeed, chunkResolved.DspRate, 0, double.NaN, 0, 0, TelemetryThreads(chunkResolved), 0, ex.Message); } catch { }
-                            return SapiConstants.E_FAIL;
-                        }
-
-                        // Prefetch next synth chunk with ITS own per-fragment rate.
-                        // Skip the prefetch if the client has already signaled ABORT —
-                        // the result would be discarded, but the task would hold the
-                        // adapter's _ttsGate for several seconds and stall the next
-                        // Speak that the client is presumably about to start.
-                        if (nextSynthIdx < synthIndices.Count
-                            && (getActions(sitePtr) & SapiConstants.SPVES_ABORT) == 0)
-                        {
-                            prefetchCts?.Dispose();
-                            prefetchCts = CancellationTokenSource.CreateLinkedTokenSource(speakToken);
-                            var nextChunkExec = (SpeakChunkExec)execPlan[synthIndices[nextSynthIdx]];
-                            currentSynth = StartSynthForChunk(nextChunkExec, adapter, _voiceId, globalSettings, resolved, siteRate, prefetchCts.Token);
-                            currentSynthRate = siteRate;
-                            nextSynthIdx++;
-                        }
-
                         float chunkVolScale = string.Equals(chunk.VoiceId, _voiceId, StringComparison.OrdinalIgnoreCase)
                             ? volumeScale
                             : Math.Clamp(siteVolumePct / 100f * SpeechRate.VolumeScale(chunkResolved.VolumeTrimDb), 0f, 4f);
 
-                        // Site volume × the fragment's own: SSML <prosody volume>,
-                        // SAPI <volume>, and <emph> (review item 50).
-                        ApplyVolume(pcm, chunkVolScale * chunk.Gain);
-                        EmitSentenceBoundary(addEvents, sitePtr, chunk, pcm.Length, totalStreamBytes);
-                        EmitWordBoundaries(addEvents, sitePtr, chunk, pcm.Length, totalStreamBytes);
+                        if (WindowsEngineManager.IsStreamingVoice(chunk.VoiceId) && currentSynth is null)
+                        {
+                            // True streaming path (Phonon 31M): decode + DSP + progressive boundaries + write per ~640 ms block.
+                            int streamHr = SpeakStreamingChunk(
+                                chunk, chunkResolved, siteRate, targetRate, bytesPerSecond,
+                                chunkVolScale, firstSynthStartMs, ref rollingRtf, ref chunksDone,
+                                ref totalStreamBytes, ref abortedSpeak,
+                                sitePtr, addEvents, getActions, write, speakCts);
+                            if (streamHr < 0)
+                            {
+                                try { speakCts.Cancel(); } catch { }
+                                return streamHr;
+                            }
+                            if (abortedSpeak) goto AfterSpeakLoop;
 
-                        // Count what was written, not what was meant to be: an
-                        // abort mid-chunk used to add the whole chunk (review item 35).
-                        int hr = StreamPcm(pcm, sitePtr, getActions, write, out ulong chunkWritten);
-                        if (hr < 0)
-                        {
-                            try { speakCts.Cancel(); } catch { }
-                            return hr;
+                            if (nextSynthIdx < synthIndices.Count
+                                && (getActions(sitePtr) & SapiConstants.SPVES_ABORT) == 0)
+                            {
+                                var nextChunkExec = (SpeakChunkExec)execPlan[synthIndices[nextSynthIdx]];
+                                if (!WindowsEngineManager.IsStreamingVoice(nextChunkExec.VoiceId))
+                                {
+                                    prefetchCts?.Dispose();
+                                    prefetchCts = CancellationTokenSource.CreateLinkedTokenSource(speakToken);
+                                    currentSynth = StartSynthForChunk(nextChunkExec, _voiceId, globalSettings, resolved, siteRate, targetRate, prefetchCts.Token);
+                                    currentSynthRate = siteRate;
+                                }
+                                nextSynthIdx++;
+                            }
                         }
-                        totalStreamBytes += chunkWritten;
-                        if ((getActions(sitePtr) & SapiConstants.SPVES_ABORT) != 0)
+                        else
                         {
-                            abortedSpeak = true;
-                            try { speakCts.Cancel(); } catch { }
-                            goto AfterSpeakLoop;
+                            // Batch chunk path (Supertonic, Phonikud-Piper, Kokoro with exact WordTimings, BlueTTS).
+                            if (currentSynth is null)
+                            {
+                                prefetchCts?.Dispose();
+                                prefetchCts = CancellationTokenSource.CreateLinkedTokenSource(speakToken);
+                                currentSynth = StartSynthForChunk(chunk, _voiceId, globalSettings, resolved, siteRate, targetRate, prefetchCts.Token);
+                                currentSynthRate = siteRate;
+                            }
+
+                            ProcessedChunk processed;
+                            long synthEndMs;
+                            try
+                            {
+                                var sw = System.Diagnostics.Stopwatch.StartNew();
+
+                                int waitedMs = 0;
+                                bool completed = false;
+                                bool aborted = false;
+                                int ceilingMs = _testSynthHardTimeoutMs > 0 ? _testSynthHardTimeoutMs : SynthHardTimeoutMs;
+                                while (waitedMs < ceilingMs)
+                                {
+                                    if (currentSynth.Wait(50)) { completed = true; break; }
+                                    waitedMs += 50;
+                                    if ((getActions(sitePtr) & SapiConstants.SPVES_ABORT) != 0)
+                                    {
+                                        Trace("Speak", $"abort observed during synth wait ({waitedMs}ms)");
+                                        try { speakCts.Cancel(); } catch { }
+                                        try { currentSynth.Wait(SynthCancelGraceMs); } catch { }
+                                        aborted = true;
+                                        abortedSpeak = true;
+                                        break;
+                                    }
+                                }
+
+                                if (aborted) goto AfterSpeakLoop;
+
+                                if (!completed)
+                                {
+                                    try { speakCts.Cancel(); } catch { }
+                                    string hangPreview = Truncate(chunk.Text, 60);
+                                    string hangCodePoints = string.Concat(chunk.Text.Take(60).Select(c =>
+                                        c < 0x20 || c == 0x7F || (c >= 0x80 && c <= 0x9F)
+                                            ? $"\\u{(int)c:X4}"
+                                            : c.ToString()));
+                                    Log("Speak.SynthHang", new TimeoutException(
+                                        $"Synth wait exceeded {SynthHardTimeoutMs} ms for '{hangPreview}' " +
+                                        $"(first 60 with escapes: [{hangCodePoints}]). Forcing session rebuild."));
+                                    try { WindowsEngineManager.RequestSessionRebuild(); } catch { }
+                                    try
+                                    {
+                                        TelemetryWriter.Update(false, chunk.VoiceId, "",
+                                            chunkResolved.TotalStep, chunkResolved.EngineSpeed, chunkResolved.DspRate,
+                                            0, double.NaN, 0, 0, TelemetryThreads(chunkResolved), 0,
+                                            $"Synth hang > {SynthHardTimeoutMs / 1000}s — session reset queued");
+                                    }
+                                    catch { }
+                                    return SapiConstants.E_FAIL;
+                                }
+
+                                processed = currentSynth.Result;
+                                currentSynth = null;
+                                synthEndMs = Environment.TickCount64;
+                                chunksDone++;
+
+                                short[] pcm = processed.Pcm;
+                                IReadOnlyList<WordTiming>? wordTimings = processed.WordTimings;
+                                if (currentSynthRate != siteRate)
+                                {
+                                    int oldLen = pcm.Length;
+                                    pcm = Restretch(pcm, currentSynthRate, siteRate, chunk.RateAdj, chunk.VoiceId, chunkResolved, targetRate);
+                                    if (wordTimings is { Count: > 0 } && oldLen > 0)
+                                        wordTimings = ChunkPostProcessor.TransformWordTimings(wordTimings, 0, oldLen, pcm.Length);
+                                    Trace("Speak", $"chunk {chunksDone} was synthesised at rate {currentSynthRate}; re-stretched to {siteRate}");
+                                }
+
+                                var (s, st) = ComputeSpeed(siteRate, chunk.RateAdj, chunk.VoiceId, chunkResolved);
+                                double audioSec = targetRate > 0 ? (double)pcm.Length / targetRate : 0;
+                                double synthSec = sw.ElapsedMilliseconds / 1000.0;
+                                double chunkRtf = audioSec > 0 ? synthSec / audioSec : double.NaN;
+                                rollingRtf = double.IsNaN(rollingRtf) ? chunkRtf : rollingRtf * 0.7 + chunkRtf * 0.3;
+                                Trace("Speak", $"chunk {chunksDone}: {pcm.Length} samples ({audioSec:F2}s @ {targetRate}Hz) [synth wait {sw.ElapsedMilliseconds}ms, synth={s:F2} stretch={st:F2} rtf={chunkRtf:F2}]");
+
+                                try
+                                {
+                                    double firstByte = chunksDone == 1 ? (synthEndMs - firstSynthStartMs) : 0;
+                                    TelemetryWriter.Update(true, chunk.VoiceId, chunk.Text ?? "",
+                                        chunkResolved.TotalStep, chunkResolved.EngineSpeed, chunkResolved.DspRate,
+                                        firstByte, rollingRtf, 1, 0, TelemetryThreads(chunkResolved), 0, "");
+                                }
+                                catch { }
+
+                                // Prefetch next batch chunk while streaming current PCM.
+                                if (nextSynthIdx < synthIndices.Count
+                                    && (getActions(sitePtr) & SapiConstants.SPVES_ABORT) == 0)
+                                {
+                                    var nextChunkExec = (SpeakChunkExec)execPlan[synthIndices[nextSynthIdx]];
+                                    if (!WindowsEngineManager.IsStreamingVoice(nextChunkExec.VoiceId))
+                                    {
+                                        prefetchCts?.Dispose();
+                                        prefetchCts = CancellationTokenSource.CreateLinkedTokenSource(speakToken);
+                                        currentSynth = StartSynthForChunk(nextChunkExec, _voiceId, globalSettings, resolved, siteRate, targetRate, prefetchCts.Token);
+                                        currentSynthRate = siteRate;
+                                    }
+                                    nextSynthIdx++;
+                                }
+
+                                ApplyVolume(pcm, chunkVolScale * chunk.Gain);
+                                EmitChunkBoundaries(addEvents, sitePtr, chunk, pcm.Length, totalStreamBytes, wordTimings);
+
+                                int hr = StreamPcm(pcm, bytesPerSecond, sitePtr, getActions, write, out ulong chunkWritten);
+                                if (hr < 0)
+                                {
+                                    try { speakCts.Cancel(); } catch { }
+                                    return hr;
+                                }
+                                totalStreamBytes += chunkWritten;
+                                if ((getActions(sitePtr) & SapiConstants.SPVES_ABORT) != 0)
+                                {
+                                    abortedSpeak = true;
+                                    try { speakCts.Cancel(); } catch { }
+                                    goto AfterSpeakLoop;
+                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                if (IsCancellation(ex, speakCts))
+                                {
+                                    abortedSpeak = true;
+                                    Trace("Speak", "synth cancelled by abort — breaking to drain");
+                                    goto AfterSpeakLoop;
+                                }
+                                string failPreview = Truncate(chunk.Text, 200);
+                                string codePoints = string.Concat(chunk.Text.Take(60).Select(c =>
+                                    c < 0x20 || c == 0x7F || (c >= 0x80 && c <= 0x9F)
+                                        ? $"\\u{(int)c:X4}"
+                                        : c.ToString()));
+                                Log("Speak.Synthesize",
+                                    new Exception($"Failed chunk text (first 60 with escapes): [{codePoints}] " +
+                                                  $"| preview: \"{failPreview}\"", ex));
+                                try { TelemetryWriter.Update(false, chunk.VoiceId, "", chunkResolved.TotalStep, chunkResolved.EngineSpeed, chunkResolved.DspRate, 0, double.NaN, 0, 0, TelemetryThreads(chunkResolved), 0, ex.Message); } catch { }
+                                return SapiConstants.E_FAIL;
+                            }
                         }
 
                         uint chunkInterSilence = (uint)Math.Max(0, chunkResolved.InterChunkSilenceMs);
                         if (chunkInterSilence > 0 && i + 1 < execPlan.Count && execPlan[i + 1] is SpeakChunkExec && !chunk.SkipInterChunkGap)
                         {
-                            int silHr = WriteSilence(chunkInterSilence, sitePtr, getActions, write, out ulong silWritten);
+                            int silHr = WriteSilence(chunkInterSilence, targetRate, bytesPerSecond, sitePtr, getActions, write, out ulong silWritten);
                             totalStreamBytes += silWritten;
                             if (silHr < 0) { try { speakCts.Cancel(); } catch { } return silHr; }
                         }
@@ -673,7 +649,7 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
                     }
                     case SpeakSilenceItem sil:
                     {
-                        int silHr = WriteSilence(sil.Milliseconds, sitePtr, getActions, write, out ulong silWritten);
+                        int silHr = WriteSilence(sil.Milliseconds, targetRate, bytesPerSecond, sitePtr, getActions, write, out ulong silWritten);
                         totalStreamBytes += silWritten;
                         if (silHr < 0) { try { speakCts.Cancel(); } catch { } return silHr; }
                         break;
@@ -684,34 +660,23 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
                 }
             }
             AfterSpeakLoop:
-            // Cancel the token unconditionally on loop exit — completed prefetches
-            // are unaffected (cancelling a finished token is a no-op); in-flight
-            // prefetches that we won't consume unwind fast. This is the orphan
-            // safety net for any code path that reaches here without going
-            // through the abort branch (eg. normal completion where the very
-            // last prefetch was launched then unused due to skip-arithmetic).
             try { speakCts.Cancel(); } catch { }
 
             if (!abortedSpeak && (getActions(sitePtr) & SapiConstants.SPVES_ABORT) != 0)
                 abortedSpeak = true;
 
-            // Tail flush silence: pad the end of the audio with silence so that any
-            // hardware-buffer cut lands in silence, not in the last word. Skip after
-            // SPVES_ABORT so Stop returns promptly without writing extra silence.
             if (chunksDone > 0 && !abortedSpeak)
             {
-                uint padMs = TailPadMs(resolved.TailSilenceMs, totalStreamBytes);
+                uint padMs = TailPadMs(resolved.TailSilenceMs, totalStreamBytes, bytesPerSecond);
                 Trace("Speak", $"tail pad {padMs}ms");
-                int padHr = WriteSilence(padMs, sitePtr, getActions, write, out ulong padWritten);
+                int padHr = WriteSilence(padMs, targetRate, bytesPerSecond, sitePtr, getActions, write, out ulong padWritten);
                 totalStreamBytes += padWritten;
                 if (padHr < 0) return padHr;
             }
 
             EmitEndOfStream(addEvents, sitePtr, totalStreamBytes);
 
-            // Drain wait: do NOT return from Speak until the audio device has had
-            // time to actually pull through what's still in SAPI's buffer.
-            double totalAudioMs = (double)totalStreamBytes / BytesPerSecond * 1000.0;
+            double totalAudioMs = bytesPerSecond > 0 ? (double)totalStreamBytes / bytesPerSecond * 1000.0 : 0;
             long elapsedSinceFirstWriteMs = _firstWriteTickMs > 0
                 ? Environment.TickCount64 - _firstWriteTickMs
                 : 0;
@@ -733,7 +698,7 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
                 Trace("Speak", $"drained {sleptMs}ms (audio={totalAudioMs:F0}ms, sinceFirstWrite={elapsedSinceFirstWriteMs}ms)");
             }
 
-            Trace("Speak", $"complete: {chunksDone} chunk(s), {totalStreamBytes} bytes total");
+            Trace("Speak", $"complete: {chunksDone} chunk(s), {totalStreamBytes} bytes total @ {targetRate}Hz");
             return SapiConstants.S_OK;
             }
             finally
@@ -745,28 +710,195 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
         catch (Exception ex) { Log("Speak", ex); try { TelemetryWriter.Update(false, _voiceId, "", 0, 0, 0, 0, double.NaN, 0, 0, 0, 0, ex.Message); } catch { } return SapiConstants.E_FAIL; }
         finally
         {
-            // Always mark the engine idle. Every early return (no plan items,
-            // bookmarks-only, abort-before-launch, synth E_FAIL, hang timeout)
-            // must clear the Monitor's "CurrentText" so it doesn't strand on
-            // the last chunk forever.
-            try { TelemetryWriter.MarkIdle(); } catch { /* swallow */ }
+            try { TelemetryWriter.MarkIdle(); } catch { }
             if (sitePtr != IntPtr.Zero) Marshal.Release(sitePtr);
             if (unkPtr != IntPtr.Zero) Marshal.Release(unkPtr);
         }
     }
 
-    /// <summary>
-    /// One synthesis chunk, plus everything needed to say where it came from.
-    ///
-    /// <c>FragmentSourceOffset</c> is the SAPI fragment's offset in the client's
-    /// text. <c>Offsets</c> maps an index in THIS CHUNK all the way back to the
-    /// fragment's source text, having already composed the chunker's whitespace
-    /// normalisation with the pronunciation and sanitizer rewrites.
-    ///
-    /// The two live in different coordinate spaces and must never be added
-    /// together — doing exactly that was R-2. Go through
-    /// <see cref="SourceOffsetAt"/>, which crosses the spaces via the map.
-    /// </summary>
+    // --------------------------------------------------------- Streaming Phonon chunk path
+
+    private unsafe int SpeakStreamingChunk(
+        SpeakChunkExec chunk,
+        EngineSettings chunkResolved,
+        int siteRate,
+        int targetRate,
+        int bytesPerSecond,
+        float chunkVolScale,
+        long firstSynthStartMs,
+        ref double rollingRtf,
+        ref int chunksDone,
+        ref ulong totalStreamBytes,
+        ref bool abortedSpeak,
+        IntPtr sitePtr,
+        delegate* unmanaged[Stdcall]<IntPtr, SPEVENT*, uint, int> addEvents,
+        delegate* unmanaged[Stdcall]<IntPtr, uint> getActions,
+        delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, uint*, int> write,
+        CancellationTokenSource speakCts)
+    {
+        var (synthSpeed, stretch) = ComputeSpeed(siteRate, chunk.RateAdj, chunk.VoiceId, chunkResolved);
+        double totalPitchSemitones = ComputeTotalPitchSemitones(chunkResolved, chunk.PitchFactor);
+        double effectiveSpeed = synthSpeed * stretch;
+        long chunkStartFrame = (long)(totalStreamBytes / BlockAlign);
+
+        var boundaryPlanner = new StreamingBoundaryPlanner(
+            chunk.Text, chunk.Offsets, (int)chunk.FragmentSourceOffset,
+            chunkStartFrame, targetRate, effectiveSpeed);
+        StreamingChunkPostProcessor? post = null;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        long totalChunkSamples = 0;
+        bool reportedFirstBlock = false;
+        var plannedEvents = new List<BoundaryEvent>(16);
+
+        try
+        {
+            var enumerator = WindowsEngineManager.SynthesizeStreamAsync(chunk.VoiceId, chunk.Text, chunkResolved, speakCts.Token)
+                .GetAsyncEnumerator(speakCts.Token);
+            Task<bool>? pendingMove = null;
+            try
+            {
+                while (true)
+                {
+                    if ((getActions(sitePtr) & SapiConstants.SPVES_ABORT) != 0)
+                    {
+                        abortedSpeak = true;
+                        try { speakCts.Cancel(); } catch { }
+                        return SapiConstants.S_OK;
+                    }
+
+                    var moveTask = enumerator.MoveNextAsync().AsTask();
+                    pendingMove = moveTask;
+                    int waitedMs = 0;
+                    int ceilingMs = _testSynthHardTimeoutMs > 0 ? _testSynthHardTimeoutMs : SynthHardTimeoutMs;
+                    bool completed = false;
+                    while (waitedMs < ceilingMs)
+                    {
+                        if (moveTask.Wait(50)) { completed = true; pendingMove = null; break; }
+                        waitedMs += 50;
+                        if ((getActions(sitePtr) & SapiConstants.SPVES_ABORT) != 0)
+                        {
+                            abortedSpeak = true;
+                            try { speakCts.Cancel(); } catch { }
+                            try
+                            {
+                                if (moveTask.Wait(SynthCancelGraceMs))
+                                    pendingMove = null;
+                            }
+                            catch { pendingMove = null; }
+                            return SapiConstants.S_OK;
+                        }
+                    }
+
+                    if (!completed)
+                    {
+                        try { speakCts.Cancel(); } catch { }
+                        try { WindowsEngineManager.RequestSessionRebuild(); } catch { }
+                        Log("Speak.StreamHang", new TimeoutException($"Streaming block wait exceeded {ceilingMs} ms."));
+                        return SapiConstants.E_FAIL;
+                    }
+
+                    if (!moveTask.GetAwaiter().GetResult()) break;
+                    var block = enumerator.Current;
+                    post ??= new StreamingChunkPostProcessor(
+                        block.SampleRate > 0 ? block.SampleRate : targetRate,
+                        targetRate,
+                        stretch,
+                        totalPitchSemitones,
+                        gain: 1.0f,
+                        chunk.KeepLeadMs,
+                        chunk.KeepTrailMs);
+
+                    short[] outPcm = post.ProcessBlock(block.Pcm);
+                    if (outPcm.Length > 0)
+                    {
+                        ApplyVolume(outPcm, chunkVolScale * chunk.Gain);
+                        long blockStartFrame = (long)(totalStreamBytes / BlockAlign);
+                        plannedEvents.Clear();
+                        boundaryPlanner.PlanBlock(plannedEvents, blockStartFrame, outPcm.Length, isFinal: false);
+                        EmitPlannedBoundaries(addEvents, sitePtr, plannedEvents);
+
+                        if (!reportedFirstBlock && chunksDone == 0)
+                        {
+                            reportedFirstBlock = true;
+                            double firstByteMs = Environment.TickCount64 - firstSynthStartMs;
+                            try
+                            {
+                                TelemetryWriter.Update(true, chunk.VoiceId, chunk.Text ?? "",
+                                    chunkResolved.TotalStep, chunkResolved.EngineSpeed, chunkResolved.DspRate,
+                                    firstByteMs, rollingRtf, 1, 0, TelemetryThreads(chunkResolved), 0, "");
+                            }
+                            catch { }
+                        }
+
+                        int hr = StreamPcm(outPcm, bytesPerSecond, sitePtr, getActions, write, out ulong written);
+                        if (hr < 0) return hr;
+                        totalStreamBytes += written;
+                        totalChunkSamples += (long)(written / BlockAlign);
+                    }
+                }
+
+                // Flush streaming post-processor and remaining boundaries.
+                if (post is not null && !abortedSpeak)
+                {
+                    short[] tail = post.Flush();
+                    long tailStartFrame = (long)(totalStreamBytes / BlockAlign);
+                    plannedEvents.Clear();
+                    boundaryPlanner.PlanBlock(plannedEvents, tailStartFrame, tail.Length, isFinal: true);
+                    EmitPlannedBoundaries(addEvents, sitePtr, plannedEvents);
+                    if (tail.Length > 0)
+                    {
+                        ApplyVolume(tail, chunkVolScale * chunk.Gain);
+                        int hr = StreamPcm(tail, bytesPerSecond, sitePtr, getActions, write, out ulong written);
+                        if (hr < 0) return hr;
+                        totalStreamBytes += written;
+                        totalChunkSamples += (long)(written / BlockAlign);
+                    }
+                }
+            }
+            finally
+            {
+                if (pendingMove is not null && !pendingMove.IsCompleted)
+                {
+                    // Never call DisposeAsync concurrently with an in-flight MoveNextAsync:
+                    // defer disposal until the wedged or cancelling move unwinds.
+                    DeferAsyncDispose(pendingMove, enumerator);
+                }
+                else
+                {
+                    try { enumerator.DisposeAsync().AsTask().Wait(1000); } catch { }
+                }
+            }
+
+            chunksDone++;
+            double audioSec = targetRate > 0 ? (double)totalChunkSamples / targetRate : 0;
+            double synthSec = sw.ElapsedMilliseconds / 1000.0;
+            double chunkRtf = audioSec > 0 ? synthSec / audioSec : double.NaN;
+            rollingRtf = double.IsNaN(rollingRtf) ? chunkRtf : rollingRtf * 0.7 + chunkRtf * 0.3;
+            Trace("Speak", $"streaming chunk {chunksDone}: {totalChunkSamples} samples ({audioSec:F2}s @ {targetRate}Hz) [wall {sw.ElapsedMilliseconds}ms, stretch={stretch:F2} rtf={chunkRtf:F2}]");
+            try
+            {
+                TelemetryWriter.Update(true, chunk.VoiceId, chunk.Text ?? "",
+                    chunkResolved.TotalStep, chunkResolved.EngineSpeed, chunkResolved.DspRate,
+                    0, rollingRtf, 1, 0, TelemetryThreads(chunkResolved), 0, "");
+            }
+            catch { }
+            return SapiConstants.S_OK;
+        }
+        catch (Exception ex)
+        {
+            if (IsCancellation(ex, speakCts))
+            {
+                abortedSpeak = true;
+                return SapiConstants.S_OK;
+            }
+            Log("Speak.SynthesizeStream", ex);
+            try { TelemetryWriter.Update(false, chunk.VoiceId, "", chunkResolved.TotalStep, chunkResolved.EngineSpeed, chunkResolved.DspRate, 0, double.NaN, 0, 0, TelemetryThreads(chunkResolved), 0, ex.Message); } catch { }
+            return SapiConstants.E_FAIL;
+        }
+    }
+
+    // --------------------------------------------------------- Chunk execution & skip
+
     private sealed record SpeakChunkExec(
         string Text,
         uint FragmentSourceOffset,
@@ -778,39 +910,9 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
         string VoiceId,
         int KeepLeadMs = -1,
         int KeepTrailMs = -1,
-        bool SkipInterChunkGap = false)
-    {
-        /// <summary>Absolute offset in the client's text of a position within this chunk.</summary>
-        public uint SourceOffsetAt(int indexInChunk) =>
-            FragmentSourceOffset + (uint)Offsets.ToSource(indexInChunk);
+        bool SkipInterChunkGap = false,
+        bool AllowInlineCodeSwitch = false);
 
-        /// <summary>
-        /// How many source characters a span of this chunk covers — the length a
-        /// client should highlight. "kilograms" is nine characters of spoken text
-        /// but covers the two the user typed.
-        /// </summary>
-        public int SourceLengthAt(int indexInChunk, int lengthInChunk)
-        {
-            int length = Offsets.SourceSpanLength(indexInChunk, lengthInChunk);
-            if (length > 0 || lengthInChunk <= 0) return length;
-
-            // The span sits entirely inside one substitution, so it covers no
-            // distinct source range of its own ("kg" → "kilo grams" splits into two
-            // spoken words over one source token). Report a single character at the
-            // right place rather than a zero-width selection that clients render as
-            // nothing at all.
-            int start = Offsets.ToSource(indexInChunk);
-            return start < Offsets.SourceLength ? 1 : 0;
-        }
-    }
-
-    /// <summary>
-    /// Returns true if <paramref name="ex"/> is (or wraps) an
-    /// <see cref="OperationCanceledException"/> tied to a cancelled token —
-    /// the shape Task.Result throws when the underlying lambda observed
-    /// the cancellation. Used by Speak's synth-result catch so a SAPI ABORT
-    /// is treated as a graceful exit, not a synth failure → E_FAIL.
-    /// </summary>
     private static bool IsCancellation(Exception ex, CancellationTokenSource cts)
     {
         if (!cts.IsCancellationRequested) return false;
@@ -825,16 +927,10 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
         return false;
     }
 
-    /// <summary>
-    /// Skip <paramref name="skipCount"/> sentences forward (positive) or backward (negative)
-    /// from the current position. Updates <paramref name="i"/> to the new index in the
-    /// exec plan and re-prefetches the next synthesis. Skipping forward through bookmarks
-    /// still emits them; skipping backward reverses to a previous SpeakChunkExec.
-    /// </summary>
     private static int ApplySkip(List<object> execPlan, ref int i, int skipCount,
-        ref int nextSynthIdx, List<int> synthIndices, SupertonicAdapter adapter, string baseVoiceId, EngineSettings globalSettings, int siteRate,
-        ref Task<short[]> currentSynth, ref int currentSynthRate, ref CancellationTokenSource? prefetchCts,
-        EngineSettings resolved, CancellationToken speakToken)
+        ref int nextSynthIdx, List<int> synthIndices, string baseVoiceId, EngineSettings globalSettings,
+        int siteRate, int targetRate, ref Task<ProcessedChunk>? currentSynth, ref int currentSynthRate,
+        ref CancellationTokenSource? prefetchCts, EngineSettings resolved, CancellationToken speakToken)
     {
         int actuallySkipped = 0;
         int direction = Math.Sign(skipCount);
@@ -846,11 +942,10 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
             if (execPlan[i] is SpeakChunkExec) { actuallySkipped++; remaining--; }
         }
 
-        // Skipping forward past the final chunk finishes the utterance rather than
-        // replaying the last chunk.
         if (direction > 0 && remaining > 0)
         {
             try { prefetchCts?.Cancel(); } catch { }
+            currentSynth = null;
             nextSynthIdx = synthIndices.Count;
             i = execPlan.Count;
             return actuallySkipped;
@@ -859,129 +954,115 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
         if (direction < 0) actuallySkipped = -actuallySkipped;
         if (actuallySkipped == 0)
         {
-            // No movement (e.g. backward skip at start of stream): keep currentSynth
-            // and step back 1 so the for-loop increment lands back on i.
             i--;
             return 0;
         }
 
-        // Cancel the superseded prefetch immediately so it does not hold _ttsGate.
         try { prefetchCts?.Cancel(); } catch { }
         prefetchCts?.Dispose();
         prefetchCts = CancellationTokenSource.CreateLinkedTokenSource(speakToken);
 
-        // Re-align nextSynthIdx so the prefetch picks up from the new position
-        int searchI = i; // ref-locals can't be captured by lambdas — copy first
+        int searchI = i;
         int currentSynthIdx = synthIndices.IndexOf(searchI);
         if (currentSynthIdx < 0)
         {
-            // i is between SpeakChunkExec items — point at the next one
             currentSynthIdx = synthIndices.FindIndex(idx => idx > searchI);
             if (currentSynthIdx < 0) currentSynthIdx = synthIndices.Count;
         }
-        nextSynthIdx = currentSynthIdx; // currentSynth is stale; replace it with the new chunk's
+        nextSynthIdx = currentSynthIdx;
 
         if (currentSynthIdx < synthIndices.Count)
         {
             var nextExec = (SpeakChunkExec)execPlan[synthIndices[currentSynthIdx]];
-            currentSynth = StartSynthForChunk(nextExec, adapter, baseVoiceId, globalSettings, resolved, siteRate, prefetchCts.Token);
+            currentSynth = WindowsEngineManager.IsStreamingVoice(nextExec.VoiceId)
+                ? null
+                : StartSynthForChunk(nextExec, baseVoiceId, globalSettings, resolved, siteRate, targetRate, prefetchCts.Token);
             currentSynthRate = siteRate;
             nextSynthIdx = currentSynthIdx + 1;
             i = synthIndices[currentSynthIdx] - 1;
         }
         else
         {
+            currentSynth = null;
             i = execPlan.Count;
         }
         return actuallySkipped;
     }
 
-    private static (float synthSpeed, double stretchFactor) ComputeSpeed(int siteRate, int fragRate, EngineSettings s) =>
-        SpeechRate.Compute(s.EngineSpeed, s.DspRate, s.RateClampCeiling, siteRate + fragRate);
+    private static (float synthSpeed, double stretchFactor) ComputeSpeed(
+        int siteRate, int fragRate, string voiceId, EngineSettings s)
+    {
+        var desc = EngineCapabilities.For(WindowsEngineManager.ResolveVoiceEngine(voiceId));
+        return desc.ComputeRate(s.EngineSpeed, s.DspRate, s.RateClampCeiling, siteRate + fragRate);
+    }
 
-    private static Task<short[]> StartSynthForChunk(
+    private static double ComputeTotalPitchSemitones(EngineSettings resolved, double fragmentPitchFactor)
+    {
+        double configured = Math.Clamp(resolved.PitchSemitones, PitchShift.MinSemitones, PitchShift.MaxSemitones);
+        double fragSt = fragmentPitchFactor > 0 && Math.Abs(fragmentPitchFactor - 1.0) > 0.0001
+            ? 12.0 * Math.Log2(fragmentPitchFactor)
+            : 0.0;
+        return Math.Clamp(configured + fragSt, PitchShift.MinSemitones, PitchShift.MaxSemitones);
+    }
+
+    private static Task<ProcessedChunk> StartSynthForChunk(
         SpeakChunkExec chunk,
-        SupertonicAdapter baseAdapter,
         string baseVoiceId,
         EngineSettings globalSettings,
         EngineSettings baseResolved,
         int siteRate,
+        int targetRate,
         CancellationToken token)
     {
         bool sameVoice = string.Equals(chunk.VoiceId, baseVoiceId, StringComparison.OrdinalIgnoreCase);
-        var chunkAdapter = sameVoice ? baseAdapter : GetAdapter(chunk.VoiceId);
         var chunkResolved = sameVoice ? baseResolved : globalSettings.ResolveFor(chunk.VoiceId);
-        return StartSynth(chunkAdapter, chunk, siteRate, chunkResolved, token);
-    }
-
-    /// <summary>
-    /// Synthesise one chunk on a worker thread: the model at the speed it can
-    /// take, edge-silence trim, then single-pass DSP stretch + pitch.
-    /// </summary>
-    private static Task<short[]> StartSynth(SupertonicAdapter adapter, SpeakChunkExec chunk, int siteRate,
-        EngineSettings resolved, CancellationToken token)
-    {
-        var (synthSpeed, stretch) = ComputeSpeed(siteRate, chunk.RateAdj, resolved);
-        int totalStep = Math.Max(1, resolved.TotalStep);
-        float silenceSec = Math.Clamp(resolved.SynthesisSilenceSec, 0f, 2f);
-        double configuredPitch = PitchShift.SemitonesToFactor(
-            Math.Clamp(resolved.PitchSemitones, PitchShift.MinSemitones, PitchShift.MaxSemitones));
-        double totalPitch = configuredPitch * chunk.PitchFactor;
+        var (synthSpeed, stretch) = ComputeSpeed(siteRate, chunk.RateAdj, chunk.VoiceId, chunkResolved);
+        double totalPitchSemitones = ComputeTotalPitchSemitones(chunkResolved, chunk.PitchFactor);
 
         return Task.Run(() =>
         {
-            var raw = adapter.Synthesize(chunk.Text, totalStep: totalStep, speed: synthSpeed,
-                cancellationToken: token, lang: chunk.Lang, silenceSec: silenceSec);
-            if (chunk.KeepLeadMs >= 0 || chunk.KeepTrailMs >= 0)
-                raw = EdgeSilence.Trim(raw, SampleRate, chunk.KeepLeadMs, chunk.KeepTrailMs);
-            return PitchShift.Apply(raw, stretch, totalPitch, SampleRate);
+            var raw = WindowsEngineManager.SynthesizeDetailed(
+                chunk.VoiceId, chunk.Text, chunk.Lang, synthSpeed,
+                chunkResolved, chunk.AllowInlineCodeSwitch, token);
+            int sourceRate = raw.SampleRate > 0 ? raw.SampleRate : targetRate;
+            return ChunkPostProcessor.Process(
+                raw.Pcm,
+                sourceRate,
+                targetRate,
+                stretch,
+                totalPitchSemitones,
+                gain: 1.0f,
+                chunk.KeepLeadMs,
+                chunk.KeepTrailMs,
+                raw.WordTimings);
         }, token);
     }
 
-    /// <summary>
-    /// A chunk rendered at <paramref name="fromRate"/>, played at
-    /// <paramref name="toRate"/>: the ratio of the two total speeds, applied as
-    /// one more pitch-preserving stretch. The model's part of the speed is
-    /// already baked in, so this is the only lever left once the audio exists.
-    /// </summary>
-    private static short[] Restretch(short[] pcm, int fromRate, int toRate, int fragRate, EngineSettings s)
+    private static short[] Restretch(
+        short[] pcm, int fromRate, int toRate, int fragRate, string voiceId, EngineSettings s, int targetRate)
     {
-        var (fromSynth, fromStretch) = ComputeSpeed(fromRate, fragRate, s);
-        var (toSynth, toStretch) = ComputeSpeed(toRate, fragRate, s);
+        var (fromSynth, fromStretch) = ComputeSpeed(fromRate, fragRate, voiceId, s);
+        var (toSynth, toStretch) = ComputeSpeed(toRate, fragRate, voiceId, s);
         double from = fromSynth * fromStretch, to = toSynth * toStretch;
         if (from <= 0 || to <= 0) return pcm;
-        return TimeStretch.Stretch(pcm, Math.Clamp(to / from, 0.5, 2.0), SampleRate);
+        return TimeStretch.Stretch(pcm, Math.Clamp(to / from, 0.5, 2.0), targetRate);
     }
 
-    // <emph>: the model has no emphasis input, so it is approximated the way a
-    // speaker does it — a little louder (+3 dB) and a little slower.
     private const float EmphasisGain = 1.41f;
     private const int EmphasisRateAdj = -1;
 
-    /// <summary>SAPI pitch units (−10…10) to a frequency ratio: ±10 is ±6 semitones.</summary>
     private static double PitchFactorFor(int middleAdj) =>
         Math.Pow(2.0, Math.Clamp(middleAdj, -10, 10) * 0.6 / 12.0);
 
-    /// <summary>
-    /// The silence appended after an utterance. A configured
-    /// <c>TailSilenceMs</c> of zero or more wins; otherwise a tenth of the
-    /// utterance, between 150 and 700 ms — a long passage keeps the old pad,
-    /// a one-word item stops paying it.
-    /// </summary>
-    private static uint TailPadMs(int configuredMs, ulong audioBytes)
+    private static uint TailPadMs(int configuredMs, ulong audioBytes, int bytesPerSecond)
     {
         if (configuredMs >= 0) return (uint)Math.Min(configuredMs, 2000);
-        double audioMs = audioBytes * 1000.0 / BytesPerSecond;
+        double audioMs = bytesPerSecond > 0 ? audioBytes * 1000.0 / bytesPerSecond : 0;
         return (uint)Math.Clamp(audioMs / 10.0, 150.0, 700.0);
     }
 
     private const int DrainFloorMs = 250;
 
-    /// <summary>
-    /// The thread count telemetry reports: the live session's, or before there
-    /// is one the configured value, rather than the -1 that means "no session"
-    /// (review item 68: the first snapshot of every process said -1).
-    /// </summary>
     private static int TelemetryThreads(EngineSettings resolved) =>
         SupertonicAdapter.EffectiveIntraOpThreads >= 0
             ? SupertonicAdapter.EffectiveIntraOpThreads
@@ -993,14 +1074,14 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
     private static void ApplyVolume(short[] pcm, float scale) =>
         SpeechRate.ApplyGain(pcm, scale);
 
-    private unsafe int WriteSilence(uint ms, IntPtr sitePtr,
+    private unsafe int WriteSilence(uint ms, int targetRate, int bytesPerSecond, IntPtr sitePtr,
         delegate* unmanaged[Stdcall]<IntPtr, uint> getActions,
         delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, uint*, int> write,
         out ulong totalWritten)
     {
         totalWritten = 0;
         uint clampedMs = Math.Min(ms, MaxSilenceMs);
-        long remainingSamples = (long)SampleRate * clampedMs / 1000L;
+        long remainingSamples = (long)targetRate * clampedMs / 1000L;
         if (remainingSamples <= 0) return SapiConstants.S_OK;
 
         while (remainingSamples > 0)
@@ -1009,7 +1090,7 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
                 return SapiConstants.S_OK;
 
             int sliceSamples = (int)Math.Min(SilenceBuffer.Length, remainingSamples);
-            int hr = StreamPcm(SilenceBuffer, sliceSamples, sitePtr, getActions, write, out ulong chunkWritten);
+            int hr = StreamPcm(SilenceBuffer, sliceSamples, bytesPerSecond, sitePtr, getActions, write, out ulong chunkWritten);
             totalWritten += chunkWritten;
             if (hr < 0) return hr;
             if (chunkWritten < (ulong)(sliceSamples * sizeof(short)))
@@ -1019,79 +1100,84 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
         return SapiConstants.S_OK;
     }
 
-    private static unsafe void EmitSentenceBoundary(
+    // --------------------------------------------------------- Unified BoundaryPlanner emission
+
+    private static unsafe void EmitChunkBoundaries(
         delegate* unmanaged[Stdcall]<IntPtr, SPEVENT*, uint, int> addEvents,
-        IntPtr sitePtr, SpeakChunkExec chunk, int pcmSamples, ulong streamOffsetBytes)
+        IntPtr sitePtr,
+        SpeakChunkExec chunk,
+        int pcmSamples,
+        ulong streamOffsetBytes,
+        IReadOnlyList<WordTiming>? wordTimings)
     {
-        var ev = new SPEVENT
-        {
-            eEventId = SapiConstants.SPEI_SENTENCE_BOUNDARY,
-            elParamType = SapiConstants.SPET_LPARAM_IS_UNDEFINED,
-            ulStreamNum = 0,
-            ullAudioStreamOffset = streamOffsetBytes,
-            wParam = (IntPtr)chunk.SourceLengthAt(0, chunk.Text.Length),
-            lParam = (IntPtr)(int)chunk.SourceOffsetAt(0),
-        };
-        int hr = addEvents(sitePtr, &ev, 1);
-        if (hr < 0) Trace("Speak", $"AddEvents(sentence) hr=0x{hr:X8}");
+        if (chunk.Text.Length == 0 || pcmSamples <= 0) return;
+
+        long streamStartFrame = (long)(streamOffsetBytes / BlockAlign);
+        var planned = new List<BoundaryEvent>(32);
+        BoundaryPlanner.PlanChunk(
+            planned,
+            chunk.Text,
+            chunk.Offsets,
+            (int)chunk.FragmentSourceOffset,
+            pcmSamples,
+            streamStartFrame,
+            wordTimings);
+
+        EmitPlannedBoundaries(addEvents, sitePtr, planned);
     }
 
-    private static unsafe void EmitWordBoundaries(
+    private static unsafe void EmitPlannedBoundaries(
         delegate* unmanaged[Stdcall]<IntPtr, SPEVENT*, uint, int> addEvents,
-        IntPtr sitePtr, SpeakChunkExec chunk, int pcmSamples, ulong streamOffsetBytes)
+        IntPtr sitePtr,
+        List<BoundaryEvent> planned)
     {
-        // Find word spans in chunk.Text and emit one SPEI_WORD_BOUNDARY per word with
-        // proportional audio offset (char_pos / chunk_chars × chunk_audio_bytes).
-        if (chunk.Text.Length == 0 || pcmSamples == 0) return;
+        if (planned.Count == 0) return;
 
-        ulong chunkAudioBytes = (ulong)(pcmSamples * sizeof(short));
-        var events = new List<SPEVENT>();
-        int n = chunk.Text.Length;
-        int pos = 0;
-        while (pos < n)
+        var wordEvents = new List<SPEVENT>(planned.Count);
+        foreach (var ev in planned)
         {
-            while (pos < n && !IsWordChar(chunk.Text[pos])) pos++;
-            if (pos >= n) break;
-            int start = pos;
-            while (pos < n && IsWordChar(chunk.Text[pos])) pos++;
-            int wordLen = pos - start;
-            if (wordLen == 0) continue;
-
-            ulong wordAudioOffset = streamOffsetBytes
-                + (ulong)((long)chunkAudioBytes * start / n);
-            wordAudioOffset &= ~1UL; // align to sample boundary (2 bytes)
-
-            events.Add(new SPEVENT
+            ulong byteOffset = ((ulong)ev.Frame * BlockAlign) & ~1UL;
+            if (ev.Kind == BoundaryKind.Sentence)
             {
-                eEventId = SapiConstants.SPEI_WORD_BOUNDARY,
-                elParamType = SapiConstants.SPET_LPARAM_IS_UNDEFINED,
-                ulStreamNum = 0,
-                ullAudioStreamOffset = wordAudioOffset,
-                wParam = (IntPtr)chunk.SourceLengthAt(start, wordLen),
-                lParam = (IntPtr)(int)chunk.SourceOffsetAt(start),
-            });
+                var sev = new SPEVENT
+                {
+                    eEventId = SapiConstants.SPEI_SENTENCE_BOUNDARY,
+                    elParamType = SapiConstants.SPET_LPARAM_IS_UNDEFINED,
+                    ulStreamNum = 0,
+                    ullAudioStreamOffset = byteOffset,
+                    wParam = (IntPtr)ev.SourceLength,
+                    lParam = (IntPtr)ev.SourceOffset,
+                };
+                int hr = addEvents(sitePtr, &sev, 1);
+                if (hr < 0) Trace("Speak", $"AddEvents(sentence) hr=0x{hr:X8}");
+            }
+            else if (ev.Kind == BoundaryKind.Word)
+            {
+                wordEvents.Add(new SPEVENT
+                {
+                    eEventId = SapiConstants.SPEI_WORD_BOUNDARY,
+                    elParamType = SapiConstants.SPET_LPARAM_IS_UNDEFINED,
+                    ulStreamNum = 0,
+                    ullAudioStreamOffset = byteOffset,
+                    wParam = (IntPtr)ev.SourceLength,
+                    lParam = (IntPtr)ev.SourceOffset,
+                });
+            }
         }
 
-        if (events.Count == 0) return;
-        var arr = events.ToArray();
+        if (wordEvents.Count == 0) return;
+        var arr = wordEvents.ToArray();
         fixed (SPEVENT* p = arr)
         {
             int hr = addEvents(sitePtr, p, (uint)arr.Length);
-            // Every offset, not just the first: the harness asserts they rise
-            // through the passage (review item 80), and this line is the one
-            // place a host-independent reading of them exists.
             Trace("Speak", $"AddEvents(word x{arr.Length}) hr=0x{hr:X8} firstOffset={arr[0].ullAudioStreamOffset} pos={(int)arr[0].lParam} len={(int)arr[0].wParam} offsets={string.Join(',', arr.Select(e => e.ullAudioStreamOffset))}");
         }
     }
-
-    private static bool IsWordChar(char c) => BoundaryPlanner.IsWordChar(c);
 
     private static unsafe void EmitBookmark(
         delegate* unmanaged[Stdcall]<IntPtr, SPEVENT*, uint, int> addEvents,
         IntPtr sitePtr, SpeakBookmarkItem bookmark, ulong streamOffsetBytes)
     {
-        // SAPI bookmark: lParam is a string pointer (the bookmark name), wParam is the
-        // numeric value (atoi if numeric, otherwise 0).
         IntPtr nameUtf16 = Marshal.StringToCoTaskMemUni(bookmark.Name);
         int wInt = int.TryParse(bookmark.Name, out int parsed) ? parsed : 0;
         var ev = new SPEVENT
@@ -1110,11 +1196,6 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
         }
         finally
         {
-            // SAPI copies the string inside AddEvents — the SDK's sample engine
-            // passes stack memory — so it is ours to free. Until 0.3.0 this said
-            // SAPI took ownership, and every bookmark leaked its name: about
-            // 1.6 MB per 2,000 measured, for a reader that bookmarks each
-            // sentence all day (review item 30).
             Marshal.FreeCoTaskMem(nameUtf16);
         }
     }
@@ -1136,63 +1217,25 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
         if (hr < 0) Trace("Speak", $"AddEvents(end-of-stream) hr=0x{hr:X8}");
     }
 
-    /// <summary>
-    /// Wall-clock time of the first successful SAPI Write call within the current
-    /// Speak invocation. Used by the write throttle and the drain wait at end-of-Speak.
-    /// Cleared at Speak entry.
-    /// </summary>
     private long _firstWriteTickMs;
-    /// <summary>
-    /// Cumulative bytes written to SAPI during the current Speak invocation. Used
-    /// alongside <see cref="_firstWriteTickMs"/> to keep our writes paced to roughly
-    /// real-time (so SAPI's buffer never holds more than ~LookaheadMs of audio).
-    /// </summary>
     private long _bytesWrittenThisSpeak;
-
-    /// <summary>
-    /// Maximum bytes we let our writes get ahead of expected playback before we
-    /// throttle. Keeping SAPI's buffer thin makes end-of-Speak drain reliable —
-    /// the audio device finishes pulling within tens of ms of our last write.
-    /// 100 ms is plenty of margin against driver hiccups without making the
-    /// per-chunk pipeline visible to the user.
-    /// </summary>
     private const int LookaheadMs = 100;
-    private const int LookaheadBytes = (BytesPerSecond * LookaheadMs) / 1000;
 
-    /// <summary>
-    /// Whether this process is rendering for a benchmark and has asked for the
-    /// real-time pacing and the end-of-Speak drain to be skipped — see
-    /// <see cref="BenchSwitches"/> for the switch and for why it is pid-keyed.
-    ///
-    /// <para>Process-wide rather than per-instance because the thing it reflects
-    /// is a property of the process, not of a voice: the environment variable is
-    /// read from the process block and every engine instance in the process gets
-    /// the same answer. Concurrent Speaks therefore write the same value and
-    /// cannot race to a different one.</para>
-    ///
-    /// <para><b>False for every real SAPI host, always.</b> Nothing sets the
-    /// variable except the benchmark helper, and the helper can only set it for
-    /// itself. If this is ever observed true in Balabolka, NVDA or Lingoes then
-    /// the guard has failed and R-14 is back — which is why
-    /// <see cref="Telemetry.TelemetryWriter"/> publishes it rather than leaving
-    /// it to be inferred from a log line nobody reads.</para>
-    /// </summary>
     internal static volatile bool UnpacedActive;
 
-    /// <param name="bytesWritten">What actually reached SAPI, which after an abort
-    /// is less than <paramref name="pcm"/> holds.</param>
-    private unsafe int StreamPcm(short[] pcm, IntPtr sitePtr,
+    private unsafe int StreamPcm(short[] pcm, int bytesPerSecond, IntPtr sitePtr,
         delegate* unmanaged[Stdcall]<IntPtr, uint> getActions,
         delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, uint*, int> write,
         out ulong bytesWritten) =>
-        StreamPcm(pcm, pcm.Length, sitePtr, getActions, write, out bytesWritten);
+        StreamPcm(pcm, pcm.Length, bytesPerSecond, sitePtr, getActions, write, out bytesWritten);
 
-    private unsafe int StreamPcm(short[] pcm, int sampleCount, IntPtr sitePtr,
+    private unsafe int StreamPcm(short[] pcm, int sampleCount, int bytesPerSecond, IntPtr sitePtr,
         delegate* unmanaged[Stdcall]<IntPtr, uint> getActions,
         delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, uint*, int> write,
         out ulong bytesWritten)
     {
         int totalBytes = Math.Min(sampleCount, pcm.Length) * sizeof(short);
+        int lookaheadBytes = Math.Max(ChunkBytes, (bytesPerSecond * LookaheadMs) / 1000);
         int offset = 0;
         var handle = GCHandle.Alloc(pcm, GCHandleType.Pinned);
         try
@@ -1209,38 +1252,33 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
                 uint written;
                 int hr = write(sitePtr, basePtr + offset, toWrite, &written);
                 if (hr < 0) { Trace("Speak", $"Write hr=0x{hr:X8}"); return hr; }
-                // System.Speech's EngineSiteSapi.Write doesn't update *pcbWritten (parameter
-                // reassignment), so trust hr=S_OK and advance by the requested count.
                 long nowMs = Environment.TickCount64;
                 if (_firstWriteTickMs == 0) _firstWriteTickMs = nowMs;
                 offset += (int)toWrite;
                 _bytesWrittenThisSpeak += toWrite;
 
-                // Real-time pacing: don't let SAPI's buffer accumulate more than
-                // LookaheadMs of audio. If wall-clock ran ahead of written audio
-                // (for example during a slow synthesis gap or client pause), clamp
-                // the virtual clock forward so we neither burst unthrottled audio
-                // afterwards nor under-drain at the end of Speak.
-                long elapsedMs = nowMs - _firstWriteTickMs;
-                long expectedBytes = (BytesPerSecond * elapsedMs) / 1000;
-                long aheadBytes = _bytesWrittenThisSpeak - expectedBytes;
-                if (!UnpacedActive && aheadBytes < 0)
+                if (!UnpacedActive && bytesPerSecond > 0)
                 {
-                    _firstWriteTickMs = nowMs - (_bytesWrittenThisSpeak * 1000L / BytesPerSecond);
-                }
-                else if (!UnpacedActive && aheadBytes > LookaheadBytes)
-                {
-                    int sleepMs = (int)((aheadBytes - LookaheadBytes) * 1000 / BytesPerSecond);
-                    if (sleepMs > 0)
+                    long elapsedMs = nowMs - _firstWriteTickMs;
+                    long expectedBytes = (long)bytesPerSecond * elapsedMs / 1000L;
+                    long aheadBytes = _bytesWrittenThisSpeak - expectedBytes;
+                    if (aheadBytes < 0)
                     {
-                        // Sleep in slices so SPVES_ABORT (Stop) is responsive.
-                        int slept = 0;
-                        while (slept < sleepMs)
+                        _firstWriteTickMs = nowMs - (_bytesWrittenThisSpeak * 1000L / bytesPerSecond);
+                    }
+                    else if (aheadBytes > lookaheadBytes)
+                    {
+                        int sleepMs = (int)((aheadBytes - lookaheadBytes) * 1000L / bytesPerSecond);
+                        if (sleepMs > 0)
                         {
-                            if ((getActions(sitePtr) & SapiConstants.SPVES_ABORT) != 0) return SapiConstants.S_OK;
-                            int slice = Math.Min(50, sleepMs - slept);
-                            System.Threading.Thread.Sleep(slice);
-                            slept += slice;
+                            int slept = 0;
+                            while (slept < sleepMs)
+                            {
+                                if ((getActions(sitePtr) & SapiConstants.SPVES_ABORT) != 0) return SapiConstants.S_OK;
+                                int slice = Math.Min(50, sleepMs - slept);
+                                System.Threading.Thread.Sleep(slice);
+                                slept += slice;
+                            }
                         }
                     }
                 }
@@ -1250,32 +1288,19 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
         finally
         {
             handle.Free();
-            // Every exit, the abort-while-paced return included: the line is what
-            // the harness sums to check the byte total (review item 35).
             bytesWritten = (ulong)offset;
             Trace("Speak", $"wrote {offset} of {totalBytes} bytes");
         }
     }
 
-    /// <summary>
-    /// One unit in the Speak plan: text-to-synthesize, silence pause, or bookmark.
-    /// Each SpeakTextItem carries its own per-fragment RateAdj so SSML
-    /// &lt;prosody rate="..."&gt; tags affect only their own enclosed text.
-    /// </summary>
+    // --------------------------------------------------------- Speak planning (multi-engine + BlueTTS inline HE/EN)
+
     private abstract record SpeakItem;
-    /// <param name="SourceCharOffset">Where this fragment starts in the client's text.</param>
-    /// <param name="Offsets">Maps an index in <paramref name="Text"/> (rewritten) back into the fragment's source text.</param>
-    /// <param name="Gain">The fragment's own volume (SPVSTATE.Volume, emphasis) as a linear factor.</param>
-    /// <param name="PitchFactor">The fragment's pitch (SPVSTATE.PitchAdj.MiddleAdj) as a frequency ratio.</param>
-    private sealed record SpeakTextItem(string Text, uint SourceCharOffset, int RateAdj, string Lang, TextOffsetMap Offsets,
-        float Gain, double PitchFactor, string VoiceId) : SpeakItem;
+    private sealed record SpeakTextItem(
+        string Text, uint SourceCharOffset, int RateAdj, string Lang, TextOffsetMap Offsets,
+        float Gain, double PitchFactor, string VoiceId, bool AllowInlineCodeSwitch = false) : SpeakItem;
     private sealed record SpeakSilenceItem(uint Milliseconds) : SpeakItem;
     private sealed record SpeakBookmarkItem(string Name, uint SourceCharOffset) : SpeakItem;
-
-    private static readonly HashSet<string> KnownSupertonicStyles = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "M1", "M2", "M3", "M4", "M5", "F1", "F2", "F3", "F4", "F5",
-    };
 
     private static string ResolveWindowsLanguageVoice(
         IReadOnlyDictionary<string, string>? languageVoices,
@@ -1285,15 +1310,37 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
     {
         string? mapped = ScriptDetector.LookupLanguageVoice(languageVoices, language, script);
         if (string.IsNullOrWhiteSpace(mapped)) return fallbackVoice;
-        if (!VoiceId.TryParse(mapped, out var parsed) || parsed.Engine == VoiceEngine.Piper)
-            return fallbackVoice;
+        if (!VoiceId.TryParse(mapped, out var parsed)) return fallbackVoice;
 
-        foreach (string style in KnownSupertonicStyles)
-        {
-            if (string.Equals(style, parsed.Bare, StringComparison.OrdinalIgnoreCase))
-                return style;
-        }
-        return fallbackVoice;
+        string candidate = parsed.ToString();
+        return WindowsEngineManager.IsVoiceInstalled(candidate) ? candidate : fallbackVoice;
+    }
+
+    private static string NormalizeLanguageForEngine(VoiceEngine engine, string? lang, string voiceId) => engine switch
+    {
+        VoiceEngine.Supertonic => SupertonicLanguages.Normalize(lang),
+        // Kokoro voices are single-language (en-us / en-gb / zh / ja by voice-id prefix),
+        // matching Linux HostConfig.KokoroLanguageForVoice so global Language never routes
+        // CJK voices to English or English voices to espeak-only languages.
+        VoiceEngine.Kokoro => KokoroVocab.LanguageFromVoiceId(VoiceId.Parse(voiceId).Bare),
+        VoiceEngine.BlueTts => BlueTtsAssets.NormalizeModelLanguage(lang),
+        VoiceEngine.Phonon => "en",
+        // Piper voices are single-language (Phonikud Hebrew on Windows): derive from voice id
+        // so number/punctuation expansion matches the voice rather than global Language ("en").
+        VoiceEngine.Piper => VoiceSampleText.NormalizePrimary(VoiceId.Parse(voiceId).Bare) ?? "he",
+        _ => SupertonicLanguages.Normalize(lang),
+    };
+
+    private static string? LanguageFromLcidForEngine(ushort langId, VoiceEngine engine)
+    {
+        if (langId == 0) return null;
+        int primary = langId & 0x3FF;
+        // Handle languages outside Supertonic's 31-language table (Hebrew 0x0D, Chinese 0x04, Yiddish 0x3D).
+        if (primary == 0x0D) return "he";
+        if (primary == 0x04) return "zh";
+        if (primary == 0x3D) return "yi";
+        if (langId == 0x0809 && engine == VoiceEngine.Kokoro) return "en-gb";
+        return SupertonicLanguages.FromLcid(langId);
     }
 
     private static List<SpeakItem> BuildSpeakPlan(
@@ -1307,6 +1354,7 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
         if (pTextFragList == IntPtr.Zero) return items;
 
         var (pron, pronCompiled) = PronunciationsCache.Resolve();
+        var baseEngine = WindowsEngineManager.ResolveVoiceEngine(baseVoiceId);
 
         IntPtr cur = pTextFragList;
         int safety = 0;
@@ -1333,37 +1381,84 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
 
                         if (!spelled && frag.State.LangID == 0 && globalSettings.AutoDetectLanguage)
                         {
-                            foreach (var sr in ScriptDetector.Split(text))
+                            var runs = ScriptDetector.Split(text);
+                            // Coalesce adjacent Hebr + Latn runs mapped to the same BlueTTS voice
+                            // into one plain-text run with AllowInlineCodeSwitch = true (Trap 8).
+                            int rIdx = 0;
+                            while (rIdx < runs.Count)
                             {
-                                string slice = text.Substring(sr.Start, sr.Length);
+                                var sr = runs[rIdx];
+                                int spanStart = sr.Start;
+                                int spanEnd = sr.Start + sr.Length;
+                                string slice = text.Substring(spanStart, sr.Length);
                                 string detectedLang = ScriptDetector.ResolveLanguage(
                                     sr.Script, defaultLang, globalSettings.ScriptLanguages, slice);
                                 string runVoice = ResolveWindowsLanguageVoice(
                                     globalSettings.LanguageVoices, detectedLang, sr.Script, baseVoiceId);
-                                string runLang = SupertonicLanguages.FromTag(detectedLang)
-                                                 ?? SupertonicLanguages.Normalize(globalSettings.ResolveFor(runVoice).Language);
+                                var runEngine = WindowsEngineManager.ResolveVoiceEngine(runVoice);
+                                bool inlineSwitch = false;
 
-                                string runSpoken = SynthTextPipeline.Prepare(
-                                    slice, pron, pronCompiled, out var runOffsets, detectedLang,
-                                    speakPunctuation ? null : (globalSettings.TextCleanup ?? new TextCleanupOptions()));
-                                if (string.IsNullOrEmpty(runSpoken)) continue;
-
-                                if (speakPunctuation)
+                                if (EngineCapabilities.For(runEngine).SupportsInlineCodeSwitch
+                                    && (sr.Script == "Hebr" || sr.Script == "Latn"))
                                 {
-                                    runSpoken = SapiTextModes.SpeakPunctuation(runSpoken, runLang, out var puncMap);
-                                    runOffsets = TextOffsetMap.Chain(puncMap, runOffsets);
+                                    bool sawHebr = sr.Script == "Hebr";
+                                    bool sawLatn = sr.Script == "Latn";
+                                    int nextIdx = rIdx + 1;
+                                    while (nextIdx < runs.Count)
+                                    {
+                                        var nextSr = runs[nextIdx];
+                                        if (nextSr.Script != "Hebr" && nextSr.Script != "Latn") break;
+                                        string nextSlice = text.Substring(nextSr.Start, nextSr.Length);
+                                        string nextLang = ScriptDetector.ResolveLanguage(
+                                            nextSr.Script, defaultLang, globalSettings.ScriptLanguages, nextSlice);
+                                        string nextVoice = ResolveWindowsLanguageVoice(
+                                            globalSettings.LanguageVoices, nextLang, nextSr.Script, baseVoiceId);
+                                        if (!string.Equals(nextVoice, runVoice, StringComparison.OrdinalIgnoreCase))
+                                            break;
+                                        spanEnd = nextSr.Start + nextSr.Length;
+                                        if (nextSr.Script == "Hebr") sawHebr = true;
+                                        if (nextSr.Script == "Latn") sawLatn = true;
+                                        nextIdx++;
+                                    }
+                                    if (sawHebr && sawLatn)
+                                    {
+                                        inlineSwitch = true;
+                                        detectedLang = "he";
+                                        slice = text.Substring(spanStart, spanEnd - spanStart);
+                                        rIdx = nextIdx - 1;
+                                    }
                                 }
 
-                                Trace("BuildSpeakPlan", $"script={sr.Script} detected={detectedLang} voice={runVoice} lang={runLang} spoken=\"{Truncate(runSpoken, 200)}\"");
-                                items.Add(new SpeakTextItem(
-                                    runSpoken, frag.ulTextSrcOffset + (uint)sr.Start,
-                                    rateAdj, runLang, runOffsets, gain, pitch, runVoice));
+                                string runLang = NormalizeLanguageForEngine(runEngine, detectedLang, runVoice);
+                                string runSpoken = SynthTextPipeline.Prepare(
+                                    slice, pron, pronCompiled, out var runOffsets, runLang,
+                                    speakPunctuation ? null : (globalSettings.TextCleanup ?? new TextCleanupOptions()));
+                                if (!string.IsNullOrEmpty(runSpoken))
+                                {
+                                    if (speakPunctuation)
+                                    {
+                                        runSpoken = SapiTextModes.SpeakPunctuation(runSpoken, runLang, out var puncMap);
+                                        runOffsets = TextOffsetMap.Chain(puncMap, runOffsets);
+                                    }
+
+                                    Trace("BuildSpeakPlan", $"script={sr.Script} detected={detectedLang} voice={runVoice} lang={runLang} inlineSwitch={inlineSwitch} spoken=\"{Truncate(runSpoken, 200)}\"");
+                                    items.Add(new SpeakTextItem(
+                                        runSpoken, frag.ulTextSrcOffset + (uint)spanStart,
+                                        rateAdj, runLang, runOffsets, gain, pitch, runVoice, inlineSwitch));
+                                }
+                                rIdx++;
                             }
                         }
                         else
                         {
-                            string fragLang = SupertonicLanguages.FromLcid(frag.State.LangID) ?? defaultLang;
+                            string? lcidLang = LanguageFromLcidForEngine(frag.State.LangID, baseEngine);
+                            string fragLang = lcidLang is not null
+                                ? NormalizeLanguageForEngine(baseEngine, lcidLang, baseVoiceId)
+                                : defaultLang;
                             Trace("BuildSpeakPlan", $"frag LangID=0x{frag.State.LangID:X4} → lang={fragLang}");
+
+                            bool allowInline = EngineCapabilities.For(baseEngine).SupportsInlineCodeSwitch
+                                               && string.Equals(fragLang, "he", StringComparison.OrdinalIgnoreCase);
 
                             string spoken = SynthTextPipeline.Prepare(
                                 text,
@@ -1387,7 +1482,7 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
 
                                 Trace("BuildSpeakPlan", $"frag action={frag.State.eAction} volume={vol} pitch={frag.State.PitchAdj.MiddleAdj} emph={frag.State.EmphAdj} spoken=\"{Truncate(spoken, 200)}\"");
                                 items.Add(new SpeakTextItem(
-                                    spoken, frag.ulTextSrcOffset, rateAdj, fragLang, offsets, gain, pitch, baseVoiceId));
+                                    spoken, frag.ulTextSrcOffset, rateAdj, fragLang, offsets, gain, pitch, baseVoiceId, allowInline));
                             }
                         }
                     }
@@ -1400,28 +1495,28 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
                     if (!string.IsNullOrEmpty(text))
                         items.Add(new SpeakBookmarkItem(text, frag.ulTextSrcOffset));
                     break;
-                // SPVA_Section, SPVA_ParseUnknownTag: ignore for v1
             }
             cur = frag.pNext;
         }
         return items;
     }
 
-    private static SupertonicAdapter GetAdapter(string voiceId)
+    private static void DeferAsyncDispose(Task inFlight, IAsyncDisposable disposable)
     {
-        lock (_adaptersLock)
+        _ = inFlight.ContinueWith(async _ =>
         {
-            if (!_adapters.TryGetValue(voiceId, out var adapter))
-            {
-                adapter = new SupertonicAdapter(voiceId);
-                _adapters[voiceId] = adapter;
-            }
-            return adapter;
-        }
+            try { await disposable.DisposeAsync().ConfigureAwait(false); } catch { }
+        }, TaskScheduler.Default).Unwrap();
     }
 
-    private static string Truncate(string s, int max) =>
-        s.Length <= max ? s : s.Substring(0, max) + "…";
+    private static string Truncate(string s, int max)
+    {
+        if (string.IsNullOrEmpty(s)) return s;
+        // Collapse line breaks to spaces so spoken="..." never spans lines in engine.log
+        // and cannot bypass timestamp-anchored redaction in DiagBundle.
+        string singleLine = s.Replace('\r', ' ').Replace('\n', ' ');
+        return singleLine.Length <= max ? singleLine : singleLine.Substring(0, max) + "…";
+    }
 
     private static readonly object _logLock = new();
     private static string? _logPath;
@@ -1431,10 +1526,6 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
         get
         {
             if (_logPath != null) return _logPath;
-            // DataPaths resolves the user's portable data root (default
-            // <BaseDir>\data, override in HKCU\SOFTWARE\VibeSuperTonic\DataDir).
-            // We cache the resolved path; if the user changes DataDir, new logs
-            // appear at the new location after the next engine load.
             string dir = Settings.DataPaths.LogsDir;
             try { Directory.CreateDirectory(dir); } catch { }
             _logPath = Path.Combine(dir, "engine.log");
@@ -1459,12 +1550,8 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
     {
         try
         {
-            var sb = new System.Text.StringBuilder();
+            var sb = new StringBuilder();
             sb.Append($"[{DateTime.Now:HH:mm:ss.fff}] {where} EXCEPTION: {ex.GetType().Name}: {ex.Message}\n{ex.StackTrace}\n");
-            // Walk the inner-exception chain. The synth failure path wraps the
-            // real ONNX/preprocessing error as InnerException of a forensic
-            // wrapper (see Speak.Synthesize), so without this the actual cause —
-            // the only actionable line — never reaches the log.
             int depth = 0;
             for (var inner = ex.InnerException; inner is not null && depth < 8; inner = inner.InnerException, depth++)
                 sb.Append($"  ---> Inner [{depth}] {inner.GetType().FullName}: {inner.Message}\n{inner.StackTrace}\n");

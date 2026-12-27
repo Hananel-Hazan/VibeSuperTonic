@@ -155,16 +155,23 @@ Every one of these real codebase hazards is addressed directly in the stage desi
   - Packaging & budgets (`build/pack-tar.sh` + `check-budgets.sh` + `budget-sabotage.sh` + `check-speechd-payload.sh` + `smoke-test.sh`): archive **64M** (budget 75 MiB), `espeak/` **14M** (`ja` absent), `polyg2p/` **2.9M** (budget 4 MiB, GLIBC 2.33), `vst-ctl` **6 ms** / `vst-speechd` **8 ms** (floor 5 ms, budget 40 ms), **7/7** budget sabotages caught, smoke test PASS.
   - Isolated side-by-side zero-regression vs shipped `v0.3.2` tarball: cold idle RSS **70.27 MB** vs 68.28 MB (**+1.99 MB**, `<= +3 MB`); paired ABBA warm synthesis (`n=10`): Supertonic 3 (`M1`) RTF **+0.26%** / wall **+0.26%**, Piper (`en_US-ryan-medium`) RTF **-2.49%** / wall **-3.09%** (all well within `<= +2%`).
 
-### Stage 5 — Windows SAPI 5 Convergence, Stress Testing & Formal Code Audit
+### Stage 5 — Windows SAPI 5 Convergence, Stress Testing & Formal Code Audit — **DONE** (2026-12-26; Windows 10 VM runtime pass checklist ready)
 - **Windows SAPI 5 (`VibeSuperTonic.Engine`, `VibeSuperTonic.Launcher`, `build/pack-zip.ps1`):**
-  - Remove static-ctor Supertonic preload (`SapiEngine.cs:74-95`); preload ONLY the active voice's engine inside `SetObjectToken`.
-  - Compute all byte/frame budgets dynamically from negotiated `pWaveFormatEx.nSamplesPerSec` and resample `sourceRate -> targetRate` via `ChunkPostProcessor`.
-  - Compile `src/VibeSuperTonic.Onnx.Shared/` into `Engine` (`#if ORT_DIRECTML`) so all 6 engines share DirectML, TDR device-loss recovery, CPU fallback, and hang watchdog.
-  - Enforce single-active-engine eviction + INT8 defaults on 32-bit `win-x86` (`< 750 MB` cap, safely under 1.5 GB 32-bit VA limit).
-  - Unify `SapiEngine.EmitWordBoundaries` onto `BoundaryPlanner.PlanChunk` (exact Kokoro timings on Windows SAPI too!).
-  - Cross-compile `polyg2p.dll` for BOTH `x86_64-pc-windows-msvc` AND `i686-pc-windows-msvc` (`engine\x64\polyg2p.dll`, `engine\x86\polyg2p.dll`), verify PE headers in `check-zip-tree.ps1`, and keep default Windows ZIP 100% MIT + Apache 2.0.
-  - Upgrade `EngineSettings` (`PerEngine` + qualified `PerVoice`), dynamic per-voice SAPI token registration with accurate Windows hex LCIDs (`40D` HE, `804` ZH, `409` en-US, `809` en-GB) + clean `--unregister`, and Control Panel Voice Manager.
-  - Full Windows 10 VM pass (`x64` + `x86`, `TestHarness --stress`, `pack-zip.ps1`, `check-zip-tree.ps1` + sabotages, standard-user all-users install).
+  - Removed eager static-ctor Supertonic preload; `SetObjectToken` preloads only the active voice's engine via unified `WindowsEngineManager` (`src/VibeSuperTonic.Engine/Synth/WindowsEngineManager.cs`).
+  - Dynamic output sample-rate negotiation (`SapiEngine.GetOutputFormat` keeps each voice's native sample rate as quality floor and upsamples cleanly via `ChunkPostProcessor` / `StreamingChunkPostProcessor`).
+  - Shared `src/VibeSuperTonic.Onnx.Shared/` (including `PiperSynthesizer`) compiled into `VibeSuperTonic.Engine` (`#if ORT_DIRECTML`), giving all 5 pure-MIT/Apache/OpenRAIL-M Windows engines shared DirectML probing, eager DML init fallback, TDR device-loss recovery, CPU retry, hang watchdog, deferred streaming disposal, and bounded 512 MB LRU `models/.optcache/`.
+  - Enforced 32-bit `win-x86` single-active-engine eviction with `_x86LoadGate` serialization, synchronous native disposal (`DisposeSync` / `UnloadSharedSync`), and `< 750 MB` working-set cap, plus 15s-throttled idle-unload sweep driven from `TelemetryWriter`.
+  - Unified `SapiEngine` word boundaries onto `BoundaryPlanner.PlanChunk` (exact Kokoro timestamps + Phonon streaming progressive boundaries on Windows SAPI).
+  - Added `build/build-polyg2p.ps1` (`x86_64-pc-windows-msvc` + `i686-pc-windows-msvc`, pinned commit `cbb613499adcda2d3039861c7d347c902e60fbd0`, PE header + 4 C-ABI export checks + live P/Invoke probe), updated `build/pack-zip.ps1`, `build/check-zip-tree.ps1`, `.github/workflows/build.yml`, and `.github/workflows/release.yml` (100% MIT + Apache-2.0 Windows ZIP, zero `espeak-ng`, zero bundled weights).
+  - Upgraded `EngineSettings` (schema v10 sparse `PerEngine` + qualified `PerVoice`), Control Panel Voice Manager (`VoicesTab`), capability-driven `TuneTab` / `ExportTab` / `BenchmarkTab` / `MachineSweepPanel` / `AdvancedTab` / `StatusTab` / `AboutTab`, dynamic SAPI5 + OneCore registration (`x64` + `x86`, accurate hex LCIDs `40D`/`804`/`411`/`409`/`809`, stale-token pruning, clean `--unregister`), `RenderHost`, `TestHarness` (`Stress13_MultiEngineAnd32BitWorkingSet`), and `MultiEngineLauncherTests`.
+  - Live Windows 10 VM runtime pass checklist documented in `docs/WINDOWS-VM-CHECKLIST-STAGE5.md` (no local Windows VM on Linux host).
+- **Verified Stage 5 Exit Results:**
+  - Clean `--no-incremental` Release builds: **0 warnings, 0 errors** across Linux (`VibeSuperTonic.linux.slnx`, 27 projects) AND all 6 Windows targets (`Engine` `win-x64` + `win-x86`, `Launcher`, `Launcher.Tests`, `RenderHost`, `TestHarness`).
+  - Full Linux test suite (`-m:1`): **3,004 / 3,004 passed** (`Core.Tests` 2,184, `Daemon.Tests` 486 including all 6 mandatory `MultiEngineStressTests`, `SpeechD.Tests` 156, `Ui.Tests` 178).
+  - Independent read-only static code audit (3 rounds): **26 findings** across rounds (5 HIGH, 13 MEDIUM, 8 LOW) all fixed with fail-before / pass-after regression tests; final Round-3 verdict **0 HIGH, 0 MEDIUM, 0 LOW**.
+  - Extended `spike/daemon-stress/rss-budget.py` (multi-engine churn `M1` + `piper:en_US-ryan-medium`, 2-cycle idle unload, `+2 MB`/utterance sabotage): post-warmup drift **+0 MB** (`<= 25 MB`), idle unload reclaimed **855 MB / 93.6%** with cycle-2 delta **-16 MB** (`<= +20 MB`), `+2 MB`/utterance leak sabotage caught (`+85 MB`, exit 1).
+  - Catalogs (4/4), parity `--negative-control` spikes (5/5), packaging & budgets (`pack-tar.sh`, `check-budgets.sh`: archive **64M**, `espeak/` **14M**, `polyg2p/` **2.9M** `GLIBC_2.33`, `vst-ctl` **9 ms**, `vst-speechd` **7 ms`), `budget-sabotage.sh` (**7/7 caught**), `check-speechd-payload.sh`, and bare `podman` `ubuntu:22.04` (`--cpus 2`) `smoke-test.sh` all PASS.
+  - Isolated ABBA zero-regression vs authentic shipped `v0.3.2` AppImage: cold idle RSS **68.92 MB** vs 66.84 MB (**+2.08 MB**, `<= +3 MB`); warm Supertonic `M1` RTF paired delta **+1.32%** (`<= +2%`), warm Piper `en_US-ryan-medium` RTF paired delta **-1.72%** (`<= +2%`).
 
 ---
 

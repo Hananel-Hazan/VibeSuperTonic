@@ -539,7 +539,7 @@ public sealed class Stage3PhononDaemonTests : IDisposable
     /// tensor contract of <c>onnx-community/phonon-31m-en-ONNX</c> (<c>model_int8.onnx</c> +
     /// <c>mimi_decoder.onnx</c>) so ONNX Runtime tests run in-process with zero downloaded weights.
     /// </summary>
-    private static class SyntheticPhononOnnx
+    internal static class SyntheticPhononOnnx
     {
         private const int TensorFloat = 1;
         private const int TensorInt64 = 7;

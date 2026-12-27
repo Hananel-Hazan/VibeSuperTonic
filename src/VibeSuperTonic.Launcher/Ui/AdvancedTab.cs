@@ -8,6 +8,7 @@ internal sealed class AdvancedTab : UserControl
 {
     private readonly NumericUpDown _maxChunk, _minChunk, _interChunkSilence, _onnxThreads, _onnxInterOpThreads;
     private readonly NumericUpDown _synthSilence, _rateClamp, _tailSilence;
+    private readonly NumericUpDown _maxResidentMb, _idleUnloadSec, _maxOptCacheMb;
     private readonly CheckBox _useDirectML;
     private readonly CheckBox _gpuOnBattery;
     private readonly Button _save, _reset;
@@ -59,6 +60,13 @@ internal sealed class AdvancedTab : UserControl
             "rather than in the last word.\n\n" +
             "-1 scales it to the utterance: a tenth of its length, between 150 and 700 ms. " +
             "Raise it if a reader clips the end of short items; lower it for snappier key echo.");
+        _maxResidentMb     = AddNumeric(grid, row++, "Max resident models (MB)", 256, 16384, 128,
+            "RAM budget for keeping multiple engines loaded simultaneously on 64-bit hosts (default 1500 MB). " +
+            "32-bit SAPI hosts always enforce single-active-engine eviction under 750 MB.");
+        _idleUnloadSec     = AddNumeric(grid, row++, "Idle model unload (sec, 0 = off)", 0, 86400, 30,
+            "Unload inactive ONNX engines after this many idle seconds to release RAM (default 300 s; 0 disables).");
+        _maxOptCacheMb     = AddNumeric(grid, row++, "Max ORT opt cache (MB, 0 = off)", 0, 4096, 64,
+            "On-disk cache budget under models\\.optcache\\ for optimised ONNX graphs (default 512 MB).");
 
         // GPU toggle row — adapter picker removed because DirectML's device_id
         // mapping doesn't reliably match any DXGI enumeration on all systems.
@@ -372,6 +380,9 @@ internal sealed class AdvancedTab : UserControl
         _onnxThreads.Value       = Clamp(s.OnnxThreads, _onnxThreads);
         _onnxInterOpThreads.Value = Clamp(s.OnnxInterOpThreads, _onnxInterOpThreads);
         _tailSilence.Value       = Clamp(s.TailSilenceMs < 0 ? -1 : s.TailSilenceMs, _tailSilence);
+        _maxResidentMb.Value     = Clamp(s.MaxResidentModelMb ?? 1500, _maxResidentMb);
+        _idleUnloadSec.Value     = Clamp(s.IdleUnloadSeconds ?? 300, _idleUnloadSec);
+        _maxOptCacheMb.Value     = Clamp(s.MaxOptCacheMb ?? 512, _maxOptCacheMb);
         _useDirectML.Checked     = s.UseDirectML;
         _gpuOnBattery.Checked    = s.GpuOnBattery;
         _dataDirOverride.Text    = DataPaths.RawDataDirOverride ?? "";
@@ -391,6 +402,9 @@ internal sealed class AdvancedTab : UserControl
         s.OnnxThreads         = (int)_onnxThreads.Value;
         s.OnnxInterOpThreads  = (int)_onnxInterOpThreads.Value;
         s.TailSilenceMs       = (int)_tailSilence.Value;
+        s.MaxResidentModelMb  = (int)_maxResidentMb.Value;
+        s.IdleUnloadSeconds   = (int)_idleUnloadSec.Value;
+        s.MaxOptCacheMb       = (int)_maxOptCacheMb.Value;
         s.UseDirectML         = _useDirectML.Checked;
         s.GpuOnBattery        = _gpuOnBattery.Checked;
         // DirectMLDeviceId left as-is in registry; user controls GPU selection

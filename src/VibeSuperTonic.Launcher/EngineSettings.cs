@@ -5,6 +5,7 @@ using Microsoft.Win32;
 using VibeSuperTonic.Core.Audio;
 using VibeSuperTonic.Core.Settings;
 using VibeSuperTonic.Core.Synthesis;
+using VibeSuperTonic.Core.Synthesis.BlueTts;
 
 namespace VibeSuperTonic.Launcher;
 
@@ -63,6 +64,13 @@ internal sealed class EngineSettings : IWindowsMigratableSettings
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? MprisShowTextSnippet { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public TextCleanupOptions? TextCleanup { get; set; }
 
+    // --- Additive schema v10 multi-engine keys (omitted when null) ---
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? MaxResidentModelMb { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? IdleUnloadSeconds { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? MaxOptCacheMb { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Precision { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public float? CfgScale { get; set; }
+
     /// <summary>
     /// Schema version of the on-disk format. Bumped when fields are added or
     /// semantics shift; <see cref="EngineSettingsRegistry.EnsureMigrated"/>
@@ -70,6 +78,7 @@ internal sealed class EngineSettings : IWindowsMigratableSettings
     /// </summary>
     public int SchemaVersion { get; set; } = 0;
 
+    public Dictionary<string, VoiceOverride> PerEngine { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, VoiceOverride> PerVoice { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     [JsonIgnore]
@@ -110,6 +119,7 @@ internal sealed class EngineSettings : IWindowsMigratableSettings
     public EngineSettings Clone()
     {
         var c = (EngineSettings)MemberwiseClone();
+        c.PerEngine = PerEngine.ToDictionary(kv => kv.Key, kv => kv.Value.Clone(), StringComparer.OrdinalIgnoreCase);
         c.PerVoice = PerVoice.ToDictionary(kv => kv.Key, kv => kv.Value.Clone(), StringComparer.OrdinalIgnoreCase);
         c.LanguageVoices = LanguageVoices is null ? null : new Dictionary<string, string>(LanguageVoices, StringComparer.OrdinalIgnoreCase);
         c.ScriptLanguages = ScriptLanguages is null ? null : new Dictionary<string, string>(ScriptLanguages, StringComparer.OrdinalIgnoreCase);
@@ -120,6 +130,36 @@ internal sealed class EngineSettings : IWindowsMigratableSettings
         // shallow copy of the dictionary is enough.
         c.Extra = Extra is null ? null : new Dictionary<string, JsonElement>(Extra);
         return c;
+    }
+
+    /// <summary>
+    /// Resolve effective settings for <paramref name="voiceId"/> in canonical order:
+    /// Global -&gt; <see cref="PerEngine"/>[engine] -&gt; <see cref="PerVoice"/>[qualified/bare],
+    /// filtering out engine-inapplicable knobs via <see cref="SettingsScope.AppliesTo"/>.
+    /// </summary>
+    public EngineSettings ResolveFor(string voiceId)
+    {
+        if (string.IsNullOrWhiteSpace(voiceId)) return Clone();
+        var parsed = VoiceId.Parse(voiceId);
+        string engineKey = SettingsScope.EngineNameFor(parsed);
+        string voiceKey = SettingsScope.KeyFor(parsed);
+
+        var result = Clone();
+        if (PerEngine.TryGetValue(engineKey, out var engOv))
+            engOv.ApplyTo(result, engineKey);
+
+        VoiceOverride? voiceOv = null;
+        if (PerVoice.TryGetValue(voiceKey, out var exact))
+            voiceOv = exact;
+        else if (PerVoice.TryGetValue(parsed.ToString(), out var qual))
+            voiceOv = qual;
+        else if (parsed.Engine is VoiceEngine.Supertonic or VoiceEngine.Unspecified
+                 && PerVoice.TryGetValue(parsed.Bare, out var bare))
+            voiceOv = bare;
+
+        if (voiceOv is not null)
+            voiceOv.ApplyTo(result, engineKey);
+        return result;
     }
 }
 
@@ -138,13 +178,16 @@ internal sealed class EngineSettings : IWindowsMigratableSettings
 /// </summary>
 internal sealed class VoiceOverride : IWindowsMigratableVoiceOverride
 {
-    public QualityPreset Preset { get; set; } = QualityPreset.Balanced;
-    public int TotalStep { get; set; } = 6;
-    public float EngineSpeed { get; set; } = SettingsSchema.WindowsDefaultEngineSpeed;
-    public float DspRate { get; set; } = 1.0f;
-    public string DefaultVoice { get; set; } = "M1";
-    public string Language { get; set; } = SupertonicLanguages.Default;
-    public float VolumeTrimDb { get; set; } = 0f;
+    // Nullable Tier A + Tier B properties so sparse JSON overlays written by Linux
+    // or hand-edited files (e.g. {"kokoro": {"Precision": "int8"}}) inherit global
+    // DspRate, VolumeTrimDb, TotalStep, and Language instead of stamping defaults.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public QualityPreset? Preset { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? TotalStep { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public float? EngineSpeed { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public float? DspRate { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? DefaultVoice { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Language { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public float? VolumeTrimDb { get; set; }
 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? MaxChunkChars { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? MinChunkChars { get; set; }
@@ -156,6 +199,16 @@ internal sealed class VoiceOverride : IWindowsMigratableVoiceOverride
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public float? PitchSemitones { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? TrimChunkEdges { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? TrimLeadingSilence { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Precision { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public float? CfgScale { get; set; }
+
+    // Explicit legacy migration adapter (used only by SettingsSchema.ApplyWindowsMigrations for v0..v7).
+    int IWindowsMigratableVoiceOverride.TotalStep { get => TotalStep ?? 6; set => TotalStep = value; }
+    float IWindowsMigratableVoiceOverride.EngineSpeed { get => EngineSpeed ?? SettingsSchema.WindowsDefaultEngineSpeed; set => EngineSpeed = value; }
+    float IWindowsMigratableVoiceOverride.DspRate { get => DspRate ?? 1.0f; set => DspRate = value; }
+    string IWindowsMigratableVoiceOverride.DefaultVoice { get => DefaultVoice ?? "M1"; set => DefaultVoice = value; }
+    string IWindowsMigratableVoiceOverride.Language { get => Language ?? SupertonicLanguages.Default; set => Language = value; }
+    float IWindowsMigratableVoiceOverride.VolumeTrimDb { get => VolumeTrimDb ?? 0f; set => VolumeTrimDb = value; }
 
     /// <summary>Carried through unchanged; see <see cref="EngineSettings.Extra"/>.</summary>
     [JsonExtensionData]
@@ -166,17 +219,62 @@ internal sealed class VoiceOverride : IWindowsMigratableVoiceOverride
     {
         Preset = s.Preset, TotalStep = s.TotalStep, EngineSpeed = s.EngineSpeed, DspRate = s.DspRate,
         DefaultVoice = s.DefaultVoice, Language = s.Language, VolumeTrimDb = s.VolumeTrimDb,
+        Precision = s.Precision, CfgScale = s.CfgScale,
     };
 
     /// <summary>
+    /// Build a sparse overlay containing ONLY the knobs from <paramref name="edited"/> that
+    /// differ from <paramref name="baseline"/> (and apply to <paramref name="engineKey"/>),
+    /// so saving a scoped tweak never pins unrelated global defaults onto an engine or voice.
+    /// </summary>
+    public static VoiceOverride FromDiff(EngineSettings edited, EngineSettings baseline, string engineKey)
+    {
+        var ov = new VoiceOverride();
+        if (SettingsScope.AppliesTo("TotalStep", engineKey))
+        {
+            if (edited.Preset != baseline.Preset) ov.Preset = edited.Preset;
+            if (edited.TotalStep != baseline.TotalStep) ov.TotalStep = edited.TotalStep;
+        }
+        if (Math.Abs(edited.EngineSpeed - baseline.EngineSpeed) > 0.0001f) ov.EngineSpeed = edited.EngineSpeed;
+        if (Math.Abs(edited.DspRate - baseline.DspRate) > 0.0001f) ov.DspRate = edited.DspRate;
+        if (SettingsScope.AppliesTo("Language", engineKey)
+            && !string.Equals(edited.Language, baseline.Language, StringComparison.OrdinalIgnoreCase))
+            ov.Language = edited.Language;
+        if (Math.Abs(edited.VolumeTrimDb - baseline.VolumeTrimDb) > 0.0001f) ov.VolumeTrimDb = edited.VolumeTrimDb;
+        float basePitch = baseline.PitchSemitones ?? 0f;
+        float editPitch = edited.PitchSemitones ?? 0f;
+        if (Math.Abs(editPitch - basePitch) > 0.0001f) ov.PitchSemitones = editPitch;
+        if (SettingsScope.AppliesTo("Precision", engineKey))
+        {
+            string editPrec = string.IsNullOrWhiteSpace(edited.Precision) ? EngineCapabilities.PrecisionAuto : edited.Precision;
+            string basePrec = string.IsNullOrWhiteSpace(baseline.Precision) ? EngineCapabilities.PrecisionAuto : baseline.Precision;
+            if (!string.Equals(editPrec, basePrec, StringComparison.OrdinalIgnoreCase))
+                ov.Precision = editPrec;
+        }
+        if (SettingsScope.AppliesTo("CfgScale", engineKey))
+        {
+            float editCfg = edited.CfgScale ?? BlueTtsAssets.DefaultCfgScale;
+            float baseCfg = baseline.CfgScale ?? BlueTtsAssets.DefaultCfgScale;
+            if (Math.Abs(editCfg - baseCfg) > 0.01f)
+                ov.CfgScale = editCfg;
+        }
+        return ov;
+    }
+
+    /// <summary>
     /// What this voice resolves to: <paramref name="global"/> with this entry's
-    /// knobs on top — the shape the Tune tab shows and edits.
+    /// non-null knobs on top — the shape the Tune tab shows and edits.
     /// </summary>
     public EngineSettings Over(EngineSettings global)
     {
         var s = global.Clone();
-        s.Preset = Preset; s.TotalStep = TotalStep; s.EngineSpeed = EngineSpeed; s.DspRate = DspRate;
-        s.DefaultVoice = DefaultVoice; s.Language = Language; s.VolumeTrimDb = VolumeTrimDb;
+        if (Preset is { } pr) s.Preset = pr;
+        if (TotalStep is { } ts) s.TotalStep = ts;
+        if (EngineSpeed is > 0 and var es) s.EngineSpeed = es;
+        if (DspRate is > 0 and var dr) s.DspRate = dr;
+        if (!string.IsNullOrWhiteSpace(DefaultVoice)) s.DefaultVoice = DefaultVoice;
+        if (!string.IsNullOrWhiteSpace(Language)) s.Language = Language;
+        if (VolumeTrimDb is { } vt) s.VolumeTrimDb = vt;
         if (MaxChunkChars is { } mx) s.MaxChunkChars = mx;
         if (MinChunkChars is { } mn) s.MinChunkChars = mn;
         if (InterChunkSilenceMs is { } ic) s.InterChunkSilenceMs = ic;
@@ -187,7 +285,37 @@ internal sealed class VoiceOverride : IWindowsMigratableVoiceOverride
         if (PitchSemitones is { } ps) s.PitchSemitones = ps;
         if (TrimChunkEdges is { } tce) s.TrimChunkEdges = tce;
         if (TrimLeadingSilence is { } tls) s.TrimLeadingSilence = tls;
+        if (!string.IsNullOrWhiteSpace(Precision)) s.Precision = Precision;
+        if (CfgScale is > 0f and var cfg) s.CfgScale = cfg;
         return s;
+    }
+
+    internal void ApplyTo(EngineSettings target, string engineKey)
+    {
+        if (Preset is { } pr && SettingsScope.AppliesTo("TotalStep", engineKey))
+            target.Preset = pr;
+        if (TotalStep is > 0 and var ts && SettingsScope.AppliesTo("TotalStep", engineKey))
+            target.TotalStep = ts;
+        if (EngineSpeed is > 0 and var es) target.EngineSpeed = es;
+        if (DspRate is > 0 and var dr) target.DspRate = dr;
+        if (!string.IsNullOrWhiteSpace(Language) && SettingsScope.AppliesTo("Language", engineKey))
+            target.Language = Language;
+        if (VolumeTrimDb is { } vt) target.VolumeTrimDb = vt;
+        if (MaxChunkChars is { } mx) target.MaxChunkChars = mx;
+        if (MinChunkChars is { } mn) target.MinChunkChars = mn;
+        if (InterChunkSilenceMs is { } ic) target.InterChunkSilenceMs = ic;
+        if (SynthesisSilenceSec is { } ss) target.SynthesisSilenceSec = ss;
+        if (RateClampCeiling is { } rc && SettingsScope.AppliesTo("RateClampCeiling", engineKey))
+            target.RateClampCeiling = rc;
+        if (OnnxThreads is { } ot) target.OnnxThreads = ot;
+        if (OnnxInterOpThreads is { } io) target.OnnxInterOpThreads = io;
+        if (PitchSemitones is { } ps) target.PitchSemitones = ps;
+        if (TrimChunkEdges is { } tce) target.TrimChunkEdges = tce;
+        if (TrimLeadingSilence is { } tls) target.TrimLeadingSilence = tls;
+        if (!string.IsNullOrWhiteSpace(Precision) && SettingsScope.AppliesTo("Precision", engineKey))
+            target.Precision = Precision;
+        if (CfgScale is > 0f and var cfg && SettingsScope.AppliesTo("CfgScale", engineKey))
+            target.CfgScale = cfg;
     }
 
     public VoiceOverride Clone()
@@ -265,6 +393,9 @@ internal static class EngineSettingsRegistry
 
     private static void NormalizePerVoiceComparer(EngineSettings parsed)
     {
+        parsed.PerEngine = parsed.PerEngine is null
+            ? new Dictionary<string, VoiceOverride>(StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, VoiceOverride>(parsed.PerEngine, StringComparer.OrdinalIgnoreCase);
         parsed.PerVoice = parsed.PerVoice is null
             ? new Dictionary<string, VoiceOverride>(StringComparer.OrdinalIgnoreCase)
             : new Dictionary<string, VoiceOverride>(parsed.PerVoice, StringComparer.OrdinalIgnoreCase);
@@ -317,10 +448,19 @@ internal static class EngineSettingsRegistry
         // change (e.g. DspRate 1.0 → 1.4) gets shadowed by that voice's stale 1.0
         // override, with no visible cause. Auto-cleaning keeps "no override" the
         // default state.
+        var prunedPerEngine = new Dictionary<string, VoiceOverride>(StringComparer.OrdinalIgnoreCase);
+        foreach (var kv in s.PerEngine)
+        {
+            if (!IsEffectivelyGlobal(kv.Value, s)) prunedPerEngine[kv.Key] = kv.Value;
+        }
+        s.PerEngine = prunedPerEngine;
+
         var prunedPerVoice = new Dictionary<string, VoiceOverride>(StringComparer.OrdinalIgnoreCase);
         foreach (var kv in s.PerVoice)
         {
-            if (!IsEffectivelyGlobal(kv.Value, s)) prunedPerVoice[kv.Key] = kv.Value;
+            string engineKey = SettingsScope.EngineNameFor(VoiceId.Parse(kv.Key));
+            var baseline = prunedPerEngine.TryGetValue(engineKey, out var engOv) ? engOv.Over(s) : s;
+            if (!IsEffectivelyGlobal(kv.Value, baseline)) prunedPerVoice[kv.Key] = kv.Value;
         }
         s.PerVoice = prunedPerVoice;
 
@@ -475,8 +615,49 @@ internal static class EngineSettingsRegistry
     /// snapshot and carries no unknown extension keys — meaning the override is
     /// doing nothing useful and should be pruned.
     /// </summary>
-    private static bool IsEffectivelyGlobal(VoiceOverride pv, EngineSettings global) =>
-        SettingsSchema.IsVoiceOverrideEffectivelyGlobal(pv, global);
+    internal static bool IsEffectivelyGlobal(VoiceOverride pv, EngineSettings global)
+    {
+        if (pv.Extra is { Count: > 0 }) return false;
+
+        if (pv.Preset is { } pr && pr != global.Preset) return false;
+        if (pv.TotalStep is { } ts && ts != global.TotalStep) return false;
+        if (pv.EngineSpeed is { } es && Math.Abs(es - global.EngineSpeed) > 0.0001f) return false;
+        if (pv.DspRate is { } dr && Math.Abs(dr - global.DspRate) > 0.0001f) return false;
+        if (!string.IsNullOrWhiteSpace(pv.DefaultVoice)
+            && !string.Equals(pv.DefaultVoice, global.DefaultVoice, StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (!string.IsNullOrWhiteSpace(pv.Language)
+            && !string.Equals(pv.Language, global.Language, StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (pv.VolumeTrimDb is { } vt && Math.Abs(vt - global.VolumeTrimDb) > 0.0001f) return false;
+
+        if ((pv.MaxChunkChars ?? global.MaxChunkChars) != global.MaxChunkChars) return false;
+        if ((pv.MinChunkChars ?? global.MinChunkChars) != global.MinChunkChars) return false;
+        if ((pv.InterChunkSilenceMs ?? global.InterChunkSilenceMs) != global.InterChunkSilenceMs) return false;
+        if (Math.Abs((pv.SynthesisSilenceSec ?? global.SynthesisSilenceSec) - global.SynthesisSilenceSec) > 0.0001f) return false;
+        if (Math.Abs((pv.RateClampCeiling ?? global.RateClampCeiling) - global.RateClampCeiling) > 0.0001f) return false;
+        if ((pv.OnnxThreads ?? global.OnnxThreads) != global.OnnxThreads) return false;
+        if ((pv.OnnxInterOpThreads ?? global.OnnxInterOpThreads) != global.OnnxInterOpThreads) return false;
+
+        float gPitch = global.PitchSemitones ?? 0f;
+        if (Math.Abs((pv.PitchSemitones ?? gPitch) - gPitch) > 0.0001f) return false;
+
+        bool gTrimEdges = global.TrimChunkEdges ?? true;
+        if ((pv.TrimChunkEdges ?? gTrimEdges) != gTrimEdges) return false;
+
+        bool gTrimLead = global.TrimLeadingSilence ?? false;
+        if ((pv.TrimLeadingSilence ?? gTrimLead) != gTrimLead) return false;
+
+        string gPrec = string.IsNullOrWhiteSpace(global.Precision) ? EngineCapabilities.PrecisionAuto : global.Precision;
+        string pvPrec = string.IsNullOrWhiteSpace(pv.Precision) ? gPrec : pv.Precision;
+        if (!string.Equals(pvPrec, gPrec, StringComparison.OrdinalIgnoreCase)) return false;
+
+        float gCfg = global.CfgScale ?? BlueTtsAssets.DefaultCfgScale;
+        float pvCfg = pv.CfgScale ?? gCfg;
+        if (Math.Abs(pvCfg - gCfg) > 0.0001f) return false;
+
+        return true;
+    }
 
     /// <summary>
     /// One-shot per-build migration. Applies pending behavior changes:
@@ -659,13 +840,12 @@ internal static class EngineSettingsRegistry
                 }
                 case "defaultvoice":
                 {
-                    var match = Voices.All.FirstOrDefault(v => v.Id.Equals(value.Trim(), StringComparison.OrdinalIgnoreCase));
-                    if (match is null)
+                    if (!Voices.IsKnownOrValidVoiceId(value, DataPaths.BaseDir, out string canonical))
                     {
-                        error = $"Unknown voice: {value}. Supported: {string.Join(", ", Voices.All.Select(v => v.Id))}";
+                        error = $"Unknown voice: {value}. Supported: {string.Join(", ", Voices.All.Select(v => v.Id))}, or qualified engine:voice (e.g. kokoro:af_heart, phonon:alba, bluetts:en_us_female_1, piper:he_IL-shaul-phonikud)";
                         return false;
                     }
-                    s.DefaultVoice = match.Id;
+                    s.DefaultVoice = canonical;
                     break;
                 }
                 case "language":
@@ -674,10 +854,11 @@ internal static class EngineSettingsRegistry
                     // instruction, and "typo'd de-DE quietly became English" is a
                     // worse outcome here than an error the caller can read.
                     string want = value.Trim().ToLowerInvariant();
-                    if (want != "na" && !SupertonicLanguages.All.Any(l => l.Code == want))
+                    bool knownMulti = want is "na" or "he" or "zh" or "ja" or "en-us" or "en-gb";
+                    if (!knownMulti && !SupertonicLanguages.All.Any(l => l.Code == want))
                     {
                         error = $"Unknown language: {value}. Supported: " +
-                                string.Join(", ", SupertonicLanguages.All.Select(l => l.Code));
+                                string.Join(", ", SupertonicLanguages.All.Select(l => l.Code)) + ", he, zh, ja, en-us, en-gb";
                         return false;
                     }
                     s.Language = want;
@@ -772,6 +953,45 @@ internal static class EngineSettingsRegistry
                 case "trimchunkedges":      s.TrimChunkEdges = bool.Parse(value); break;
                 case "trimleadingsilence":  s.TrimLeadingSilence = bool.Parse(value); break;
                 case "autodetectlanguage":  s.AutoDetectLanguage = bool.Parse(value); break;
+                case "maxresidentmodelmb":
+                {
+                    int v = int.Parse(value, NumberStyles.Integer, CultureInfo.InvariantCulture);
+                    if (!CheckIntRange("MaxResidentModelMb", v, 256, 16384, out error)) return false;
+                    s.MaxResidentModelMb = v;
+                    break;
+                }
+                case "idleunloadseconds":
+                {
+                    int v = int.Parse(value, NumberStyles.Integer, CultureInfo.InvariantCulture);
+                    if (!CheckIntRange("IdleUnloadSeconds", v, 0, 86400, out error)) return false;
+                    s.IdleUnloadSeconds = v;
+                    break;
+                }
+                case "maxoptcachemb":
+                {
+                    int v = int.Parse(value, NumberStyles.Integer, CultureInfo.InvariantCulture);
+                    if (!CheckIntRange("MaxOptCacheMb", v, 0, 4096, out error)) return false;
+                    s.MaxOptCacheMb = v;
+                    break;
+                }
+                case "precision":
+                {
+                    string norm = value.Trim().ToLowerInvariant();
+                    if (norm is not ("auto" or "int8" or "fp32"))
+                    {
+                        error = $"Precision must be auto, int8, or fp32 (got {value})";
+                        return false;
+                    }
+                    s.Precision = norm == "auto" ? null : norm;
+                    break;
+                }
+                case "cfgscale":
+                {
+                    float v = float.Parse(value, NumberStyles.Float, CultureInfo.InvariantCulture);
+                    if (!CheckFloatRange("CfgScale", v, 1.0f, 10.0f, out error)) return false;
+                    s.CfgScale = v;
+                    break;
+                }
                 default:               error = $"Unknown key: {key}"; return false;
             }
             return true;

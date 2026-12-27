@@ -216,6 +216,52 @@ public sealed class AuditRegressionTests : IDisposable
     }
 
     [Fact]
+    public void DiagBundle_redacts_failed_chunk_escapes_and_unanchored_truncated_tails()
+    {
+        string dataDir = Path.Combine(_root, "data-h1");
+        string logsDir = Path.Combine(dataDir, "logs");
+        Directory.CreateDirectory(logsDir);
+
+        // 1. SapiEngine.cs:631 format with closing ')' before ':':
+        //    "Failed chunk text (first 60 with escapes): [SECRET] | preview: \"...\""
+        File.WriteAllText(
+            Path.Combine(logsDir, "engine.log"),
+            "[12:00:03.000] Speak.ChunkText: System.Exception: Failed chunk text (first 60 with escapes): [SECRET_ESCAPED_H1] | preview: \"SECRET_PREVIEW_H1\"\n");
+
+        // 2. Truncated log (> MaxLogBytesPerFile) whose entire tail has NO timestamped entry
+        //    (e.g. a very long multi-line utterance). ReadTailText must drop unanchored tail
+        //    completely rather than letting orphan lines bypass RedactLogContent.
+        var orphanSb = new StringBuilder();
+        orphanSb.AppendLine("[12:00:00.000] Speak: spoken=\"START_SECRET_H1");
+        for (int i = 0; i < 40; i++)
+            orphanSb.AppendLine($"ORPHAN_LINE_{i:D2}_SECRET_PAYLOAD_H1 " + new string('z', 40));
+        File.WriteAllText(Path.Combine(logsDir, "orphan.log"), orphanSb.ToString());
+
+        // 3. Truncated log with NO newline in the last MaxLogBytesPerFile bytes at all.
+        File.WriteAllText(
+            Path.Combine(logsDir, "nonl.log"),
+            "[12:00:00.000] Speak: spoken=\"" + new string('A', 600) + "SECRET_SINGLELINE_TAIL_H1");
+
+        string zipPath = Path.Combine(_root, "diag-h1.zip");
+        DiagBundle.Create(zipPath, new DiagBundleInput(
+            AppVersion: "0.3.2",
+            DataDir: dataDir,
+            MaxLogBytesPerFile: 256));
+
+        using var archive = ZipFile.OpenRead(zipPath);
+        foreach (var entry in archive.Entries)
+        {
+            using var reader = new StreamReader(entry.Open(), Encoding.UTF8);
+            string body = reader.ReadToEnd();
+            Assert.DoesNotContain("SECRET_ESCAPED_H1", body);
+            Assert.DoesNotContain("SECRET_PREVIEW_H1", body);
+            Assert.DoesNotContain("START_SECRET_H1", body);
+            Assert.DoesNotContain("SECRET_PAYLOAD_H1", body);
+            Assert.DoesNotContain("SECRET_SINGLELINE_TAIL_H1", body);
+        }
+    }
+
+    [Fact]
     public void Ssml_unwraps_CDATA_literally_and_decodes_sub_alias_once()
     {
         const string cdataDoc = "<speak>Hello <![CDATA[a < b &amp; c]]> &amp; world</speak>";

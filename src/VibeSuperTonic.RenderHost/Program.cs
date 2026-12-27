@@ -225,7 +225,7 @@ internal static class Program
             // keep up" for an engine that keeps up comfortably. Burn it here, report
             // it separately, and measure steady-state throughput below.
             Console.Out.WriteLine("RenderHost: warming up (COM activation + model load)…");
-            var warm = Synthesize(voiceId!, WarmUpPhrase, warmPath, controlPath: null, reportProgress: false);
+            var warm = Synthesize(voiceId!, WarmUpPhraseFor(voiceId!), warmPath, controlPath: null, reportProgress: false);
             double startupSeconds = warm.StartupSeconds + warm.SpeakSeconds;
             Console.Out.WriteLine($"RenderHost: warm after {startupSeconds:F2}s — measuring.");
 
@@ -293,6 +293,8 @@ internal static class Program
                 // the line is missing because the engine is old".
                 Emit("unpaced", probe.Unpaced ? 1 : 0);
                 Emit("profileApplied", probe.ProfileApplied ? 1 : 0);
+                if (probe.ProviderSeen)
+                    Emit("directml", probe.DirectMl ? 1 : 0);
 
                 if (runs > 1) Console.Out.WriteLine($"PROGRESS {run * 100 / runs}");
             }
@@ -313,6 +315,22 @@ internal static class Program
     /// actually runs an inference rather than just loading.
     /// </summary>
     private const string WarmUpPhrase = "Warming up the engine.";
+
+    private static string WarmUpPhraseFor(string voiceId)
+    {
+        string raw = (voiceId ?? "").Trim();
+        int colon = raw.IndexOf(':');
+        string engine = colon > 0 ? raw[..colon].Trim().ToLowerInvariant() : "";
+        string bare = (colon >= 0 ? raw[(colon + 1)..] : raw).Trim().ToLowerInvariant();
+        if (engine == "kokoro")
+        {
+            if (bare.StartsWith("zf_") || bare.StartsWith("zm_")) return "你好，这是一段简短的语音示例。";
+            if (bare.StartsWith("jf_") || bare.StartsWith("jm_")) return "こんにちは、これは音声の短いサンプルです。";
+        }
+        if (bare.StartsWith("he_") || bare.StartsWith("he-"))
+            return "שלום, כך נשמע הקול בעברית במערכת הקריאה.";
+        return WarmUpPhrase;
+    }
 
     // ------------------------------------------------------------- synthesis
 
@@ -487,8 +505,11 @@ internal static class Program
 
     private static void BindVoice(dynamic voice, string voiceId)
     {
-        string tokenSuffix = $"\\VibeSuperTonic_{voiceId}";
-        string tokenName = $"VibeSuperTonic_{voiceId}";
+        string trimmed = voiceId.Trim();
+        string tokenName = TokenNameFor(trimmed);
+        string tokenSuffix = $"\\{tokenName}";
+        string legacyTokenName = $"VibeSuperTonic_{trimmed}";
+        string legacySuffix = $"\\{legacyTokenName}";
         dynamic? tokens = null;
         try
         {
@@ -501,8 +522,35 @@ internal static class Program
                 try
                 {
                     string id = (string)tok.Id;
-                    if (id.EndsWith(tokenSuffix, StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(id, tokenName, StringComparison.OrdinalIgnoreCase))
+                    bool idMatch = id.EndsWith(tokenSuffix, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(id, tokenName, StringComparison.OrdinalIgnoreCase)
+                        || id.EndsWith(legacySuffix, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(id, legacyTokenName, StringComparison.OrdinalIgnoreCase);
+
+                    if (!idMatch)
+                    {
+                        // Match by VibeSuperTonicVoiceId / SupertonicVoiceId attribute so qualified
+                        // or bare voice IDs across all 5 engines always resolve cleanly.
+                        try
+                        {
+                            string attrId = (string)tok.GetAttribute("VibeSuperTonicVoiceId");
+                            if (string.Equals(attrId, trimmed, StringComparison.OrdinalIgnoreCase))
+                                idMatch = true;
+                        }
+                        catch { }
+                    }
+                    if (!idMatch)
+                    {
+                        try
+                        {
+                            string legacyAttr = (string)tok.GetAttribute("SupertonicVoiceId");
+                            if (string.Equals(legacyAttr, trimmed, StringComparison.OrdinalIgnoreCase))
+                                idMatch = true;
+                        }
+                        catch { }
+                    }
+
+                    if (idMatch)
                     {
                         voice.Voice = tok;
                         matched = true;
@@ -515,12 +563,40 @@ internal static class Program
                     if (!matched) { try { Marshal.FinalReleaseComObject(tok); } catch { } }
                 }
             }
-            throw new InvalidOperationException($"SAPI voice token '{tokenName}' was not found. Re-register voices on the Status tab.");
+            throw new InvalidOperationException($"SAPI voice token for '{voiceId}' ('{tokenName}') was not found. Sync voices on the Voices or Status tab.");
         }
         finally
         {
             if (tokens is not null) { try { Marshal.FinalReleaseComObject(tokens); } catch { } }
         }
+    }
+
+    private static string TokenNameFor(string voiceId)
+    {
+        int colon = voiceId.IndexOf(':');
+        if (colon > 0 && colon < voiceId.Length - 1)
+        {
+            string prefix = voiceId[..colon].Trim().ToLowerInvariant();
+            string bare = voiceId[(colon + 1)..].Trim();
+            int hash = bare.IndexOf('#');
+            if (hash > 0) bare = bare[..hash];
+            string safeBare = SanitizeTokenSegment(bare);
+            if (prefix is "supertonic" or "st")
+                return $"VibeSuperTonic_{safeBare}";
+            return $"VibeSuperTonic_{prefix}_{safeBare}";
+        }
+        return $"VibeSuperTonic_{SanitizeTokenSegment(voiceId)}";
+    }
+
+    private static string SanitizeTokenSegment(string raw)
+    {
+        var chars = new char[raw.Length];
+        for (int i = 0; i < raw.Length; i++)
+        {
+            char c = raw[i];
+            chars[i] = char.IsLetterOrDigit(c) || c is '_' or '-' or '.' ? c : '_';
+        }
+        return new string(chars);
     }
 
     /// <summary>
@@ -611,6 +687,8 @@ internal static class Program
         /// the engine truthfully answers with the count ORT chose.</para>
         /// </summary>
         public bool ProfileApplied { get; private set; }
+        public bool ProviderSeen { get; private set; }
+        public bool DirectMl { get; private set; }
 
         /// <summary>
         /// When this run started speaking. Snapshots older than this belong to a
@@ -663,6 +741,15 @@ internal static class Program
 
                 if (Bool(root, "Unpaced")) Unpaced = true;
                 if (Bool(root, "ProfileApplied")) ProfileApplied = true;
+                if (root.TryGetProperty("Provider", out var prov) && prov.ValueKind == JsonValueKind.String)
+                {
+                    string? p = prov.GetString();
+                    if (!string.IsNullOrWhiteSpace(p))
+                    {
+                        ProviderSeen = true;
+                        DirectMl = string.Equals(p, "directml", StringComparison.OrdinalIgnoreCase);
+                    }
+                }
             }
             catch { /* snapshot mid-rename or malformed — try again next tick */ }
         }

@@ -41,6 +41,7 @@ internal sealed class SupertonicAdapter
     private static readonly object _ttsGate = new();
     private static TextToSpeech? _sharedTts;
     private static string? _ttsOnnxDir;
+    private static int _lastKnownSampleRate = EngineCapabilities.Supertonic.DefaultSampleRate;
 
     // Process-local DML health latch. Set true after repeated device-loss; once set,
     // GetSharedTts ignores the registry's UseDirectML and loads on CPU. Never
@@ -148,6 +149,7 @@ internal sealed class SupertonicAdapter
         _useDmlLatchedOff = false;
         lock (_lossLogGate) _lossTimestampsMs.Clear();
         _lastDeviceEvent = "Reset requested — DirectML re-enabled. Next Speak will retry GPU.";
+        WindowsEngineManager.NotifyResetRequested();
     }
 
     /// <summary>
@@ -160,6 +162,127 @@ internal sealed class SupertonicAdapter
     {
         Interlocked.Exchange(ref _resetRequestedFlag, 1);
         _lastDeviceEvent = "Session rebuild requested after a synth hang; DirectML latch unchanged.";
+        WindowsEngineManager.NotifyResetRequested();
+    }
+
+    // Lock-free visibility check so WindowsEngineManager never takes _ttsGate
+    // while holding _slotsLock (prevents lock-ordering contention with Synthesize).
+    internal static bool IsSessionLoaded => Volatile.Read(ref _sharedTts) is not null;
+
+    internal static int LastKnownSampleRate => Volatile.Read(ref _lastKnownSampleRate);
+
+    /// <summary>Drop the shared Supertonic session asynchronously off-lock (64-bit LRU / idle unload).</summary>
+    internal static void UnloadShared()
+    {
+        lock (_ttsGate) DisposeSharedTtsLocked();
+    }
+
+    /// <summary>
+    /// Drop and synchronously dispose the shared Supertonic session off <c>_ttsGate</c>.
+    /// Used by 32-bit (<c>win-x86</c>) single-active-engine eviction so native weights unmap
+    /// from the 2 GB VA space BEFORE the incoming engine loads.
+    /// </summary>
+    internal static void UnloadSharedSync()
+    {
+        TextToSpeech? dead;
+        lock (_ttsGate)
+        {
+            dead = _sharedTts;
+            Volatile.Write(ref _sharedTts, null);
+            _ttsOnnxDir = null;
+            EffectiveIntraOpThreads = -1;
+            EffectiveProvider = "";
+        }
+        if (dead is null) return;
+        if (Volatile.Read(ref _pendingDisposeCount) > MaxPendingDisposes) return;
+        try { dead.Dispose(); } catch { /* best-effort */ }
+    }
+
+    /// <summary>Ensure shared ONNX session and this voice's style are loaded synchronously.</summary>
+    internal void EnsureLoadedSync()
+    {
+        GetSharedTts(out string baseDir);
+        EnsureStyleLoaded(baseDir);
+    }
+
+    internal static bool IsDeviceLossException(Exception ex) => IsDeviceLoss(ex);
+    internal static bool IsNativeLoadError(Exception ex) => IsNativeLoadFailure(ex);
+    internal static string FormatNativeLoadDiagnostic() => NativeLoadDiagnostic();
+    internal static bool IsOrWrapsTermination(Exception ex) => IsOrWrapsOnnxTermination(ex);
+
+    internal static (bool UseDml, int IntraOp, int InterOp, int DeviceId, bool ProfileApplied, bool GpuSkippedForBattery)
+        ResolveExecutionPolicy(string baseDir, string modelFingerprintDir, bool forceCpu, EngineSettings? resolvedSettings = null)
+    {
+        int intraOp = 0, interOp = 1, dmlDevice = 0;
+        bool useDml = false, gpuOnBattery = false;
+        try
+        {
+            var es = resolvedSettings ?? EngineSettingsCache.Resolve();
+            intraOp = es.OnnxThreads;
+            interOp = es.OnnxInterOpThreads;
+            useDml = es.UseDirectML;
+            gpuOnBattery = es.GpuOnBattery;
+            dmlDevice = es.DirectMLDeviceId;
+        }
+        catch { /* defaults */ }
+
+        bool noProfile = BenchSwitches.IsAuthorised(
+            Environment.GetEnvironmentVariable(BenchSwitches.NoProfileVariable), Environment.ProcessId);
+
+        bool profileApplied = false;
+        var applied = intraOp == CpuBudget.Auto && !noProfile
+            ? BenchmarkProfileCache.Applicable(baseDir, modelFingerprintDir)
+            : null;
+        var decision = DirectMlPolicy.Decide(
+            applied, useDml, noProfile ? PowerStates.Unknown : PowerSource.Read(), gpuOnBattery);
+        useDml = decision.Provider == ExecutionProviders.DirectMl;
+        bool gpuSkippedForBattery = decision.SkippedForBattery;
+        if (decision.FromProfile)
+        {
+            intraOp = decision.Threads;
+            profileApplied = true;
+        }
+
+        if (_useDmlLatchedOff || forceCpu)
+        {
+            useDml = false;
+            if (applied is not null)
+            {
+                var cpuFallback = DirectMlPolicy.Decide(
+                    applied, useDirectMl: false, PowerStates.Unknown, gpuOnBattery: false);
+                if (cpuFallback.FromProfile)
+                {
+                    intraOp = cpuFallback.Threads;
+                    profileApplied = true;
+                }
+            }
+        }
+
+        return (useDml, intraOp, interOp, dmlDevice, profileApplied, gpuSkippedForBattery);
+    }
+
+    internal static void UpdateExternalTelemetryState(
+        string provider, int intraOpThreads, bool profileApplied, bool gpuSkippedForBattery)
+    {
+        EffectiveProvider = provider;
+        EffectiveIntraOpThreads = intraOpThreads;
+        ProfileApplied = profileApplied;
+        GpuSkippedForBattery = gpuSkippedForBattery;
+    }
+
+    internal static void RecordExternalDeviceLoss(Exception ex)
+    {
+        bool latchNow = RecordLossAndShouldLatch();
+        bool wasAlreadyLatched = _useDmlLatchedOff;
+        if (latchNow) _useDmlLatchedOff = true;
+
+        string shortMsg = ex.Message ?? "";
+        if (shortMsg.Length > 160) shortMsg = shortMsg.Substring(0, 157) + "…";
+        _lastDeviceEvent = latchNow
+            ? (wasAlreadyLatched
+                ? $"DirectML device-loss while latched off (#{_deviceLossCount}). Retrying on CPU. [{shortMsg}]"
+                : $"DirectML device-loss (×{_deviceLossCount} in {LossLatchWindowMs / 1000}s). GPU disabled for this process — falling back to CPU. Click \"Reset selected\" to re-enable GPU. [{shortMsg}]")
+            : $"DirectML device-loss caught (#{_deviceLossCount}). Rebuilding on CPU for this retry — next utterance may retry GPU. [{shortMsg}]";
     }
 
     private readonly object _styleGate = new();
@@ -280,8 +403,10 @@ internal sealed class SupertonicAdapter
         }
         try
         {
-            _sharedTts = Helper.LoadTextToSpeech(onnxDir, out bool gpuActive, useGpu: useDml,
+            var loaded = Helper.LoadTextToSpeech(onnxDir, out bool gpuActive, useGpu: useDml,
                 intraOpThreads: intraOp, interOpThreads: interOp, directMLDevice: dmlDevice);
+            Volatile.Write(ref _lastKnownSampleRate, loaded.SampleRate > 0 ? loaded.SampleRate : EngineCapabilities.Supertonic.DefaultSampleRate);
+            Volatile.Write(ref _sharedTts, loaded);
             EffectiveProvider = gpuActive ? "directml" : "cpu";
         }
         catch (Exception ex) when (IsNativeLoadFailure(ex))
@@ -427,7 +552,7 @@ internal sealed class SupertonicAdapter
     private static void DisposeSharedTtsLocked(Task? waitBeforeDispose = null, RunOptions? runOptionsToDispose = null)
     {
         var dead = _sharedTts;
-        _sharedTts = null;
+        Volatile.Write(ref _sharedTts, null);
         _ttsOnnxDir = null;
         // No session, so nothing is in force. Reported rather than left stale:
         // telemetry publishing the dead session's thread count would tell a sweep

@@ -38,7 +38,7 @@ public static partial class DiagBundle
     [GeneratedRegex(@"(?i)(\b(?:text|snippet|speaking|spoken|utterance|preview)\s*[:=]\s*)(.*)$")]
     private static partial Regex LogSnippetPattern();
 
-    [GeneratedRegex(@"(?i)(\b(?:for\s+'|first\s+\d+\s+with\s+escapes:\s*\[))(.+)$")]
+    [GeneratedRegex(@"(?i)(\b(?:for\s+'|first\s+\d+\s+with\s+escapes\)?:\s*\[))(.+)$")]
     private static partial Regex EngineDumpPattern();
 
     [GeneratedRegex(@"^\s*(\[\d{2}:\d{2}|\d{4}-\d{2}-\d{2}|\d{2}:\d{2}:\d{2})")]
@@ -268,12 +268,18 @@ public static partial class DiagBundle
 
         // Drop partial line from mid-line seek and any orphan continuation lines
         // before the first timestamped log entry so truncated multi-line utterances
-        // cannot leak past RedactLogContent.
+        // cannot leak past RedactLogContent. If no timestamped entry appears in
+        // the tail at all (or there is no newline), drop the unanchored tail.
         int firstNl = content.IndexOf('\n');
-        if (firstNl >= 0 && firstNl + 1 < content.Length)
+        if (firstNl < 0 || firstNl + 1 >= content.Length)
+        {
+            content = "";
+        }
+        else
         {
             content = content[(firstNl + 1)..];
             int pos = 0;
+            bool foundEntry = false;
             while (pos < content.Length)
             {
                 int nl = content.IndexOf('\n', pos);
@@ -281,11 +287,13 @@ public static partial class DiagBundle
                 if (StartsNewEntry(line))
                 {
                     if (pos > 0) content = content[pos..];
+                    foundEntry = true;
                     break;
                 }
                 if (nl < 0) break;
                 pos = nl + 1;
             }
+            if (!foundEntry) content = "";
         }
         return $"[truncated to last {maxBytes:N0} bytes]\n" + content;
     }

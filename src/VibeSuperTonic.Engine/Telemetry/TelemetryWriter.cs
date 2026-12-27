@@ -308,6 +308,7 @@ internal static class TelemetryWriter
             {
                 try { CheckResetMarker(Path.Combine(DataPaths.SessionsDir, $"{_pid}.reset")); } catch { }
                 try { Heartbeat(Path.Combine(DataPaths.SessionsDir, $"{_pid}.json")); } catch { }
+                try { WindowsEngineManager.EvictIdleIfExpired(); } catch { }
             }, null, dueTime: 1000, period: 1000);
             _exitHandlerRegistered = true;
         }

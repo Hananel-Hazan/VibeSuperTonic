@@ -39,25 +39,9 @@ internal static class Registration
         bool ClsidX86Correct,
         bool BaseDirRecorded,
         bool X86TokensPresent,
-        bool ClsidX86Registered)
+        bool ClsidX86Registered,
+        int ExpectedVoiceCount = 10)
     {
-        /// <summary>
-        /// What a 32-bit SAPI client can actually do right now. Both halves are
-        /// required: the voice tokens must exist in the 32-bit registry view for
-        /// the client to list them, and the CLSID must exist there for it to
-        /// create the engine once listed.
-        ///
-        /// Deliberately independent of <see cref="X86Available"/>. That flag says
-        /// "we are willing to register x86"; this says "a 32-bit client sees
-        /// voices". Conflating the two is how the Status tab came to report a
-        /// clean bill of health on a machine where Balabolka and Lingoes saw
-        /// nothing at all.
-        /// </summary>
-        /// <remarks>
-        /// <c>ClsidX86Registered</c> is the plain fact — is the engine in the
-        /// 32-bit CLSID view? — where <c>ClsidX86Correct</c> is vacuously true
-        /// whenever we decided not to register x86 at all.
-        /// </remarks>
         public bool Sapi32BitWorks => X86TokensPresent && ClsidX86Registered;
     }
 
@@ -92,6 +76,7 @@ internal static class Registration
         bool x86Exists = File.Exists(x86);
         bool x86Rt = X86RuntimeInstalled();
         bool x86Avail = x86Exists && x86Rt;
+        var expectedVoices = Voices.ForRegistration(baseDir);
         return new State(
             baseDir,
             x64,
@@ -100,14 +85,15 @@ internal static class Registration
             X64RuntimeInstalled(),
             x86Rt,
             x86Avail,
-            AllVoiceTokensCurrent(includeX86: x86Avail),
+            AllVoiceTokensCurrent(includeX86: x86Avail, expectedVoices),
             ClsidPathMatches(RegistryView.Registry64, x64),
             !x86Avail || ClsidPathMatches(RegistryView.Registry32, x86),
             PathsEqual(BaseDirRecorded(), baseDir),
             // Both asked unconditionally, so the Status tab can report what a
             // 32-bit client actually sees rather than what we intended it to see.
-            VoiceTokensCurrentInView(RegistryView.Registry32),
-            ClsidPathMatches(RegistryView.Registry32, x86));
+            VoiceTokensCurrentInView(RegistryView.Registry32, expectedVoices),
+            ClsidPathMatches(RegistryView.Registry32, x86),
+            expectedVoices.Count);
     }
 
     private static bool PathsEqual(string? a, string? b)
@@ -200,11 +186,14 @@ internal static class Registration
             hklmDoneByChild = true;
         }
 
+        var expectedVoices = Voices.ForRegistration(s.BaseDir);
+
         if (!hklmDoneByChild && !s.TokensComplete)
         {
             CleanLegacyTokens();
-            WriteAllVoiceTokens(s.BaseDir, includeX86: s.X86Available);
-            log($"Wrote {Voices.All.Length} voice tokens to HKLM (SAPI5+OneCore, x86 mirror: {(s.X86Available ? "yes" : "skipped")}).");
+            PruneStaleVoiceTokens(expectedVoices, includeX86: s.X86Available);
+            WriteAllVoiceTokens(s.BaseDir, expectedVoices, includeX86: s.X86Available);
+            log($"Wrote {expectedVoices.Count} voice token(s) to HKLM (SAPI5+OneCore, x86 mirror: {(s.X86Available ? "yes" : "skipped")}).");
         }
 
         if (hklmDoneByChild)
@@ -247,7 +236,7 @@ internal static class Registration
         if (s.X86Available) WriteClsid(RegistryHive.CurrentUser, RegistryView.Registry32, s.X86ComHostPath);
         WriteHkcuSettings(s.BaseDir);
 
-        log($"VibeSuperTonic registered ({Voices.All.Length} voices) for {(allUsers ? "all users" : "this user only")}.");
+        log($"VibeSuperTonic registered ({expectedVoices.Count} voice(s)) for {(allUsers ? "all users" : "this user only")}.");
         log($"  HKCU CLSID x64 : {s.X64ComHostPath}");
         log($"  HKCU CLSID x86 : {(s.X86Available ? s.X86ComHostPath : "(skipped)")}");
         log($"  HKCU BaseDir   : {s.BaseDir}");
@@ -288,11 +277,8 @@ internal static class Registration
                 RemoveHklmClass();
                 log("Removed the all-users engine class and BaseDir from HKLM.");
             }
-            foreach (var token in Voices.AllTokenNames())
-                foreach (var root in Voices.VoiceTokenRoots)
-                    foreach (var view in new[] { RegistryView.Registry64, RegistryView.Registry32 })
-                        DeleteSubKeyTree(RegistryHive.LocalMachine, view, $@"{root}\{token}");
-            log($"Removed HKLM voice tokens ({Voices.All.Length} current + {Voices.LegacyTokenNames.Length} legacy, both bitnesses, both categories).");
+            int removedTokens = RemoveAllOwnedHklmTokens();
+            log($"Removed {removedTokens} HKLM voice token entry(ies) across SAPI5 + OneCore (x64 + x86).");
         }
         return 0;
     }
@@ -320,40 +306,145 @@ internal static class Registration
 
     // ---------------------------------------------------------- inspection
 
-    public static bool AllVoiceTokensCurrent(bool includeX86) =>
-        VoiceTokensCurrentInView(RegistryView.Registry64)
-        && (!includeX86 || VoiceTokensCurrentInView(RegistryView.Registry32));
+    public static bool AllVoiceTokensCurrent(bool includeX86, IReadOnlyList<Voice>? expected = null)
+    {
+        var voices = expected ?? Voices.ForRegistration(DefaultBaseDir);
+        if (!VoiceTokensCurrentInView(RegistryView.Registry64, voices))
+            return false;
+        return includeX86
+            ? VoiceTokensCurrentInView(RegistryView.Registry32, voices)
+            : !AnyOwnedTokenInView(RegistryView.Registry32);
+    }
 
     /// <summary>
-    /// Are all voice tokens present and current in one registry view? Split out
-    /// so a caller can ask about the 32-bit view on its own — a 32-bit SAPI
-    /// client reads only that view, and whether we chose to populate it is not
-    /// the same question as whether it is populated.
+    /// Are all expected voice tokens present and current in one registry view, with no
+    /// stale <c>VibeSuperTonic_*</c> tokens remaining for removed voices?
     /// </summary>
-    public static bool VoiceTokensCurrentInView(RegistryView view)
+    public static bool VoiceTokensCurrentInView(RegistryView view, IReadOnlyList<Voice>? expected = null)
     {
-        foreach (var v in Voices.All)
-            foreach (var root in Voices.VoiceTokenRoots)
+        var voices = expected ?? Voices.ForRegistration(DefaultBaseDir);
+        var expectedNames = new HashSet<string>(voices.Select(v => v.TokenName), StringComparer.OrdinalIgnoreCase);
+
+        foreach (var root in Voices.VoiceTokenRoots)
+        {
+            using var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view);
+            using var rootKey = baseKey.OpenSubKey(root);
+            if (rootKey is null) return false;
+
+            // Check no stale VibeSuperTonic_* tokens remain for uninstalled voices.
+            foreach (string sub in rootKey.GetSubKeyNames())
             {
-                using var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view);
-                using var attrs = baseKey.OpenSubKey($@"{root}\VibeSuperTonic_{v.Id}\Attributes");
+                if (IsOwnedTokenKey(rootKey, sub) && !expectedNames.Contains(sub))
+                    return false;
+            }
+
+            foreach (var v in voices)
+            {
+                using var attrs = rootKey.OpenSubKey($@"{v.TokenName}\Attributes");
                 if (attrs is null) return false;
                 if ((attrs.GetValue("VibeSuperTonicSchemaVersion") as string) != Voices.TokenSchemaVersion) return false;
+                if (!string.Equals(attrs.GetValue("VibeSuperTonicVoiceId") as string, v.QualifiedId, StringComparison.OrdinalIgnoreCase))
+                    return false;
+                if (!string.Equals(attrs.GetValue("Language") as string, v.LanguageSemicolonList, StringComparison.OrdinalIgnoreCase))
+                    return false;
             }
+        }
         return true;
     }
 
-    public static bool AnyHklmTokenExists()
+    public static bool AnyHklmTokenExists() =>
+        AnyOwnedTokenInView(RegistryView.Registry64) || AnyOwnedTokenInView(RegistryView.Registry32);
+
+    private static bool AnyOwnedTokenInView(RegistryView view)
     {
-        foreach (var token in Voices.AllTokenNames())
-            foreach (var root in Voices.VoiceTokenRoots)
-                foreach (var view in new[] { RegistryView.Registry64, RegistryView.Registry32 })
+        foreach (var root in Voices.VoiceTokenRoots)
+        {
+            try
+            {
+                using var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view);
+                using var rootKey = baseKey.OpenSubKey(root);
+                if (rootKey is null) continue;
+                foreach (string sub in rootKey.GetSubKeyNames())
+                {
+                    if (IsOwnedTokenKey(rootKey, sub))
+                        return true;
+                }
+            }
+            catch { }
+        }
+        return false;
+    }
+
+    private static bool IsOwnedTokenKey(RegistryKey rootKey, string subKeyName)
+    {
+        if (subKeyName.StartsWith(Voices.TokenPrefix, StringComparison.OrdinalIgnoreCase))
+            return true;
+        foreach (string legacy in Voices.LegacyTokenNames)
+        {
+            if (string.Equals(subKeyName, legacy, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        try
+        {
+            using var k = rootKey.OpenSubKey(subKeyName);
+            if (k is null) return false;
+            if (string.Equals(k.GetValue("CLSID") as string, Voices.EngineClsid, StringComparison.OrdinalIgnoreCase))
+                return true;
+            using var attrs = k.OpenSubKey("Attributes");
+            return string.Equals(attrs?.GetValue("Vendor") as string, "VibeSuperTonic", StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
+    private static void PruneStaleVoiceTokens(IReadOnlyList<Voice> expected, bool includeX86)
+    {
+        var keep = new HashSet<string>(expected.Select(v => v.TokenName), StringComparer.OrdinalIgnoreCase);
+        foreach (var root in Voices.VoiceTokenRoots)
+        {
+            foreach (var view in new[] { RegistryView.Registry64, RegistryView.Registry32 })
+            {
+                bool pruneAllInView = view == RegistryView.Registry32 && !includeX86;
+                try
                 {
                     using var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view);
-                    using var k = baseKey.OpenSubKey($@"{root}\{token}");
-                    if (k is not null) return true;
+                    using var rootKey = baseKey.OpenSubKey(root);
+                    if (rootKey is null) continue;
+                    foreach (string sub in rootKey.GetSubKeyNames())
+                    {
+                        if (IsOwnedTokenKey(rootKey, sub) && (pruneAllInView || !keep.Contains(sub)))
+                            DeleteSubKeyTree(RegistryHive.LocalMachine, view, $@"{root}\{sub}");
+                    }
                 }
-        return false;
+                catch { }
+            }
+        }
+    }
+
+    private static int RemoveAllOwnedHklmTokens()
+    {
+        int removed = 0;
+        foreach (var root in Voices.VoiceTokenRoots)
+        {
+            foreach (var view in new[] { RegistryView.Registry64, RegistryView.Registry32 })
+            {
+                try
+                {
+                    using var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view);
+                    using var rootKey = baseKey.OpenSubKey(root);
+                    if (rootKey is null) continue;
+                    foreach (string sub in rootKey.GetSubKeyNames())
+                    {
+                        if (IsOwnedTokenKey(rootKey, sub))
+                        {
+                            DeleteSubKeyTree(RegistryHive.LocalMachine, view, $@"{root}\{sub}");
+                            removed++;
+                        }
+                    }
+                }
+                catch { }
+            }
+        }
+        return removed;
     }
 
     public static bool ClsidPathMatches(RegistryView view, string expectedDllPath)
@@ -437,9 +528,9 @@ internal static class Registration
                     DeleteSubKeyTree(RegistryHive.LocalMachine, view, $@"{root}\{t}");
     }
 
-    private static void WriteAllVoiceTokens(string baseDir, bool includeX86)
+    private static void WriteAllVoiceTokens(string baseDir, IReadOnlyList<Voice> voices, bool includeX86)
     {
-        foreach (var v in Voices.All)
+        foreach (var v in voices)
             foreach (var root in Voices.VoiceTokenRoots)
             {
                 WriteVoiceToken(baseDir, v, root, RegistryView.Registry64, "x64");
@@ -453,17 +544,18 @@ internal static class Registration
         string engineDir = Path.Combine(baseDir, "engine", archSubdir);
         string voicePath = engineDir;
         string langDataPath = Path.Combine(engineDir, "VibeSuperTonic.Engine.dll");
-        string localized = $"{v.DisplayName} - English (United States)";
-        string tokenName = $"VibeSuperTonic_{v.Id}";
+        var primaryLang = v.Languages.Count > 0 ? v.Languages[0] : new VoiceLanguage(Voices.LanguageHexLcid, "English (United States)", "en-us");
+        string localized = $"{v.DisplayName} - {primaryLang.DisplayName}";
+        string tokenName = v.TokenName;
+
+        // Clean existing token before rewriting so removed LCID entries never linger.
+        DeleteSubKeyTree(RegistryHive.LocalMachine, view, $@"{root}\{tokenName}");
 
         using var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view);
         using var tokenKey = baseKey.CreateSubKey($@"{root}\{tokenName}", writable: true);
         tokenKey.SetValue(null, localized, RegistryValueKind.String);
-        // A SAPI token names itself once per language it claims: the value NAME is
-        // the hex LCID, the value DATA is what a client shows for that language.
-        // Without a per-LCID entry a client filtering on, say, 407 finds the voice
-        // in the Language attribute but has no display string for it.
-        foreach (var l in SupertonicLanguages.All)
+        // Per-LCID display names so clients filtering on any advertised language get a display string.
+        foreach (var l in v.Languages)
             tokenKey.SetValue(l.HexLcid, $"{v.DisplayName} - {l.DisplayName}", RegistryValueKind.String);
         tokenKey.SetValue("CLSID", Voices.EngineClsid, RegistryValueKind.String);
         tokenKey.SetValue("LangDataPath", langDataPath, RegistryValueKind.ExpandString);
@@ -472,17 +564,15 @@ internal static class Registration
         using var attrs = tokenKey.CreateSubKey("Attributes", writable: true);
         attrs.SetValue("Age", "Adult", RegistryValueKind.String);
         attrs.SetValue("Gender", v.Gender, RegistryValueKind.String);
-        // Semicolon-separated LCID list — the standard way a SAPI engine says
-        // "I speak all of these." Clients that filter the voice list by language
-        // (NVDA's picker, SpVoice.GetVoices("Language=40C")) only offer this
-        // voice for a language listed here, so advertising just 409 hid the
-        // other 30 languages the model has always been able to speak.
-        attrs.SetValue("Language", SupertonicLanguages.AllHexLcidsSemicolonSeparated, RegistryValueKind.String);
+        attrs.SetValue("Language", v.LanguageSemicolonList, RegistryValueKind.String);
         attrs.SetValue("Name", v.DisplayName, RegistryValueKind.String);
         attrs.SetValue("SharedPronunciation", "", RegistryValueKind.String);
         attrs.SetValue("Vendor", "VibeSuperTonic", RegistryValueKind.String);
         attrs.SetValue("Version", "1.0", RegistryValueKind.String);
-        attrs.SetValue("SupertonicVoiceId", v.Id, RegistryValueKind.String);
+        attrs.SetValue("VibeSuperTonicVoiceId", v.QualifiedId, RegistryValueKind.String);
+        attrs.SetValue("VibeSuperTonicEngine", Voices.EngineTag(v.Engine), RegistryValueKind.String);
+        if (v.Engine == VoiceEngine.Supertonic)
+            attrs.SetValue("SupertonicVoiceId", v.Id, RegistryValueKind.String);
         attrs.SetValue("VibeSuperTonicSchemaVersion", Voices.TokenSchemaVersion, RegistryValueKind.String);
         if (isOneCore)
         {

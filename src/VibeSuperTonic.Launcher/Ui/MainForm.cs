@@ -17,12 +17,29 @@ internal sealed class MainForm : Form
         MinimumSize = new Size(1040, 780);
         AutoScaleMode = AutoScaleMode.Dpi;
 
+        var statusTab = new StatusTab();
+        var voicesTab = new VoicesTab();
+        var tuneTab = new TuneTab();
+        var exportTab = new ExportTab();
+        var benchTab = new BenchmarkTab();
+        var sweepPanel = new MachineSweepPanel();
+
+        voicesTab.VoicesChanged += () =>
+        {
+            statusTab.RefreshChecks();
+            tuneTab.RefreshVoices();
+            exportTab.RefreshVoices();
+            benchTab.RefreshVoices();
+            sweepPanel.RefreshVoices();
+        };
+
         var tabs = new TabControl { Dock = DockStyle.Fill };
-        tabs.TabPages.Add(MakeTabPage("Status",         new StatusTab()));
-        tabs.TabPages.Add(MakeTabPage("Tune",           new TuneTab()));
+        tabs.TabPages.Add(MakeTabPage("Status",         statusTab));
+        tabs.TabPages.Add(MakeTabPage("Voices",         voicesTab));
+        tabs.TabPages.Add(MakeTabPage("Tune",           tuneTab));
         tabs.TabPages.Add(MakeTabPage("Pronunciations", new PronunciationsTab()));
-        tabs.TabPages.Add(MakeTabPage("Export",         new ExportTab()));
-        tabs.TabPages.Add(MakeTabPage("Benchmark",      MeasurementTabs()));
+        tabs.TabPages.Add(MakeTabPage("Export",         exportTab));
+        tabs.TabPages.Add(MakeTabPage("Benchmark",      MeasurementTabs(benchTab, sweepPanel)));
         tabs.TabPages.Add(MakeTabPage("Monitor",        new MonitorTab()));
         tabs.TabPages.Add(MakeTabPage("Advanced",       new AdvancedTab()));
         tabs.TabPages.Add(MakeTabPage("About",          new AboutTab()));
@@ -198,11 +215,11 @@ internal sealed class MainForm : Form
     /// <para>Nested rather than a ninth top-level tab: they belong together, and
     /// a user looking for either will look under Benchmark.</para>
     /// </summary>
-    private static Control MeasurementTabs()
+    private static Control MeasurementTabs(BenchmarkTab benchTab, MachineSweepPanel sweepPanel)
     {
         var inner = new TabControl { Dock = DockStyle.Fill };
-        inner.TabPages.Add(MakeTabPage("Quality presets", new BenchmarkTab()));
-        inner.TabPages.Add(MakeTabPage("This machine",    new MachineSweepPanel()));
+        inner.TabPages.Add(MakeTabPage("Quality presets", benchTab));
+        inner.TabPages.Add(MakeTabPage("This machine",    sweepPanel));
         return inner;
     }
 

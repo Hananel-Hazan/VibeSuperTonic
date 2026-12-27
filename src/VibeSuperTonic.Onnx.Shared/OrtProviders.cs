@@ -69,13 +69,13 @@ public static class OrtProviders
     /// Whether <paramref name="provider"/> can be initialised on this machine —
     /// null when it can, and one sentence on why not otherwise.
     /// </summary>
-    public static string? Probe(string provider)
+    public static string? Probe(string provider, int device = 0)
     {
         if (provider == ExecutionProviders.Cpu) return null;
         try
         {
             using var probe = new SessionOptions();
-            Append(probe, provider);
+            Append(probe, provider, device);
             return null;
         }
         catch (Exception ex)

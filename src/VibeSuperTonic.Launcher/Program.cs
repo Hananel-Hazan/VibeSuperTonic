@@ -26,7 +26,7 @@ internal static class Program
         // for the SAPI export crash) are corrupted-state exceptions that the
         // CLR will not deliver here on modern .NET — for those, the per-step
         // DiagLog breadcrumbs in the export path are what pinpoint the failure.
-        DiagLog.Write($"=== Launcher start (pid {Environment.ProcessId}, args=[{string.Join(' ', args)}]) ===");
+        DiagLog.Write($"=== Launcher start (pid {Environment.ProcessId}, args=[{FormatRedactedArgs(args)}]) ===");
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
         {
             if (e.ExceptionObject is Exception ex) DiagLog.WriteException("AppDomain.UnhandledException", ex);
@@ -233,10 +233,32 @@ internal static class Program
         return unfixed == 0 ? 0 : 1;
     }
 
+    private static string FormatRedactedArgs(string[] args)
+    {
+        if (args.Length == 0) return "";
+        var safe = new string[args.Length];
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (i > 0 && string.Equals(args[i - 1], "--text", StringComparison.OrdinalIgnoreCase))
+                safe[i] = DiagBundle.RedactedMarker;
+            else if (args[i].StartsWith("--text=", StringComparison.OrdinalIgnoreCase))
+                safe[i] = "--text=" + DiagBundle.RedactedMarker;
+            else
+                safe[i] = args[i];
+        }
+        return string.Join(' ', safe);
+    }
+
+    private static string DefaultInstalledVoiceId()
+    {
+        var voices = Voices.ForRegistration(DataPaths.BaseDir);
+        return voices.Count > 0 ? voices[0].QualifiedId : "M1";
+    }
+
     private static async Task<int> RunBenchAsync(LauncherCliArgs cli)
     {
         int wordCap = cli.Words ?? 500;
-        string voiceId = cli.Voice ?? "M1";
+        string voiceId = cli.Voice ?? DefaultInstalledVoiceId();
         string text = cli.Text ?? LoadSampleText();
         var presets = new[] { QualityPreset.Draft, QualityPreset.Balanced, QualityPreset.Quality, QualityPreset.HiFi };
 
@@ -268,7 +290,7 @@ internal static class Program
     /// </summary>
     private static async Task<int> RunSweepAsync(LauncherCliArgs cli)
     {
-        string voiceId = cli.Voice ?? "M1";
+        string voiceId = cli.Voice ?? DefaultInstalledVoiceId();
         bool includeGpu = !cli.NoGpu;
         bool force = cli.Force;
 

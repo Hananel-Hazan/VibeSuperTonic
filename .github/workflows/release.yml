@@ -48,6 +48,22 @@ jobs:
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           Write-Host "Building version: $version"
 
+      - name: Cache Windows polyg2p payload (x64 + x86)
+        id: polyg2p-win-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: |
+            build/polyg2p-win-out/x64
+            build/polyg2p-win-out/x86
+            build/polyg2p-win-out/LICENSE-POLYG2P.txt
+            build/polyg2p-win-out/BUILD-INFO
+          key: polyg2p-win-${{ runner.os }}-${{ hashFiles('build/build-polyg2p.ps1', 'build/polyg2p-ffi/**') }}
+
+      - name: Build Windows polyg2p.dll (x64 + x86)
+        if: steps.polyg2p-win-cache.outputs.cache-hit != 'true'
+        run: ./build/build-polyg2p.ps1
+        shell: pwsh
+
       - name: Build release ZIP
         shell: pwsh
         env:

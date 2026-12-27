@@ -49,11 +49,16 @@ internal static class BenchmarkProfileCache
             try { totalStep = EngineSettingsCache.Resolve().TotalStep; }
             catch { return null; }
 
+            string trimmed = onnxDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string modelsRoot = string.Equals(Path.GetFileName(trimmed), "onnx", StringComparison.OrdinalIgnoreCase)
+                ? (Path.GetDirectoryName(trimmed) ?? Path.Combine(baseDir, "models"))
+                : (string.IsNullOrWhiteSpace(trimmed) ? Path.Combine(baseDir, "models") : trimmed);
+
             var now = new BenchmarkMachine(
                 MachineId: MachineId(),
                 Cpu: "",                       // provenance only, never compared
                 LogicalProcessors: Environment.ProcessorCount,
-                ModelSet: ModelSet.Fingerprint(Path.GetDirectoryName(onnxDir) ?? Path.Combine(baseDir, "models")),
+                ModelSet: ModelSet.Fingerprint(modelsRoot),
                 TotalStep: totalStep,
                 Voice: "",                     // provenance only
                 Language: "",                  // provenance only

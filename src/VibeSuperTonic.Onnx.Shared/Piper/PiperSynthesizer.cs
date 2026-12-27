@@ -6,41 +6,24 @@ using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Synthesis.Piper;
 using VibeSuperTonic.Onnx.Shared;
 using VibeSuperTonic.Onnx.Shared.Piper;
-using VibeSuperTonic.Piper;
 
 namespace VibeSuperTonic.Onnx.Ort;
 
 /// <summary>
-/// The second <see cref="ISynthesizer"/> — a Piper voice, on the ONNX Runtime
-/// this repository already ships, with espeak-ng in front of it.
+/// The second <see cref="ISynthesizer"/> — a Piper / Phonikud-Piper VITS voice on
+/// ONNX Runtime, compiled into both Linux (<c>VibeSuperTonic.Onnx.Ort</c>) and
+/// Windows (<c>VibeSuperTonic.Engine</c> under <c>#if ORT_DIRECTML</c>) with zero
+/// reference to <c>VibeSuperTonic.Piper</c>.
 ///
-/// <para><b>What P0 and P1 bought.</b> The graph runs here byte-identically to
-/// <c>python -m piper</c> (P0) and the ids we feed it are the ids piper feeds it
-/// (P1, 327 sentences, 8 languages, 0 divergences). So this class is assembly
-/// rather than invention, and the places it could still go wrong are the ones it
-/// documents: the id interleave, the absent <c>sid</c> input on a single-speaker
-/// voice, and the peak normalisation.</para>
-///
-/// <para><b>One render is one sentence.</b> espeak-ng returns clauses grouped
+/// <para><b>One render is one sentence.</b> Phonemizers return clauses grouped
 /// into sentences and a VITS graph is trained on one sentence at a time, so a
 /// chunk containing three sentences is three <c>Run</c> calls with
-/// <see cref="SynthesisOptions.SilenceSeconds"/> between them. This is the
-/// counterpart of what the Supertonic SDK does internally by length, and it is
-/// why <c>SilenceSeconds</c> is on the shared half of the options.</para>
+/// <see cref="SynthesisOptions.SilenceSeconds"/> between them.</para>
 ///
-/// <para><b>Cheap where Supertonic is expensive.</b> A render is one
-/// <c>Run</c> of tens of milliseconds rather than a multi-second diffusion loop,
-/// the session is ~140-190 MB rather than ~830 MB, and
-/// <see cref="SampleRate"/> is answered from the voice's JSON without loading
-/// the model at all. Measured in P2.</para>
-///
-/// <para><b>Where this file lives, and why.</b> Beside the Supertonic backend
-/// because it needs ONNX Runtime and nothing else here does. Everything that
-/// does NOT need ORT is deliberately elsewhere — the voice config and the id
-/// assembly in Core, the phonemiser in VibeSuperTonic.Piper — so that a Windows
-/// host can compile this one file against its own ORT flavour the way
-/// <c>Onnx.Ort</c> compiles <c>SupertonicSdk.cs</c> today, rather than copying an
-/// engine.</para>
+/// <para><b>Shared across platforms.</b> On Linux, this drives both espeak-ng
+/// Piper voices and pure-C# Phonikud Hebrew voices. On Windows (100% MIT + Apache-2.0
+/// ZIP with zero GPL/espeak-ng), it drives pure-C# Phonikud Hebrew voices with
+/// DirectML / CPU support and bounded <c>models/.optcache/</c>.</para>
 /// </summary>
 public sealed class PiperSynthesizer : ISynthesizer
 {
@@ -48,6 +31,7 @@ public sealed class PiperSynthesizer : ISynthesizer
     private readonly PiperVoiceConfig _config;
     private readonly IPhonemizer _phonemizer;
     private readonly string _provider;
+    private readonly int _deviceId;
     private readonly int _intraOpThreads;
     private readonly int _interOpThreads;
     private readonly string? _optCacheDir;
@@ -69,10 +53,8 @@ public sealed class PiperSynthesizer : ISynthesizer
 
     /// <param name="modelPath">The voice's <c>.onnx</c>. Its config is <c>.onnx.json</c> beside it.</param>
     /// <param name="phonemizer">
-    /// Owned by the caller, not by this class. One espeak-ng is initialised per
-    /// process and it survives an engine switch — see
-    /// <c>EspeakPhonemizer.Dispose</c> — so a synthesizer that disposed it would
-    /// break the next one built.
+    /// Owned by the caller, not by this class. One phonemizer is initialised per
+    /// process and outlives an engine switch.
     /// </param>
     public PiperSynthesizer(
         string modelPath,
@@ -82,7 +64,8 @@ public sealed class PiperSynthesizer : ISynthesizer
         int interOpThreads = 1,
         string? optCacheDir = null,
         string? cacheOwnerTag = null,
-        long maxOptCacheBytes = OptCacheManager.DefaultMaxBytes)
+        long maxOptCacheBytes = OptCacheManager.DefaultMaxBytes,
+        int deviceId = 0)
         : this(
             modelPath,
             _ => phonemizer ?? throw new ArgumentNullException(nameof(phonemizer)),
@@ -91,7 +74,8 @@ public sealed class PiperSynthesizer : ISynthesizer
             interOpThreads,
             optCacheDir,
             cacheOwnerTag,
-            maxOptCacheBytes)
+            maxOptCacheBytes,
+            deviceId)
     {
     }
 
@@ -108,14 +92,14 @@ public sealed class PiperSynthesizer : ISynthesizer
         int interOpThreads = 1,
         string? optCacheDir = null,
         string? cacheOwnerTag = null,
-        long maxOptCacheBytes = OptCacheManager.DefaultMaxBytes)
+        long maxOptCacheBytes = OptCacheManager.DefaultMaxBytes,
+        int deviceId = 0)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(modelPath);
         ArgumentNullException.ThrowIfNull(phonemizerFactory);
-        if (!ExecutionProviders.IsKnown(provider))
+        if (!OrtProviders.IsSupported(provider))
             throw new ArgumentException(
-                $"unknown execution provider '{provider}'; expected " +
-                $"'{ExecutionProviders.Cpu}', '{ExecutionProviders.Cuda}', '{ExecutionProviders.OpenVino}' or '{ExecutionProviders.WebGpu}'", nameof(provider));
+                $"unknown or unsupported execution provider '{provider}'", nameof(provider));
 
         if (!File.Exists(modelPath))
             throw new FileNotFoundException($"Piper voice model not found: {modelPath}", modelPath);
@@ -130,7 +114,7 @@ public sealed class PiperSynthesizer : ISynthesizer
 
         var resolvedPhonemizer = phonemizerFactory(_config)
             ?? throw new InvalidOperationException($"Phonemizer factory returned null for Piper voice '{modelPath}'.");
-        if (_config.IsPhonikud && resolvedPhonemizer is EspeakPhonemizer)
+        if (_config.IsPhonikud && IsEspeakPhonemizer(resolvedPhonemizer))
             throw new InvalidOperationException(
                 $"Piper voice '{Path.GetFileNameWithoutExtension(modelPath)}' uses phoneme_type 'phonikud' " +
                 "and must not be phonemized with espeak-ng.");
@@ -141,12 +125,16 @@ public sealed class PiperSynthesizer : ISynthesizer
 
         _phonemizer = resolvedPhonemizer;
         _provider = provider;
+        _deviceId = deviceId;
         _intraOpThreads = Math.Max(0, intraOpThreads);
         _interOpThreads = Math.Max(0, interOpThreads);
         _optCacheDir = optCacheDir;
         _cacheOwnerTag = cacheOwnerTag;
         _maxOptCacheBytes = maxOptCacheBytes;
     }
+
+    private static bool IsEspeakPhonemizer(IPhonemizer phonemizer) =>
+        string.Equals(phonemizer.GetType().Name, "EspeakPhonemizer", StringComparison.Ordinal);
 
     /// <summary>Which provider this instance renders on.</summary>
     public string Provider => _provider;
@@ -313,7 +301,7 @@ public sealed class PiperSynthesizer : ISynthesizer
 
         var sessionConfig = new OrtSessionConfig(
             Provider: _provider,
-            DeviceId: 0,
+            DeviceId: _deviceId,
             IntraOpThreads: _intraOpThreads,
             InterOpThreads: _interOpThreads,
             EnableOptCache: true,
@@ -331,7 +319,7 @@ public sealed class PiperSynthesizer : ISynthesizer
     /// shape as <see cref="OrtSynthesizer.Dispose"/> and for the same reason:
     /// disposing a session a <c>Run</c> is still executing on reclaims native
     /// handles underneath it, which is an access violation rather than an
-    /// exception and takes the daemon with it.
+    /// exception and takes the host down with it.
     /// </summary>
     public void Dispose() =>
         // The phonemiser is NOT disposed: it is the caller's, one per process,

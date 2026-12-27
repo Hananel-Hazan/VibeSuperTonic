@@ -47,6 +47,28 @@ function Step($msg) { Write-Host ">>> $msg" -ForegroundColor Cyan }
 # that exists is one somebody can ship, and this one would carry today's date.
 if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
 
+# Require prebuilt Windows polyg2p.dll (x64 + x86) matching build/polyg2p-ffi/Cargo.toml.
+$polyg2pOut = Join-Path $root "build\polyg2p-win-out"
+$polyg2pX64 = Join-Path $polyg2pOut "x64\polyg2p.dll"
+$polyg2pX86 = Join-Path $polyg2pOut "x86\polyg2p.dll"
+$polyg2pLic = Join-Path $polyg2pOut "LICENSE-POLYG2P.txt"
+$polyg2pInfo = Join-Path $polyg2pOut "BUILD-INFO"
+foreach ($req in $polyg2pX64, $polyg2pX86, $polyg2pLic, $polyg2pInfo) {
+    if (-not (Test-Path -LiteralPath $req)) {
+        throw "polyg2p payload missing ($req). Run .\build\build-polyg2p.ps1 first."
+    }
+}
+$cargoToml = Get-Content -Raw -LiteralPath (Join-Path $root "build\polyg2p-ffi\Cargo.toml")
+if ($cargoToml -match 'rev\s*=\s*"([0-9a-f]{40})"') {
+    $expectedPin = $Matches[1]
+    $buildInfoText = Get-Content -Raw -LiteralPath $polyg2pInfo
+    if ($buildInfoText -notmatch "(?m)^commit\s+$expectedPin\b") {
+        throw "build\polyg2p-win-out\BUILD-INFO does not match Cargo.toml pin $expectedPin. Re-run .\build\build-polyg2p.ps1."
+    }
+} else {
+    throw "build\polyg2p-ffi\Cargo.toml has no pinned 40-hex polyg2p rev"
+}
+
 # ------------------------------------------------------------------ build
 Step "Publishing Engine (x64) framework-dependent…"
 & dotnet publish "$root\src\VibeSuperTonic.Engine\VibeSuperTonic.Engine.csproj" `
@@ -108,6 +130,10 @@ Copy-Item "$root\src\VibeSuperTonic.Engine\bin\Release\net10.0-windows\win-x64\p
     "$staging\engine\x64\" -Recurse
 Copy-Item "$root\src\VibeSuperTonic.Engine\bin\Release\net10.0-windows\win-x86\publish\*" `
     "$staging\engine\x86\" -Recurse
+# Apache-2.0 polyg2p.dll for BlueTTS V3 (both bitnesses; zero eSpeak / zero GPL)
+Copy-Item -LiteralPath $polyg2pX64 -Destination "$staging\engine\x64\polyg2p.dll" -Force
+Copy-Item -LiteralPath $polyg2pX86 -Destination "$staging\engine\x86\polyg2p.dll" -Force
+Copy-Item -LiteralPath $polyg2pLic -Destination "$staging\LICENSE-POLYG2P.txt" -Force
 # Out-of-process render helper (Export tab spawns render\VibeSuperTonic.RenderHost.exe)
 Copy-Item "$root\src\VibeSuperTonic.RenderHost\bin\Release\net10.0-windows\win-x64\publish\*" `
     "$staging\render\" -Recurse
@@ -172,9 +198,9 @@ if (-not (Test-Path "$root\models-manifest.json")) {
     throw "models-manifest.json not found at $root — the Status tab fetches and verifies the models against it"
 }
 Copy-Item "$root\models-manifest.json" "$staging\models-manifest.json"
-foreach ($cat in @("kokoro-voices.json", "phonon-voices.json", "bluetts-voices.json")) {
+foreach ($cat in @("piper-voices.json", "kokoro-voices.json", "phonon-voices.json", "bluetts-voices.json")) {
     if (-not (Test-Path "$root\$cat")) {
-        throw "$cat not found at $root — required for on-demand Kokoro/Phonon/BlueTTS voice downloads"
+        throw "$cat not found at $root — required for on-demand Phonikud/Kokoro/Phonon/BlueTTS voice downloads"
     }
     Copy-Item "$root\$cat" "$staging\$cat"
 }
@@ -213,6 +239,11 @@ verified against pinned SHA-256 hashes.
    BigScience OpenRAIL-M; 15 built-in voices are CC BY 4.0; polyg2p_data_nolex is
    Apache-2.0 / BSD-2-Clause / MIT; optional RenikudPlus Hebrew G2P (model_int8.onnx)
    is Apache-2.0 with CC BY 4.0 attribution.
+
+5. Phonikud Hebrew (MIT diacritizer + per-voice dataset licence, pure C# — zero eSpeak)
+   Downloaded on demand via piper-voices.json. The Phonikud ONNX diacritizer is
+   MIT (thewh1teagle/phonikud-onnx); individual voice weights carry their dataset
+   licence (e.g. CC BY-NC 4.0 for he_IL-shaul-phonikud), shown before download.
 "@ | Out-File "$staging\LICENSE-MODELS.txt" -Encoding utf8
 
 # Brief plain-text install instructions for users who don't read the README
@@ -251,14 +282,16 @@ missing in plain words, and can install them for you (double-click the row).
 
 Quick install
 -------------
-1. Install the runtimes above — or let the Control Panel do it in step 4.
-2. Run VibeSuperTonic.exe, open the Status tab and press "Repair all".
+1. Install the runtimes above — or let the Control Panel do it in step 2.
+2. Run VibeSuperTonic.exe, open the Voices tab to install any engine you want
+   (Kokoro 82M Apache-2.0, Phonon 31M Apache-2.0, BlueTTS V3 MIT, Phonikud
+   Hebrew MIT, or Supertonic 3 OpenRAIL-M — Supertonic is optional), OR open
+   the Status tab and press "Repair all".
 3. Answer who should be able to use the voices (see below), then accept the
    UAC prompt. It is needed either way: Windows keeps its list of voices for
    the whole machine.
-4. The models will download (~380 MB) on first run.
-5. Open any SAPI client (Balabolka, NVDA, Narrator) — voices appear as
-   VibeSuperTonic M1 .. F5.
+4. Open any SAPI client (Balabolka, NVDA, Narrator) — every installed voice
+   appears automatically with its native Windows language tag.
 
 If you install a runtime after step 2, press "Repair all" on the Status
 tab again so the newly usable bitness gets registered.

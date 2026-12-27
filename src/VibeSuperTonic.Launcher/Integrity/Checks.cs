@@ -86,6 +86,7 @@ internal static class Checks
         results.Add(ScopeCheck(state));
         results.Add(ModelsCheck(state));
         results.Add(VoiceStylesCheck(state));
+        results.Add(BlueTtsPolyg2pCheck(state));
         results.Add(EngineDllWritableCheck(state));
         // LAST, and the position is the point. "Repair all" walks this list in
         // order, and a sweep cannot run until the voices are registered and the
@@ -145,8 +146,9 @@ internal static class Checks
         IReadOnlyList<string> stale;
         try
         {
+            var defaultVoice = Voices.ForRegistration(Registration.DefaultBaseDir)[0].QualifiedId;
             var now = MachineFacts.Current(
-                MachineFacts.ModelsRoot, settings.TotalStep, Voices.All[0].Id, settings.Language);
+                MachineFacts.ModelsRoot, settings.TotalStep, defaultVoice, settings.Language);
             stale = stored.StalenessAgainst(now);
         }
         catch (Exception ex)
@@ -188,8 +190,9 @@ internal static class Checks
             // because the caller is an installer rather than a tab.
             using var restore = EngineSettingsRegistry.BeginTemporaryChange(log);
 
+            var benchVoice = Voices.ForRegistration(Registration.DefaultBaseDir)[0].QualifiedId;
             var outcome = await ThreadSweep.RunAsync(
-                Voices.All[0].Id, includeGpu: true, force: false, log, onRow: null, ct);
+                benchVoice, includeGpu: true, force: false, log, onRow: null, ct);
 
             // Refusal is the load guard: the machine was too busy for the answer
             // to mean anything. Deliberately NOT forced. A measurement taken
@@ -334,7 +337,7 @@ internal static class Checks
 
         if (s.Sapi32BitWorks)
             return new("32-bit SAPI clients", CheckSeverity.Error, true,
-                $"all {Voices.All.Length} voices visible to 32-bit hosts", null, null);
+                $"all {s.ExpectedVoiceCount} voice(s) visible to 32-bit hosts", null, null);
 
         string why = !s.X86RuntimeInstalled
             ? $"the 32-bit .NET {DotNetRuntime.RequiredMajor} runtime is not installed"
@@ -391,7 +394,7 @@ internal static class Checks
             // Says which views, because "all 10 voices registered" was true of the
             // 64-bit view alone and read as "registered everywhere" — on a machine
             // where no 32-bit client could see a single one.
-            ? $"all {Voices.All.Length} voices registered — 64-bit{(s.X86TokensPresent ? " and 32-bit" : " only, NOT 32-bit")}"
+            ? $"all {s.ExpectedVoiceCount} voice(s) registered — 64-bit{(s.X86TokensPresent ? " and 32-bit" : " only, NOT 32-bit")}"
             : "missing or stale — run Repair (UAC required)",
         "Repair will elevate and rewrite the tokens.",
         Repair: async (log, ct) => await Task.Run(() =>
@@ -486,16 +489,35 @@ internal static class Checks
         }, ct),
         RepairKey: "register");
 
-    private static CheckResult ModelsCheck(Registration.State s)
+    internal static CheckResult ModelsCheck(Registration.State s)
     {
+        var installedVoices = Voices.DiscoverInstalled(s.BaseDir);
+        var engines = installedVoices.Select(v => Voices.EngineDisplayName(v.Engine))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        // Any installed engine satisfies readiness: users who install Apache-2.0/MIT
+        // voices (Kokoro, Phonon, BlueTTS, Phonikud) must NOT be forced to download
+        // Supertonic 3 (OpenRAIL-M).
+        if (installedVoices.Count > 0)
+        {
+            return new(
+                "Voice engines & models",
+                CheckSeverity.Info,
+                Ok: true,
+                Detail: $"{installedVoices.Count} voice(s) ready ({string.Join(", ", engines)})",
+                FixHint: null,
+                Repair: null);
+        }
+
         var manifest = Manifest.TryLoad(s.BaseDir);
         if (manifest is null)
             return new(
-                "ONNX models",
+                "Voice engines & models",
                 CheckSeverity.Warning,
                 Ok: HasAnyOnnx(s.BaseDir),
-                Detail: HasAnyOnnx(s.BaseDir) ? "present (no manifest to verify hashes)" : "missing",
-                FixHint: "Manifest not bundled with this build — cannot auto-download. Add models-manifest.json or copy models manually.",
+                Detail: HasAnyOnnx(s.BaseDir) ? "present (no manifest to verify hashes)" : "no voices installed yet",
+                FixHint: "Open the Voices tab to install Kokoro, Phonon, BlueTTS, Phonikud Hebrew, or Supertonic 3 voices.",
                 Repair: null);
 
         var missing = manifest.Files
@@ -503,11 +525,11 @@ internal static class Checks
             .ToArray();
         bool ok = missing.Length == 0;
         return new(
-            "ONNX models",
+            "Voice engines & models",
             CheckSeverity.Error,
             ok,
-            ok ? $"{manifest.Files.Count} files present" : $"{missing.Length}/{manifest.Files.Count} missing",
-            "Repair will download missing files (with SHA-256 verify).",
+            ok ? $"{manifest.Files.Count} files present" : $"no voices installed yet ({missing.Length} Supertonic files absent)",
+            "Open the Voices tab to install any engine (Apache-2.0/MIT), or run Repair to download Supertonic 3 (OpenRAIL-M).",
             Repair: async (log, ct) =>
             {
                 // Core has no way to ask Windows who holds a file, so the
@@ -519,11 +541,27 @@ internal static class Checks
             RepairKey: "models");
     }
 
-    private static CheckResult VoiceStylesCheck(Registration.State s)
+    internal static CheckResult VoiceStylesCheck(Registration.State s)
     {
-        string dir = Path.Combine(s.BaseDir, "models", "voice_styles");
+        string modelsRoot = Path.Combine(s.BaseDir, "models");
+        bool hasSupertonicOnnx = Voices.IsSupertonicModelInstalled(modelsRoot);
+        var installedVoices = Voices.DiscoverInstalled(s.BaseDir);
+
+        if (!hasSupertonicOnnx && installedVoices.Count > 0)
+        {
+            return new(
+                "Installed voice assets",
+                CheckSeverity.Info,
+                Ok: true,
+                Detail: $"{installedVoices.Count} non-Supertonic voice(s) verified",
+                FixHint: null,
+                Repair: null);
+        }
+
+        string dir = Path.Combine(modelsRoot, "voice_styles");
         if (!Directory.Exists(dir))
-            return new("Voice style files", CheckSeverity.Error, false, $"directory missing: {dir}", null, null);
+            return new("Voice style files", CheckSeverity.Error, false, $"directory missing: {dir}",
+                "Open the Voices tab to install voices, or run Repair.", null);
         var present = new HashSet<string>(
             Directory.GetFiles(dir, "*.json").Select(p => Path.GetFileNameWithoutExtension(p)),
             StringComparer.OrdinalIgnoreCase);
@@ -533,8 +571,31 @@ internal static class Checks
             "Voice style files",
             CheckSeverity.Error,
             ok,
-            ok ? $"all {Voices.All.Length} voices have style JSON" : $"missing: {string.Join(", ", missing)}",
+            ok ? $"all {Voices.All.Length} Supertonic voices have style JSON" : $"missing: {string.Join(", ", missing)}",
             null, null);
+    }
+
+    internal static CheckResult BlueTtsPolyg2pCheck(Registration.State s)
+    {
+        string modelsRoot = Path.Combine(s.BaseDir, "models");
+        bool hasBlueTts = new BlueTtsVoiceInstaller(modelsRoot).Installed().Count > 0;
+        if (!hasBlueTts)
+            return new("BlueTTS G2P native library (polyg2p.dll)", CheckSeverity.Info, true,
+                "not needed (no BlueTTS voices installed)", null, null);
+
+        string x64Dll = Path.Combine(s.BaseDir, "engine", "x64", "polyg2p.dll");
+        string x86Dll = Path.Combine(s.BaseDir, "engine", "x86", "polyg2p.dll");
+        bool x64Ok = File.Exists(x64Dll);
+        bool x86Ok = !s.X86ComHostExists || File.Exists(x86Dll);
+        bool ok = x64Ok && x86Ok;
+        return new(
+            "BlueTTS G2P native library (polyg2p.dll)",
+            CheckSeverity.Error,
+            ok,
+            ok ? "present (x64" + (s.X86ComHostExists ? " + x86)" : ")")
+               : $"missing: {(!x64Ok ? x64Dll : x86Dll)}",
+            "Re-extract the release ZIP over this folder.",
+            Repair: null);
     }
 
     private static CheckResult EngineDllWritableCheck(Registration.State s)

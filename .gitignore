@@ -35,4 +35,5 @@ external/
 build/espeak-out/
 build/ffmpeg-out/
 build/polyg2p-out/
+build/polyg2p-win-out/
 build/polyg2p-ffi/target/

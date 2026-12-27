@@ -68,6 +68,8 @@ internal sealed class StatusTab : UserControl
     /// stays on screen and the remaining problems are appended below it rather
     /// than replacing it.
     /// </param>
+    public void RefreshChecks() => Run(clearLog: true);
+
     private void Run(bool clearLog = true)
     {
         _last = Checks.RunAll();

@@ -32,6 +32,7 @@ internal sealed class MachineSweepPanel : UserControl
     private readonly ListView _results;
     private readonly TextBox _notes;
     private readonly TextBox _log;
+    private IReadOnlyList<Voice> _voices = Array.Empty<Voice>();
     private CancellationTokenSource? _cts;
 
     public MachineSweepPanel()
@@ -41,9 +42,7 @@ internal sealed class MachineSweepPanel : UserControl
         top.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
         top.Controls.Add(new Label { Text = "Voice:", AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(8, 10, 4, 0) }, 0, 0);
-        _voicePicker = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 200, Margin = new Padding(0, 6, 8, 0) };
-        foreach (var v in Voices.All) _voicePicker.Items.Add(v.DisplayName);
-        _voicePicker.SelectedIndex = 0;
+        _voicePicker = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 260, Margin = new Padding(0, 6, 8, 0) };
         top.Controls.Add(_voicePicker, 1, 0);
 
         _includeGpu = new CheckBox
@@ -162,6 +161,7 @@ internal sealed class MachineSweepPanel : UserControl
         Controls.Add(_current);
         Controls.Add(top);
 
+        RefreshVoices();
         ShowStoredProfile();
         Disposed += (_, _) =>
         {
@@ -218,7 +218,30 @@ internal sealed class MachineSweepPanel : UserControl
         }
     }
 
-    private string VoiceId() => Voices.All[Math.Max(0, _voicePicker.SelectedIndex)].Id;
+    public void RefreshVoices()
+    {
+        string? prev = _voices.Count > 0 && _voicePicker.SelectedIndex >= 0 && _voicePicker.SelectedIndex < _voices.Count
+            ? _voices[_voicePicker.SelectedIndex].QualifiedId
+            : null;
+        _voices = Voices.ForRegistration(DataPaths.BaseDir);
+        _voicePicker.Items.Clear();
+        foreach (var v in _voices) _voicePicker.Items.Add(v.DisplayName);
+        int idx = 0;
+        if (!string.IsNullOrWhiteSpace(prev))
+        {
+            for (int i = 0; i < _voices.Count; i++)
+            {
+                if (_voices[i].QualifiedId.Equals(prev, StringComparison.OrdinalIgnoreCase))
+                { idx = i; break; }
+            }
+        }
+        if (_voicePicker.Items.Count > 0) _voicePicker.SelectedIndex = idx;
+    }
+
+    private string VoiceId() =>
+        _voices.Count > 0 && _voicePicker.SelectedIndex >= 0 && _voicePicker.SelectedIndex < _voices.Count
+            ? _voices[_voicePicker.SelectedIndex].QualifiedId
+            : "M1";
 
     private async Task RunAsync()
     {
@@ -313,7 +336,8 @@ internal sealed class MachineSweepPanel : UserControl
             {
                 _run.Enabled = true;
                 _stop.Enabled = false;
-                ShowStoredProfile();
+                RefreshVoices();
+        ShowStoredProfile();
             }
         }
     }

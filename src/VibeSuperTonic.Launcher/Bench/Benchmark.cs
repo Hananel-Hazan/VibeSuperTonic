@@ -1,4 +1,6 @@
 using System.Globalization;
+using VibeSuperTonic.Core.Settings;
+using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Launcher.Host;
 
 namespace VibeSuperTonic.Launcher.Bench;
@@ -58,7 +60,10 @@ internal static class Benchmark
         // restores settings) so a stale per-voice entry cannot shadow the preset.
         var settings = EngineSettingsRegistry.Load();
         settings.ApplyPreset(preset);
+        var parsedVoice = VoiceId.Parse(voiceId);
         settings.PerVoice.Remove(voiceId);
+        settings.PerVoice.Remove(SettingsScope.KeyFor(parsedVoice));
+        settings.PerEngine.Remove(SettingsScope.EngineNameFor(parsedVoice));
         EngineSettingsRegistry.Save(settings);
 
         string trimmed = TrimToWords(text, wordCap);

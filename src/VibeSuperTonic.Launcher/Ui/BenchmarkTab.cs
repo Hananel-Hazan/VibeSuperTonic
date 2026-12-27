@@ -14,6 +14,7 @@ internal sealed class BenchmarkTab : UserControl
     private readonly Label _progressLabel;
     private readonly ListView _results;
     private readonly TextBox _log;
+    private IReadOnlyList<Voice> _voices = Array.Empty<Voice>();
     private CancellationTokenSource? _cts;
 
     public BenchmarkTab()
@@ -31,9 +32,7 @@ internal sealed class BenchmarkTab : UserControl
         top.Controls.Add(_wordCount, 1, 0);
 
         top.Controls.Add(new Label { Text = "Voice:", AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(8, 8, 4, 0) }, 2, 0);
-        _voicePicker = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 220 };
-        foreach (var v in Voices.All) _voicePicker.Items.Add(v.DisplayName);
-        _voicePicker.SelectedIndex = 0;
+        _voicePicker = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 260 };
         top.Controls.Add(_voicePicker, 3, 0);
 
         top.Controls.Add(new Label { Text = "Presets:", AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(8, 8, 4, 0) }, 0, 1);
@@ -124,6 +123,8 @@ internal sealed class BenchmarkTab : UserControl
         Controls.Add(_progressLabel);
         Controls.Add(top);
 
+        RefreshVoices();
+
         Disposed += (_, _) =>
         {
             try { _cts?.Cancel(); } catch { }
@@ -143,6 +144,25 @@ internal sealed class BenchmarkTab : UserControl
         return DefaultSample;
     }
 
+    public void RefreshVoices()
+    {
+        string? prev = _voices.Count > 0 && _voicePicker.SelectedIndex >= 0 && _voicePicker.SelectedIndex < _voices.Count
+            ? _voices[_voicePicker.SelectedIndex].QualifiedId
+            : null;
+        _voices = Voices.ForRegistration(DataPaths.BaseDir);
+        _voicePicker.Items.Clear();
+        foreach (var v in _voices) _voicePicker.Items.Add(v.DisplayName);
+        int idx = 0;
+        if (prev is not null)
+        {
+            for (int i = 0; i < _voices.Count; i++)
+            {
+                if (_voices[i].QualifiedId.Equals(prev, StringComparison.OrdinalIgnoreCase)) { idx = i; break; }
+            }
+        }
+        if (_voicePicker.Items.Count > 0) _voicePicker.SelectedIndex = idx;
+    }
+
     private async Task RunAsync()
     {
         _cts?.Cancel();
@@ -155,7 +175,9 @@ internal sealed class BenchmarkTab : UserControl
         _run.Enabled = false;
         _stop.Enabled = true;
 
-        string voiceId = Voices.All[Math.Max(0, _voicePicker.SelectedIndex)].Id;
+        string voiceId = _voices.Count > 0 && _voicePicker.SelectedIndex >= 0 && _voicePicker.SelectedIndex < _voices.Count
+            ? _voices[_voicePicker.SelectedIndex].QualifiedId
+            : Voices.All[0].Id;
         int wordCap = _wordCount.SelectedItem is int w ? w : 500;
         string text = _text.Text;
 

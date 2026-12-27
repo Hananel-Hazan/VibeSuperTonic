@@ -106,9 +106,11 @@ internal sealed class AboutTab : UserControl
         stack.Controls.Add(new Label { Text = $"Execution provider: {provider}", AutoSize = true });
         stack.Controls.Add(new Label
         {
-            Text = "\r\nLicences. The program is MIT. The voice models are not part of it: they are\r\n"
-                 + "distributed by Supertone, Inc. under the OpenRAIL-M licence, which you\r\n"
-                 + "accepted when they were downloaded. See LICENSE-MODELS.txt beside the program.",
+            Text = "\r\nLicences. The program is MIT and ships with polyg2p (Apache-2.0) — zero GPL\r\n"
+                 + "dependencies and zero bundled weights. Voice models are downloaded on demand:\r\n"
+                 + "Kokoro 82M & Phonon 31M (Apache-2.0), BlueTTS V3 (MIT + Apache-2.0 RenikudPlus),\r\n"
+                 + "Phonikud Hebrew (MIT + per-voice dataset licence), and Supertonic 3 (OpenRAIL-M).\r\n"
+                 + "See LICENSE-MODELS.txt and LICENSE-POLYG2P.txt beside the program.",
             AutoSize = true,
             Margin = new Padding(0, 4, 0, 4),
         });

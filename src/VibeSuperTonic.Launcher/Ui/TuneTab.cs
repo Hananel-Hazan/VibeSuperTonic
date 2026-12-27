@@ -8,6 +8,42 @@ namespace VibeSuperTonic.Launcher.Ui;
 
 internal sealed class TuneTab : UserControl
 {
+    private sealed record ScopeItem(string Label, VoiceEngine? EngineScope, Voice? VoiceScope)
+    {
+        public override string ToString() => Label;
+    }
+
+    private sealed record LanguageOption(string Code, string DisplayName)
+    {
+        public override string ToString() => DisplayName;
+    }
+
+    private static readonly LanguageOption[] BaseLanguages = BuildBaseLanguages();
+
+    private static LanguageOption[] BuildBaseLanguages()
+    {
+        var list = new List<LanguageOption>(SupertonicLanguages.All.Length + 4);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var l in SupertonicLanguages.All)
+        {
+            if (seen.Add(l.Code))
+                list.Add(new LanguageOption(l.Code, l.DisplayName));
+        }
+        // Multi-engine languages outside SupertonicLanguages.All (Phonikud, Kokoro, BlueTTS).
+        foreach (var extra in new (string Code, string Name)[]
+        {
+            ("he", "Hebrew"),
+            ("zh", "Chinese (Mandarin)"),
+            ("en-us", "English (US)"),
+            ("en-gb", "English (UK)"),
+        })
+        {
+            if (seen.Add(extra.Code))
+                list.Add(new LanguageOption(extra.Code, extra.Name));
+        }
+        return list.ToArray();
+    }
+
     private readonly ComboBox _scope;
     private readonly RadioButton _rDraft, _rBalanced, _rQuality, _rHiFi, _rCustom;
     private readonly TrackBar _totalStep;
@@ -20,17 +56,19 @@ internal sealed class TuneTab : UserControl
     private readonly Label _pitchLabel;
     private readonly TrackBar _volumeTrim;
     private readonly Label _volumeTrimLabel;
+    private readonly ComboBox _precision;
+    private readonly TrackBar _cfgScale;
+    private readonly Label _cfgScaleLabel;
     private readonly ComboBox _defaultVoice;
     private readonly ComboBox _language;
     private readonly CheckBox _textCleanupEnabled;
     private readonly Button _save, _testVoice, _clearOverrides;
     private readonly Label _bannerLabel;
+    private IReadOnlyList<Voice> _voices = Array.Empty<Voice>();
     private bool _suppress;
 
     public TuneTab()
     {
-        var settings = EngineSettingsRegistry.Load();
-
         // Banner row
         _bannerLabel = new Label
         {
@@ -38,7 +76,7 @@ internal sealed class TuneTab : UserControl
             Height = 32,
             Padding = new Padding(8, 6, 8, 6),
             BackColor = Color.FromArgb(255, 248, 220),
-            Text = "Tip: open the Benchmark tab to find the best preset for *this* hardware. Balanced works fine if you skip it.",
+            Text = "Tip: tune globally, per engine, or per voice. Controls that do not apply to the selected engine are automatically disabled.",
         };
 
         // Scope row
@@ -55,19 +93,17 @@ internal sealed class TuneTab : UserControl
         _scope = new ComboBox
         {
             DropDownStyle = ComboBoxStyle.DropDownList,
-            Width = 320,
-            DropDownWidth = 360,
+            Width = 340,
+            DropDownWidth = 380,
         };
-        _scope.Items.Add("All voices (global)");
-        foreach (var v in Voices.All) _scope.Items.Add($"Per voice: {v.DisplayName}");
-        _scope.SelectedIndex = 0;
         _scope.SelectedIndexChanged += (_, _) => LoadFromSettings();
         scopeRow.Controls.Add(_scope, 1, 0);
 
-        _clearOverrides = new Button { Text = "Clear all per-voice overrides", AutoSize = true, Anchor = AnchorStyles.Right, Margin = new Padding(0, 4, 8, 0) };
+        _clearOverrides = new Button { Text = "Clear all engine & voice overrides", AutoSize = true, Anchor = AnchorStyles.Right, Margin = new Padding(0, 4, 8, 0) };
         _clearOverrides.Click += (_, _) =>
         {
             var s = EngineSettingsRegistry.Load();
+            s.PerEngine.Clear();
             s.PerVoice.Clear();
             EngineSettingsRegistry.Save(s);
             LoadFromSettings();
@@ -80,11 +116,13 @@ internal sealed class TuneTab : UserControl
             Dock = DockStyle.Fill,
             ColumnCount = 2,
             Padding = new Padding(8),
+            AutoScroll = true,
         };
         body.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
-        body.Controls.Add(new Label { Text = "Quality preset", AutoSize = true, Margin = new Padding(0, 8, 12, 0) }, 0, 0);
+        int row = 0;
+        body.Controls.Add(new Label { Text = "Quality preset", AutoSize = true, Margin = new Padding(0, 8, 12, 0) }, 0, row);
         var presetPanel = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.LeftToRight };
         _rDraft    = MakeRadio("Draft");
         _rBalanced = MakeRadio("Balanced");
@@ -92,53 +130,52 @@ internal sealed class TuneTab : UserControl
         _rHiFi     = MakeRadio("HiFi");
         _rCustom   = MakeRadio("Custom");
         presetPanel.Controls.AddRange(new Control[] { _rDraft, _rBalanced, _rQuality, _rHiFi, _rCustom });
-        body.Controls.Add(presetPanel, 1, 0);
+        body.Controls.Add(presetPanel, 1, row++);
 
-        (_totalStep,    _totalStepLabel)    = AddSliderRow(body, 1, "Diffusion steps (CPU)", 2, 16, helpText:
-            "How many denoising iterations the model runs per chunk. Linear CPU cost — 8 takes 2x longer than 4. Below 6, you may hear dropped syllables; 8+ is the model's sweet spot. 12+ has diminishing returns.");
-        // Engine speed locked at 1.0x: the Supertonic duration predictor under-renders
-        // the trailing phoneme at speeds > 1.0, which manifests as the last word being
-        // truncated. We always render at 1.0x and route any user-requested speedup
-        // through the DSP path (Sonic pitch-synchronous overlap-add), which preserves
-        // the full audio AND keeps the voice's formants intact.
-        (_engineSpeed,  _engineSpeedLabel)  = AddSliderRow(body, 2, "Engine speed (model)",   100, 100, 100, helpText:
-            "Locked at 1.0x. The Supertonic model truncates the last phoneme at higher engine speeds. All speed adjustments now go through DSP rate, which handles them cleanly.");
+        (_totalStep, _totalStepLabel) = AddSliderRow(body, row++, "Diffusion steps (CPU)", 2, 24, 6, helpText:
+            "Denoising iterations per chunk (Supertonic 3 and BlueTTS V3). Ignored by Piper, Kokoro, and Phonon.");
+        (_engineSpeed, _engineSpeedLabel) = AddSliderRow(body, row++, "Engine speed (model)", 100, 100, 100, helpText:
+            "Locked at 1.0x for Supertonic to avoid trailing-phoneme truncation. Speed adjustments go cleanly through DSP rate.");
         _engineSpeed.Enabled = false;
-        (_dspRate,      _dspRateLabel)      = AddSliderRow(body, 3, "DSP rate (post)",        50, 200, 100, helpText:
-            "Pitch-preserving time-stretch applied after the model. 1.0 = no DSP. Sonic (pitch-synchronous overlap-add) handles 0.5x - 2x cleanly — formants stay put because each output pitch period is bit-perfect from the input.");
-        (_pitch,        _pitchLabel)        = AddSliderRow(body, 4, "Pitch (semitones)",     -12, 12,    0, helpText:
-            "Duration-preserving pitch shift in half-semitone steps (-6.0 to +6.0 semitones). Combines with any SAPI <pitch> tag from the calling app.");
-        (_volumeTrim,   _volumeTrimLabel)   = AddSliderRow(body, 5, "Volume trim (dB)",      -12, 6,    1, helpText:
-            "Pre-output gain on top of the SAPI client's volume slider. -6 dB = half volume; +6 dB = double (may clip).");
+        (_dspRate, _dspRateLabel) = AddSliderRow(body, row++, "DSP rate (post)", 50, 200, 100, helpText:
+            "Pitch-preserving time-stretch applied after synthesis (0.5x – 2.0x). Works across all engines.");
+        (_pitch, _pitchLabel) = AddSliderRow(body, row++, "Pitch (semitones)", -12, 12, 0, helpText:
+            "Duration-preserving pitch shift in half-semitone steps (-6.0 to +6.0 semitones).");
+        (_volumeTrim, _volumeTrimLabel) = AddSliderRow(body, row++, "Volume trim (dB)", -12, 6, 0, helpText:
+            "Pre-output gain on top of the SAPI client's volume slider.");
 
-        body.Controls.Add(new Label { Text = "Default voice", AutoSize = true, Margin = new Padding(0, 8, 12, 0) }, 0, 6);
-        _defaultVoice = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 220 };
-        foreach (var v in Voices.All) _defaultVoice.Items.Add(v.DisplayName);
+        body.Controls.Add(new Label { Text = "Model precision", AutoSize = true, Margin = new Padding(0, 8, 12, 0) }, 0, row);
+        _precision = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 220 };
+        _precision.Items.AddRange(new object[] { "auto (engine default)", "int8 (lower RAM)", "fp32 (full precision)" });
+        _precision.SelectedIndex = 0;
+        body.Controls.Add(_precision, 1, row++);
+
+        (_cfgScale, _cfgScaleLabel) = AddSliderRow(body, row++, "CFG guidance (BlueTTS)", 10, 50, 30, helpText:
+            "Classifier-free guidance scale for BlueTTS V3 (1.0 – 5.0, default 3.0). Higher = crisper articulation.");
+
+        body.Controls.Add(new Label { Text = "Default voice", AutoSize = true, Margin = new Padding(0, 8, 12, 0) }, 0, row);
+        _defaultVoice = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 300 };
         _defaultVoice.SelectedIndexChanged += (_, _) => OnAnyChanged();
-        body.Controls.Add(_defaultVoice, 1, 6);
+        body.Controls.Add(_defaultVoice, 1, row++);
 
         var languageLabel = new Label { Text = "Language", AutoSize = true, Margin = new Padding(0, 8, 12, 0) };
         var languageTip = new ToolTip { AutoPopDelay = 30000, InitialDelay = 400, ReshowDelay = 400 };
         languageTip.SetToolTip(languageLabel,
-            "Which language the model speaks when the app sending the text doesn't say. " +
-            "All 10 voices speak all 31 languages — this is not a voice change, it's how " +
-            "the same voice pronounces the words. An app that sends SSML with xml:lang " +
-            "overrides this for the tagged passage.");
-        body.Controls.Add(languageLabel, 0, 7);
-        _language = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 220 };
-        foreach (var l in SupertonicLanguages.All) _language.Items.Add(l.DisplayName);
-        languageTip.SetToolTip(_language, "Applies to the scope selected above — globally, or to one voice.");
+            "Default language for multilingual voices (Supertonic 3 / BlueTTS V3) when the app does not send xml:lang.");
+        body.Controls.Add(languageLabel, 0, row);
+        _language = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 260 };
+        foreach (var l in BaseLanguages) _language.Items.Add(l);
         _language.SelectedIndexChanged += (_, _) => OnAnyChanged();
-        body.Controls.Add(_language, 1, 7);
+        body.Controls.Add(_language, 1, row++);
 
-        body.Controls.Add(new Label { Text = "Text cleanup", AutoSize = true, Margin = new Padding(0, 8, 12, 0) }, 0, 8);
+        body.Controls.Add(new Label { Text = "Text cleanup", AutoSize = true, Margin = new Padding(0, 8, 12, 0) }, 0, row);
         _textCleanupEnabled = new CheckBox
         {
             Text = "Clean noisy formatting before speaking (URLs, Markdown, code blocks, emojis)",
             AutoSize = true,
             Margin = new Padding(0, 6, 0, 0),
         };
-        body.Controls.Add(_textCleanupEnabled, 1, 8);
+        body.Controls.Add(_textCleanupEnabled, 1, row++);
 
         // Buttons
         var buttons = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 40, Padding = new Padding(8) };
@@ -155,16 +192,50 @@ internal sealed class TuneTab : UserControl
         _rQuality.CheckedChanged  += (_, _) => { if (_rQuality.Checked  && !_suppress) ApplyPreset(QualityPreset.Quality); };
         _rHiFi.CheckedChanged     += (_, _) => { if (_rHiFi.Checked     && !_suppress) ApplyPreset(QualityPreset.HiFi); };
 
-        _totalStep.ValueChanged    += (_, _) => OnAnyChanged();
-        _engineSpeed.ValueChanged  += (_, _) => OnAnyChanged();
-        _dspRate.ValueChanged      += (_, _) => OnAnyChanged();
-        _pitch.ValueChanged        += (_, _) => { if (!_suppress) UpdateLabels(); };
-        _volumeTrim.ValueChanged   += (_, _) => OnAnyChanged();
+        _totalStep.ValueChanged   += (_, _) => OnAnyChanged();
+        _engineSpeed.ValueChanged += (_, _) => OnAnyChanged();
+        _dspRate.ValueChanged     += (_, _) => OnAnyChanged();
+        _pitch.ValueChanged       += (_, _) => { if (!_suppress) UpdateLabels(); };
+        _volumeTrim.ValueChanged  += (_, _) => OnAnyChanged();
+        _cfgScale.ValueChanged    += (_, _) => { if (!_suppress) UpdateLabels(); };
 
         Controls.Add(body);
         Controls.Add(buttons);
         Controls.Add(scopeRow);
         Controls.Add(_bannerLabel);
+
+        RefreshVoices();
+    }
+
+    public void RefreshVoices()
+    {
+        _suppress = true;
+        try
+        {
+            string? prevScope = (_scope.SelectedItem as ScopeItem)?.Label;
+            _voices = Voices.ForRegistration(DataPaths.BaseDir);
+
+            _scope.Items.Clear();
+            _scope.Items.Add(new ScopeItem("All voices (global)", null, null));
+            foreach (var eng in new[] { VoiceEngine.Supertonic, VoiceEngine.Piper, VoiceEngine.Kokoro, VoiceEngine.Phonon, VoiceEngine.BlueTts })
+                _scope.Items.Add(new ScopeItem($"Per engine: {Voices.EngineDisplayName(eng)}", eng, null));
+            foreach (var v in _voices)
+                _scope.Items.Add(new ScopeItem($"Per voice: {v.DisplayName}", v.Engine, v));
+
+            int scopeIdx = 0;
+            if (prevScope is not null)
+            {
+                for (int i = 0; i < _scope.Items.Count; i++)
+                {
+                    if (_scope.Items[i] is ScopeItem si && si.Label == prevScope) { scopeIdx = i; break; }
+                }
+            }
+            _scope.SelectedIndex = scopeIdx;
+
+            _defaultVoice.Items.Clear();
+            foreach (var v in _voices) _defaultVoice.Items.Add(v.DisplayName);
+        }
+        finally { _suppress = false; }
 
         LoadFromSettings();
     }
@@ -182,14 +253,13 @@ internal sealed class TuneTab : UserControl
         }
         body.Controls.Add(titleLabel, 0, row);
         var pane = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.LeftToRight, Margin = new Padding(0, 4, 0, 0) };
-        // Pin the tooltip to the slider container too — hovering anywhere on the row shows help.
         if (!string.IsNullOrEmpty(helpText))
         {
             var tip2 = new ToolTip { AutoPopDelay = 30000, InitialDelay = 400, ReshowDelay = 400 };
             tip2.SetToolTip(pane, helpText);
         }
-        var tb = new TrackBar { Minimum = min, Maximum = max, Width = 360, TickFrequency = Math.Max(1, (max - min) / 12) };
-        if (defaultValue >= 0) tb.Value = Math.Clamp(defaultValue, min, max);
+        var tb = new TrackBar { Minimum = min, Maximum = max, Width = 340, TickFrequency = Math.Max(1, (max - min) / 12) };
+        if (defaultValue >= min && defaultValue <= max) tb.Value = defaultValue;
         var lbl = new Label { AutoSize = true, MinimumSize = new Size(80, 0), Margin = new Padding(8, 8, 0, 0) };
         pane.Controls.Add(tb);
         pane.Controls.Add(lbl);
@@ -200,7 +270,6 @@ internal sealed class TuneTab : UserControl
     private void OnAnyChanged()
     {
         if (_suppress) return;
-        // Adjusting a slider implies "Custom" preset.
         _suppress = true;
         try { _rCustom.Checked = true; } finally { _suppress = false; }
         UpdateLabels();
@@ -225,9 +294,9 @@ internal sealed class TuneTab : UserControl
 
     private void SetSliders(int totalStep, int engineSpeedX100, int dspRateX100)
     {
-        _totalStep.Value = totalStep;
-        _engineSpeed.Value = engineSpeedX100;
-        _dspRate.Value = dspRateX100;
+        _totalStep.Value = Math.Clamp(totalStep, _totalStep.Minimum, _totalStep.Maximum);
+        _engineSpeed.Value = Math.Clamp(engineSpeedX100, _engineSpeed.Minimum, _engineSpeed.Maximum);
+        _dspRate.Value = Math.Clamp(dspRateX100, _dspRate.Minimum, _dspRate.Maximum);
     }
 
     private void UpdateLabels()
@@ -238,7 +307,11 @@ internal sealed class TuneTab : UserControl
         double pitchSt         = _pitch.Value * 0.5;
         _pitchLabel.Text       = $"{pitchSt:+0.0;-0.0;0.0} st";
         _volumeTrimLabel.Text  = $"{_volumeTrim.Value:+#;-#;0} dB";
+        _cfgScaleLabel.Text    = $"{_cfgScale.Value / 10.0:F1}";
     }
+
+    private ScopeItem CurrentScope =>
+        _scope.SelectedItem as ScopeItem ?? new ScopeItem("All voices (global)", null, null);
 
     private void LoadFromSettings()
     {
@@ -246,25 +319,59 @@ internal sealed class TuneTab : UserControl
         try
         {
             var s = EngineSettingsRegistry.Load();
+            var scope = CurrentScope;
             EngineSettings target = s;
-            if (_scope.SelectedIndex > 0)
+            if (scope.VoiceScope is { } vs)
             {
-                var voiceId = Voices.All[_scope.SelectedIndex - 1].Id;
-                target = s.PerVoice.TryGetValue(voiceId, out var pv) ? pv.Over(s) : s.Clone();
-                if (!s.PerVoice.ContainsKey(voiceId)) target.Preset = s.Preset; // start from global
+                target = s.ResolveFor(vs.QualifiedId);
             }
+            else if (scope.EngineScope is { } es)
+            {
+                string ek = Voices.EngineTag(es);
+                target = s.PerEngine.TryGetValue(ek, out var ov) ? ov.Over(s) : s.Clone();
+            }
+
             _totalStep.Value   = Math.Clamp(target.TotalStep, _totalStep.Minimum, _totalStep.Maximum);
             _engineSpeed.Value = Math.Clamp((int)Math.Round(target.EngineSpeed * 100), _engineSpeed.Minimum, _engineSpeed.Maximum);
             _dspRate.Value     = Math.Clamp((int)Math.Round(target.DspRate * 100), _dspRate.Minimum, _dspRate.Maximum);
             _pitch.Value       = Math.Clamp((int)Math.Round((target.PitchSemitones ?? 0f) * 2f), _pitch.Minimum, _pitch.Maximum);
             _volumeTrim.Value  = Math.Clamp((int)Math.Round(target.VolumeTrimDb), _volumeTrim.Minimum, _volumeTrim.Maximum);
+            _cfgScale.Value    = Math.Clamp((int)Math.Round((target.CfgScale ?? 3.0f) * 10f), _cfgScale.Minimum, _cfgScale.Maximum);
 
-            int idx = Array.FindIndex(Voices.All, v => v.Id == target.DefaultVoice);
-            _defaultVoice.SelectedIndex = idx < 0 ? 0 : idx;
+            _precision.SelectedIndex = (target.Precision ?? "").Trim().ToLowerInvariant() switch
+            {
+                "int8" => 1,
+                "fp32" => 2,
+                _ => 0,
+            };
 
-            string langCode = SupertonicLanguages.Normalize(target.Language);
-            int langIdx = Array.FindIndex(SupertonicLanguages.All, l => l.Code == langCode);
-            _language.SelectedIndex = langIdx < 0 ? 0 : langIdx;
+            int defIdx = -1;
+            for (int i = 0; i < _voices.Count; i++)
+            {
+                if (_voices[i].QualifiedId.Equals(target.DefaultVoice, StringComparison.OrdinalIgnoreCase)
+                    || _voices[i].Id.Equals(target.DefaultVoice, StringComparison.OrdinalIgnoreCase))
+                { defIdx = i; break; }
+            }
+            if (_defaultVoice.Items.Count > 0)
+                _defaultVoice.SelectedIndex = defIdx < 0 ? 0 : defIdx;
+
+            // Preserve any valid multi-engine or custom language code without silently
+            // coercing he / zh / en-gb / en-us back to "en".
+            string langCode = string.IsNullOrWhiteSpace(target.Language)
+                ? SupertonicLanguages.Default
+                : target.Language.Trim().ToLowerInvariant();
+            int langIdx = -1;
+            for (int i = 0; i < _language.Items.Count; i++)
+            {
+                if (_language.Items[i] is LanguageOption lo
+                    && string.Equals(lo.Code, langCode, StringComparison.OrdinalIgnoreCase))
+                { langIdx = i; break; }
+            }
+            if (langIdx < 0)
+            {
+                langIdx = _language.Items.Add(new LanguageOption(langCode, langCode));
+            }
+            _language.SelectedIndex = langIdx;
 
             switch (target.Preset)
             {
@@ -274,10 +381,25 @@ internal sealed class TuneTab : UserControl
                 case QualityPreset.HiFi:     _rHiFi.Checked     = true; break;
                 default:                     _rCustom.Checked   = true; break;
             }
-            UpdateLabels();
+
+            // Capability-driven enabling when scoped to a specific engine or voice.
+            bool isGlobal = scope.EngineScope is null && scope.VoiceScope is null;
+            var caps = scope.EngineScope is { } eng ? EngineCapabilities.For(eng) : null;
+            bool stepsEnabled = isGlobal || (caps?.SupportsDiffusionSteps ?? true);
+            bool precisionEnabled = isGlobal || (caps?.SupportsPrecisionOverride ?? false);
+            bool cfgEnabled = isGlobal || (caps?.SupportsCfgScale ?? false);
+            bool langEnabled = isGlobal || (caps?.SupportsPerUtteranceLanguage ?? false);
+
+            _rDraft.Enabled = _rBalanced.Enabled = _rQuality.Enabled = _rHiFi.Enabled = _rCustom.Enabled = stepsEnabled;
+            _totalStep.Enabled = stepsEnabled;
+            _precision.Enabled = precisionEnabled;
+            _cfgScale.Enabled = cfgEnabled;
+            _language.Enabled = langEnabled;
+            _defaultVoice.Enabled = isGlobal;
             _textCleanupEnabled.Checked = s.TextCleanup?.Enabled ?? true;
-            _textCleanupEnabled.Enabled = _scope.SelectedIndex == 0;
-            _clearOverrides.Visible = s.PerVoice.Count > 0;
+            _textCleanupEnabled.Enabled = isGlobal;
+            _clearOverrides.Visible = s.PerVoice.Count > 0 || s.PerEngine.Count > 0;
+            UpdateLabels();
         }
         finally { _suppress = false; }
     }
@@ -285,53 +407,71 @@ internal sealed class TuneTab : UserControl
     private void SaveSettings()
     {
         var s = EngineSettingsRegistry.Load();
-        // This tab's knobs (Tier A) over everything else as it stands: the
-        // Advanced tab's values, GpuOnBattery, TailSilenceMs, the schema version
-        // and keys another host wrote. Built from scratch, as it was until 0.3.0,
-        // a global save quietly reset the ones nobody listed.
+        var scope = CurrentScope;
         var snapshot = s.Clone();
         float pitchSemitones = _pitch.Value * 0.5f;
+        string? precisionVal = _precision.SelectedIndex switch { 1 => "int8", 2 => "fp32", _ => null };
+        float cfgVal = _cfgScale.Value / 10f;
+
         snapshot.TotalStep = _totalStep.Value;
         snapshot.EngineSpeed = _engineSpeed.Value / 100f;
         snapshot.DspRate = _dspRate.Value / 100f;
         snapshot.PitchSemitones = Math.Abs(pitchSemitones) < 0.0001f ? null : pitchSemitones;
         snapshot.VolumeTrimDb = _volumeTrim.Value;
-        snapshot.DefaultVoice = Voices.All[Math.Max(0, _defaultVoice.SelectedIndex)].Id;
-        snapshot.Language = SupertonicLanguages.All[Math.Max(0, _language.SelectedIndex)].Code;
+        snapshot.Precision = precisionVal;
+        snapshot.CfgScale = Math.Abs(cfgVal - 3.0f) < 0.01f ? null : cfgVal;
+        if (_voices.Count > 0 && _defaultVoice.SelectedIndex >= 0 && _defaultVoice.SelectedIndex < _voices.Count)
+            snapshot.DefaultVoice = _voices[_defaultVoice.SelectedIndex].QualifiedId;
+        snapshot.Language = (_language.SelectedItem as LanguageOption)?.Code ?? SupertonicLanguages.Default;
         snapshot.Preset = CurrentPreset();
 
-        if (_scope.SelectedIndex == 0)
+        if (scope.EngineScope is null && scope.VoiceScope is null)
         {
-            // Global write — per-voice overrides come along in the clone.
             snapshot.TextCleanup ??= new TextCleanupOptions();
             snapshot.TextCleanup.Enabled = _textCleanupEnabled.Checked;
             EngineSettingsRegistry.Save(snapshot);
         }
-        else
+        else if (scope.VoiceScope is { } vs)
         {
-            // A voice gets this tab's knobs and nothing else. Copying the Tier B
-            // globals in as well — what this did until 0.3.0 — pinned them for
-            // that voice, so the Advanced tab stopped reaching it (review item 32).
-            var voiceId = Voices.All[_scope.SelectedIndex - 1].Id;
-            s.PerVoice.TryGetValue(voiceId, out var existing);
-            var entry = VoiceOverride.FromTierA(snapshot);
-            float globalPitch = s.PitchSemitones ?? 0f;
-            entry.PitchSemitones = Math.Abs(pitchSemitones - globalPitch) < 0.0001f ? null : pitchSemitones;
-            if (existing is not null)
-            {
-                // Keep anything a hand edit set for this voice.
-                entry.MaxChunkChars = existing.MaxChunkChars; entry.MinChunkChars = existing.MinChunkChars;
-                entry.InterChunkSilenceMs = existing.InterChunkSilenceMs; entry.SynthesisSilenceSec = existing.SynthesisSilenceSec;
-                entry.RateClampCeiling = existing.RateClampCeiling; entry.OnnxThreads = existing.OnnxThreads;
-                entry.OnnxInterOpThreads = existing.OnnxInterOpThreads;
-                entry.TrimChunkEdges = existing.TrimChunkEdges;
-                entry.TrimLeadingSilence = existing.TrimLeadingSilence;
-                entry.Extra = existing.Extra;
-            }
-            s.PerVoice[voiceId] = entry;
+            string engineKey = Voices.EngineTag(vs.Engine);
+            string key = SettingsScope.KeyFor(VoiceId.Parse(vs.QualifiedId));
+            // Diff against global + PerEngine[engineKey] so voice overrides only store
+            // what differs for this voice rather than pinning unrelated engine/global defaults.
+            var baseline = s.PerEngine.TryGetValue(engineKey, out var engOv) ? engOv.Over(s) : s;
+            s.PerVoice.TryGetValue(key, out var existing);
+            var entry = BuildOverride(snapshot, baseline, engineKey, existing);
+            s.PerVoice[key] = entry;
+            EngineSettingsRegistry.Save(s);
+        }
+        else if (scope.EngineScope is { } es)
+        {
+            string key = Voices.EngineTag(es);
+            s.PerEngine.TryGetValue(key, out var existing);
+            var entry = BuildOverride(snapshot, s, key, existing);
+            s.PerEngine[key] = entry;
             EngineSettingsRegistry.Save(s);
         }
         LoadFromSettings();
+    }
+
+    private static VoiceOverride BuildOverride(
+        EngineSettings snapshot, EngineSettings baseline, string engineKey, VoiceOverride? existing)
+    {
+        var entry = VoiceOverride.FromDiff(snapshot, baseline, engineKey);
+        if (existing is not null)
+        {
+            entry.MaxChunkChars = existing.MaxChunkChars;
+            entry.MinChunkChars = existing.MinChunkChars;
+            entry.InterChunkSilenceMs = existing.InterChunkSilenceMs;
+            entry.SynthesisSilenceSec = existing.SynthesisSilenceSec;
+            entry.RateClampCeiling = existing.RateClampCeiling;
+            entry.OnnxThreads = existing.OnnxThreads;
+            entry.OnnxInterOpThreads = existing.OnnxInterOpThreads;
+            entry.TrimChunkEdges = existing.TrimChunkEdges;
+            entry.TrimLeadingSilence = existing.TrimLeadingSilence;
+            entry.Extra = existing.Extra;
+        }
+        return entry;
     }
 
     private QualityPreset CurrentPreset()
@@ -343,28 +483,22 @@ internal sealed class TuneTab : UserControl
         return QualityPreset.Custom;
     }
 
-    private const string TestPhrase =
-        "This is a test of the VibeSuperTonic voice with current settings.";
-
-    /// <summary>
-    /// Speaks the test phrase through <see cref="RenderHostProcess"/>.
-    ///
-    /// This used to activate SAPI.SpVoice right here, which took the whole
-    /// Control Panel down with an access violation inside ONNX Runtime the
-    /// moment the engine started inference — the Control Panel is a
-    /// self-contained single-file host and the engine cannot run in one. Settings
-    /// are saved first, and the helper's engine reads them on activation.
-    /// </summary>
     private async Task TestAsync()
     {
         SaveSettings();
         _testVoice.Enabled = false;
         try
         {
-            string voiceId = _scope.SelectedIndex > 0
-                ? Voices.All[_scope.SelectedIndex - 1].Id
-                : Voices.All[Math.Max(0, _defaultVoice.SelectedIndex)].Id;
-            await Task.Run(() => RenderHostProcess.Speak(voiceId, TestPhrase, null, CancellationToken.None));
+            var scope = CurrentScope;
+            Voice? chosen = scope.VoiceScope;
+            if (chosen is null && scope.EngineScope is { } eng)
+                chosen = _voices.FirstOrDefault(v => v.Engine == eng);
+            chosen ??= _voices.Count > 0
+                ? _voices[Math.Clamp(_defaultVoice.SelectedIndex, 0, _voices.Count - 1)]
+                : Voices.All[0];
+
+            string phrase = VoiceSampleText.ForLanguage(chosen.PrimaryIsoCode, tuneTest: true);
+            await Task.Run(() => RenderHostProcess.Speak(chosen.QualifiedId, phrase, null, CancellationToken.None));
         }
         catch (Exception ex) { MessageBox.Show(this, ex.Message, "Test failed", MessageBoxButtons.OK, MessageBoxIcon.Error); }
         finally { _testVoice.Enabled = true; }

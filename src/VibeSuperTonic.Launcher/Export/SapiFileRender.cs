@@ -1,3 +1,5 @@
+using VibeSuperTonic.Core.Settings;
+using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Launcher.Host;
 
 namespace VibeSuperTonic.Launcher.Export;
@@ -107,7 +109,25 @@ internal static class SapiFileRender
         snapshot.DefaultVoice = req.VoiceId;
         if (req.ForceDirectML) snapshot.UseDirectML = true;
         snapshot.Preset = QualityPreset.Custom;
-        snapshot.PerVoice.Remove(req.VoiceId);
+        // Clear ONLY the knobs Export explicitly overrides on matching PerEngine/PerVoice
+        // entries so unrelated user preferences (Precision, Language, CfgScale, PitchSemitones,
+        // TrimChunkEdges) still apply during export.
+        static void ClearExportOverriddenKeys(VoiceOverride ov)
+        {
+            ov.Preset = null;
+            ov.TotalStep = null;
+            ov.EngineSpeed = null;
+            ov.DspRate = null;
+            ov.VolumeTrimDb = null;
+        }
+        var parsedVoice = VoiceId.Parse(req.VoiceId);
+        if (snapshot.PerEngine.TryGetValue(SettingsScope.EngineNameFor(parsedVoice), out var pe))
+            ClearExportOverriddenKeys(pe);
+        foreach (string key in new[] { req.VoiceId, SettingsScope.KeyFor(parsedVoice), parsedVoice.Bare })
+        {
+            if (snapshot.PerVoice.TryGetValue(key, out var pv))
+                ClearExportOverriddenKeys(pv);
+        }
         EngineSettingsRegistry.Save(snapshot);
         return snapshot.UseDirectML;
     }

@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using VibeSuperTonic.Core.Models;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Synthesis.Piper;
@@ -1757,8 +1758,37 @@ public class EngineRegistry : IStreamingSynthesizer
             }
         }
 
+        if (unloaded > 0)
+            ScheduleIdleMemoryTrim();
+
         return unloaded;
     }
+
+    private static void ScheduleIdleMemoryTrim()
+    {
+        Task.Run(() =>
+        {
+            try
+            {
+                // Brief pause so any concurrent DisposeAsyncOffGate finishes releasing native ORT buffers.
+                Thread.Sleep(150);
+                GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                GC.WaitForPendingFinalizers();
+                GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                TrimLinuxMallocArena();
+            }
+            catch { /* best-effort OS memory return */ }
+        });
+    }
+
+    private static void TrimLinuxMallocArena()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        try { _ = MallocTrim(0); } catch { /* non-glibc libc */ }
+    }
+
+    [DllImport("libc", EntryPoint = "malloc_trim")]
+    private static extern int MallocTrim(nuint pad);
 
     // ------------------------------------------------------------- calibration
 
@@ -2323,6 +2353,7 @@ public class EngineRegistry : IStreamingSynthesizer
         {
             try { synth.Dispose(); }
             catch (Exception ex) { _log($"engine: releasing {what} failed: {ex.Message}"); }
+            finally { TrimLinuxMallocArena(); }
         });
     }
 

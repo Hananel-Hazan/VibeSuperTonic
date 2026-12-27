@@ -62,6 +62,22 @@ jobs:
       - name: Test Windows launcher logic
         run: dotnet test src/VibeSuperTonic.Launcher.Tests/VibeSuperTonic.Launcher.Tests.csproj -c Release --nologo
 
+      - name: Cache Windows polyg2p payload (x64 + x86)
+        id: polyg2p-win-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: |
+            build/polyg2p-win-out/x64
+            build/polyg2p-win-out/x86
+            build/polyg2p-win-out/LICENSE-POLYG2P.txt
+            build/polyg2p-win-out/BUILD-INFO
+          key: polyg2p-win-${{ runner.os }}-${{ hashFiles('build/build-polyg2p.ps1', 'build/polyg2p-ffi/**') }}
+
+      - name: Build Windows polyg2p.dll (x64 + x86)
+        if: steps.polyg2p-win-cache.outputs.cache-hit != 'true'
+        run: ./build/build-polyg2p.ps1
+        shell: pwsh
+
       # pack-zip.ps1 publishes Engine (x64 + x86), Launcher, RenderHost, and
       # TestHarness once and runs check-zip-tree.ps1 on the composed tree (#149).
       - name: Compose release ZIP
@@ -356,9 +372,8 @@ jobs:
 
       # Exit codes, which is what makes this a check rather than a report:
       # 1 a sentence diverged, 2 the payload was not found, 3 a sabotage in the
-      # negative control was NOT caught. All three were watched happening before
-      # this job was written.
-      - name: Phoneme parity against piper and BlueTTS, with negative controls
+      # negative control was NOT caught. All five engine parity suites run here.
+      - name: Phoneme & frontend parity across all 5 engines, with negative controls
         env:
           VST_ESPEAK_LIB: ${{ github.workspace }}/build/espeak-out/espeak/libespeak-ng.so.1
           VST_ESPEAK_DATA: ${{ github.workspace }}/build/espeak-out/espeak/espeak-ng-data
@@ -366,6 +381,12 @@ jobs:
         run: |
           if dotnet run --project spike/piper-phonemes -c Release -- --negative-control \
                > /tmp/parity.log 2>&1 \
+             && dotnet run --project spike/phonikud-parity -c Release -- --g2p-only --negative-control \
+               >> /tmp/parity.log 2>&1 \
+             && dotnet run --project spike/kokoro-parity -c Release -- --negative-control \
+               >> /tmp/parity.log 2>&1 \
+             && dotnet run --project spike/phonon-parity -c Release -- --offline --negative-control \
+               >> /tmp/parity.log 2>&1 \
              && dotnet run --project spike/bluetts-parity -c Release -- --negative-control \
                >> /tmp/parity.log 2>&1; then
             cat /tmp/parity.log

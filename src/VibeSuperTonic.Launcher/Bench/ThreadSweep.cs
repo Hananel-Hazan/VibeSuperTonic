@@ -1,3 +1,4 @@
+using VibeSuperTonic.Core.Settings;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Launcher.Host;
 
@@ -227,11 +228,13 @@ internal static class ThreadSweep
             notes.Add("The machine's load before the sweep could not be read, so it is unknown rather than low.");
 
         var settings = EngineSettingsRegistry.Load();
-        var effective = settings.PerVoice.TryGetValue(voiceId, out var pv)
-            ? pv.Over(settings)
-            : settings;
+        var effective = settings.ResolveFor(voiceId);
+        // Stamp global settings.TotalStep (and clear scoped TotalStep during Measure below)
+        // so the saved profile genuinely measures at global TotalStep and matches the
+        // staleness checks in BenchmarkProfileCache, MachineSweepPanel, Checks, and InferenceReport.
         var machine = MachineFacts.Current(
-            MachineFacts.ModelsRoot, effective.TotalStep, voiceId, effective.Language, Math.Max(load, 0));
+            MachineFacts.ModelsRoot, settings.TotalStep, voiceId, effective.Language, Math.Max(load, 0));
+        string sampleText = SampleTextForVoice(voiceId);
 
         var candidates = Candidates(machine.LogicalProcessors, includeGpu);
         log?.Report($"Sweeping {candidates.Count} configurations on {machine.LogicalProcessors} logical processors " +
@@ -246,7 +249,7 @@ internal static class ThreadSweep
             ct.ThrowIfCancellationRequested();
 
             var (row, seconds, unpaced) = await Task.Run(
-                () => Measure(candidates[i], voiceId, log, ct), ct);
+                () => Measure(candidates[i], voiceId, sampleText, log, ct), ct);
 
             rows.Add(row);
             if (seconds > 0) sampleSeconds = seconds;
@@ -323,7 +326,7 @@ internal static class ThreadSweep
     /// which is a different thing from saying no.
     /// </returns>
     private static (BenchmarkRow Row, double SampleSeconds, bool? Unpaced) Measure(
-        SweepCandidate candidate, string voiceId, IProgress<string>? log, CancellationToken ct)
+        SweepCandidate candidate, string voiceId, string sampleText, IProgress<string>? log, CancellationToken ct)
     {
         log?.Report($"— {candidate.Label} ({candidate.Provider}) …");
 
@@ -336,8 +339,21 @@ internal static class ThreadSweep
         var settings = EngineSettingsRegistry.Load();
         settings.OnnxThreads = candidate.Threads;
         settings.UseDirectML = candidate.IsGpu;
-        if (settings.PerVoice.TryGetValue(voiceId, out var pv))
-            pv.OnnxThreads = null;
+        var parsedVoice = VoiceId.Parse(voiceId);
+        string engineKey = SettingsScope.EngineNameFor(parsedVoice);
+        if (settings.PerEngine.TryGetValue(engineKey, out var pe))
+        {
+            pe.OnnxThreads = null;
+            pe.TotalStep = null;
+        }
+        foreach (string key in new[] { voiceId, SettingsScope.KeyFor(parsedVoice), parsedVoice.Bare })
+        {
+            if (settings.PerVoice.TryGetValue(key, out var pv))
+            {
+                pv.OnnxThreads = null;
+                pv.TotalStep = null;
+            }
+        }
         EngineSettingsRegistry.Save(settings);
 
         var metrics = new Benchmark.Metrics();
@@ -391,7 +407,7 @@ internal static class ThreadSweep
                     // can agree.
                     "--no-profile",
                 },
-                BenchmarkSweep.SampleText, log, ct, progress: null, onLine: OnLine);
+                sampleText, log, ct, progress: null, onLine: OnLine);
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception ex)
@@ -415,7 +431,10 @@ internal static class ThreadSweep
         var unpacedReports = metrics.GetAll("unpaced");
         bool? unpaced = unpacedReports.Count == 0 ? null : unpacedReports.All(v => v > 0);
 
-        if (candidate.IsGpu && (!dmlAppended || dmlFellBack))
+        var dmlReports = metrics.GetAll("directml");
+        bool dmlConfirmed = dmlAppended || (dmlReports.Count > 0 && dmlReports.All(v => v > 0));
+        bool dmlTelemetryFellBack = dmlReports.Count > 0 && dmlReports.Any(v => v <= 0);
+        if (candidate.IsGpu && (!dmlConfirmed || dmlFellBack || dmlTelemetryFellBack))
             return (Failed(candidate, dmlFailure ?? "DirectML did not stay active on this machine, so the run fell back to the CPU. Nothing was measured about the GPU."), 0, unpaced);
 
         var rtfs = metrics.GetAll("engineRtf").Where(v => v > 0).ToList();
@@ -478,6 +497,41 @@ internal static class ThreadSweep
             AvgCores: computeSeconds > 0 ? medianCpu / computeSeconds : 0,
             CoreSeconds: medianCpu,
             Spread: Measurement.Spread(computeMs)), audioSeconds, unpaced);
+    }
+
+    private static string SampleTextForVoice(string voiceId)
+    {
+        var parsed = VoiceId.Parse(voiceId);
+        string? primaryLang = null;
+        try
+        {
+            var match = Voices.ForRegistration(DataPaths.BaseDir)
+                .FirstOrDefault(v => string.Equals(v.QualifiedId, voiceId, StringComparison.OrdinalIgnoreCase)
+                                     || string.Equals(v.Id, parsed.Bare, StringComparison.OrdinalIgnoreCase));
+            primaryLang = VoiceSampleText.NormalizePrimary(match?.PrimaryIsoCode);
+        }
+        catch { /* fall back to prefix heuristics */ }
+
+        if (primaryLang is null && parsed.Engine == VoiceEngine.Kokoro)
+        {
+            string bare = parsed.Bare.ToLowerInvariant();
+            if (bare.StartsWith("zf_") || bare.StartsWith("zm_")) primaryLang = "zh";
+            else if (bare.StartsWith("jf_") || bare.StartsWith("jm_")) primaryLang = "ja";
+        }
+        else if (primaryLang is null && parsed.Bare.StartsWith("he_", StringComparison.OrdinalIgnoreCase))
+        {
+            primaryLang = "he";
+        }
+
+        // Non-Latin phonemizers (Kokoro CJK, Phonikud Hebrew) skip Latin letters;
+        // feed a multi-sentence native-script sample so sweeps produce real audio.
+        if (primaryLang is "zh" or "ja" or "he")
+        {
+            string sentence = VoiceSampleText.ForLanguage(primaryLang, tuneTest: false);
+            string alt = VoiceSampleText.ForLanguage(primaryLang, tuneTest: true);
+            return $"{sentence} {alt} {sentence} {alt}";
+        }
+        return BenchmarkSweep.SampleText;
     }
 
     private static BenchmarkRow Failed(SweepCandidate candidate, string error) =>
