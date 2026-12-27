@@ -357,7 +357,7 @@ public sealed class BlueTtsSynthesizer : ISynthesizer
             if (combined.Length == 0)
                 return new SynthesisResult([], _config.SampleRate, WordTimings: null);
 
-            LimitPeakInPlace(combined, _config.PeakLimit);
+            SoftLimitPeakInPlace(combined, _config.PeakLimit);
             short[] pcm = AudioBuffer.FloatToPcm16(combined);
             return new SynthesisResult(pcm, _config.SampleRate, WordTimings: null);
         }
@@ -435,15 +435,50 @@ public sealed class BlueTtsSynthesizer : ISynthesizer
 
     /// <summary>
     /// Attenuation-only peak limiter matching <c>blue_onnx.limit_peak(audio, 0.95)</c>.
+    /// Uses <see cref="MathF.Abs"/> because <see cref="TensorPrimitives.MaxMagnitude{T}"/>
+    /// returns the signed element with greatest magnitude (which is negative when the
+    /// tallest excursion is negative).
     /// </summary>
     public static void LimitPeakInPlace(Span<float> wav, float ceiling = BlueTtsAssets.DefaultPeakLimit)
     {
-        if (wav.IsEmpty || ceiling <= 0f) return;
-        float peak = TensorPrimitives.MaxMagnitude(wav);
+        if (wav.IsEmpty || ceiling <= 0f || !float.IsFinite(ceiling)) return;
+        float peak = MathF.Abs(TensorPrimitives.MaxMagnitude(wav));
         if (!float.IsFinite(peak) || peak <= ceiling || peak <= 0f)
             return;
         float scale = ceiling / peak;
         TensorPrimitives.Multiply(wav, scale, wav);
+    }
+
+    /// <summary>
+    /// Transparent C1-smooth soft-knee peak limiter used on synthesized BlueTTS output.
+    /// Passes all samples within <c>[-0.84 * ceiling, +0.84 * ceiling]</c> bit-exact (1:1)
+    /// and smoothly saturates brief transient overshoots into <c>[-ceiling, +ceiling]</c>
+    /// via <c>tanh</c> instead of scaling an entire multi-sentence chunk down by 4–7 dB
+    /// whenever a 0.1 ms vocoder transient spikes to ±1.6–2.1.
+    /// </summary>
+    public static void SoftLimitPeakInPlace(Span<float> wav, float ceiling = BlueTtsAssets.DefaultPeakLimit)
+    {
+        if (wav.IsEmpty || ceiling <= 0f || !float.IsFinite(ceiling)) return;
+        float knee = ceiling * 0.84f;
+        float headroom = ceiling - knee;
+        if (headroom <= 0f)
+        {
+            LimitPeakInPlace(wav, ceiling);
+            return;
+        }
+        float invHeadroom = 1f / headroom;
+        for (int i = 0; i < wav.Length; i++)
+        {
+            float x = wav[i];
+            if (!float.IsFinite(x))
+            {
+                wav[i] = 0f;
+                continue;
+            }
+            float a = MathF.Abs(x);
+            if (a > knee)
+                wav[i] = MathF.CopySign(knee + headroom * MathF.Tanh((a - knee) * invHeadroom), x);
+        }
     }
 
     private const int InnerSeamKeepMs = 100;

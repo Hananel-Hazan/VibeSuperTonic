@@ -827,6 +827,41 @@ public sealed class Stage4BlueTtsDaemonTests : IDisposable
         Assert.Contains("bᵻkˈɔːz", norm);
     }
 
+    [Fact]
+    public void BlueTtsSynthesizer_LimitPeakInPlace_handles_negative_peaks_symmetrically()
+    {
+        // TensorPrimitives.MaxMagnitude returns signed -1.9f here; negative peaks must
+        // be attenuated symmetrically rather than silently skipped.
+        float[] wav = [0.38f, -1.90f, 0.76f, -0.57f];
+        BlueTtsSynthesizer.LimitPeakInPlace(wav, 0.95f);
+        Assert.Equal(0.19f, wav[0], 4);
+        Assert.Equal(-0.95f, wav[1], 4);
+        Assert.Equal(0.38f, wav[2], 4);
+        Assert.Equal(-0.285f, wav[3], 4);
+    }
+
+    [Fact]
+    public void BlueTtsSynthesizer_SoftLimitPeakInPlace_keeps_chunk_loudness_steady_despite_transient_spikes()
+    {
+        // Normal speech body (|x| <= 0.35) plus brief positive/negative vocoder spikes and non-finite values.
+        float[] wav = [0.30f, -0.35f, 2.0f, -2.2f, 0.75f, float.NaN, float.PositiveInfinity, -0.50f];
+        BlueTtsSynthesizer.SoftLimitPeakInPlace(wav, 0.95f);
+
+        // Samples below the knee (0.84 * 0.95 = 0.798) stay bit-exact — zero whole-chunk attenuation!
+        Assert.Equal(0.30f, wav[0]);
+        Assert.Equal(-0.35f, wav[1]);
+        Assert.Equal(0.75f, wav[4]);
+        Assert.Equal(-0.50f, wav[7]);
+
+        // Brief spikes are smoothly bounded within [-0.95, +0.95] with sign preserved.
+        Assert.InRange(wav[2], 0.90f, 0.95f);
+        Assert.InRange(wav[3], -0.95f, -0.90f);
+
+        // Non-finite samples are safely zeroed.
+        Assert.Equal(0f, wav[5]);
+        Assert.Equal(0f, wav[6]);
+    }
+
     private sealed class FakeHebrewPhonemizer : IBlueTtsHebrewPhonemizer
     {
         public bool Loaded { get; set; }
