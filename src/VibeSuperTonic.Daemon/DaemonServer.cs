@@ -111,6 +111,40 @@ public sealed partial class DaemonServer : IDisposable
     private ExecutionDecision Execution =>
         _switch?.Decision ?? new ExecutionDecision(CpuBudget.Auto, "cpu", "not recorded", FromProfile: false);
 
+    /// <summary>
+    /// Resolve the actual <see cref="ExecutionDecision"/> and ONNX inter-op thread count
+    /// for <paramref name="engineKey"/> at <paramref name="precision"/>. Returns null
+    /// when neither the engine registry nor a provider switch tracks execution policy
+    /// (e.g. unit tests driving a bare fake synthesizer).
+    /// </summary>
+    private (ExecutionDecision? Decision, int InterOpThreads) ExecutionAndInterOpFor(
+        string? engineKey, string? precision)
+    {
+        VoiceEngine engine = EngineCapabilities.TryParseEngine(engineKey, out var parsed)
+            ? parsed
+            : VoiceEngine.Supertonic;
+
+        if (_engines is not null)
+        {
+            var (engDecision, engInterOp) = _engines.ResolveExecutionFor(engine, precision);
+            if (engDecision is not null)
+            {
+                int interOp = engInterOp > 0
+                    ? engInterOp
+                    : CpuBudget.InterOpThreads(_config.Settings.OnnxInterOpThreads);
+                return (engDecision, interOp);
+            }
+        }
+
+        if (_switch is not null)
+            return (_switch.Decision, _switch.InterOpThreads);
+
+        return (null, 0);
+    }
+
+    private ExecutionDecision? ExecutionFor(string? engineKey, string? precision) =>
+        ExecutionAndInterOpFor(engineKey, precision).Decision;
+
     // 0 idle, 1 sweeping. A second benchmark would measure the first one.
     private int _benchmarking;
 
@@ -1271,6 +1305,7 @@ public sealed partial class DaemonServer : IDisposable
         int minChunkChars;
         int interChunkSilenceMs;
         string activeEngine;
+        string activePrecision;
         string benchmarkVoice;
         int benchmarkTotalStep;
 
@@ -1289,6 +1324,7 @@ public sealed partial class DaemonServer : IDisposable
             activeEngine = _engines is not null
                 ? _config.Utterance(NonBlank(_options.VoiceOverride), NonBlank(_options.LanguageOverride)).Engine
                 : EngineCapabilities.Supertonic.Key;
+            activePrecision = _config.PrecisionFor(effectiveVoice);
             benchmarkVoice = _config.BenchmarkVoiceFor(effectiveVoice);
             benchmarkTotalStep = _config.TotalStepFor(benchmarkVoice);
         }
@@ -1325,7 +1361,8 @@ public sealed partial class DaemonServer : IDisposable
         // 399 -> 116 ms and the `medium` tier only 72 -> 61, against a whole
         // Supertonic pipeline; a count that is right for one is an extrapolation
         // for the other. Saying so beats a number that looks measured and is not.
-        var exec = Execution;
+        var supertonicExec = Execution;
+        var exec = ExecutionFor(activeEngine, activePrecision) ?? supertonicExec;
         var machineNow = MachineFacts.Current(
             _config.ModelsRoot, benchmarkTotalStep, benchmarkVoice, effectiveLanguage,
             engine: EngineCapabilities.Supertonic.Key,
@@ -1338,9 +1375,8 @@ public sealed partial class DaemonServer : IDisposable
         {
             notes = notes.Append(
                 $"the stored benchmark was measured on {(measured.Machine.Engine is { Length: > 0 } e ? e : "supertonic")} " +
-                $"and this daemon is speaking through {activeEngine}. It still applies to the Supertonic " +
-                $"session; the {EngineCapabilities.For(activeEngine).DisplayName} session inherits its thread count, which was measured against " +
-                "a different cost curve.")
+                $"and this daemon is speaking through {activeEngine}. It applies to Supertonic sessions; " +
+                $"{EngineCapabilities.For(activeEngine).DisplayName} uses its own execution policy ({exec.Describe()}).")
                 .ToList();
         }
 
@@ -1373,7 +1409,7 @@ public sealed partial class DaemonServer : IDisposable
         exec.Provider,
         exec.Threads,
         exec.Reason,
-        BenchmarkSnapshot(storedProfile, exec, benchmarkVoice, benchmarkTotalStep, effectiveLanguage),
+        BenchmarkSnapshot(storedProfile, supertonicExec, benchmarkVoice, benchmarkTotalStep, effectiveLanguage),
         LinuxDataPaths.StoreRoot,
         _installCheck,
         File.Exists(SteppedAsidePath() ?? ""));
@@ -1637,7 +1673,6 @@ public sealed partial class DaemonServer : IDisposable
     private SessionSnapshot DiagnosticsSnapshot(bool includeSnippet)
     {
         var snap = _diagnostics.Snapshot(includeSnippet);
-        var decision = Execution;
 
         string voiceId;
         string precision;
@@ -1650,6 +1685,8 @@ public sealed partial class DaemonServer : IDisposable
             plan = _config.Utterance(NonBlank(_options.VoiceOverride), NonBlank(_options.LanguageOverride));
             precision = _config.PrecisionFor(voiceId);
         }
+
+        var (decision, interOp) = ExecutionAndInterOpFor(plan.Engine, precision);
 
         snap.SchemaVersion = 1;
         snap.Pid = Environment.ProcessId;
@@ -1664,10 +1701,10 @@ public sealed partial class DaemonServer : IDisposable
             : "";
         snap.UnderrunCount = _session.UnderrunCount;
         snap.UptimeSec = Math.Round((DateTime.UtcNow - _startedUtc).TotalSeconds, 1);
-        snap.Provider = _switch is null ? "" : decision.Provider;
-        snap.OnnxThreads = _switch is null ? 0 : decision.Threads;
-        snap.OnnxInterOpThreads = _switch?.InterOpThreads ?? 0;
-        snap.ProfileApplied = decision.FromProfile;
+        snap.Provider = decision is null ? "" : decision.Provider;
+        snap.OnnxThreads = decision is null ? 0 : decision.Threads;
+        snap.OnnxInterOpThreads = interOp;
+        snap.ProfileApplied = decision?.FromProfile ?? false;
 
         switch (plan.Synthesis)
         {
@@ -1739,15 +1776,15 @@ public sealed partial class DaemonServer : IDisposable
             }
         }
         var loadedEngines = _engines?.LoadedEnginesSnapshot;
+        var activeExec = ExecutionFor(engine, precision);
         return new StatusPayload(
             _session.State, _session.IsPaused, _modelLoaded,
             voice, language, _options.Version,
             _session.CurrentText, at?.SourceOffset, at?.SourceLength,
             TrayStatus?.Invoke(),
-            // Asked of the switch every time rather than cached: it is the one
-            // status field that changes without anything being spoken, which is
-            // the whole point of the battery rule.
-            _switch is null ? null : Execution.Describe(),
+            // Asked live for the active engine every time rather than cached: reflects
+            // both the active engine's real provider/threads and AC <-> battery changes.
+            activeExec?.Describe(),
             engine,
             RateStepsNow() is var steps && steps != 0 ? steps : null,
             Precision: precision,
@@ -2468,6 +2505,10 @@ public sealed partial class DaemonServer : IDisposable
             _modelLoaded = true;
             Log("model preloaded");
         }
+        catch (OperationCanceledException)
+        {
+            // Shutting down during preload; not an error.
+        }
         catch (Exception ex)
         {
             // Not fatal. A daemon that refuses to start because a preload failed
@@ -2475,6 +2516,26 @@ public sealed partial class DaemonServer : IDisposable
             // the error where the user is looking.
             Log($"preload failed: {ex.GetType().Name}: {ex.Message}");
         }
+    }
+
+    /// <summary>
+    /// Preload the currently selected voice's engine if its models exist on disk;
+    /// silently no-ops on a fresh install with no downloaded models yet.
+    /// </summary>
+    public async Task PreloadActiveIfInstalledAsync(CancellationToken token)
+    {
+        bool installed;
+        if (_engines is { ActiveEngine: not VoiceEngine.Supertonic })
+        {
+            installed = true;
+        }
+        else
+        {
+            installed = Directory.Exists(Path.Combine(_config.ModelsRoot, "onnx"));
+        }
+
+        if (!installed) return;
+        await PreloadAsync(token).ConfigureAwait(false);
     }
 
     // Stderr AND data/logs/daemon.log. A daemon started by a hotkey or a

@@ -15,13 +15,19 @@ public sealed class PhononEngineProvider : IEngineProvider
 {
     private readonly PhononVoiceStore _store;
     private readonly Func<PhononModelPaths, ISynthesizer> _buildPhonon;
+    private readonly Func<string?, ExecutionDecision>? _resolveExecution;
+    private readonly Func<int>? _resolveInterOp;
 
     public PhononEngineProvider(
         PhononVoiceStore store,
-        Func<PhononModelPaths, ISynthesizer>? buildPhonon = null)
+        Func<PhononModelPaths, ISynthesizer>? buildPhonon = null,
+        Func<string?, ExecutionDecision>? resolveExecution = null,
+        Func<int>? resolveInterOp = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _buildPhonon = buildPhonon ?? (paths => new PhononSynthesizer(paths));
+        _resolveExecution = resolveExecution;
+        _resolveInterOp = resolveInterOp;
     }
 
     public PhononVoiceStore Store => _store;
@@ -69,4 +75,13 @@ public sealed class PhononEngineProvider : IEngineProvider
 
     /// <inheritdoc/>
     public void InvalidateStore() => _store.Invalidate();
+
+    public ExecutionDecision? ResolveExecution(string? precision)
+    {
+        string resolved = _store.ResolveEffectivePrecision(precision)
+            ?? EngineCapabilities.Phonon.ResolvePrecision(precision);
+        return _resolveExecution?.Invoke(resolved);
+    }
+
+    public int ResolveInterOpThreads() => _resolveInterOp?.Invoke() ?? 0;
 }

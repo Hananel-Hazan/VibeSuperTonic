@@ -16,6 +16,8 @@ public sealed class KokoroEngineProvider : IEngineProvider
 {
     private readonly KokoroVoiceStore _store;
     private readonly Func<string, string, ISynthesizer> _buildKokoro;
+    private readonly Func<string?, ExecutionDecision>? _resolveExecution;
+    private readonly Func<int>? _resolveInterOp;
 
     /// <param name="store">Mtime-cached Kokoro model and voice store.</param>
     /// <param name="buildKokoro">
@@ -24,10 +26,14 @@ public sealed class KokoroEngineProvider : IEngineProvider
     /// </param>
     public KokoroEngineProvider(
         KokoroVoiceStore store,
-        Func<string, string, ISynthesizer> buildKokoro)
+        Func<string, string, ISynthesizer> buildKokoro,
+        Func<string?, ExecutionDecision>? resolveExecution = null,
+        Func<int>? resolveInterOp = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _buildKokoro = buildKokoro ?? throw new ArgumentNullException(nameof(buildKokoro));
+        _resolveExecution = resolveExecution;
+        _resolveInterOp = resolveInterOp;
     }
 
     public KokoroVoiceStore Store => _store;
@@ -65,4 +71,9 @@ public sealed class KokoroEngineProvider : IEngineProvider
     }
 
     public void InvalidateStore() => _store.Invalidate();
+
+    public ExecutionDecision? ResolveExecution(string? precision) =>
+        _resolveExecution?.Invoke(_store.ResolvePrecision(precision));
+
+    public int ResolveInterOpThreads() => _resolveInterOp?.Invoke() ?? 0;
 }

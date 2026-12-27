@@ -245,6 +245,18 @@ public sealed class PhonikudPhonemizer : IPhonemizer, IDisposable
         Phonemize(voice, text, CancellationToken.None);
 
     /// <summary>
+    /// Warm the Phonikud ONNX diacritizer session and WordPiece tokenizer on a worker thread
+    /// so the first Hebrew utterance does not pay the ~700 ms cold load stall.
+    /// </summary>
+    public Task PreloadAsync(CancellationToken cancellationToken = default) =>
+        Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var (holder, _, _) = AcquireSessionAndTokenizer(cancellationToken);
+            holder.Release();
+        }, cancellationToken);
+
+    /// <summary>
     /// Diacritize unpointed Hebrew text with Phonikud ONNX and convert to Piper
     /// IPA phoneme symbol lists grouped by sentence.
     /// </summary>

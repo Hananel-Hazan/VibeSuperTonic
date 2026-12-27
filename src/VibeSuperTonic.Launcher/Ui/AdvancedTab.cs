@@ -380,9 +380,9 @@ internal sealed class AdvancedTab : UserControl
         _onnxThreads.Value       = Clamp(s.OnnxThreads, _onnxThreads);
         _onnxInterOpThreads.Value = Clamp(s.OnnxInterOpThreads, _onnxInterOpThreads);
         _tailSilence.Value       = Clamp(s.TailSilenceMs < 0 ? -1 : s.TailSilenceMs, _tailSilence);
-        _maxResidentMb.Value     = Clamp(s.MaxResidentModelMb ?? 1500, _maxResidentMb);
+        _maxResidentMb.Value     = Clamp(s.MaxResidentModelMb ?? (Environment.Is64BitProcess ? 2560 : 750), _maxResidentMb);
         _idleUnloadSec.Value     = Clamp(s.IdleUnloadSeconds ?? 300, _idleUnloadSec);
-        _maxOptCacheMb.Value     = Clamp(s.MaxOptCacheMb ?? 512, _maxOptCacheMb);
+        _maxOptCacheMb.Value     = Clamp(s.MaxOptCacheMb ?? 1536, _maxOptCacheMb);
         _useDirectML.Checked     = s.UseDirectML;
         _gpuOnBattery.Checked    = s.GpuOnBattery;
         _dataDirOverride.Text    = DataPaths.RawDataDirOverride ?? "";

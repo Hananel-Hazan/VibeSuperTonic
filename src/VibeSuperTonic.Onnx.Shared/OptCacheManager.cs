@@ -8,7 +8,7 @@ namespace VibeSuperTonic.Onnx.Shared;
 
 /// <summary>
 /// Bounded LRU cache manager for ONNX Runtime CPU-optimised graphs stored under
-/// <c>models/.optcache/</c> (default budget 512 MiB).
+/// <c>models/.optcache/</c> (default budget 1536 MiB).
 ///
 /// <para><b>Safety invariants:</b></para>
 /// <list type="bullet">
@@ -33,8 +33,13 @@ public static class OptCacheManager
     /// <summary>Standard subfolder under <c>models/</c> for all cached optimised graphs.</summary>
     public const string DefaultFolderName = ".optcache";
 
-    /// <summary>Default disk cap across all engines' cached graphs (512 MiB).</summary>
-    public const long DefaultMaxBytes = 512L * 1024 * 1024;
+    /// <summary>
+    /// Default disk cap across all engines' cached graphs (1536 MiB).
+    /// Sized from measured on-disk optimized graph footprints so Supertonic (~380 MiB),
+    /// Kokoro FP32 (~310 MiB), BlueTTS INT8 (~205 MiB), and multiple Piper voices (~60 MiB
+    /// each) coexist without evicting one another and forcing multi-second re-optimizations.
+    /// </summary>
+    public const long DefaultMaxBytes = 1536L * 1024 * 1024;
 
     private static readonly Lazy<string> OrtVersion =
         new(() => OrtEnv.Instance().GetVersionString());

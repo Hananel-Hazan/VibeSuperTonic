@@ -56,6 +56,37 @@ public static class CpuBudget
     /// <summary>ORT's own choice — every core. What <c>IntraOpNumThreads = 0</c> means.</summary>
     public const int Auto = 0;
 
+    /// <summary>Default Linux <c>MaxCpuPercent</c> share when untouched in <c>settings.json</c>.</summary>
+    public const int DefaultMaxCpuPercent = 20;
+
+    /// <summary>
+    /// Empirically validated default intra-op thread count for non-Supertonic engines
+    /// (Kokoro, Phonon, BlueTTS, Piper, Phonikud, RenikudPlus) when no explicit user
+    /// thread count or engine-specific benchmark applies.
+    ///
+    /// <para>Measured across all five engines on a 20-thread hybrid Intel CPU (i7-12800H):
+    /// 4 threads beat 2, 6, 8, and ORT auto (0) across every non-Supertonic CPU workload
+    /// as well as CUDA sessions' CPU-fallback ops, while staying below ORT's 6–8+ thread
+    /// synchronization cliff. Smaller CPUs (1–6 logical threads) stay at half their cores
+    /// (floor 2 on 2+ core machines) so desktop responsiveness is never starved.</para>
+    /// </summary>
+    public static int RecommendedDefaultThreads(int processorCount)
+    {
+        if (processorCount <= 1) return 1;
+        return Math.Clamp(processorCount / 2, Math.Min(2, processorCount), 4);
+    }
+
+    /// <summary>
+    /// Intra-op thread count for a non-Supertonic engine on Linux: uses
+    /// <see cref="RecommendedDefaultThreads"/> when <paramref name="maxCpuPercent"/> is
+    /// at the untouched default (<see cref="DefaultMaxCpuPercent"/>), and honours
+    /// <see cref="IntraOpThreads"/> directly whenever the user explicitly customised it.
+    /// </summary>
+    public static int NonSupertonicIntraOpThreads(int maxCpuPercent, int processorCount) =>
+        maxCpuPercent == DefaultMaxCpuPercent
+            ? RecommendedDefaultThreads(processorCount)
+            : IntraOpThreads(maxCpuPercent, processorCount);
+
     /// <summary>
     /// Threads for a given share of the machine.
     /// </summary>

@@ -80,6 +80,12 @@ public interface IEngineProvider
 
     /// <summary>Invalidate any cached on-disk voice discovery for this provider.</summary>
     void InvalidateStore() { }
+
+    /// <summary>Desired execution decision (provider, threads, reason) for this engine right now, or null if unmanaged.</summary>
+    ExecutionDecision? ResolveExecution(string? precision) => null;
+
+    /// <summary>Desired ONNX inter-op thread count right now, or 0 if unmanaged.</summary>
+    int ResolveInterOpThreads() => 0;
 }
 
 /// <summary>Provider adapter for the caller-owned Supertonic synthesizer.</summary>
@@ -106,6 +112,8 @@ public sealed class SupertonicEngineProvider : IEngineProvider
     public bool TryUnloadExternal() => _switcher?.TryUnloadWhenIdle() ?? false;
     public bool TryUnloadExternal(Func<bool>? canUnload) => _switcher?.TryUnloadWhenIdle(canUnload) ?? false;
     public bool IsExternalResident() => _switcher?.IsSessionLoaded ?? false;
+    public ExecutionDecision? ResolveExecution(string? precision) => _switcher?.Decision;
+    public int ResolveInterOpThreads() => _switcher?.InterOpThreads ?? 0;
 }
 
 /// <summary>Provider adapter for installed Piper (espeak-ng or Phonikud) voices.</summary>
@@ -117,6 +125,8 @@ public sealed class PiperEngineProvider : IEngineProvider
     private readonly Func<bool>? _tryUnloadPhonikud;
     private readonly Func<Func<bool>?, bool>? _tryUnloadPhonikudGuarded;
     private readonly Func<int>? _phonikudRamMb;
+    private readonly Func<string?, ExecutionDecision>? _resolveExecution;
+    private readonly Func<int>? _resolveInterOp;
 
     public PiperEngineProvider(
         PiperVoiceStore store,
@@ -124,7 +134,9 @@ public sealed class PiperEngineProvider : IEngineProvider
         Func<bool>? isPhonikudResident = null,
         Func<bool>? tryUnloadPhonikud = null,
         Func<int>? phonikudRamMb = null,
-        Func<Func<bool>?, bool>? tryUnloadPhonikudGuarded = null)
+        Func<Func<bool>?, bool>? tryUnloadPhonikudGuarded = null,
+        Func<string?, ExecutionDecision>? resolveExecution = null,
+        Func<int>? resolveInterOp = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _buildPiper = buildPiper ?? throw new ArgumentNullException(nameof(buildPiper));
@@ -132,6 +144,8 @@ public sealed class PiperEngineProvider : IEngineProvider
         _tryUnloadPhonikud = tryUnloadPhonikud;
         _tryUnloadPhonikudGuarded = tryUnloadPhonikudGuarded;
         _phonikudRamMb = phonikudRamMb;
+        _resolveExecution = resolveExecution;
+        _resolveInterOp = resolveInterOp;
     }
 
     public PiperVoiceStore Store => _store;
@@ -184,6 +198,8 @@ public sealed class PiperEngineProvider : IEngineProvider
     }
 
     public void InvalidateStore() => _store.Invalidate();
+    public ExecutionDecision? ResolveExecution(string? precision) => _resolveExecution?.Invoke(precision);
+    public int ResolveInterOpThreads() => _resolveInterOp?.Invoke() ?? 0;
 }
 
 /// <summary>
@@ -192,7 +208,7 @@ public sealed class PiperEngineProvider : IEngineProvider
 ///   <item><b>Lock-free ONNX session loading</b> outside <c>_gate</c> with per-slot
 ///   <see cref="SemaphoreSlim"/> deduplication so slow cold loads never block IPC or
 ///   other engines.</item>
-///   <item><b>RAM-budgeted LRU eviction</b> (<c>MaxResidentModelMb</c>: default 1500 MB
+///   <item><b>RAM-budgeted LRU eviction</b> (<c>MaxResidentModelMb</c>: default 2560 MB
 ///   on 64-bit, 750 MB on 32-bit) that never evicts pinned or active sessions.</item>
 ///   <item><b>Context-aware idle unload</b> (<c>IdleUnloadSeconds</c>: default 300 s,
 ///   automatically suppressed for 10 minutes after any Speech Dispatcher render so
@@ -204,7 +220,7 @@ public sealed class PiperEngineProvider : IEngineProvider
 /// </summary>
 public class EngineRegistry : IStreamingSynthesizer
 {
-    public const int DefaultMaxResidentModelMb64 = 1500;
+    public const int DefaultMaxResidentModelMb64 = 2560;
     public const int DefaultMaxResidentModelMb32 = 750;
     public const int DefaultIdleUnloadSeconds = 300;
     public static readonly TimeSpan SpeechdSuppressionWindow = TimeSpan.FromMinutes(10);
@@ -225,7 +241,47 @@ public class EngineRegistry : IStreamingSynthesizer
         public required bool OwnedByRegistry { get; init; }
         public required bool UsesExternalResource { get; set; }
         public required string Precision { get; init; }
+        public string? InitialExecutionSignature { get; init; }
         public long LastUsedMs;
+
+        public string? CurrentExecutionSignature =>
+            Synth is IExecutionDecisionSource src
+                ? FormatExecutionSignature(src.CurrentDecision, src.InterOpThreads)
+                : InitialExecutionSignature;
+    }
+
+    private static string? FormatExecutionSignature(ExecutionDecision? decision, int interOp) =>
+        decision is null ? null : $"{decision.Provider}|{decision.Threads}|{interOp}";
+
+    private static string? ComputeExecutionSignature(IEngineProvider provider, string? precision)
+    {
+        var dec = provider.ResolveExecution(precision);
+        return dec is null ? null : FormatExecutionSignature(dec, provider.ResolveInterOpThreads());
+    }
+
+    /// <summary>Caller holds <c>_gate</c>. Retires an unpinned idle slot whose execution policy moved (e.g. AC <-> battery or settings change).</summary>
+    private bool TryRetireStaleSlotLocked(LoadedSlot slot, string? wantedExecSig)
+    {
+        if (wantedExecSig is null) return false;
+        string? curSig = slot.CurrentExecutionSignature;
+        if (curSig is null || string.Equals(curSig, wantedExecSig, StringComparison.Ordinal))
+            return false;
+        if (_pins.ContainsKey(slot.Synth) || _sessionIdle() != SpeechStateProbe.Idle)
+            return false;
+
+        _slots.Remove(slot.SlotKey);
+        if (ReferenceEquals(_current, slot.Synth))
+        {
+            _current = _supertonic;
+            _currentEngine = VoiceEngine.Supertonic;
+            _currentVoiceBare = null;
+            _currentSlotKey = null;
+            _currentSampleRate = 0;
+        }
+        if (slot.OwnedByRegistry)
+            DisposeOffGate(slot.Synth, $"rebuilding {slot.SlotKey} for new execution policy");
+        _log($"engine: rebuilding '{slot.SlotKey}' ({curSig} -> {wantedExecSig})");
+        return true;
     }
 
     private readonly ISynthesizer _supertonic;
@@ -318,7 +374,9 @@ public class EngineRegistry : IStreamingSynthesizer
         Func<bool>? isPhonikudResident = null,
         Func<bool>? tryUnloadPhonikud = null,
         Func<int>? phonikudRamMb = null,
-        Func<Func<bool>?, bool>? tryUnloadPhonikudGuarded = null)
+        Func<Func<bool>?, bool>? tryUnloadPhonikudGuarded = null,
+        Func<string?, ExecutionDecision>? resolvePiperExecution = null,
+        Func<int>? resolvePiperInterOp = null)
     {
         _supertonic = supertonic ?? throw new ArgumentNullException(nameof(supertonic));
         _piperStore = piperStore ?? throw new ArgumentNullException(nameof(piperStore));
@@ -334,7 +392,9 @@ public class EngineRegistry : IStreamingSynthesizer
         _lastActivityMs = _nowMs();
 
         RegisterProvider(new SupertonicEngineProvider(supertonic, supertonicSwitcher));
-        RegisterProvider(new PiperEngineProvider(piperStore, buildPiper, isPhonikudResident, tryUnloadPhonikud, phonikudRamMb, tryUnloadPhonikudGuarded));
+        RegisterProvider(new PiperEngineProvider(
+            piperStore, buildPiper, isPhonikudResident, tryUnloadPhonikud, phonikudRamMb,
+            tryUnloadPhonikudGuarded, resolvePiperExecution, resolvePiperInterOp));
 
         if (startIdleTimer)
         {
@@ -361,6 +421,38 @@ public class EngineRegistry : IStreamingSynthesizer
     public bool TryGetProvider(VoiceEngine engine, out IEngineProvider provider)
     {
         lock (_gate) return _providers.TryGetValue(engine, out provider!);
+    }
+
+    /// <summary>
+    /// Resolve the active <see cref="ExecutionDecision"/> and ONNX inter-op thread count
+    /// for <paramref name="engine"/> at <paramref name="precision"/> so status, config, and
+    /// diagnostics truthfully report each engine's actual provider and thread count.
+    /// </summary>
+    public (ExecutionDecision? Decision, int InterOpThreads) ResolveExecutionFor(
+        VoiceEngine engine, string? precision = null)
+    {
+        IEngineProvider? provider;
+        lock (_gate) _providers.TryGetValue(engine, out provider);
+
+        if (provider is not null)
+        {
+            var dec = provider.ResolveExecution(precision);
+            if (dec is not null)
+                return (dec, provider.ResolveInterOpThreads());
+        }
+
+        // Fallback when a custom/test provider didn't override ResolveExecution:
+        // inspect any resident slot implementing IExecutionDecisionSource.
+        lock (_gate)
+        {
+            foreach (var slot in _slots.Values)
+            {
+                if (slot.Engine == engine && slot.Synth is IExecutionDecisionSource src)
+                    return (src.CurrentDecision, src.InterOpThreads);
+            }
+        }
+
+        return (null, 0);
     }
 
     /// <summary>Invalidate cached filesystem voice discovery across all registered providers.</summary>
@@ -735,12 +827,14 @@ public class EngineRegistry : IStreamingSynthesizer
         try
         {
             bool? dynamicUsesExternal = hasWarm ? provider.UsesExternalResource(effectiveId) : null;
+            string? wantedExecSig = hasWarm ? ComputeExecutionSignature(provider, precision) : null;
             lock (_gate)
             {
                 if (_disposed)
                     return new Selection(false, 0, "the engine registry has been shut down");
 
-                if (_slots.TryGetValue(targetSlotKey, out var warm))
+                if (_slots.TryGetValue(targetSlotKey, out var warm)
+                    && !TryRetireStaleSlotLocked(warm, wantedExecSig))
                 {
                     bool warmOwns = false;
                     fastResult = ActivateSlotLocked(
@@ -798,6 +892,7 @@ public class EngineRegistry : IStreamingSynthesizer
             try
             {
                 bool? racedUsesExternal = hasRacedWarm ? provider.UsesExternalResource(effectiveId) : null;
+                string? racedExecSig = hasRacedWarm ? ComputeExecutionSignature(provider, precision) : null;
                 lock (_gate)
                 {
                     if (_disposed)
@@ -805,7 +900,8 @@ public class EngineRegistry : IStreamingSynthesizer
 
                     genBeforeLoad = Volatile.Read(ref _storeMutationGeneration);
 
-                    if (_slots.TryGetValue(targetSlotKey, out var raced))
+                    if (_slots.TryGetValue(targetSlotKey, out var raced)
+                        && !TryRetireStaleSlotLocked(raced, racedExecSig))
                     {
                         bool racedOwns = false;
                         racedResult = ActivateSlotLocked(
@@ -874,6 +970,9 @@ public class EngineRegistry : IStreamingSynthesizer
                 int builtRate = built.SampleRate;
                 var desc = EngineCapabilities.For(provider.Engine);
                 bool usesExternal = provider.UsesExternalResource(effectiveId);
+                string? builtExecSig = built is IExecutionDecisionSource srcExec
+                    ? FormatExecutionSignature(srcExec.CurrentDecision, srcExec.InterOpThreads)
+                    : ComputeExecutionSignature(provider, precision);
                 var slot = new LoadedSlot
                 {
                     SlotKey = targetSlotKey,
@@ -885,6 +984,7 @@ public class EngineRegistry : IStreamingSynthesizer
                     OwnedByRegistry = provider.OwnsInstances,
                     UsesExternalResource = usesExternal,
                     Precision = desc.ResolvePrecision(precision),
+                    InitialExecutionSignature = builtExecSig,
                     LastUsedMs = _nowMs(),
                 };
 
@@ -1231,6 +1331,7 @@ public class EngineRegistry : IStreamingSynthesizer
         // Refresh dynamic external-resource dependency off-gate ONLY when a warm slot exists
         // (so cold loads only invoke UsesExternalResource after Create()).
         bool? dynamicUsesExternal = hasWarmSlot ? provider.UsesExternalResource(voice) : null;
+        string? wantedExecSig = hasWarmSlot ? ComputeExecutionSignature(provider, precision) : null;
         EngineLease? warmLease = null;
         List<ExternalUnloadRequest>? warmExternals = null;
         try
@@ -1238,7 +1339,8 @@ public class EngineRegistry : IStreamingSynthesizer
             lock (_gate)
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
-                if (_slots.TryGetValue(slotKey, out var existing))
+                if (_slots.TryGetValue(slotKey, out var existing)
+                    && !TryRetireStaleSlotLocked(existing, wantedExecSig))
                 {
                     if (dynamicUsesExternal is { } refreshedExt)
                         existing.UsesExternalResource = refreshedExt;
@@ -1273,13 +1375,21 @@ public class EngineRegistry : IStreamingSynthesizer
             long genBeforeLoad;
             EngineLease? racedLease = null;
             List<ExternalUnloadRequest>? racedExternals = null;
+            bool hasRacedWarm;
+            lock (_gate)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                hasRacedWarm = _slots.ContainsKey(slotKey);
+            }
+            string? racedExecSig = hasRacedWarm ? ComputeExecutionSignature(provider, precision) : null;
             try
             {
                 lock (_gate)
                 {
                     ObjectDisposedException.ThrowIf(_disposed, this);
                     genBeforeLoad = Volatile.Read(ref _storeMutationGeneration);
-                    if (_slots.TryGetValue(slotKey, out var raced))
+                    if (_slots.TryGetValue(slotKey, out var raced)
+                        && !TryRetireStaleSlotLocked(raced, racedExecSig))
                     {
                         raced.LastUsedMs = BumpActivityLocked(externalEngine: raced.UsesExternalResource ? raced.Engine : null);
                         if (raced.UsesExternalResource)
@@ -1321,6 +1431,9 @@ public class EngineRegistry : IStreamingSynthesizer
                 int builtRate = built.SampleRate;
                 var desc = EngineCapabilities.For(provider.Engine);
                 bool usesExternal = provider.UsesExternalResource(voice);
+                string? builtExecSig = built is IExecutionDecisionSource srcExec
+                    ? FormatExecutionSignature(srcExec.CurrentDecision, srcExec.InterOpThreads)
+                    : ComputeExecutionSignature(provider, precision);
                 var slot = new LoadedSlot
                 {
                     SlotKey = slotKey,
@@ -1332,6 +1445,7 @@ public class EngineRegistry : IStreamingSynthesizer
                     OwnedByRegistry = provider.OwnsInstances,
                     UsesExternalResource = usesExternal,
                     Precision = desc.ResolvePrecision(precision),
+                    InitialExecutionSignature = builtExecSig,
                     LastUsedMs = _nowMs(),
                 };
 
@@ -2537,11 +2651,13 @@ public class EngineRegistry : IStreamingSynthesizer
     public async Task PreloadAsync(CancellationToken cancellationToken = default)
     {
         ISynthesizer current;
+        string? activeVoiceBare;
         VoiceEngine? pinnedExternal = null;
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             current = _current;
+            activeVoiceBare = _currentVoiceBare;
             _pins[current] = _pins.GetValueOrDefault(current) + 1;
             bool usesExternal = _currentEngine == VoiceEngine.Supertonic
                 || (_currentSlotKey is not null
@@ -2559,6 +2675,21 @@ public class EngineRegistry : IStreamingSynthesizer
         try
         {
             await current.PreloadAsync(cancellationToken).ConfigureAwait(false);
+
+            // For Phonon, also warm the active voice's 125-frame KV prefix (~180 ms)
+            // so even the very first utterance streams at ~53 ms TTFA instead of ~240 ms.
+            ISynthesizer inner = current is IExecutionDecisionSource src ? src.InnerSynthesizer : current;
+            if (inner is Onnx.Shared.Phonon.PhononSynthesizer phonon
+                && !string.IsNullOrWhiteSpace(activeVoiceBare))
+            {
+                try
+                {
+                    await Task.Run(() => phonon.WarmVoicePrefix(activeVoiceBare, cancellationToken), cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) { throw; }
+                catch { /* non-fatal: first Synthesize falls back cleanly to full prefill */ }
+            }
         }
         finally
         {

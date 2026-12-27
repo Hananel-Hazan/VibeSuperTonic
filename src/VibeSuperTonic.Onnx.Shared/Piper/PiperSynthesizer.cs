@@ -279,8 +279,9 @@ public sealed class PiperSynthesizer : ISynthesizer
     internal static short[] Normalize(ReadOnlySpan<float> audio) =>
         AudioBuffer.NormalizeFloatToPcm16(audio);
 
-    public Task PreloadAsync(CancellationToken cancellationToken = default) =>
-        Task.Run(() =>
+    public async Task PreloadAsync(CancellationToken cancellationToken = default)
+    {
+        await Task.Run(() =>
         {
             cancellationToken.ThrowIfCancellationRequested();
             lock (_lifecycle.SyncRoot)
@@ -288,7 +289,11 @@ public sealed class PiperSynthesizer : ISynthesizer
                 ObjectDisposedException.ThrowIf(_lifecycle.IsDisposedLocked, this);
                 EnsureLoadedLocked();
             }
-        }, cancellationToken);
+        }, cancellationToken).ConfigureAwait(false);
+
+        if (_phonemizer is PhonikudPhonemizer phonikud)
+            await phonikud.PreloadAsync(cancellationToken).ConfigureAwait(false);
+    }
 
     /// <summary>Caller holds <c>_lifecycle.SyncRoot</c>.</summary>
     private InferenceSession EnsureLoadedLocked()

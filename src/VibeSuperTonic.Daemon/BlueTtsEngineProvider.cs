@@ -20,17 +20,23 @@ public sealed class BlueTtsEngineProvider : IEngineProvider
     private readonly Func<string, ISynthesizer> _buildBlueTts;
     private readonly IBlueTtsHebrewPhonemizer? _renikud;
     private readonly Action? _onStoreInvalidated;
+    private readonly Func<string?, ExecutionDecision>? _resolveExecution;
+    private readonly Func<int>? _resolveInterOp;
 
     public BlueTtsEngineProvider(
         BlueTtsVoiceStore store,
         Func<string, ISynthesizer> buildBlueTts,
         IBlueTtsHebrewPhonemizer? renikud = null,
-        Action? onStoreInvalidated = null)
+        Action? onStoreInvalidated = null,
+        Func<string?, ExecutionDecision>? resolveExecution = null,
+        Func<int>? resolveInterOp = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _buildBlueTts = buildBlueTts ?? throw new ArgumentNullException(nameof(buildBlueTts));
         _renikud = renikud;
         _onStoreInvalidated = onStoreInvalidated;
+        _resolveExecution = resolveExecution;
+        _resolveInterOp = resolveInterOp;
     }
 
     public BlueTtsVoiceStore Store => _store;
@@ -96,4 +102,13 @@ public sealed class BlueTtsEngineProvider : IEngineProvider
         _store.Invalidate();
         _onStoreInvalidated?.Invoke();
     }
+
+    public ExecutionDecision? ResolveExecution(string? precision)
+    {
+        string resolved = _store.ResolveEffectivePrecision(precision)
+            ?? BlueTtsAssets.NormalizePrecision(precision);
+        return _resolveExecution?.Invoke(resolved);
+    }
+
+    public int ResolveInterOpThreads() => _resolveInterOp?.Invoke() ?? 0;
 }

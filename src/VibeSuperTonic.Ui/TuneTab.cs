@@ -211,11 +211,11 @@ public sealed class TuneTab : UserControl
             + "Supertonic rebuilds its session (about a second) before the next utterance; other loaded "
             + "engines pick up changes when next loaded."),
         ("MaxResidentModelMb", "Model RAM budget (MB)",
-            "1500 by default (750 on 32-bit), 256 to 65536. Least-recently-used idle engine unloads when exceeded."),
+            "2560 by default (750 on 32-bit), 256 to 65536. Least-recently-used idle engine unloads when exceeded."),
         ("IdleUnloadSeconds", "Idle unload timeout (s)",
             "300 by default (0 disables). Automatically suppressed for 10 min after Speech Dispatcher activity."),
         ("MaxOptCacheMb", "Graph cache budget (MB)",
-            "512 by default (0 disables), up to 16384. Disk LRU cap for CPU-optimised graphs in models/.optcache/."),
+            "1536 by default (0 disables), up to 16384. Disk LRU cap for CPU-optimised graphs in models/.optcache/."),
     ];
 
     public TuneTab(DaemonClient client)
@@ -817,9 +817,9 @@ public sealed class TuneTab : UserControl
             _fields["CfgScale"].Watermark = "4.0";
             _fields["SynthesisSilenceSec"].Watermark = "0.3";
             _fields["OnnxInterOpThreads"].Watermark = "1";
-            _fields["MaxResidentModelMb"].Watermark = Environment.Is64BitProcess ? "1500" : "750";
+            _fields["MaxResidentModelMb"].Watermark = Environment.Is64BitProcess ? "2560" : "750";
             _fields["IdleUnloadSeconds"].Watermark = "300";
-            _fields["MaxOptCacheMb"].Watermark = "512";
+            _fields["MaxOptCacheMb"].Watermark = "1536";
 
             if (force || statusSeq == _statusSeq)
             {

@@ -49,7 +49,7 @@ string? dataArg = Environment.GetEnvironmentVariable("VST_DATA_DIR");
 
 string? voice = null;
 string? language = null;
-bool preload = false;
+bool noPreload = false;
 
 // From <VstVersion> via the csproj, not a literal. `status` reports it so a
 // stale client is diagnosable, and a version that has to be edited by hand is
@@ -72,7 +72,8 @@ for (int i = 0; i < args.Length; i++)
         case "--models" when i + 1 < args.Length: modelsArg = args[++i]; break;
         case "--voice" when i + 1 < args.Length: voice = args[++i]; break;
         case "--lang" when i + 1 < args.Length: language = args[++i]; break;
-        case "--preload": preload = true; break;
+        case "--preload": noPreload = false; break;
+        case "--no-preload": noPreload = true; break;
         case "--version":
             Console.WriteLine(version);
             return 0;
@@ -116,7 +117,7 @@ for (int i = 0; i < args.Length; i++)
             return 0;
         case "--help" or "-h":
             Console.WriteLine(
-                "vibesupertonicd [--data <dir>] [--models <dir>] [--voice M1] [--lang en] [--preload]");
+                "vibesupertonicd [--data <dir>] [--models <dir>] [--voice M1] [--lang en] [--preload|--no-preload]");
             Console.WriteLine("                [--version] [--print-store] [--window-command]");
             Console.WriteLine();
             Console.WriteLine("Portable: with no arguments, reads models/ and data/ from the");
@@ -357,47 +358,73 @@ DaemonLog.Write(config.PiperVoices.Voices.Count > 0 || espeak.Path is not null
 var phonemizer = new Lazy<EspeakPhonemizer>(
     () => new EspeakPhonemizer(espeak), LazyThreadSafetyMode.ExecutionAndPublication);
 
+// Per-engine execution policy coordinator: resolves provider + intra-op threads
+// independently per engine so GPU-eligible engines (Kokoro FP32, Piper, BlueTTS) use
+// the installed GPU pack with automatic CPU fallback while CPU-only engines (Phonon,
+// Kokoro INT8, Phonikud, RenikudPlus) never inherit Supertonic's tiny GPU thread count.
+var executionCoordinator = new EngineExecutionCoordinator(
+    config,
+    switcher,
+    gpuProvider,
+    gpuUnavailable,
+    DaemonLog.Write,
+    voice,
+    language);
+
+{
+    string activeStartupVoice = EngineRegistry.StartupVoice(voice, config);
+    VoiceEngine activeStartupEngine = config.ResolveEngine(activeStartupVoice);
+    if (activeStartupEngine != VoiceEngine.Supertonic)
+    {
+        string activePrecision = config.PrecisionFor(activeStartupVoice);
+        var activeDecision = executionCoordinator.Decide(activeStartupEngine, activePrecision);
+        DaemonLog.Write(
+            $"active engine {EngineCapabilities.KeyFor(activeStartupEngine)} ({activePrecision}): " +
+            $"{activeDecision.Describe()}, aux CPU {executionCoordinator.AuxiliaryCpuThreads} threads");
+    }
+}
+
 // Pure-C# Phonikud Hebrew diacritizer + IPA phonemizer. Construction performs
 // zero disk I/O and loads zero weights; the ~294 MB INT8 ONNX model loads lazily
-// on the first Phonikud voice utterance and unloads cleanly under LRU/idle sweeps.
+// on the first Phonikud voice utterance (or active-voice preload) and unloads cleanly
+// under LRU/idle sweeps. Stays on CPU (empirically faster than CUDA with 0 VRAM).
 // Declared before `engines` so `engines.Dispose()` drains Piper synthesizers first.
 using var phonikudPhonemizer = PhonikudPhonemizer.FromModelsRoot(
     modelsRoot,
     ExecutionProviders.Cpu,
-    intraOpThreads: switcher.Decision.Threads,
+    intraOpThreads: executionCoordinator.AuxiliaryCpuThreads,
     interOpThreads: CpuBudget.InterOpThreads(config.Settings.OnnxInterOpThreads),
     optCacheDir: optCacheDir,
     maxOptCacheBytes: MaxOptCacheBytes());
 
 // BlueTTS V3 phonemizers (zero eager startup cost: neither opens libpolyg2p.so,
 // polyg2p_data, nor RenikudPlus model_int8.onnx until a BlueTTS utterance arrives).
+// RenikudPlus stays on CPU (empirically faster than CUDA with 0 VRAM).
 // Declared before `engines` so `engines.Dispose()` drains BlueTTS synthesizers first.
 using var blueTtsPolyg2p = new LazyPolyg2pPhonemizer(modelsRoot, LinuxDataPaths.BaseDir);
 using var blueTtsRenikud = RenikudPlusPhonemizer.FromModelsRoot(
     modelsRoot,
     ExecutionProviders.Cpu,
-    intraOpThreads: switcher.Decision.Threads,
+    intraOpThreads: executionCoordinator.AuxiliaryCpuThreads,
     interOpThreads: CpuBudget.InterOpThreads(config.Settings.OnnxInterOpThreads),
     optCacheDir: optCacheDir,
     maxOptCacheBytes: MaxOptCacheBytes());
 
-// CPU, and the same thread count the Supertonic decision arrived at. P2 measured
-// CUDA buying the `high` tier 399 -> 116 ms and the `medium` tier only
-// 72 -> 61 ms for 350 MB of resident set, so the provider is worth choosing per
-// tier — but choosing it is a decision with its own machinery (8b's) and
-// belongs beside the benchmark rather than hard-coded here.
 using var engines = new EngineRegistry(
     synth,
     config.PiperVoices,
-    modelPath => new PiperSynthesizer(
-        modelPath,
-        cfg => cfg.IsPhonikud ? (IPhonemizer)phonikudPhonemizer : phonemizer.Value,
-        ExecutionProviders.Cpu,
-        intraOpThreads: switcher.Decision.Threads,
-        interOpThreads: CpuBudget.InterOpThreads(config.Settings.OnnxInterOpThreads),
-        optCacheDir: optCacheDir,
-        cacheOwnerTag: "piper-" + Path.GetFileNameWithoutExtension(modelPath),
-        maxOptCacheBytes: MaxOptCacheBytes()),
+    modelPath => executionCoordinator.BuildWithFallback(
+        VoiceEngine.Piper,
+        EngineCapabilities.PrecisionFp32,
+        (prov, intra, inter) => new PiperSynthesizer(
+            modelPath,
+            cfg => cfg.IsPhonikud ? (IPhonemizer)phonikudPhonemizer : phonemizer.Value,
+            prov,
+            intraOpThreads: intra,
+            interOpThreads: inter,
+            optCacheDir: optCacheDir,
+            cacheOwnerTag: "piper-" + Path.GetFileNameWithoutExtension(modelPath),
+            maxOptCacheBytes: MaxOptCacheBytes())),
     () => sessionState?.Invoke() ?? SpeechStateProbe.Idle,
     DaemonLog.Write,
     maxResidentModelMb: () => config.Settings.MaxResidentModelMb,
@@ -406,12 +433,14 @@ using var engines = new EngineRegistry(
     supertonicSwitcher: switcher,
     isPhonikudResident: () => phonikudPhonemizer.IsLoaded,
     tryUnloadPhonikudGuarded: canUnload => phonikudPhonemizer.TryUnloadWhenIdle(canUnload),
-    phonikudRamMb: () => phonikudPhonemizer.ResidentRamMb);
+    phonikudRamMb: () => phonikudPhonemizer.ResidentRamMb,
+    resolvePiperExecution: p => executionCoordinator.Decide(VoiceEngine.Piper, p),
+    resolvePiperInterOp: () => executionCoordinator.InterOpThreads);
 
 // ------------------------------------------------------------ Kokoro & Phonon
 //
 // Zero eager startup cost: neither provider opens ONNX weights, lexicons, or
-// espeak-ng until a Kokoro or Phonon voice is actually requested.
+// espeak-ng until a Kokoro or Phonon voice is actually requested (or preloaded).
 var kokoroEspeak = new Lazy<KokoroEspeakPhonemizer>(
     () => new KokoroEspeakPhonemizer(phonemizer.Value),
     LazyThreadSafetyMode.ExecutionAndPublication);
@@ -421,40 +450,55 @@ var kokoroPhonemizer = new KokoroCompositePhonemizer(
 
 engines.RegisterProvider(new KokoroEngineProvider(
     config.KokoroVoices,
-    (modelPath, precision) => new KokoroSynthesizer(
-        modelPath,
-        config.KokoroVoices.VoicesRoot,
-        kokoroPhonemizer,
-        precision: precision,
-        provider: ExecutionProviders.Cpu,
-        intraOpThreads: switcher.Decision.Threads,
-        interOpThreads: CpuBudget.InterOpThreads(config.Settings.OnnxInterOpThreads),
-        optCacheDir: optCacheDir,
-        maxOptCacheBytes: MaxOptCacheBytes())));
+    (modelPath, precision) => executionCoordinator.BuildWithFallback(
+        VoiceEngine.Kokoro,
+        precision,
+        (prov, intra, inter) => new KokoroSynthesizer(
+            modelPath,
+            config.KokoroVoices.VoicesRoot,
+            kokoroPhonemizer,
+            precision: precision,
+            provider: prov,
+            intraOpThreads: intra,
+            interOpThreads: inter,
+            optCacheDir: optCacheDir,
+            maxOptCacheBytes: MaxOptCacheBytes())),
+    resolveExecution: p => executionCoordinator.Decide(VoiceEngine.Kokoro, p),
+    resolveInterOp: () => executionCoordinator.InterOpThreads));
 
 engines.RegisterProvider(new PhononEngineProvider(
     config.PhononVoices,
-    paths => new PhononSynthesizer(
-        paths,
-        provider: ExecutionProviders.Cpu,
-        intraOpThreads: switcher.Decision.Threads,
-        interOpThreads: CpuBudget.InterOpThreads(config.Settings.OnnxInterOpThreads),
-        maxOptCacheBytes: MaxOptCacheBytes())));
+    paths => executionCoordinator.BuildWithFallback(
+        VoiceEngine.Phonon,
+        paths.Precision,
+        (prov, intra, inter) => new PhononSynthesizer(
+            paths,
+            provider: prov,
+            intraOpThreads: intra,
+            interOpThreads: inter,
+            maxOptCacheBytes: MaxOptCacheBytes())),
+    resolveExecution: p => executionCoordinator.Decide(VoiceEngine.Phonon, p),
+    resolveInterOp: () => executionCoordinator.InterOpThreads));
 
 engines.RegisterProvider(new BlueTtsEngineProvider(
     config.BlueTtsVoices,
-    precision => BlueTtsSynthesizer.FromModelsRoot(
-        modelsRoot,
-        blueTtsPolyg2p,
-        blueTtsRenikud,
-        precision: precision,
-        provider: ExecutionProviders.Cpu,
-        intraOpThreads: switcher.Decision.Threads,
-        interOpThreads: CpuBudget.InterOpThreads(config.Settings.OnnxInterOpThreads),
-        optCacheDir: optCacheDir,
-        maxOptCacheBytes: MaxOptCacheBytes()),
+    precision => executionCoordinator.BuildWithFallback(
+        VoiceEngine.BlueTts,
+        precision,
+        (prov, intra, inter) => BlueTtsSynthesizer.FromModelsRoot(
+            modelsRoot,
+            blueTtsPolyg2p,
+            blueTtsRenikud,
+            precision: precision,
+            provider: prov,
+            intraOpThreads: intra,
+            interOpThreads: inter,
+            optCacheDir: optCacheDir,
+            maxOptCacheBytes: MaxOptCacheBytes())),
     renikud: blueTtsRenikud,
-    onStoreInvalidated: blueTtsPolyg2p.Invalidate));
+    onStoreInvalidated: blueTtsPolyg2p.Invalidate,
+    resolveExecution: p => executionCoordinator.Decide(VoiceEngine.BlueTts, p),
+    resolveInterOp: () => executionCoordinator.InterOpThreads));
 
 // Opened on the first request that needs to play, not here. Opening here meant a
 // machine whose audio server was unreachable got an unhandled exception and a
@@ -512,9 +556,11 @@ bool useWayland = forced switch
 };
 // AutoCopy presses Ctrl+C through the desktop's RemoteDesktop portal (supported
 // unsandboxed as well as inside Snap and Flatpak). Read once, like ClipboardFallback.
-ICopyKey? copyKey = useWayland && config.Settings.AutoCopy
+PortalCopyKey? portalCopyKey = useWayland && config.Settings.AutoCopy
     ? new PortalCopyKey(config.DataDir, DaemonLog.Write)
     : null;
+portalCopyKey?.TryWarmSavedSession();
+ICopyKey? copyKey = portalCopyKey;
 using IDisposable? copyKeyDisposable = copyKey as IDisposable;
 IClipboardRestorer? clipboardRestorer = copyKey is not null
     ? new WlCopyClipboardRestorer(DaemonLog.Write)
@@ -671,12 +717,30 @@ server.ConfigReloaded += shortcuts.OnConfigChanged;
 await shortcuts.StartAsync();
 
 int exitCode = 0;
+Task backgroundPreload = Task.CompletedTask;
 try
 {
-    if (preload)
+    // Warm the active configured voice on a background worker AFTER the control
+    // socket is bound and while RunAsync is already accepting connections, so the
+    // first hotkey press does not pay a cold ONNX load and vst-ctl never blocks.
+    // Idle unload (IdleUnloadSeconds, default 300 s) automatically releases the
+    // weights again if the user stays idle.
+    if (!noPreload)
     {
-        await startupSelection;
-        await server.PreloadAsync(lifetime.Token);
+        backgroundPreload = Task.Run(async () =>
+        {
+            try
+            {
+                await startupSelection.ConfigureAwait(false);
+                if (!lifetime.IsCancellationRequested)
+                    await server.PreloadActiveIfInstalledAsync(lifetime.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                DaemonLog.Write($"preload failed: {ex.GetType().Name}: {ex.Message}");
+            }
+        });
     }
 
     await server.RunAsync(lifetime.Token);
@@ -690,8 +754,9 @@ finally
 {
     session.Stop();
     try { await session.Completion.WaitAsync(TimeSpan.FromSeconds(5)); } catch { /* going away */ }
-    // A Piper build still running must not outlive the router it is building into.
+    // A Piper build or active-voice preload still running must not outlive the router it is building into.
     try { await startupSelection.WaitAsync(TimeSpan.FromSeconds(5)); } catch { /* going away */ }
+    try { await backgroundPreload.WaitAsync(TimeSpan.FromSeconds(5)); } catch { /* going away */ }
 
     // Unsubscribe before TrayIcon/MprisController/PortalShortcuts using-scopes dispose ahead of DaemonServer (#164).
     server.ConfigReloaded -= shortcuts.OnConfigChanged;

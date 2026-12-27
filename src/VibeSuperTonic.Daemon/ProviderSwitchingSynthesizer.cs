@@ -143,6 +143,15 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
         get { lock (_gate) return _builtInterOp; }
     }
 
+    /// <summary>Which GPU provider pack this daemon activated (e.g. <c>cuda</c>, <c>openvino</c>, <c>webgpu</c>).</summary>
+    internal string GpuProvider => _gpuProvider;
+
+    /// <summary>Current process-level GPU unavailability reason, or null while usable.</summary>
+    internal string? GpuUnavailable
+    {
+        get { lock (_gate) return _gpuUnavailable; }
+    }
+
     /// <summary>True once the underlying session has been loaded/rendered and not yet idle-unloaded.</summary>
     public bool IsSessionLoaded => _hasLoadedSession;
 
@@ -921,7 +930,7 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
     /// <para>The full text still reaches the daemon log, which is where a fault
     /// is actually diagnosed. This is the version for the sentence.</para>
     /// </summary>
-    private static string Summarize(Exception ex)
+    internal static string Summarize(Exception ex)
     {
         string first = ex.Message.Split('\n')[0].Trim();
 

@@ -1,0 +1,635 @@
+using System.Runtime.CompilerServices;
+using VibeSuperTonic.Core.Audio;
+using VibeSuperTonic.Core.Ipc;
+using VibeSuperTonic.Core.Models;
+using VibeSuperTonic.Core.Session;
+using VibeSuperTonic.Core.Synthesis;
+using VibeSuperTonic.Core.Synthesis.Kokoro;
+using VibeSuperTonic.Core.Synthesis.Phonon;
+using VibeSuperTonic.Core.Synthesis.Piper;
+using VibeSuperTonic.Core.Telemetry;
+using VibeSuperTonic.Daemon;
+using VibeSuperTonic.Onnx.Shared;
+using Xunit;
+
+namespace VibeSuperTonic.Daemon.Tests;
+
+public sealed class EngineExecutionAndPreloadTests : IDisposable
+{
+    private readonly string _root = Path.Combine(Path.GetTempPath(), $"vst-boost-{Guid.NewGuid():N}");
+    private string DataDir => Path.Combine(_root, "data");
+    private string ModelsRoot => Path.Combine(_root, "models");
+
+    public EngineExecutionAndPreloadTests()
+    {
+        Directory.CreateDirectory(DataDir);
+        Directory.CreateDirectory(ModelsRoot);
+    }
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_root, recursive: true); } catch { }
+    }
+
+    private HostConfig LoadedConfig(string? settingsJson = null)
+    {
+        if (settingsJson is not null)
+            File.WriteAllText(Path.Combine(DataDir, "settings.json"), settingsJson);
+        var config = new HostConfig(DataDir, ModelsRoot);
+        config.Reload(force: true);
+        return config;
+    }
+
+    private void InstallFakeKokoro(string voice = "af_alloy", bool includeFp32 = true, bool includeInt8 = false)
+    {
+        string dir = KokoroAssets.DirectoryFor(ModelsRoot);
+        string voicesDir = KokoroAssets.VoicesDirectoryFor(ModelsRoot);
+        Directory.CreateDirectory(voicesDir);
+        if (includeFp32) File.WriteAllBytes(Path.Combine(dir, KokoroAssets.Fp32ModelFileName), [1, 2, 3]);
+        if (includeInt8) File.WriteAllBytes(Path.Combine(dir, KokoroAssets.Int8ModelFileName), [1, 2, 3]);
+        File.WriteAllBytes(Path.Combine(voicesDir, voice + ".bin"), new byte[64]);
+    }
+
+    private void InstallFakePhonon(string voice = "default")
+    {
+        string dir = PhononAssets.DirectoryFor(ModelsRoot);
+        string voicesDir = PhononAssets.VoicesDirectoryFor(ModelsRoot);
+        Directory.CreateDirectory(voicesDir);
+        File.WriteAllBytes(PhononAssets.Int8ModelPathFor(ModelsRoot), [1, 2, 3]);
+        File.WriteAllBytes(PhononAssets.MimiDecoderPathFor(ModelsRoot), [1, 2, 3]);
+        File.WriteAllText(PhononAssets.TokenizerPathFor(ModelsRoot), "{}");
+        File.WriteAllBytes(Path.Combine(voicesDir, voice + ".bin"), new byte[64]);
+    }
+
+    private void InstallFakePiper(string voice = "he_IL-shaul-phonikud", bool phonikud = true)
+    {
+        string dir = Path.Combine(ModelsRoot, PiperVoiceStore.FolderName, voice);
+        Directory.CreateDirectory(dir);
+        File.WriteAllText(Path.Combine(dir, voice + ".onnx"), "fake");
+        string phonType = phonikud ? "phonikud" : "espeak";
+        File.WriteAllText(Path.Combine(dir, voice + ".onnx.json"), $$"""
+            {
+              "audio": { "sample_rate": 22050, "quality": "medium" },
+              "phoneme_type": "{{phonType}}",
+              "espeak": { "voice": "he" },
+              "inference": { "noise_scale": 0.667, "length_scale": 1, "noise_w": 0.8 },
+              "phoneme_id_map": { "_": [0], "^": [1], "$": [2] },
+              "num_speakers": 1
+            }
+            """);
+        var curve = new PiperRateCalibration(
+            [new PiperRatePoint(1.0f, 1.0), new PiperRatePoint(0.5f, 1.8)], "probe", DateTimeOffset.UtcNow);
+        curve.TrySave(Path.Combine(dir, PiperVoiceStore.CalibrationFileName), out _);
+    }
+
+    private sealed class FakeSynth(
+        int sampleRate = 24000,
+        Func<short[]>? onSynth = null,
+        Action? onPreload = null,
+        bool streaming = false,
+        Func<IAsyncEnumerable<StreamingAudioBlock>>? onStream = null) : IStreamingSynthesizer
+    {
+        public int SampleRate => sampleRate;
+        public int SynthCalls;
+        public int PreloadCalls;
+        public bool Disposed;
+
+        public bool CanStream(SynthesisOptions options) => streaming;
+
+        public short[] Synthesize(string text, SynthesisOptions options, CancellationToken ct = default) =>
+            SynthesizeDetailed(text, options, ct).Pcm;
+
+        public SynthesisResult SynthesizeDetailed(string text, SynthesisOptions options, CancellationToken ct = default)
+        {
+            Interlocked.Increment(ref SynthCalls);
+            short[] pcm = onSynth is not null ? onSynth() : [10, 20, 30];
+            return new SynthesisResult(pcm, sampleRate, null);
+        }
+
+        public async IAsyncEnumerable<StreamingAudioBlock> SynthesizeStreamAsync(
+            string text, SynthesisOptions options, [EnumeratorCancellation] CancellationToken ct = default)
+        {
+            if (onStream is not null)
+            {
+                await foreach (var b in onStream().WithCancellation(ct))
+                    yield return b;
+                yield break;
+            }
+            var res = SynthesizeDetailed(text, options, ct);
+            yield return new StreamingAudioBlock(res.Pcm, res.SampleRate, IsFinal: true);
+        }
+
+        public Task PreloadAsync(CancellationToken ct = default) => Task.Run(() =>
+        {
+            Interlocked.Increment(ref PreloadCalls);
+            onPreload?.Invoke();
+        }, ct);
+
+        public void Dispose() => Disposed = true;
+    }
+
+    private sealed class NullSink : IAudioSink
+    {
+        public int SampleRate => 24000;
+        public long WrittenFrames => 0;
+        public long LatencyUsec => 0;
+        public void Write(ReadOnlySpan<short> pcm) { }
+        public void Flush() { }
+        public void RequestFlush() { }
+        public void Drain() { }
+        public void Dispose() { }
+    }
+
+    // --------------------------------------------------- EngineGpuFallbackSynthesizer
+
+    [Fact]
+    public void EngineGpuFallbackSynthesizer_recovers_mid_render_and_latches_engine_gpu_off()
+    {
+        var log = new List<string>();
+        string? latched = null;
+        int unlatched = 0;
+        var builtProviders = new List<(string Provider, int Threads)>();
+
+        var gpu = new FakeSynth(24000, onSynth: () => throw new InvalidOperationException(
+            "CUDA failure 100: no CUDA-capable device is detected"));
+        var cpu = new FakeSynth(24000, onSynth: () => [7, 8, 9]);
+
+        using var sut = new EngineGpuFallbackSynthesizer(
+            "kokoro",
+            new ExecutionDecision(4, ExecutionProviders.Cuda, "GPU pack active", FromProfile: false),
+            interOpThreads: 1,
+            build: (prov, thr, _) =>
+            {
+                builtProviders.Add((prov, thr));
+                return prov == ExecutionProviders.Cuda ? gpu : cpu;
+            },
+            cpuFallbackDecision: () => new ExecutionDecision(4, ExecutionProviders.Cpu, "GPU fallback", FromProfile: false),
+            onGpuLatchedOff: why => latched = why,
+            onGpuUnlatched: () => unlatched++,
+            log: log.Add);
+
+        var r1 = sut.SynthesizeDetailed("hello", new KokoroOptions("af_alloy", "en-us"));
+        var r2 = sut.SynthesizeDetailed("again", new KokoroOptions("af_alloy", "en-us"));
+
+        Assert.Equal([7, 8, 9], r1.Pcm);
+        Assert.Equal([7, 8, 9], r2.Pcm);
+        Assert.Equal(ExecutionProviders.Cpu, sut.CurrentDecision.Provider);
+        Assert.Equal(4, sut.CurrentDecision.Threads);
+        Assert.NotNull(latched);
+        Assert.Contains("CUDA failure 100", latched);
+        Assert.Equal(0, unlatched);
+        Assert.Equal(1, gpu.SynthCalls);
+        Assert.Equal(2, cpu.SynthCalls);
+        Assert.Equal([(ExecutionProviders.Cuda, 4), (ExecutionProviders.Cpu, 4)], builtProviders);
+        Assert.True(SpinWait.SpinUntil(() => gpu.Disposed, TimeSpan.FromSeconds(5)));
+    }
+
+    [Fact]
+    public async Task EngineGpuFallbackSynthesizer_recovers_during_PreloadAsync_and_build_failure()
+    {
+        string? latched = null;
+
+        // Case 1: constructor build throws on GPU -> builds CPU immediately.
+        var cpuBuilt = new FakeSynth(24000);
+        using (var sut = new EngineGpuFallbackSynthesizer(
+            "piper",
+            new ExecutionDecision(4, ExecutionProviders.Cuda, "GPU pack active", FromProfile: false),
+            interOpThreads: 1,
+            build: (prov, _, _) => prov == ExecutionProviders.Cuda
+                ? throw new InvalidOperationException("CUDA out of memory")
+                : cpuBuilt,
+            cpuFallbackDecision: () => new ExecutionDecision(4, ExecutionProviders.Cpu, "GPU fallback", FromProfile: false),
+            onGpuLatchedOff: why => latched = why,
+            onGpuUnlatched: () => { },
+            log: _ => { }))
+        {
+            Assert.Equal(ExecutionProviders.Cpu, sut.CurrentDecision.Provider);
+            Assert.Contains("out of memory", latched);
+        }
+
+        // Case 2: PreloadAsync fails on GPU -> falls back and preloads CPU.
+        latched = null;
+        var gpuPreload = new FakeSynth(24000, onPreload: () => throw new InvalidOperationException("CUDA driver version insufficient"));
+        var cpuPreload = new FakeSynth(24000);
+        using (var sut = new EngineGpuFallbackSynthesizer(
+            "kokoro",
+            new ExecutionDecision(4, ExecutionProviders.Cuda, "GPU pack active", FromProfile: false),
+            interOpThreads: 1,
+            build: (prov, _, _) => prov == ExecutionProviders.Cuda ? gpuPreload : cpuPreload,
+            cpuFallbackDecision: () => new ExecutionDecision(4, ExecutionProviders.Cpu, "GPU fallback", FromProfile: false),
+            onGpuLatchedOff: why => latched = why,
+            onGpuUnlatched: () => { },
+            log: _ => { }))
+        {
+            await sut.PreloadAsync();
+            Assert.Equal(ExecutionProviders.Cpu, sut.CurrentDecision.Provider);
+            Assert.Equal(1, cpuPreload.PreloadCalls);
+            Assert.NotNull(latched);
+        }
+    }
+
+    [Fact]
+    public void EngineGpuFallbackSynthesizer_does_not_latch_on_cancellation_missing_file_or_same_cpu_error()
+    {
+        int latchedCount = 0;
+        int unlatchedCount = 0;
+
+        // FileNotFoundException must NOT fall back or latch.
+        var missingFileGpu = new FakeSynth(24000, onSynth: () => throw new FileNotFoundException("missing.bin"));
+        using (var sut = new EngineGpuFallbackSynthesizer(
+            "kokoro",
+            new ExecutionDecision(4, ExecutionProviders.Cuda, "GPU", FromProfile: false),
+            1,
+            (prov, _, _) => prov == ExecutionProviders.Cuda ? missingFileGpu : throw new Exception("must not build CPU"),
+            () => new ExecutionDecision(4, ExecutionProviders.Cpu, "fb", FromProfile: false),
+            _ => latchedCount++,
+            () => unlatchedCount++,
+            _ => { }))
+        {
+            Assert.Throws<FileNotFoundException>(() => sut.Synthesize("hi", new KokoroOptions("af_alloy", "en-us")));
+            Assert.Equal(0, latchedCount);
+            Assert.Equal(ExecutionProviders.Cuda, sut.CurrentDecision.Provider);
+        }
+
+        // Same exception type on both GPU and CPU (corrupt graph) -> unlatches false GPU blame!
+        var corruptGpu = new FakeSynth(24000, onSynth: () => throw new InvalidDataException("corrupt onnx"));
+        var corruptCpu = new FakeSynth(24000, onSynth: () => throw new InvalidDataException("corrupt onnx"));
+        using (var sut = new EngineGpuFallbackSynthesizer(
+            "kokoro",
+            new ExecutionDecision(4, ExecutionProviders.Cuda, "GPU", FromProfile: false),
+            1,
+            (prov, _, _) => prov == ExecutionProviders.Cuda ? corruptGpu : corruptCpu,
+            () => new ExecutionDecision(4, ExecutionProviders.Cpu, "fb", FromProfile: false),
+            _ => latchedCount++,
+            () => unlatchedCount++,
+            _ => { }))
+        {
+            Assert.Throws<InvalidDataException>(() => sut.Synthesize("hi", new KokoroOptions("af_alloy", "en-us")));
+            Assert.Equal(1, latchedCount);
+            Assert.Equal(1, unlatchedCount);
+        }
+    }
+
+    [Fact]
+    public async Task EngineGpuFallbackSynthesizer_streaming_failure_before_first_block_falls_back_to_cpu()
+    {
+        static async IAsyncEnumerable<StreamingAudioBlock> FailingStream()
+        {
+            await Task.Yield();
+            throw new InvalidOperationException("CUDA kernel failed");
+#pragma warning disable CS0162
+            yield break;
+#pragma warning restore CS0162
+        }
+
+        static async IAsyncEnumerable<StreamingAudioBlock> CpuStream()
+        {
+            await Task.Yield();
+            yield return new StreamingAudioBlock([1, 2], 24000, IsFinal: false);
+            yield return new StreamingAudioBlock([3, 4], 24000, IsFinal: true);
+        }
+
+        string? latched = null;
+        var gpu = new FakeSynth(24000, streaming: true, onStream: FailingStream);
+        var cpu = new FakeSynth(24000, streaming: true, onStream: CpuStream);
+
+        using var sut = new EngineGpuFallbackSynthesizer(
+            "stream-test",
+            new ExecutionDecision(4, ExecutionProviders.Cuda, "GPU", FromProfile: false),
+            1,
+            (prov, _, _) => prov == ExecutionProviders.Cuda ? gpu : cpu,
+            () => new ExecutionDecision(4, ExecutionProviders.Cpu, "GPU fallback", FromProfile: false),
+            why => latched = why,
+            () => { },
+            _ => { });
+
+        var blocks = new List<StreamingAudioBlock>();
+        await foreach (var b in sut.SynthesizeStreamAsync("hello", new PhononOptions("default")))
+            blocks.Add(b);
+
+        Assert.Equal(2, blocks.Count);
+        Assert.Equal([1, 2], blocks[0].Pcm);
+        Assert.Equal([3, 4], blocks[1].Pcm);
+        Assert.Equal(ExecutionProviders.Cpu, sut.CurrentDecision.Provider);
+        Assert.NotNull(latched);
+    }
+
+    [Fact]
+    public void After_mid_render_gpu_fallback_next_Select_reuses_latched_cpu_slot_without_rebuilding()
+    {
+        InstallFakeKokoro("af_alloy", includeFp32: true);
+        var config = LoadedConfig("""{ "VoiceId": "kokoro:af_alloy" }""");
+        int factoryBuilds = 0;
+
+        var coordinator = new EngineExecutionCoordinator(
+            config,
+            supertonicSwitcher: null,
+            gpuProvider: ExecutionProviders.Cuda,
+            startupGpuUnavailable: null,
+            log: _ => { },
+            processorCount: () => 20,
+            powerState: () => PowerStates.Ac);
+
+        using var registry = new EngineRegistry(
+            new FakeSynth(44100), config.PiperVoices, _ => new FakeSynth(22050),
+            () => SpeechStateProbe.Idle, _ => { },
+            precisionForVoice: v => config.PrecisionFor(v),
+            startIdleTimer: false);
+
+        registry.RegisterProvider(new KokoroEngineProvider(
+            config.KokoroVoices,
+            (_, precision) =>
+            {
+                factoryBuilds++;
+                return coordinator.BuildWithFallback(
+                    VoiceEngine.Kokoro,
+                    precision,
+                    (prov, _, _) => prov == ExecutionProviders.Cuda
+                        ? new FakeSynth(24000, onSynth: () => throw new InvalidOperationException("CUDA failure 100"))
+                        : new FakeSynth(24000, onSynth: () => [42]));
+            },
+            resolveExecution: p => coordinator.Decide(VoiceEngine.Kokoro, p),
+            resolveInterOp: () => coordinator.InterOpThreads));
+
+        Assert.Null(registry.Select("kokoro:af_alloy").Error);
+        Assert.Equal(1, factoryBuilds);
+
+        // First synthesis triggers mid-render CUDA -> CPU fallback and latches Kokoro GPU off.
+        short[] pcm = registry.Synthesize("hello", new KokoroOptions("af_alloy", "en-us"));
+        Assert.Equal([42], pcm);
+        Assert.True(coordinator.IsEngineGpuLatchedOff(VoiceEngine.Kokoro));
+
+        // Next Select sees live slot is ALREADY running CPU|4|1 matching the latched policy -> ZERO rebuilds!
+        Assert.Null(registry.Select("kokoro:af_alloy").Error);
+        Assert.Equal(1, factoryBuilds);
+    }
+
+    // ---------------------------------------- Coordinator + Registry AC/Battery & Status/Diagnostics
+
+    [Fact]
+    public void EngineRegistry_rebuilds_idle_slot_on_AC_to_battery_transition_and_keeps_pinned_slot_safe()
+    {
+        InstallFakeKokoro("af_alloy", includeFp32: true);
+        var config = LoadedConfig("""{ "VoiceId": "kokoro:af_alloy" }""");
+        string power = PowerStates.Ac;
+        var built = new List<(string Provider, int Threads, FakeSynth Synth)>();
+
+        var coordinator = new EngineExecutionCoordinator(
+            config,
+            supertonicSwitcher: null,
+            gpuProvider: ExecutionProviders.Cuda,
+            startupGpuUnavailable: null,
+            log: _ => { },
+            processorCount: () => 20,
+            powerState: () => power);
+
+        using var registry = new EngineRegistry(
+            new FakeSynth(44100), config.PiperVoices, _ => new FakeSynth(22050),
+            () => SpeechStateProbe.Idle, _ => { },
+            precisionForVoice: v => config.PrecisionFor(v),
+            startIdleTimer: false);
+
+        registry.RegisterProvider(new KokoroEngineProvider(
+            config.KokoroVoices,
+            (_, precision) => coordinator.BuildWithFallback(
+                VoiceEngine.Kokoro,
+                precision,
+                (prov, intra, _) =>
+                {
+                    var s = new FakeSynth(24000);
+                    built.Add((prov, intra, s));
+                    return s;
+                }),
+            resolveExecution: p => coordinator.Decide(VoiceEngine.Kokoro, p),
+            resolveInterOp: () => coordinator.InterOpThreads));
+
+        // 1. On AC -> builds CUDA with 4 threads!
+        Assert.Null(registry.Select("kokoro:af_alloy").Error);
+        Assert.Single(built);
+        Assert.Equal((ExecutionProviders.Cuda, 4), (built[0].Provider, built[0].Threads));
+
+        // 2. While pinned, transitioning to battery MUST NOT evict the active CUDA slot mid-render!
+        Assert.Null(registry.Select("kokoro:af_alloy", out var lease).Error);
+        power = PowerStates.Battery;
+        using (lease)
+        {
+            Assert.Null(registry.Select("kokoro:af_alloy").Error);
+            Assert.Single(built); // still pinned, no rebuild!
+            Assert.False(built[0].Synth.Disposed);
+        }
+
+        // 3. Once unpinned and idle, next Select rebuilds cleanly on CPU with 4 threads!
+        Assert.Null(registry.Select("kokoro:af_alloy").Error);
+        Assert.Equal(2, built.Count);
+        Assert.Equal((ExecutionProviders.Cpu, 4), (built[1].Provider, built[1].Threads));
+        Assert.True(SpinWait.SpinUntil(() => built[0].Synth.Disposed, TimeSpan.FromSeconds(5)));
+    }
+
+    [Fact]
+    public void Status_config_and_diagnostics_truthfully_report_active_engine_provider_and_threads()
+    {
+        InstallFakeKokoro("af_alloy", includeFp32: true, includeInt8: true);
+        InstallFakePhonon("default");
+        var config = LoadedConfig("""{ "VoiceId": "kokoro:af_alloy", "OnnxInterOpThreads": 2 }""");
+
+        // Supertonic switcher runs CUDA with 2 threads (from Supertonic benchmark).
+        var supertonicDecision = new ExecutionDecision(2, ExecutionProviders.Cuda, "benchmark 2026-09-01", FromProfile: true);
+        using var switcher = new ProviderSwitchingSynthesizer(
+            config,
+            supertonicDecision,
+            new FakeSynth(44100),
+            (_, _) => new FakeSynth(44100),
+            gpuUnavailable: null,
+            sessionIdle: () => SpeechStateProbe.Idle,
+            log: _ => { },
+            gpuProvider: ExecutionProviders.Cuda);
+
+        var coordinator = new EngineExecutionCoordinator(
+            config,
+            switcher,
+            ExecutionProviders.Cuda,
+            startupGpuUnavailable: null,
+            log: _ => { },
+            processorCount: () => 20,
+            powerState: () => PowerStates.Ac);
+
+        using var registry = new EngineRegistry(
+            switcher, config.PiperVoices, _ => new FakeSynth(22050),
+            () => SpeechStateProbe.Idle, _ => { },
+            precisionForVoice: v => config.PrecisionFor(v),
+            supertonicSwitcher: switcher,
+            startIdleTimer: false);
+
+        registry.RegisterProvider(new KokoroEngineProvider(
+            config.KokoroVoices,
+            (_, p) => coordinator.BuildWithFallback(VoiceEngine.Kokoro, p, (_, _, _) => new FakeSynth(24000)),
+            resolveExecution: p => coordinator.Decide(VoiceEngine.Kokoro, p),
+            resolveInterOp: () => coordinator.InterOpThreads));
+
+        registry.RegisterProvider(new PhononEngineProvider(
+            config.PhononVoices,
+            paths => coordinator.BuildWithFallback(VoiceEngine.Phonon, paths.Precision, (_, _, _) => new FakeSynth(24000, streaming: true)),
+            resolveExecution: p => coordinator.Decide(VoiceEngine.Phonon, p),
+            resolveInterOp: () => coordinator.InterOpThreads));
+
+        var tracker = new DiagnosticsTracker();
+        var wrapped = new DiagnosticSynthesizer(registry, tracker);
+        using var session = new SpeechSession(wrapped, new NullSink());
+        using var server = new DaemonServer(
+            new DaemonOptions(Version: "0.4.0"), config, wrapped, session,
+            providerSwitch: switcher, engines: registry, diagnostics: tracker);
+
+        // 1. Active voice = Kokoro FP32 -> CUDA, 4 threads (NOT Supertonic's 2 threads!).
+        var stKokoro = server.Invoke(new Request { Verb = RequestVerb.Status }).Status!;
+        var cfgKokoro = server.Invoke(new Request { Verb = RequestVerb.Config }).Config!;
+        var diagKokoro = server.Invoke(new Request { Verb = RequestVerb.Diagnostics }).Diagnostics!;
+
+        Assert.Equal("kokoro", stKokoro.Engine);
+        Assert.Contains("CUDA, 4 threads", stKokoro.Inference);
+        Assert.Equal(ExecutionProviders.Cuda, cfgKokoro.Provider);
+        Assert.Equal(4, cfgKokoro.IntraOpThreads);
+        Assert.Equal(ExecutionProviders.Cuda, diagKokoro.Provider);
+        Assert.Equal(4, diagKokoro.OnnxThreads);
+        Assert.Equal(2, diagKokoro.OnnxInterOpThreads);
+        Assert.False(diagKokoro.ProfileApplied);
+
+        // 2. Switch configured voice to Phonon (INT8) -> CPU, 4 threads!
+        File.WriteAllText(Path.Combine(DataDir, "settings.json"), """{ "VoiceId": "phonon:default", "OnnxInterOpThreads": 2 }""");
+        config.Reload(force: true);
+
+        var stPhonon = server.Invoke(new Request { Verb = RequestVerb.Status }).Status!;
+        var cfgPhonon = server.Invoke(new Request { Verb = RequestVerb.Config }).Config!;
+        var diagPhonon = server.Invoke(new Request { Verb = RequestVerb.Diagnostics }).Diagnostics!;
+
+        Assert.Equal("phonon", stPhonon.Engine);
+        Assert.Contains("CPU, 4 threads", stPhonon.Inference);
+        Assert.Equal(ExecutionProviders.Cpu, cfgPhonon.Provider);
+        Assert.Equal(4, cfgPhonon.IntraOpThreads);
+        Assert.Equal(ExecutionProviders.Cpu, diagPhonon.Provider);
+        Assert.Equal(4, diagPhonon.OnnxThreads);
+
+        // 3. Switch configured voice to Supertonic M1 -> CUDA, 2 threads (Supertonic benchmark)!
+        File.WriteAllText(Path.Combine(DataDir, "settings.json"), """{ "VoiceId": "supertonic:M1", "OnnxInterOpThreads": 2 }""");
+        config.Reload(force: true);
+
+        var stSuper = server.Invoke(new Request { Verb = RequestVerb.Status }).Status!;
+        var diagSuper = server.Invoke(new Request { Verb = RequestVerb.Diagnostics }).Diagnostics!;
+
+        Assert.Equal("supertonic", stSuper.Engine);
+        Assert.Contains("CUDA, 2 threads", stSuper.Inference);
+        Assert.Equal(ExecutionProviders.Cuda, diagSuper.Provider);
+        Assert.Equal(2, diagSuper.OnnxThreads);
+        Assert.True(diagSuper.ProfileApplied);
+    }
+
+    // --------------------------------------------------- Budgets & Preload
+
+    [Fact]
+    public void Default_budgets_fit_mixed_language_kokoro_piper_phonikud_and_supertonic_without_eviction()
+    {
+        Assert.Equal(1536L * 1024 * 1024, OptCacheManager.DefaultMaxBytes);
+        var cfg = LoadedConfig();
+        Assert.Equal(1536, cfg.Settings.MaxOptCacheMb);
+        if (Environment.Is64BitProcess)
+            Assert.Equal(2560, EngineRegistry.DefaultMaxResidentModelMb);
+
+        InstallFakeKokoro("af_alloy", includeFp32: true);
+        InstallFakePiper("he_IL-shaul-phonikud", phonikud: true);
+
+        var kokoroSynth = new FakeSynth(24000);
+        var piperSynth = new FakeSynth(22050);
+        bool phonikudLoaded = true;
+        int phonikudUnloads = 0;
+
+        using var registry = new EngineRegistry(
+            new FakeSynth(44100),
+            cfg.PiperVoices,
+            _ => piperSynth,
+            () => SpeechStateProbe.Idle,
+            _ => { },
+            precisionForVoice: v => cfg.PrecisionFor(v),
+            startIdleTimer: false,
+            isPhonikudResident: () => phonikudLoaded,
+            tryUnloadPhonikudGuarded: _ => { phonikudUnloads++; phonikudLoaded = false; return true; },
+            phonikudRamMb: () => 640);
+
+        registry.RegisterProvider(new KokoroEngineProvider(cfg.KokoroVoices, (_, _) => kokoroSynth));
+
+        // Load Kokoro FP32 (710 MB) + Hebrew Piper (180 MB) + Phonikud (640 MB) = 1530 MB:
+        // Previously exceeded 1500 MB and thrashed Kokoro 3x inside a single mixed-language utterance!
+        Assert.Null(registry.Select("kokoro:af_alloy").Error);
+        Assert.Null(registry.Select("piper:he_IL-shaul-phonikud").Error);
+        Assert.Null(registry.Select("kokoro:af_alloy").Error);
+
+        Assert.False(kokoroSynth.Disposed, "Kokoro FP32 should not be evicted during mixed-language HE/EN reading.");
+        Assert.False(piperSynth.Disposed, "Hebrew Piper should remain resident alongside Kokoro FP32.");
+        Assert.Equal(0, phonikudUnloads);
+        Assert.Equal(1530, registry.ResidentModelMb);
+    }
+
+    [Fact]
+    public async Task PreloadActiveIfInstalledAsync_skips_missing_models_and_preloads_installed_kokoro()
+    {
+        // Case 1: Fresh install with NO models on disk -> no-op, zero preload calls.
+        var emptyCfg = LoadedConfig("""{ "DefaultVoice": "M1" }""");
+        var stSynth = new FakeSynth(44100);
+        using (var emptyReg = new EngineRegistry(
+            stSynth, emptyCfg.PiperVoices, _ => new FakeSynth(22050),
+            () => SpeechStateProbe.Idle, _ => { }, startIdleTimer: false))
+        using (var emptySession = new SpeechSession(emptyReg, new NullSink()))
+        using (var emptyServer = new DaemonServer(new DaemonOptions(), emptyCfg, emptyReg, emptySession, engines: emptyReg))
+        {
+            emptyServer.RunStartupSelection();
+            await emptyServer.PreloadActiveIfInstalledAsync(CancellationToken.None);
+            Assert.Equal(0, stSynth.PreloadCalls);
+            Assert.False(emptyServer.Invoke(new Request { Verb = RequestVerb.Status }).Status!.ModelLoaded);
+        }
+
+        // Case 2: Kokoro installed and selected -> PreloadActiveIfInstalledAsync warms it!
+        InstallFakeKokoro("af_alloy", includeFp32: true);
+        var kokoroCfg = LoadedConfig("""{ "VoiceId": "kokoro:af_alloy" }""");
+        var kokoroSynth = new FakeSynth(24000);
+        using (var reg = new EngineRegistry(
+            stSynth, kokoroCfg.PiperVoices, _ => new FakeSynth(22050),
+            () => SpeechStateProbe.Idle, _ => { },
+            precisionForVoice: v => kokoroCfg.PrecisionFor(v), startIdleTimer: false))
+        {
+            reg.RegisterProvider(new KokoroEngineProvider(kokoroCfg.KokoroVoices, (_, _) => kokoroSynth));
+            using var session = new SpeechSession(reg, new NullSink());
+            using var server = new DaemonServer(new DaemonOptions(), kokoroCfg, reg, session, engines: reg);
+
+            server.RunStartupSelection();
+            await server.PreloadActiveIfInstalledAsync(CancellationToken.None);
+
+            Assert.Equal(1, kokoroSynth.PreloadCalls);
+            Assert.True(server.Invoke(new Request { Verb = RequestVerb.Status }).Status!.ModelLoaded);
+        }
+    }
+
+    // --------------------------------------------------- PortalCopyKey warm restore
+
+    [Fact]
+    public void PortalCopyKey_TryWarmSavedSession_starts_only_when_token_exists()
+    {
+        string noTokDir = Path.Combine(_root, "notok");
+        string withTokDir = Path.Combine(_root, "withtok");
+        Directory.CreateDirectory(noTokDir);
+        Directory.CreateDirectory(withTokDir);
+        File.WriteAllText(Path.Combine(withTokDir, "remotedesktop.token"), "saved-token-123");
+
+        int noTokCalls = 0;
+        using (var p1 = new PortalCopyKey(noTokDir, _ => { }, () => { Interlocked.Increment(ref noTokCalls); return Task.CompletedTask; }))
+        {
+            p1.TryWarmSavedSession();
+            Thread.Sleep(50);
+            Assert.Equal(0, Volatile.Read(ref noTokCalls));
+        }
+
+        using var warmed = new ManualResetEventSlim(false);
+        using (var p2 = new PortalCopyKey(withTokDir, _ => { }, () => { warmed.Set(); return Task.CompletedTask; }))
+        {
+            p2.TryWarmSavedSession();
+            Assert.True(warmed.Wait(TimeSpan.FromSeconds(5)), "TryWarmSavedSession should restore saved token in background.");
+        }
+    }
+}

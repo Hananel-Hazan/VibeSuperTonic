@@ -316,7 +316,7 @@ public sealed class WaylandSelectionSource : ISelectionSource, IClipboardCapture
     /// tens of milliseconds (measured 2026-10-30); a busy application takes longer.
     /// </summary>
     internal const int CopyWaitMs = 1000;
-    private const int CopyPollMs = 40;
+    private const int CopyPollMs = 15;
     private readonly int _copyWaitMs;
 
     private readonly object _autoLock = new();

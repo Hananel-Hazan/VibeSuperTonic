@@ -38,15 +38,15 @@ namespace VibeSuperTonic.Engine.Synth;
 ///   <item><b>32-bit <c>win-x86</c> safety:</b> enforces strict single-active-engine eviction
 ///   (at most one engine resident at a time, &lt; 750 MB budget) and INT8 defaults to stay safely
 ///   below the 1.5 GB 32-bit virtual-address ceiling.</item>
-///   <item><b>64-bit LRU eviction:</b> honors <c>MaxResidentModelMb</c> (default 1500 MB) and
+///   <item><b>64-bit LRU eviction:</b> honors <c>MaxResidentModelMb</c> (default 2560 MB) and
 ///   never disposes an engine while an in-flight <c>Speak</c> holds a lease on it.</item>
 /// </list>
 /// </summary>
 internal static class WindowsEngineManager
 {
-    public const int DefaultMaxResidentModelMb64 = 1500;
+    public const int DefaultMaxResidentModelMb64 = 2560;
     public const int DefaultMaxResidentModelMb32 = 750;
-    private const int DefaultMaxOptCacheMb = 512;
+    private const int DefaultMaxOptCacheMb = 1536;
 
     private sealed class AuxLease(IDisposable resource)
     {
@@ -242,6 +242,10 @@ internal static class WindowsEngineManager
             try
             {
                 slot.Synth.PreloadAsync().GetAwaiter().GetResult();
+                if (slot.Synth is PhononSynthesizer phonon && !string.IsNullOrWhiteSpace(parsed.Bare))
+                {
+                    try { phonon.WarmVoicePrefix(parsed.Bare); } catch { /* best-effort */ }
+                }
             }
             finally
             {
@@ -567,8 +571,20 @@ internal static class WindowsEngineManager
         string modelsRoot = ModelsRootFor(baseDir);
         string precision = ResolveInstalledPrecision(engine, modelsRoot, resolved.Precision);
         string slotKey = SlotKeyFor(engine, parsed, precision);
-        var policy = SupertonicAdapter.ResolveExecutionPolicy(baseDir, modelsRoot, forceCpu, resolved);
-        string provider = policy.UseDml ? ExecutionProviders.DirectMl : ExecutionProviders.Cpu;
+        var basePolicy = SupertonicAdapter.ResolveExecutionPolicy(baseDir, modelsRoot, forceCpu, resolved);
+        bool gpuEligible = EngineExecutionPolicy.IsGpuEligible(engine, precision, ExecutionProviders.DirectMl);
+        bool useDml = basePolicy.UseDml && gpuEligible;
+        bool gpuSkippedForBattery = gpuEligible && basePolicy.GpuSkippedForBattery;
+        // Non-Supertonic engines never inherit Supertonic's benchmark thread count (which
+        // may be 0/auto or 2 for DirectML); honor explicit user OnnxThreads, else use the
+        // empirically validated CPU thread default (4 on 8+ logical threads).
+        int intraOp = resolved.OnnxThreads > 0
+            ? resolved.OnnxThreads
+            : CpuBudget.RecommendedDefaultThreads(Environment.ProcessorCount);
+        int interOp = basePolicy.InterOp;
+        int deviceId = basePolicy.DeviceId;
+        const bool profileApplied = false;
+        string provider = useDml ? ExecutionProviders.DirectMl : ExecutionProviders.Cpu;
         int resetGenAtStart = Volatile.Read(ref _resetGeneration);
 
         // Fast path: slot already warm and matching provider/threads.
@@ -580,9 +596,9 @@ internal static class WindowsEngineManager
             if (_slots.TryGetValue(slotKey, out var existing)
                 && !existing.Retired
                 && ProviderMatches(existing, provider)
-                && existing.IntraOpThreads == policy.IntraOp
-                && existing.InterOpThreads == policy.InterOp
-                && existing.DeviceId == policy.DeviceId)
+                && existing.IntraOpThreads == intraOp
+                && existing.InterOpThreads == interOp
+                && existing.DeviceId == deviceId)
             {
                 existing.InFlight++;
                 existing.LastUsedTicks = Environment.TickCount64;
@@ -606,9 +622,9 @@ internal static class WindowsEngineManager
                 if (_slots.TryGetValue(slotKey, out var raced)
                     && !raced.Retired
                     && ProviderMatches(raced, provider)
-                    && raced.IntraOpThreads == policy.IntraOp
-                    && raced.InterOpThreads == policy.InterOp
-                    && raced.DeviceId == policy.DeviceId)
+                    && raced.IntraOpThreads == intraOp
+                    && raced.InterOpThreads == interOp
+                    && raced.DeviceId == deviceId)
                 {
                     raced.InFlight++;
                     raced.LastUsedTicks = Environment.TickCount64;
@@ -628,7 +644,7 @@ internal static class WindowsEngineManager
             {
                 built = CreateSynthesizer(
                     engine, parsed, baseDir, modelsRoot, precision,
-                    provider, policy.DeviceId, policy.IntraOp, policy.InterOp, resolved,
+                    provider, deviceId, intraOp, interOp, resolved,
                     out actualProvider, out auxLeases);
                 // On 32-bit win-x86, materialize lazy ONNX weights WHILE still holding
                 // _x86LoadGate so two engines can never overlap in the 2 GB VA space.
@@ -653,11 +669,11 @@ internal static class WindowsEngineManager
                 Precision = precision,
                 RequestedProvider = provider,
                 Provider = actualProvider,
-                IntraOpThreads = policy.IntraOp,
-                InterOpThreads = policy.InterOp,
-                DeviceId = policy.DeviceId,
-                ProfileApplied = policy.ProfileApplied,
-                GpuSkippedForBattery = policy.GpuSkippedForBattery,
+                IntraOpThreads = intraOp,
+                InterOpThreads = interOp,
+                DeviceId = deviceId,
+                ProfileApplied = profileApplied,
+                GpuSkippedForBattery = gpuSkippedForBattery,
                 EstimatedRamMb = incomingRamMb,
                 Synth = built,
                 AuxLeases = auxLeases,

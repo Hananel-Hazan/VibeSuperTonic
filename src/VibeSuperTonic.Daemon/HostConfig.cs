@@ -248,7 +248,7 @@ public sealed class LinuxSettings
     // --- Schema v10 multi-engine memory, cache & precision settings ---
     public int MaxResidentModelMb { get; set; } = EngineRegistry.DefaultMaxResidentModelMb;
     public int IdleUnloadSeconds { get; set; } = EngineRegistry.DefaultIdleUnloadSeconds;
-    public int MaxOptCacheMb { get; set; } = 512;
+    public int MaxOptCacheMb { get; set; } = (int)(VibeSuperTonic.Onnx.Shared.OptCacheManager.DefaultMaxBytes / (1024L * 1024L));
     public string Precision { get; set; } = EngineCapabilities.PrecisionAuto;
     public float CfgScale { get; set; } = BlueTtsAssets.DefaultCfgScale;
 

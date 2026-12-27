@@ -59,6 +59,15 @@ internal sealed class PortalCopyKey : ICopyKey, IDisposable
     /// </summary>
     internal const int ReleaseGraceMs = 250;
 
+    /// <summary>
+    /// Brief wait on the first press when a persisted <c>remotedesktop.token</c> is
+    /// already on disk: a valid restore_token completes in ~50–60 ms with no dialog,
+    /// letting the very first hotkey press succeed instead of returning a false
+    /// "approve the dialog" error. If the token was revoked and a dialog appears,
+    /// the wait expires quickly and returns <c>Pending: true</c>.
+    /// </summary>
+    internal const int SavedTokenWaitMs = 350;
+
     private static readonly TimeSpan DialogPatience = TimeSpan.FromMinutes(2);
 
     private readonly string _tokenFile;
@@ -85,6 +94,23 @@ internal sealed class PortalCopyKey : ICopyKey, IDisposable
         lock (_lock) _setupFailure = why;
     }
 
+    /// <summary>
+    /// Eagerly restore an already-granted RemoteDesktop portal session in the background
+    /// when a saved <c>remotedesktop.token</c> exists on disk, so the first hotkey press
+    /// after daemon startup does not fail with a false "waiting for permission" refusal.
+    /// Does nothing when no saved token exists (never pops a dialog before a press).
+    /// </summary>
+    public void TryWarmSavedSession()
+    {
+        if (ReadToken() is null) return;
+        lock (_lock)
+        {
+            if (_disposed || _session is not null || (_setup is not null && !_setup.IsCompleted))
+                return;
+            _setup = Task.Run(_setUpOverride ?? SetUpAsync);
+        }
+    }
+
     public void Dispose()
     {
         Connection? conn;
@@ -104,6 +130,9 @@ internal sealed class PortalCopyKey : ICopyKey, IDisposable
     {
         Connection? connection;
         string? session;
+        Task? waitSetup = null;
+        bool hasSavedToken = ReadToken() is not null;
+
         lock (_lock)
         {
             if (_disposed)
@@ -125,9 +154,43 @@ internal sealed class PortalCopyKey : ICopyKey, IDisposable
                     }
                     _setup = Task.Run(_setUpOverride ?? SetUpAsync);
                 }
-                return new CopyKeyResult(false,
-                    "waiting for your permission to press Ctrl+C for you. Approve the " +
-                    "dialog the desktop is showing, then press the hotkey again.", Pending: true);
+
+                if (hasSavedToken)
+                {
+                    waitSetup = _setup;
+                }
+                else
+                {
+                    return new CopyKeyResult(false,
+                        "waiting for your permission to press Ctrl+C for you. Approve the " +
+                        "dialog the desktop is showing, then press the hotkey again.", Pending: true);
+                }
+            }
+        }
+
+        if (waitSetup is not null)
+        {
+            try { waitSetup.Wait(SavedTokenWaitMs, _stopping.Token); }
+            catch { /* handled below via _session / _setupFailure */ }
+
+            lock (_lock)
+            {
+                if (_disposed)
+                    return new CopyKeyResult(false, "the portal key helper is shutting down");
+
+                connection = _connection;
+                session = _session;
+                if (session is null)
+                {
+                    if (_setupFailure is { } last)
+                    {
+                        _setupFailure = null;
+                        return new CopyKeyResult(false, last, Pending: false);
+                    }
+                    return new CopyKeyResult(false,
+                        "waiting for your permission to press Ctrl+C for you. Approve the " +
+                        "dialog the desktop is showing, then press the hotkey again.", Pending: true);
+                }
             }
         }
 
@@ -135,7 +198,7 @@ internal sealed class PortalCopyKey : ICopyKey, IDisposable
         {
             Thread.Sleep(ReleaseGraceMs);
             foreach (var (code, down) in new[] { (LeftCtrl, true), (KeyC, true), (KeyC, false), (LeftCtrl, false) })
-                connection!.CallMethodAsync(BuildKey(connection!, session, code, down)).GetAwaiter().GetResult();
+                connection!.CallMethodAsync(BuildKey(connection!, session!, code, down)).GetAwaiter().GetResult();
             return new CopyKeyResult(true);
         }
         catch (Exception ex)

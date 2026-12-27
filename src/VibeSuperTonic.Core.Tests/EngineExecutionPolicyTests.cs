@@ -1,0 +1,262 @@
+using VibeSuperTonic.Core.Synthesis;
+using Xunit;
+
+namespace VibeSuperTonic.Core.Tests;
+
+public sealed class EngineExecutionPolicyTests
+{
+    private static BenchmarkMachine SupertonicMachine(string power = PowerStates.Ac) => new(
+        MachineId: "machine-1",
+        Cpu: "Intel i7-12800H",
+        LogicalProcessors: 20,
+        ModelSet: "fp-abc",
+        TotalStep: 8,
+        Voice: "M1",
+        Language: "en",
+        PowerState: power,
+        IdleCpuPercent: 2.0,
+        Engine: EngineCapabilities.Supertonic.Key,
+        Precision: EngineCapabilities.Supertonic.DefaultPrecision);
+
+    private static BenchmarkProfile SupertonicCudaProfile() => new(
+        Threads: 2,
+        Provider: ExecutionProviders.Cuda,
+        MeasuredUtc: "2026-09-01T12:00:00Z",
+        Machine: SupertonicMachine(),
+        Table:
+        [
+            new BenchmarkRow("2", 2, ExecutionProviders.Cpu, 840, 0.29, 2.0, 1.7),
+            new BenchmarkRow("4", 4, ExecutionProviders.Cpu, 877, 0.31, 4.0, 3.5),
+            new BenchmarkRow("cuda (2)", 2, ExecutionProviders.Cuda, 124, 0.04, 1.0, 0.1),
+        ],
+        NotVaried: ["inter-op=1"],
+        SampleSeconds: 4.0);
+
+    private static BenchmarkProfile SupertonicCpuBeatGpuProfile() => new(
+        Threads: 4,
+        Provider: ExecutionProviders.Cpu,
+        MeasuredUtc: "2026-09-01T12:00:00Z",
+        Machine: SupertonicMachine(),
+        Table:
+        [
+            new BenchmarkRow("4", 4, ExecutionProviders.Cpu, 400, 0.15, 4.0, 1.6),
+            new BenchmarkRow("cuda (2)", 2, ExecutionProviders.Cuda, 900, 0.35, 1.0, 0.9),
+        ],
+        NotVaried: ["inter-op=1"],
+        SampleSeconds: 4.0);
+
+    [Theory]
+    [InlineData(1, 1)]
+    [InlineData(2, 2)]
+    [InlineData(4, 2)]
+    [InlineData(6, 3)]
+    [InlineData(8, 4)]
+    [InlineData(12, 4)]
+    [InlineData(16, 4)]
+    [InlineData(20, 4)]
+    [InlineData(32, 4)]
+    [InlineData(64, 4)]
+    public void RecommendedDefaultThreads_stays_at_empirical_knee_without_starving_small_cpus(
+        int processors, int expected)
+    {
+        Assert.Equal(expected, CpuBudget.RecommendedDefaultThreads(processors));
+    }
+
+    [Fact]
+    public void NonSupertonicIntraOpThreads_honors_explicit_MaxCpuPercent_and_uses_recommended_for_default()
+    {
+        // Untouched default (20%) uses RecommendedDefaultThreads (4 on 12..64 cores, never 2 or 12).
+        Assert.Equal(4, CpuBudget.NonSupertonicIntraOpThreads(CpuBudget.DefaultMaxCpuPercent, 12));
+        Assert.Equal(4, CpuBudget.NonSupertonicIntraOpThreads(CpuBudget.DefaultMaxCpuPercent, 20));
+        Assert.Equal(4, CpuBudget.NonSupertonicIntraOpThreads(CpuBudget.DefaultMaxCpuPercent, 64));
+
+        // Explicit user overrides flow straight through CpuBudget.IntraOpThreads.
+        Assert.Equal(10, CpuBudget.NonSupertonicIntraOpThreads(50, 20));
+        Assert.Equal(2, CpuBudget.NonSupertonicIntraOpThreads(10, 20));
+        Assert.Equal(CpuBudget.Auto, CpuBudget.NonSupertonicIntraOpThreads(100, 20));
+    }
+
+    [Theory]
+    [InlineData(VoiceEngine.Supertonic, "fp32", ExecutionProviders.Cuda, true)]
+    [InlineData(VoiceEngine.Kokoro, "fp32", ExecutionProviders.Cuda, true)]
+    [InlineData(VoiceEngine.Kokoro, "fp32", ExecutionProviders.DirectMl, true)]
+    [InlineData(VoiceEngine.Kokoro, "int8", ExecutionProviders.Cuda, false)]
+    [InlineData(VoiceEngine.Kokoro, "int8", ExecutionProviders.DirectMl, false)]
+    [InlineData(VoiceEngine.Piper, "fp32", ExecutionProviders.Cuda, true)]
+    [InlineData(VoiceEngine.BlueTts, "int8", ExecutionProviders.Cuda, true)]
+    [InlineData(VoiceEngine.BlueTts, "fp32", ExecutionProviders.DirectMl, true)]
+    [InlineData(VoiceEngine.Phonon, "int8", ExecutionProviders.Cuda, false)]
+    [InlineData(VoiceEngine.Phonon, "fp32", ExecutionProviders.Cuda, false)]
+    [InlineData(VoiceEngine.Phonon, "int8", ExecutionProviders.DirectMl, false)]
+    [InlineData(VoiceEngine.Kokoro, "fp32", ExecutionProviders.Cpu, false)]
+    public void IsGpuEligible_matches_empirical_per_engine_policy(
+        VoiceEngine engine, string precision, string gpuProvider, bool expected)
+    {
+        Assert.Equal(expected, EngineExecutionPolicy.IsGpuEligible(engine, precision, gpuProvider));
+    }
+
+    [Fact]
+    public void Kokoro_fp32_uses_cuda_with_independent_threads_not_supertonic_cuda_two_threads()
+    {
+        var decision = EngineExecutionPolicy.DecideForEngine(
+            VoiceEngine.Kokoro,
+            EngineCapabilities.PrecisionFp32,
+            SupertonicCudaProfile(),
+            SupertonicMachine(PowerStates.Ac),
+            maxCpuPercent: 20,
+            processorCount: 20,
+            preference: ProviderPreference.Auto,
+            gpuUnavailable: null,
+            powerState: PowerStates.Ac,
+            gpuOnBattery: false,
+            gpuProvider: ExecutionProviders.Cuda);
+
+        Assert.Equal(ExecutionProviders.Cuda, decision.Provider);
+        Assert.Equal(4, decision.Threads);
+        Assert.False(decision.FromProfile);
+        Assert.False(decision.SkippedForBattery);
+    }
+
+    [Fact]
+    public void Non_supertonic_gpu_engines_use_gpu_pack_even_without_supertonic_benchmark()
+    {
+        foreach (var (eng, prec) in new[]
+        {
+            (VoiceEngine.Kokoro, "fp32"),
+            (VoiceEngine.Piper, "fp32"),
+            (VoiceEngine.BlueTts, "int8"),
+        })
+        {
+            var decision = EngineExecutionPolicy.DecideForEngine(
+                eng, prec,
+                storedSupertonicProfile: null,
+                supertonicMachineNow: SupertonicMachine(PowerStates.Ac),
+                maxCpuPercent: 20,
+                processorCount: 20,
+                preference: ProviderPreference.Auto,
+                gpuUnavailable: null,
+                powerState: PowerStates.Ac,
+                gpuOnBattery: false,
+                gpuProvider: ExecutionProviders.Cuda);
+
+            Assert.Equal(ExecutionProviders.Cuda, decision.Provider);
+            Assert.Equal(4, decision.Threads);
+        }
+    }
+
+    [Fact]
+    public void Phonon_and_kokoro_int8_stay_on_cpu_with_recommended_threads_even_when_gpu_requested()
+    {
+        var phonon = EngineExecutionPolicy.DecideForEngine(
+            VoiceEngine.Phonon, "int8",
+            SupertonicCudaProfile(), SupertonicMachine(),
+            maxCpuPercent: 20, processorCount: 20,
+            preference: ProviderPreference.Gpu,
+            gpuUnavailable: null, powerState: PowerStates.Ac, gpuOnBattery: true);
+
+        Assert.Equal(ExecutionProviders.Cpu, phonon.Provider);
+        Assert.Equal(4, phonon.Threads);
+        Assert.Contains("Phonon runs on CPU", phonon.Reason);
+
+        var kokoroInt8 = EngineExecutionPolicy.DecideForEngine(
+            VoiceEngine.Kokoro, "int8",
+            SupertonicCudaProfile(), SupertonicMachine(),
+            maxCpuPercent: 20, processorCount: 20,
+            preference: ProviderPreference.Gpu,
+            gpuUnavailable: null, powerState: PowerStates.Ac, gpuOnBattery: true);
+
+        Assert.Equal(ExecutionProviders.Cpu, kokoroInt8.Provider);
+        Assert.Equal(4, kokoroInt8.Threads);
+        Assert.Contains("Kokoro INT8 runs on CPU", kokoroInt8.Reason);
+    }
+
+    [Fact]
+    public void Battery_veto_moves_gpu_eligible_engines_to_cpu_unless_GpuOnBattery_enabled()
+    {
+        var onBattery = EngineExecutionPolicy.DecideForEngine(
+            VoiceEngine.Kokoro, "fp32",
+            SupertonicCudaProfile(), SupertonicMachine(PowerStates.Battery),
+            maxCpuPercent: 20, processorCount: 20,
+            preference: ProviderPreference.Auto,
+            gpuUnavailable: null, powerState: PowerStates.Battery, gpuOnBattery: false);
+
+        Assert.Equal(ExecutionProviders.Cpu, onBattery.Provider);
+        Assert.Equal(4, onBattery.Threads);
+        Assert.True(onBattery.SkippedForBattery);
+        Assert.Contains("on battery", onBattery.Reason);
+
+        var allowed = EngineExecutionPolicy.DecideForEngine(
+            VoiceEngine.Kokoro, "fp32",
+            SupertonicCudaProfile(), SupertonicMachine(PowerStates.Battery),
+            maxCpuPercent: 20, processorCount: 20,
+            preference: ProviderPreference.Auto,
+            gpuUnavailable: null, powerState: PowerStates.Battery, gpuOnBattery: true);
+
+        Assert.Equal(ExecutionProviders.Cuda, allowed.Provider);
+        Assert.False(allowed.SkippedForBattery);
+    }
+
+    [Fact]
+    public void Auto_respects_benchmark_where_gpu_measured_slower_while_explicit_gpu_overrides()
+    {
+        var auto = EngineExecutionPolicy.DecideForEngine(
+            VoiceEngine.Kokoro, "fp32",
+            SupertonicCpuBeatGpuProfile(), SupertonicMachine(),
+            maxCpuPercent: 20, processorCount: 20,
+            preference: ProviderPreference.Auto,
+            gpuUnavailable: null, powerState: PowerStates.Ac);
+
+        Assert.Equal(ExecutionProviders.Cpu, auto.Provider);
+        Assert.Contains("slower", auto.Reason);
+
+        var forced = EngineExecutionPolicy.DecideForEngine(
+            VoiceEngine.Kokoro, "fp32",
+            SupertonicCpuBeatGpuProfile(), SupertonicMachine(),
+            maxCpuPercent: 20, processorCount: 20,
+            preference: ProviderPreference.Gpu,
+            gpuUnavailable: null, powerState: PowerStates.Ac);
+
+        Assert.Equal(ExecutionProviders.Cuda, forced.Provider);
+    }
+
+    [Fact]
+    public void Engine_gpu_fallback_reason_and_cpu_preference_keep_engine_on_cpu()
+    {
+        var fb = EngineExecutionPolicy.DecideForEngine(
+            VoiceEngine.Kokoro, "fp32",
+            SupertonicCudaProfile(), SupertonicMachine(),
+            maxCpuPercent: 20, processorCount: 20,
+            preference: ProviderPreference.Gpu,
+            gpuUnavailable: null, powerState: PowerStates.Ac,
+            engineGpuFallbackReason: "CUDA failure 2: out of memory");
+
+        Assert.Equal(ExecutionProviders.Cpu, fb.Provider);
+        Assert.Contains("GPU fallback", fb.Reason);
+        Assert.Contains("out of memory", fb.Reason);
+
+        var cpuPref = EngineExecutionPolicy.DecideForEngine(
+            VoiceEngine.Piper, "fp32",
+            SupertonicCudaProfile(), SupertonicMachine(),
+            maxCpuPercent: 20, processorCount: 20,
+            preference: ProviderPreference.Cpu,
+            gpuUnavailable: null, powerState: PowerStates.Ac);
+
+        Assert.Equal(ExecutionProviders.Cpu, cpuPref.Provider);
+        Assert.Equal(4, cpuPref.Threads);
+    }
+
+    [Fact]
+    public void Supertonic_delegates_unchanged_to_ExecutionDecision_and_uses_benchmark_two_threads()
+    {
+        var decision = EngineExecutionPolicy.DecideForEngine(
+            VoiceEngine.Supertonic, "fp32",
+            SupertonicCudaProfile(), SupertonicMachine(PowerStates.Ac),
+            maxCpuPercent: 20, processorCount: 20,
+            preference: ProviderPreference.Auto,
+            gpuUnavailable: null, powerState: PowerStates.Ac, gpuOnBattery: false);
+
+        Assert.Equal(ExecutionProviders.Cuda, decision.Provider);
+        Assert.Equal(2, decision.Threads);
+        Assert.True(decision.FromProfile);
+    }
+}

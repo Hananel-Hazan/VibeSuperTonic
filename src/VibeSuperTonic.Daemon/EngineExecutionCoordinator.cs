@@ -1,0 +1,181 @@
+using System.Collections.Concurrent;
+using VibeSuperTonic.Core.Synthesis;
+
+namespace VibeSuperTonic.Daemon;
+
+/// <summary>
+/// Central per-engine execution policy coordinator for the Linux daemon.
+///
+/// <para>Resolves the active provider and intra-op thread count for every engine
+/// (Supertonic, Kokoro, Piper, Phonon, BlueTTS) without forcing CPU engines to
+/// inherit Supertonic's GPU thread count, tracks per-engine GPU fallback latches,
+/// and wraps GPU-eligible non-Supertonic engines in
+/// <see cref="EngineGpuFallbackSynthesizer"/> so GPU build or runtime faults fall
+/// back seamlessly to CPU.</para>
+/// </summary>
+public sealed class EngineExecutionCoordinator
+{
+    private readonly HostConfig _config;
+    private readonly ProviderSwitchingSynthesizer? _supertonicSwitcher;
+    private readonly string _gpuProvider;
+    private readonly string? _startupGpuUnavailable;
+    private readonly Action<string> _log;
+    private readonly Func<int> _processorCount;
+    private readonly Func<string> _powerState;
+    private readonly string? _voiceOverride;
+    private readonly string? _languageOverride;
+
+    private readonly ConcurrentDictionary<VoiceEngine, string> _engineGpuFallbacks = new();
+    private readonly object _profileGate = new();
+    private BenchmarkProfile? _cachedProfile;
+    private BenchmarkMachine? _cachedMachine;
+    private long _profileMtime = long.MinValue;
+
+    public EngineExecutionCoordinator(
+        HostConfig config,
+        ProviderSwitchingSynthesizer? supertonicSwitcher,
+        string gpuProvider,
+        string? startupGpuUnavailable,
+        Action<string> log,
+        string? voiceOverride = null,
+        string? languageOverride = null,
+        Func<int>? processorCount = null,
+        Func<string>? powerState = null)
+    {
+        _config = config ?? throw new ArgumentNullException(nameof(config));
+        _supertonicSwitcher = supertonicSwitcher;
+        _gpuProvider = ExecutionProviders.IsGpu(gpuProvider) ? gpuProvider : ExecutionProviders.Cuda;
+        _startupGpuUnavailable = startupGpuUnavailable;
+        _log = log ?? throw new ArgumentNullException(nameof(log));
+        _voiceOverride = voiceOverride;
+        _languageOverride = languageOverride;
+        _processorCount = processorCount ?? (() => Environment.ProcessorCount);
+        _powerState = powerState ?? MachineFacts.PowerState;
+    }
+
+    /// <summary>Current ONNX inter-op thread count from <c>settings.json</c>.</summary>
+    public int InterOpThreads => CpuBudget.InterOpThreads(_config.Settings.OnnxInterOpThreads);
+
+    /// <summary>
+    /// CPU intra-op thread count for auxiliary ONNX phonemizers (Phonikud, RenikudPlus),
+    /// independent of Supertonic's GPU benchmark thread count.
+    /// </summary>
+    public int AuxiliaryCpuThreads =>
+        CpuBudget.NonSupertonicIntraOpThreads(_config.Settings.MaxCpuPercent, _processorCount());
+
+    /// <summary>Record a per-engine GPU build or runtime failure so subsequent loads stay on CPU.</summary>
+    public void LatchEngineGpuOff(VoiceEngine engine, string reason)
+    {
+        if (engine is VoiceEngine.Supertonic or VoiceEngine.Unspecified) return;
+        _engineGpuFallbacks[engine] = string.IsNullOrWhiteSpace(reason) ? "GPU runtime failure" : reason;
+    }
+
+    /// <summary>Clear a per-engine GPU fallback latch (e.g. when CPU failed with the exact same error).</summary>
+    public void UnlatchEngineGpu(VoiceEngine engine) =>
+        _engineGpuFallbacks.TryRemove(engine, out _);
+
+    /// <summary>Whether <paramref name="engine"/> has latched GPU off for the remainder of this process.</summary>
+    public bool IsEngineGpuLatchedOff(VoiceEngine engine) =>
+        _engineGpuFallbacks.ContainsKey(engine);
+
+    /// <summary>Resolve the current <see cref="ExecutionDecision"/> for <paramref name="engine"/> at <paramref name="precision"/>.</summary>
+    public ExecutionDecision Decide(VoiceEngine engine, string? precision = null)
+    {
+        if (engine is VoiceEngine.Supertonic or VoiceEngine.Unspecified && _supertonicSwitcher is not null)
+            return _supertonicSwitcher.Decision;
+
+        var settings = _config.Settings;
+        string? gpuUnavailable = _supertonicSwitcher is not null
+            ? _supertonicSwitcher.GpuUnavailable
+            : _startupGpuUnavailable;
+        string power = _powerState();
+        _engineGpuFallbacks.TryGetValue(engine, out string? fallbackReason);
+
+        var (profile, machine) = LoadProfileAndMachine();
+
+        return EngineExecutionPolicy.DecideForEngine(
+            engine: engine,
+            precision: precision,
+            storedSupertonicProfile: profile,
+            supertonicMachineNow: machine,
+            maxCpuPercent: settings.MaxCpuPercent,
+            processorCount: _processorCount(),
+            preference: settings.Provider,
+            gpuUnavailable: gpuUnavailable,
+            powerState: power,
+            gpuOnBattery: settings.GpuOnBattery,
+            gpuProvider: _gpuProvider,
+            engineGpuFallbackReason: fallbackReason);
+    }
+
+    /// <summary>
+    /// Build a non-Supertonic synthesizer according to <see cref="Decide"/>, automatically
+    /// wrapping GPU-eligible engines in <see cref="EngineGpuFallbackSynthesizer"/> so any
+    /// GPU session-build or runtime inference failure seamlessly recovers on CPU.
+    /// </summary>
+    public ISynthesizer BuildWithFallback(
+        VoiceEngine engine,
+        string? precision,
+        Func<string, int, int, ISynthesizer> factory)
+    {
+        ArgumentNullException.ThrowIfNull(factory);
+
+        var decision = Decide(engine, precision);
+        int interOp = InterOpThreads;
+        string label = EngineCapabilities.For(engine).Key;
+
+        // CPU-only decisions need no fallback decorator unless this engine is GPU-eligible,
+        // yet wrapping all non-Supertonic engines with EngineGpuFallbackSynthesizer gives
+        // uniform IExecutionDecisionSource telemetry for status/config/diagnostics.
+        return new EngineGpuFallbackSynthesizer(
+            engineLabel: label,
+            initialDecision: decision,
+            interOpThreads: interOp,
+            build: factory,
+            cpuFallbackDecision: () => Decide(engine, precision) switch
+            {
+                { Provider: ExecutionProviders.Cpu } cpu => cpu,
+                var other => new ExecutionDecision(
+                    other.Threads,
+                    ExecutionProviders.Cpu,
+                    _engineGpuFallbacks.TryGetValue(engine, out var why)
+                        ? $"GPU fallback — {why}"
+                        : "GPU fallback",
+                    FromProfile: false),
+            },
+            onGpuLatchedOff: reason => LatchEngineGpuOff(engine, reason),
+            onGpuUnlatched: () => UnlatchEngineGpu(engine),
+            log: _log);
+    }
+
+    private (BenchmarkProfile? Profile, BenchmarkMachine? Machine) LoadProfileAndMachine()
+    {
+        try
+        {
+            string path = LinuxDataPaths.BenchmarkFile(_config.DataDir);
+            long mtime = File.Exists(path) ? File.GetLastWriteTimeUtc(path).Ticks : long.MinValue;
+            lock (_profileGate)
+            {
+                if (mtime == _profileMtime && _cachedMachine is not null)
+                    return (_cachedProfile, _cachedMachine);
+
+                _profileMtime = mtime;
+                string benchVoice = _config.BenchmarkVoiceFor(_voiceOverride);
+                var machine = MachineFacts.Current(
+                    _config.ModelsRoot,
+                    _config.TotalStepFor(benchVoice),
+                    benchVoice,
+                    _languageOverride ?? _config.Settings.Language,
+                    engine: EngineCapabilities.Supertonic.Key,
+                    precision: EngineCapabilities.Supertonic.DefaultPrecision);
+                _cachedMachine = machine;
+                _cachedProfile = BenchmarkStore.LoadFor(path, machine);
+                return (_cachedProfile, _cachedMachine);
+            }
+        }
+        catch
+        {
+            lock (_profileGate) return (_cachedProfile, _cachedMachine);
+        }
+    }
+}
