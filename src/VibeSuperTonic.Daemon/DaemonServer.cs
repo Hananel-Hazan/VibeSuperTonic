@@ -1077,6 +1077,7 @@ public sealed partial class DaemonServer : IDisposable
         string effectiveVoice;
         string? routeNotice = null;
         bool multiRun = false;
+        IReadOnlyList<HostConfig.ResolvedScriptRun>? initialRuns = null;
 
         bool hasSupertonicOnnx = Directory.Exists(Path.Combine(_config.ModelsRoot, "onnx"));
         bool missingModels = false;
@@ -1087,7 +1088,7 @@ public sealed partial class DaemonServer : IDisposable
                 && requestedLanguage is null
                 && !string.IsNullOrEmpty(text))
             {
-                var initialRuns = _config.ResolveScriptRuns(
+                initialRuns = _config.ResolveScriptRuns(
                     text, requestedVoice, requestedLanguage, rateScale, out routeNotice);
                 if (!hasSupertonicOnnx)
                 {
@@ -1134,6 +1135,20 @@ public sealed partial class DaemonServer : IDisposable
 
         if (_engines is { } engines)
         {
+            if (initialRuns is { Count: > 1 })
+            {
+                var checkedVoices = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var r in initialRuns)
+                {
+                    if (!checkedVoices.Add(r.Voice)) continue;
+                    if (engines.ValidateVoice(r.Voice) is { } runError)
+                    {
+                        refusal = Refuse(runError);
+                        return null;
+                    }
+                }
+            }
+
             var selection = engines.Select(effectiveVoice);
 
             if (selection.NeedsIdle)

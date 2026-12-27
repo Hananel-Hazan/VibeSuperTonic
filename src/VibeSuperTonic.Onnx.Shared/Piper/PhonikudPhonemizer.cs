@@ -205,7 +205,7 @@ public sealed class PhonikudPhonemizer : IPhonemizer, IDisposable
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(modelPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(tokenizerPath);
-        if (!ExecutionProviders.IsKnown(provider))
+        if (!OrtProviders.IsSupported(provider))
             throw new ArgumentException($"Unknown execution provider '{provider}'.", nameof(provider));
 
         _modelPath = modelPath;

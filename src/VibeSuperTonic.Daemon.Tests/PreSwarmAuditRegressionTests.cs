@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Text;
 using VibeSuperTonic.Core.Audio;
@@ -1216,7 +1217,7 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
         using var switcher = switcherRef = new ProviderSwitchingSynthesizer(
             config,
             initialCpu,
-            new ReplacedMidStreamCpuSynth(() => switcherRef!.ReevaluateWhenIdle()),
+            new ReplacedMidStreamCpuSynth(() => switcherRef!.ReevaluateForReplacementTest()),
             (_, prov) =>
             {
                 builtProviders.Add(prov);
@@ -1234,6 +1235,589 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
         Assert.Single(blocks);
         Assert.Equal([10, 20, 30, 40], blocks[0].Pcm);
         Assert.Equal([ExecutionProviders.Cuda, ExecutionProviders.Cpu], builtProviders);
+    }
+
+    // --------------------- Round 2 Audit Regression Tests (NEW-1, NEW-2, NEW-3)
+
+    [Fact]
+    public async Task NEW1_EngineRegistry_unregistered_engine_options_throw_immediately_without_recursion()
+    {
+        using var registry = new EngineRegistry(
+            new TrackedSynth(44100),
+            new PiperVoiceStore(Models),
+            _ => new TrackedSynth(22050),
+            () => SpeechStateProbe.Idle,
+            _ => { },
+            startIdleTimer: false);
+
+        // No Kokoro, Phonon, or BlueTTS provider is registered.
+        // Before the fix: AcquireLeaseForOptions fell back to pinning _current (Supertonic),
+        // causing EngineLease.MatchesPinned() == false -> infinite mutual recursion -> StackOverflowException!
+        var kokoroEx = Assert.Throws<InvalidOperationException>(() =>
+            registry.SynthesizeDetailed("hello", new KokoroOptions("af_heart")));
+        Assert.Contains("Kokoro", kokoroEx.Message, StringComparison.OrdinalIgnoreCase);
+
+        var phononEx = Assert.Throws<InvalidOperationException>(() =>
+            registry.SynthesizeDetailed("hello", new PhononOptions("en_default")));
+        Assert.Contains("Phonon", phononEx.Message, StringComparison.OrdinalIgnoreCase);
+
+        var blueEx = Assert.Throws<InvalidOperationException>(() =>
+            registry.SynthesizeDetailed("שלום", new BlueTtsOptions("shaul", "he")));
+        Assert.Contains("BlueTTS", blueEx.Message, StringComparison.OrdinalIgnoreCase);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        {
+            await foreach (var _ in registry.SynthesizeStreamAsync("hello", new KokoroOptions("af_heart")))
+            {
+            }
+        });
+        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        {
+            await foreach (var _ in registry.SynthesizeStreamAsync("hello", new PhononOptions("en_default")))
+            {
+            }
+        });
+        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        {
+            await foreach (var _ in registry.SynthesizeStreamAsync("שלום", new BlueTtsOptions("shaul", "he")))
+            {
+            }
+        });
+
+        // Also via an active EngineLease pinned to Supertonic.
+        Assert.Null(registry.Select("supertonic:M1", out var stLease).Error);
+        using (stLease!)
+        {
+            Assert.Throws<InvalidOperationException>(() =>
+                stLease!.SynthesizeDetailed("hello", new KokoroOptions("af_heart")));
+            await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            {
+                await foreach (var _ in stLease!.SynthesizeStreamAsync("hello", new PhononOptions("en_default")))
+                {
+                }
+            });
+        }
+    }
+
+    [Fact]
+    public async Task NEW1_DaemonServer_mixed_run_Speak_and_Render_refuse_when_secondary_run_provider_is_unregistered()
+    {
+        InstallPiperVoice("he_IL-shaul-phonikud", sampleRate: 22050, phonikud: true);
+
+        // Place Kokoro files on disk so HostConfig.IsVoiceInstalled("kokoro:af_heart") is true,
+        // while EngineRegistry has NO Kokoro provider registered.
+        string kokoroDir = Path.Combine(Models, "kokoro");
+        string kokoroVoicesDir = Path.Combine(kokoroDir, "voices");
+        Directory.CreateDirectory(kokoroVoicesDir);
+        File.WriteAllText(Path.Combine(kokoroDir, "model.onnx"), "fake-kokoro");
+        File.WriteAllText(Path.Combine(kokoroVoicesDir, "af_heart.bin"), "fake-voice");
+
+        File.WriteAllText(Path.Combine(Data, "settings.json"), """
+            {
+              "DefaultVoice": "piper:he_IL-shaul-phonikud",
+              "AutoDetectLanguage": true,
+              "LanguageVoices": {
+                "he": "piper:he_IL-shaul-phonikud",
+                "en": "kokoro:af_heart"
+              }
+            }
+            """);
+
+        var config = new HostConfig(Data, Models);
+        config.Reload(force: true);
+
+        using var registry = new EngineRegistry(
+            new TrackedSynth(44100),
+            config.PiperVoices,
+            _ => new TrackedSynth(22050),
+            () => SpeechStateProbe.Idle,
+            _ => { },
+            startIdleTimer: false);
+
+        using var session = new SpeechSession(registry, new NullSink(22050), new SpeechSessionOptions(PrimeMs: 0));
+        using var server = new DaemonServer(new DaemonOptions(Version: "test"), config, registry, session, engines: registry);
+
+        // 1. Mixed-run Speak: secondary run resolves to kokoro:af_heart (no registered provider) -> MUST refuse cleanly!
+        var speakReply = server.Invoke(new Request { Verb = RequestVerb.Speak, Text = "שלום Hello" });
+        Assert.False(speakReply.Ok, "Mixed-run Speak should refuse when secondary run's engine provider is not registered!");
+        Assert.Contains("Kokoro", speakReply.Error ?? "", StringComparison.OrdinalIgnoreCase);
+
+        // 2. Mixed-run Render over socket: MUST fail cleanly before emitting audio header instead of ignoring PinVoice==null!
+        string sockSubDir = Path.Combine(_root, "sock");
+        Directory.CreateDirectory(sockSubDir);
+        string? prevXdg = Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR");
+        Environment.SetEnvironmentVariable("XDG_RUNTIME_DIR", sockSubDir);
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var serveTask = server.RunAsync(cts.Token);
+            string socketPath = Protocol.SocketPath();
+            for (int i = 0; i < 100 && !File.Exists(socketPath); i++)
+                await Task.Delay(20, cts.Token);
+
+            using (var client = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified))
+            {
+                await client.ConnectAsync(new UnixDomainSocketEndPoint(socketPath), cts.Token);
+                await using var ns = new NetworkStream(client, ownsSocket: false);
+                using var reader = new StreamReader(ns, Encoding.UTF8);
+                await using var writer = new StreamWriter(ns, new UTF8Encoding(false)) { AutoFlush = true };
+
+                await writer.WriteLineAsync(Protocol.Encode(new Request
+                {
+                    Verb = RequestVerb.Render,
+                    Text = "שלום Hello",
+                }));
+
+                string? firstLine = await reader.ReadLineAsync(cts.Token);
+                Assert.NotNull(firstLine);
+                var firstReply = Protocol.TryDecode<Response>(firstLine!);
+                Assert.NotNull(firstReply);
+                Assert.False(firstReply!.Ok, "Mixed-run Render must refuse cleanly when auxiliary voice provider is unavailable!");
+                Assert.Contains("Kokoro", firstReply.Error ?? "", StringComparison.OrdinalIgnoreCase);
+            }
+
+            cts.Cancel();
+            try { await serveTask; } catch (OperationCanceledException) { }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("XDG_RUNTIME_DIR", prevXdg);
+        }
+    }
+
+    [Fact]
+    public void NEW2_PiperVoiceStore_Rescan_ignores_unsafe_directory_names()
+    {
+        InstallPiperVoice("en_US-lessac-medium");
+
+        // Unsafe directory names (space and leading dot) with valid-looking files inside.
+        foreach (string unsafeId in new[] { "my voice", ".hidden" })
+        {
+            string dir = Path.Combine(Models, PiperVoiceStore.FolderName, unsafeId);
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(Path.Combine(dir, unsafeId + ".onnx"), "fake-onnx");
+            File.WriteAllText(Path.Combine(dir, unsafeId + ".onnx.json"), """
+                {
+                  "audio": { "sample_rate": 22050, "quality": "medium" },
+                  "espeak": { "voice": "en-us" },
+                  "inference": { "noise_scale": 0.667, "length_scale": 1, "noise_w": 0.8 },
+                  "phoneme_id_map": { "_": [0], "^": [1], "$": [2] },
+                  "num_speakers": 1
+                }
+                """);
+        }
+
+        var store = new PiperVoiceStore(Models);
+        Assert.Equal(["en_US-lessac-medium"], store.Voices);
+        Assert.Null(store.ModelPath("my voice"));
+        Assert.Null(store.ModelPath(".hidden"));
+        Assert.NotNull(store.ModelPath("en_US-lessac-medium"));
+    }
+
+    [Fact]
+    public void NEW2_EngineRegistry_unsafe_voice_and_post_commit_failure_never_poison_slot_or_leak_lease()
+    {
+        // Case A: Unsafe directory under models/piper/ (e.g. space in name) must never poison _slots/_current or leak lease.
+        string unsafeId = "my voice";
+        string unsafeDir = Path.Combine(Models, PiperVoiceStore.FolderName, unsafeId);
+        Directory.CreateDirectory(unsafeDir);
+        File.WriteAllText(Path.Combine(unsafeDir, unsafeId + ".onnx"), "fake-onnx");
+        File.WriteAllText(Path.Combine(unsafeDir, unsafeId + ".onnx.json"), """
+            {
+              "audio": { "sample_rate": 22050, "quality": "medium" },
+              "espeak": { "voice": "en-us" },
+              "inference": { "noise_scale": 0.667, "length_scale": 1, "noise_w": 0.8 },
+              "phoneme_id_map": { "_": [0], "^": [1], "$": [2] },
+              "num_speakers": 1
+            }
+            """);
+
+        var builtUnsafe = new List<TrackedSynth>();
+        using (var reg = new EngineRegistry(
+            new TrackedSynth(44100),
+            new PiperVoiceStore(Models),
+            _ => { var s = new TrackedSynth(22050); builtUnsafe.Add(s); return s; },
+            () => SpeechStateProbe.Idle,
+            _ => { },
+            startIdleTimer: false))
+        {
+            var sel = reg.Select($"piper:{unsafeId}", out var badLease);
+            Assert.NotNull(sel.Error);
+            Assert.Null(badLease);
+            Assert.Empty(builtUnsafe);
+            Assert.False(reg.StartCalibration(unsafeId));
+        }
+
+        // Case B: Post-commit exception in ActivateSlotLocked (simulated via throwing _log after _slots/_current/lease commit)
+        // must NOT dispose the committed slot while it remains cached AND must dispose & null out lease!
+        InstallPiperVoice("en_US-postcommit-medium", calibrated: true);
+        var builtSafe = new List<TrackedSynth>();
+        bool throwOnEngineSwitchLog = true;
+        using (var reg = new EngineRegistry(
+            new TrackedSynth(44100),
+            new PiperVoiceStore(Models),
+            _ => { var s = new TrackedSynth(22050); builtSafe.Add(s); return s; },
+            () => SpeechStateProbe.Idle,
+            msg =>
+            {
+                if (throwOnEngineSwitchLog && msg.StartsWith("engine: supertonic -> piper", StringComparison.Ordinal))
+                    throw new InvalidOperationException("simulated post-commit log failure");
+            },
+            startIdleTimer: false))
+        {
+            var sel = reg.Select("piper:en_US-postcommit-medium", out var lease);
+            Assert.NotNull(sel.Error);
+            Assert.Null(lease);
+            Assert.Single(builtSafe);
+            Assert.False(builtSafe[0].Disposed,
+                "SelectCore disposed built synth even though ActivateSlotLocked already committed it to _slots/_current!");
+
+            // The cached slot must remain usable and unpinned (UnloadVoice must immediately dispose it).
+            throwOnEngineSwitchLog = false;
+            Assert.NotEmpty(reg.Synthesize("still alive", new PiperOptions("en_US-postcommit-medium")));
+            Assert.True(reg.UnloadVoice("piper:en_US-postcommit-medium"));
+            Assert.True(SpinWait.SpinUntil(() => builtSafe[0].Disposed, TimeSpan.FromSeconds(2)),
+                "Leaked lease/pin prevented UnloadVoice from disposing the slot!");
+        }
+
+        // Case C: Non-fatal calibration kickoff failure on cold Select, warm-hit Select, PinVoice, and StartCalibration
+        // must never abort the committed slot or leak leases, _pins, _pinnedExternals, or _calibrationTokens.
+        InstallPiperVoice("he_IL-calfail-phonikud", calibrated: false, phonikud: true);
+        var builtCalFail = new List<TrackedSynth>();
+        bool phonikudLoaded = true;
+        int phonikudUnloads = 0;
+        using (var reg = new EngineRegistry(
+            new TrackedSynth(44100),
+            new PiperVoiceStore(Models),
+            _ => { var s = new TrackedSynth(22050); builtCalFail.Add(s); return s; },
+            () => SpeechStateProbe.Idle,
+            _ => { },
+            startIdleTimer: false,
+            isPhonikudResident: () => phonikudLoaded,
+            tryUnloadPhonikudGuarded: canUnload =>
+            {
+                if (canUnload is not null && !canUnload()) return false;
+                phonikudUnloads++;
+                phonikudLoaded = false;
+                return true;
+            }))
+        {
+            reg.BeforeCalibrationKickoffForTest = _ => throw new IOException("simulated calibration kickoff failure");
+
+            // 1. Cold Select with pin: succeeds cleanly, live slot & lease, calibration failure swallowed & logged.
+            var coldSel = reg.Select("piper:he_IL-calfail-phonikud", out var coldLease);
+            Assert.Null(coldSel.Error);
+            Assert.NotNull(coldLease);
+            Assert.Single(builtCalFail);
+            Assert.False(builtCalFail[0].Disposed);
+            Assert.NotEmpty(coldLease!.Synthesize("שלום", new PiperOptions("he_IL-calfail-phonikud")));
+            coldLease.Dispose();
+
+            // 2. Switch to Supertonic, then warm-hit Select back to Piper: calibration kickoff throws again -> still safe!
+            Assert.Null(reg.Select("supertonic:M1").Error);
+            var warmSel = reg.Select("piper:he_IL-calfail-phonikud", out var warmLease);
+            Assert.Null(warmSel.Error);
+            Assert.NotNull(warmLease);
+            Assert.Single(builtCalFail); // reused warm slot, not re-created
+            Assert.False(builtCalFail[0].Disposed);
+            warmLease!.Dispose();
+
+            // 3. Explicit StartCalibration when kickoff throws -> returns false without leaking _pinnedExternals.
+            Assert.False(reg.StartCalibration("he_IL-calfail-phonikud"));
+
+            // 4. UnloadVoice must dispose the slot AND allow guarded Phonikud unload (proves zero leaked _pins / _pinnedExternals)!
+            Assert.True(reg.UnloadVoice("piper:he_IL-calfail-phonikud"));
+            Assert.True(SpinWait.SpinUntil(() => builtCalFail[0].Disposed, TimeSpan.FromSeconds(2)),
+                "Calibration kickoff failure leaked a pin on the Piper slot!");
+            Assert.Equal(1, phonikudUnloads);
+            Assert.False(phonikudLoaded, "Calibration kickoff failure leaked a _pinnedExternals count on Phonikud!");
+
+            // 5. Cold PinVoice (GetOrLoadSlotAndPin) with throwing calibration kickoff also succeeds cleanly with zero leaked pins.
+            using (var pinLease = reg.PinVoice("piper:he_IL-calfail-phonikud", out var pinErr))
+            {
+                Assert.Null(pinErr);
+                Assert.NotNull(pinLease);
+                Assert.Equal(2, builtCalFail.Count);
+                Assert.False(builtCalFail[1].Disposed);
+            }
+            Assert.True(reg.UnloadVoice("piper:he_IL-calfail-phonikud"));
+            Assert.True(SpinWait.SpinUntil(() => builtCalFail[1].Disposed, TimeSpan.FromSeconds(2)),
+                "Cold PinVoice with calibration kickoff failure leaked a pin!");
+        }
+    }
+
+    private sealed class BlockingPreloadAndSynth(
+        ManualResetEventSlim entered,
+        ManualResetEventSlim allowExit,
+        Func<Exception?>? throwAfterExit = null) : ISynthesizer
+    {
+        public int SampleRate => 44100;
+        public bool Disposed { get; private set; }
+        public int PreloadCalls { get; private set; }
+        public int SynthCalls { get; private set; }
+
+        public short[] Synthesize(string text, SynthesisOptions options, CancellationToken ct = default)
+        {
+            SynthCalls++;
+            entered.Set();
+            allowExit.Wait(TimeSpan.FromSeconds(5));
+            if (throwAfterExit?.Invoke() is { } ex) throw ex;
+            ObjectDisposedException.ThrowIf(Disposed, this);
+            return [1, 2, 3, 4];
+        }
+
+        public Task PreloadAsync(CancellationToken ct = default) => Task.Run(() =>
+        {
+            PreloadCalls++;
+            entered.Set();
+            allowExit.Wait(TimeSpan.FromSeconds(5));
+            if (throwAfterExit?.Invoke() is { } ex) throw ex;
+            ObjectDisposedException.ThrowIf(Disposed, this);
+        }, ct);
+
+        public void Dispose() => Disposed = true;
+    }
+
+    [Fact]
+    public async Task NEW3_ReevaluateWhenIdle_does_not_swap_or_dispose_during_PreloadAsync_or_SynthesizeDetailed()
+    {
+        File.WriteAllText(Path.Combine(Data, "settings.json"), """{"Provider":"gpu","OnnxInterOpThreads":1}""");
+        var config = new HostConfig(Data, Models);
+        config.Reload(force: true);
+
+        // Part A: PreloadAsync in flight while _sessionIdle() == Idle
+        using var plEntered = new ManualResetEventSlim(false);
+        using var plExit = new ManualResetEventSlim(false);
+        var gpuPl = new BlockingPreloadAndSynth(plEntered, plExit);
+        int plBuilds = 0;
+
+        using (var switcher = new ProviderSwitchingSynthesizer(
+            config,
+            new ExecutionDecision(2, ExecutionProviders.Cuda, "gpu", FromProfile: false),
+            gpuPl,
+            (_, _) => { plBuilds++; return new TrackedSynth(44100); },
+            gpuUnavailable: null,
+            sessionIdle: () => SpeechStateProbe.Idle,
+            log: _ => { }))
+        {
+            var plTask = switcher.PreloadAsync();
+            Assert.True(plEntered.Wait(TimeSpan.FromSeconds(3)));
+
+            File.WriteAllText(Path.Combine(Data, "settings.json"), """{"Provider":"gpu","OnnxInterOpThreads":3}""");
+            config.Reload(force: true);
+
+            Assert.False(switcher.ReevaluateWhenIdle(),
+                "ReevaluateWhenIdle must NOT swap while PreloadAsync (_activeCalls > 0) is in flight!");
+            Assert.Equal(0, plBuilds);
+            await Task.Delay(50);
+            Assert.False(gpuPl.Disposed, "ReevaluateWhenIdle disposed _current while PreloadAsync was in flight!");
+
+            plExit.Set();
+            await plTask;
+            Assert.Equal(ExecutionProviders.Cuda, switcher.Decision.Provider);
+            Assert.Contains(ExecutionProviders.Cuda, switcher.SweepableGpuProviders);
+
+            // Once PreloadAsync completes (_activeCalls == 0), ReevaluateWhenIdle succeeds cleanly.
+            Assert.True(switcher.ReevaluateWhenIdle());
+            Assert.Equal(1, plBuilds);
+        }
+
+        // Part B: SynthesizeDetailed (e.g. IPC render) in flight while _sessionIdle() == Idle
+        File.WriteAllText(Path.Combine(Data, "settings.json"), """{"Provider":"gpu","OnnxInterOpThreads":1}""");
+        config.Reload(force: true);
+        using var synEntered = new ManualResetEventSlim(false);
+        using var synExit = new ManualResetEventSlim(false);
+        var gpuSyn = new BlockingPreloadAndSynth(synEntered, synExit);
+        int synBuilds = 0;
+
+        using (var switcher = new ProviderSwitchingSynthesizer(
+            config,
+            new ExecutionDecision(2, ExecutionProviders.Cuda, "gpu", FromProfile: false),
+            gpuSyn,
+            (_, _) => { synBuilds++; return new TrackedSynth(44100); },
+            gpuUnavailable: null,
+            sessionIdle: () => SpeechStateProbe.Idle,
+            log: _ => { }))
+        {
+            var synTask = Task.Run(() => switcher.SynthesizeDetailed("hello", new SupertonicOptions("M1", "en")));
+            Assert.True(synEntered.Wait(TimeSpan.FromSeconds(3)));
+
+            File.WriteAllText(Path.Combine(Data, "settings.json"), """{"Provider":"gpu","OnnxInterOpThreads":3}""");
+            config.Reload(force: true);
+
+            Assert.False(switcher.ReevaluateWhenIdle(),
+                "ReevaluateWhenIdle must NOT swap while SynthesizeDetailed (_activeCalls > 0) is in flight!");
+            Assert.Equal(0, synBuilds);
+            await Task.Delay(50);
+            Assert.False(gpuSyn.Disposed, "ReevaluateWhenIdle disposed _current while SynthesizeDetailed was in flight!");
+
+            synExit.Set();
+            var res = await synTask;
+            Assert.NotEmpty(res.Pcm);
+
+            // Once SynthesizeDetailed finishes, ReevaluateWhenIdle swaps cleanly.
+            Assert.True(switcher.ReevaluateWhenIdle());
+            Assert.Equal(1, synBuilds);
+        }
+    }
+
+    [Fact]
+    public async Task NEW3_PreloadAsync_retries_on_replacement_after_ObjectDisposedException_without_latching_GPU()
+    {
+        File.WriteAllText(Path.Combine(Data, "settings.json"), """{"Provider":"gpu","OnnxInterOpThreads":1}""");
+        var config = new HostConfig(Data, Models);
+        config.Reload(force: true);
+
+        using var entered = new ManualResetEventSlim(false);
+        using var exit = new ManualResetEventSlim(false);
+        var gpuFirst = new BlockingPreloadAndSynth(
+            entered, exit,
+            throwAfterExit: () => new ObjectDisposedException("OrtSynthesizer"));
+        var gpuReplacement = new BlockingPreloadAndSynth(
+            new ManualResetEventSlim(true), new ManualResetEventSlim(true));
+
+        int builds = 0;
+        var builtProviders = new List<string>();
+        using var switcher = new ProviderSwitchingSynthesizer(
+            config,
+            new ExecutionDecision(2, ExecutionProviders.Cuda, "gpu", FromProfile: false),
+            gpuFirst,
+            (_, prov) =>
+            {
+                builds++;
+                builtProviders.Add(prov);
+                return gpuReplacement;
+            },
+            gpuUnavailable: null,
+            sessionIdle: () => SpeechStateProbe.Idle,
+            log: _ => { });
+
+        var preloadTask = switcher.PreloadAsync();
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(3)));
+
+        // Trigger replacement swap via defense-in-depth test seam to verify PreloadAsync's
+        // ObjectDisposedException replacement retry loop keeps GPU unlatched.
+        File.WriteAllText(Path.Combine(Data, "settings.json"), """{"Provider":"gpu","OnnxInterOpThreads":3}""");
+        config.Reload(force: true);
+        Assert.True(switcher.ReevaluateForReplacementTest());
+
+        exit.Set();
+        await preloadTask;
+
+        Assert.Equal(1, builds);
+        Assert.Equal([ExecutionProviders.Cuda], builtProviders);
+        Assert.Equal(1, gpuReplacement.PreloadCalls);
+        Assert.Equal(ExecutionProviders.Cuda, switcher.Decision.Provider);
+        Assert.Contains(ExecutionProviders.Cuda, switcher.SweepableGpuProviders);
+        Assert.True(switcher.IsSessionLoaded);
+    }
+
+    [Fact]
+    public async Task NEW3_PreloadAsync_concurrent_FallBackToCpu_retries_on_replacement_cleanly_and_Unlatch_defers_until_idle()
+    {
+        File.WriteAllText(Path.Combine(Data, "settings.json"), """{"Provider":"gpu"}""");
+        var config = new HostConfig(Data, Models);
+        config.Reload(force: true);
+
+        // 1. Concurrent FallBackToCpu during PreloadAsync (public API only):
+        //    Thread A enters PreloadAsync on gpuFirst; Thread B hits CUDA failure in SynthesizeDetailed -> FallBackToCpu;
+        //    gpuFirst.PreloadAsync then throws ObjectDisposedException -> PreloadAsync retries on cpuReplacement!
+        using var entered = new ManualResetEventSlim(false);
+        using var exit = new ManualResetEventSlim(false);
+        var cpuReplacement = new BlockingPreloadAndSynth(
+            new ManualResetEventSlim(true), new ManualResetEventSlim(true));
+
+        var gpuFirst = new ConcurrentGpuPreloadSynth(entered, exit);
+        int builds = 0;
+        using (var switcher = new ProviderSwitchingSynthesizer(
+            config,
+            new ExecutionDecision(2, ExecutionProviders.Cuda, "gpu", FromProfile: false),
+            gpuFirst,
+            (_, prov) =>
+            {
+                builds++;
+                Assert.Equal(ExecutionProviders.Cpu, prov);
+                return cpuReplacement;
+            },
+            gpuUnavailable: null,
+            sessionIdle: () => SpeechStateProbe.Idle,
+            log: _ => { }))
+        {
+            var preloadTask = switcher.PreloadAsync();
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(3)));
+
+            // Concurrent render triggers genuine GPU failure -> FallBackToCpu swaps _current to cpuReplacement.
+            var pcm = switcher.Synthesize("fallback", new SupertonicOptions("M1", "en"));
+            Assert.NotEmpty(pcm);
+
+            exit.Set();
+            await preloadTask;
+
+            Assert.Equal(1, builds);
+            Assert.Equal(1, cpuReplacement.PreloadCalls);
+            Assert.Equal(ExecutionProviders.Cpu, switcher.Decision.Provider);
+            Assert.True(switcher.IsSessionLoaded);
+        }
+
+        // 2. Unlatch clears GPU latch immediately while _activeCalls >= 1 and rebuilds GPU on next idle check.
+        int unlatchBuilds = 0;
+        using (var switcher = new ProviderSwitchingSynthesizer(
+            config,
+            new ExecutionDecision(2, ExecutionProviders.Cuda, "gpu", FromProfile: false),
+            new TrackedSynth(44100, onSynth: _ => throw new InvalidDataException("corrupt model")),
+            (_, prov) =>
+            {
+                unlatchBuilds++;
+                return prov == ExecutionProviders.Cpu
+                    ? new TrackedSynth(44100, onSynth: _ => throw new InvalidDataException("corrupt model"))
+                    : new TrackedSynth(44100);
+            },
+            gpuUnavailable: null,
+            sessionIdle: () => SpeechStateProbe.Idle,
+            log: _ => { }))
+        {
+            Assert.Throws<InvalidDataException>(() => switcher.Synthesize("boom", new SupertonicOptions("M1", "en")));
+            // Unlatch restored GPU availability even though rebuild was deferred while _activeCalls > 0.
+            Assert.Contains(ExecutionProviders.Cuda, switcher.SweepableGpuProviders);
+            Assert.Equal(1, unlatchBuilds); // only the CPU fallback built during the throwing call
+
+            // Now that _activeCalls == 0, ReevaluateWhenIdle immediately rebuilds back onto CUDA.
+            Assert.True(switcher.ReevaluateWhenIdle());
+            Assert.Equal(2, unlatchBuilds);
+            Assert.Equal(ExecutionProviders.Cuda, switcher.Decision.Provider);
+        }
+    }
+
+    private sealed class ConcurrentGpuPreloadSynth(
+        ManualResetEventSlim entered,
+        ManualResetEventSlim allowExit) : ISynthesizer
+    {
+        public int SampleRate => 44100;
+        public short[] Synthesize(string text, SynthesisOptions options, CancellationToken ct = default) =>
+            throw new InvalidOperationException("CUDA failure 100: device lost");
+        public Task PreloadAsync(CancellationToken ct = default) => Task.Run(() =>
+        {
+            entered.Set();
+            allowExit.Wait(TimeSpan.FromSeconds(5));
+            throw new ObjectDisposedException("OrtSynthesizer");
+        }, ct);
+        public void Dispose() { }
+    }
+
+    [Fact]
+    public void NEW4_OrtProviders_IsSupported_and_PhonikudPhonemizer_validate_platform_providers()
+    {
+        Assert.True(Onnx.Shared.OrtProviders.IsSupported(ExecutionProviders.Cpu));
+        Assert.True(Onnx.Shared.OrtProviders.IsSupported(ExecutionProviders.Cuda));
+        Assert.True(Onnx.Shared.OrtProviders.IsSupported(ExecutionProviders.OpenVino));
+        Assert.True(Onnx.Shared.OrtProviders.IsSupported(ExecutionProviders.WebGpu));
+        Assert.False(Onnx.Shared.OrtProviders.IsSupported(ExecutionProviders.DirectMl));
+        Assert.False(Onnx.Shared.OrtProviders.IsSupported("not-a-provider"));
+
+        Assert.Throws<ArgumentException>(() =>
+            new Onnx.Shared.Piper.PhonikudPhonemizer("/tmp/m.onnx", "/tmp/tok.json", "not-a-provider"));
+        Assert.Throws<ArgumentException>(() =>
+            new Onnx.Shared.Piper.PhonikudPhonemizer("/tmp/m.onnx", "/tmp/tok.json", ExecutionProviders.DirectMl));
     }
 
     // ----------------------------------------- Tiny synthetic ONNX helper

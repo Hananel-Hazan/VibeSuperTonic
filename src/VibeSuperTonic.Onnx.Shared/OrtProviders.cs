@@ -23,6 +23,18 @@ public static class OrtProviders
         || string.Equals(provider, ExecutionProviders.DirectMl, StringComparison.Ordinal);
 
     /// <summary>
+    /// True when <paramref name="provider"/> is accepted by <see cref="Append"/>
+    /// on this target (<c>cpu</c> + <c>directml</c> under <c>ORT_DIRECTML</c>;
+    /// <c>cpu</c> + Linux GPU packs otherwise).
+    /// </summary>
+    public static bool IsSupported(string provider) =>
+#if ORT_DIRECTML
+        provider is ExecutionProviders.Cpu or ExecutionProviders.DirectMl;
+#else
+        ExecutionProviders.IsKnown(provider);
+#endif
+
+    /// <summary>
     /// Ask <paramref name="options"/> to run on <paramref name="provider"/>.
     /// The CPU needs no call (it is ORT's default), so it appends nothing.
     /// </summary>

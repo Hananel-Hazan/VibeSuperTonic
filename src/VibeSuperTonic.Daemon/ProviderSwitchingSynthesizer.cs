@@ -252,12 +252,23 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
     /// path before the session is asked to speak.
     /// </summary>
     /// <returns>True when the provider or thread count actually changed.</returns>
-    public bool ReevaluateWhenIdle()
+    public bool ReevaluateWhenIdle() => ReevaluateCore(ignoreActiveCalls: false);
+
+    /// <summary>
+    /// Internal test seam for verifying defense-in-depth <see cref="ObjectDisposedException"/>
+    /// replacement-retry paths while an active call holds a captured synthesizer reference.
+    /// </summary>
+    internal bool ReevaluateForReplacementTest() => ReevaluateCore(ignoreActiveCalls: true);
+
+    private bool ReevaluateCore(bool ignoreActiveCalls)
     {
         if (_sessionIdle() != SpeechStateProbe.Idle) return false;
 
         lock (_gate)
         {
+            if (_sessionIdle() != SpeechStateProbe.Idle || (!ignoreActiveCalls && _activeCalls > 0))
+                return false;
+
             var next = Decide();
             int interOp = WantedInterOp;
             if (!NeedsRebuild(_decision, next, _builtInterOp, interOp))
@@ -434,7 +445,15 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
     /// (<c>OrtSynthesizer.SampleRate</c> itself reads <c>tts.json</c> without
     /// loading ONNX weights.)
     /// </summary>
-    public int SampleRate => WithGpuFallback(static s => s.SampleRate);
+    public int SampleRate
+    {
+        get
+        {
+            lock (_gate) _activeCalls++;
+            try { return WithGpuFallback(static s => s.SampleRate); }
+            finally { lock (_gate) _activeCalls--; }
+        }
+    }
 
     public short[] Synthesize(string text, SynthesisOptions options, CancellationToken cancellationToken = default) =>
         SynthesizeDetailed(text, options, cancellationToken).Pcm;
@@ -993,34 +1012,51 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
 
         try
         {
-            await current.PreloadAsync(cancellationToken).ConfigureAwait(false);
-            lock (_gate)
+            bool retriedReplacement = false;
+            while (true)
             {
-                if (ReferenceEquals(_current, current))
-                    _hasLoadedSession = true;
-            }
-        }
-        catch (Exception ex) when (
-            provider != ExecutionProviders.Cpu &&
-            ex is not OperationCanceledException &&
-            !cancellationToken.IsCancellationRequested &&
-            CouldBeTheProvider(ex))
-        {
-            var cpu = FallBackToCpu(ex, provider);
-            if (cpu is null) throw;
-            try
-            {
-                await cpu.PreloadAsync(cancellationToken).ConfigureAwait(false);
-                lock (_gate)
+                try
                 {
-                    if (ReferenceEquals(_current, cpu))
-                        _hasLoadedSession = true;
+                    await current.PreloadAsync(cancellationToken).ConfigureAwait(false);
+                    lock (_gate)
+                    {
+                        if (ReferenceEquals(_current, current))
+                            _hasLoadedSession = true;
+                    }
+                    return;
                 }
-            }
-            catch (Exception again) when (again.GetType() == ex.GetType())
-            {
-                Unlatch(previous, again);
-                throw;
+                catch (ObjectDisposedException) when (
+                    !retriedReplacement && TryGetReplacement(current, out var replacement, out var newDecision))
+                {
+                    current = replacement;
+                    previous = newDecision;
+                    provider = newDecision.Provider;
+                    retriedReplacement = true;
+                }
+                catch (Exception ex) when (
+                    provider != ExecutionProviders.Cpu &&
+                    ex is not OperationCanceledException &&
+                    !cancellationToken.IsCancellationRequested &&
+                    CouldBeTheProvider(ex))
+                {
+                    var cpu = FallBackToCpu(ex, provider);
+                    if (cpu is null) throw;
+                    try
+                    {
+                        await cpu.PreloadAsync(cancellationToken).ConfigureAwait(false);
+                        lock (_gate)
+                        {
+                            if (ReferenceEquals(_current, cpu))
+                                _hasLoadedSession = true;
+                        }
+                        return;
+                    }
+                    catch (Exception again) when (again.GetType() == ex.GetType())
+                    {
+                        Unlatch(previous, again);
+                        throw;
+                    }
+                }
             }
         }
         finally

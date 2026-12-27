@@ -4,6 +4,7 @@ using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Threading;
+using VibeSuperTonic.Core.Models;
 using VibeSuperTonic.Core.Session;
 using VibeSuperTonic.Core.Ipc;
 
@@ -387,6 +388,7 @@ public sealed class MainWindow : Window
                 foreach (string sub in Directory.EnumerateDirectories(piperDir))
                 {
                     string name = Path.GetFileName(sub);
+                    if (!StorePath.IsSafeVoiceId(name)) continue;
                     string onnx = Path.Combine(sub, name + ".onnx");
                     if (File.Exists(onnx) && File.Exists(onnx + ".json"))
                         return true;

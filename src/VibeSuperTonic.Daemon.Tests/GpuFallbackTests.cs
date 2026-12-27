@@ -231,11 +231,11 @@ public class GpuFallbackTests : IDisposable
         ProviderSwitchingSynthesizer? sut = null;
         var stale = Fake.Rendering(() =>
         {
-            // The swap lands between this chunk capturing the session and using it.
+            // Simulate a concurrent replacement landing between capturing the session and using it.
             File.WriteAllText(Path.Combine(DataDir, "settings.json"),
                 """{"Provider":"gpu","OnnxInterOpThreads":3}""");
             config.Reload(force: true);
-            Assert.True(sut!.ReevaluateWhenIdle());
+            Assert.True(sut!.ReevaluateForReplacementTest());
             throw new ObjectDisposedException("OrtSynthesizer");
         });
 

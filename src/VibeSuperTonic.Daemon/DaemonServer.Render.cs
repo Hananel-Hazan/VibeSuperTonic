@@ -146,21 +146,32 @@ public sealed partial class DaemonServer
                 {
                     _utteranceStarted = true;
                     _switch?.ReevaluateWhenIdle();
-                    var selection = engines.Select(renderVoice, out lease);
-                    refusal = RenderAdmission.Refuse(_session.State, selection.NeedsIdle, selection.Error);
 
-                    // Collect auxiliary voices for multi-run renders; pin them OUTSIDE
-                    // _utteranceGate below so cold secondary ONNX loads never stall IPC.
-                    if (refusal is null && lease is not null)
+                    // Validate and collect auxiliary voices for multi-run renders before
+                    // mutating the active engine; cold secondary ONNX loads still happen
+                    // OUTSIDE _utteranceGate below so they never stall IPC.
+                    string? auxValidationError = null;
+                    var seenVoices = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { renderVoice };
+                    foreach (var s in steps)
                     {
-                        var seenVoices = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { renderVoice };
-                        foreach (var s in steps)
-                        {
-                            if (s.Text is null || string.IsNullOrWhiteSpace(s.Voice)) continue;
-                            if (!seenVoices.Add(s.Voice)) continue;
-                            auxVoices ??= [];
-                            auxVoices.Add(s.Voice);
-                        }
+                        if (s.Text is null || string.IsNullOrWhiteSpace(s.Voice)) continue;
+                        if (!seenVoices.Add(s.Voice)) continue;
+                        auxVoices ??= [];
+                        auxVoices.Add(s.Voice);
+                        auxValidationError ??= engines.ValidateVoice(s.Voice);
+                    }
+
+                    if (auxValidationError is not null)
+                    {
+                        refusal = auxValidationError;
+                        auxVoices = null;
+                    }
+                    else
+                    {
+                        var selection = engines.Select(renderVoice, out lease);
+                        refusal = RenderAdmission.Refuse(_session.State, selection.NeedsIdle, selection.Error);
+                        if (refusal is not null || lease is null)
+                            auxVoices = null;
                     }
                 }
             }
@@ -172,8 +183,15 @@ public sealed partial class DaemonServer
         {
             foreach (string auxVoice in auxVoices)
             {
-                if (pinEngines.PinVoice(auxVoice) is { } auxLease)
+                if (pinEngines.PinVoice(auxVoice, out string? pinError) is { } auxLease)
+                {
                     extraLeases!.Add(auxLease);
+                }
+                else
+                {
+                    refusal ??= pinError ?? $"auxiliary voice '{auxVoice}' is not available";
+                    break;
+                }
             }
         }
         if (configReloaded) ConfigReloaded?.Invoke();

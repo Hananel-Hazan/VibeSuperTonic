@@ -166,12 +166,15 @@ public sealed class StatusTab : UserControl
             string activeBase = string.IsNullOrWhiteSpace(s.Voice)
                 ? ""
                 : VoiceId.Parse(s.Voice).WithSpeaker(null).ToString();
+            bool statusExpandsStyles = !string.IsNullOrWhiteSpace(s.Engine)
+                && EngineCapabilities.For(s.Engine).ExpandsStylesAsVoices;
             entry = installed.FirstOrDefault(v =>
                 !string.IsNullOrWhiteSpace(s.Voice)
                 && (string.Equals(v.Id, s.Voice, StringComparison.OrdinalIgnoreCase)
                     || string.Equals(VoiceId.Parse(v.Id).WithSpeaker(null).ToString(), activeBase, StringComparison.OrdinalIgnoreCase)
-                    || (string.Equals(s.Engine, "supertonic", StringComparison.OrdinalIgnoreCase)
-                        && string.Equals(v.Engine, "supertonic", StringComparison.OrdinalIgnoreCase))))
+                    || (statusExpandsStyles
+                        && EngineCapabilities.For(v.Engine).ExpandsStylesAsVoices
+                        && string.Equals(v.Engine, s.Engine, StringComparison.OrdinalIgnoreCase))))
                 ?? installed.FirstOrDefault(v => v.IsDefault);
         }
         if (entry?.SampleRate is not { } rate) return "unknown";

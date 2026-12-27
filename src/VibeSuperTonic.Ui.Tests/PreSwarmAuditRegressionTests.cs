@@ -61,4 +61,56 @@ public sealed class PreSwarmAuditRegressionTests
         var body = TestHelpers.GetPrivateField<TextBlock>(tab, "_body");
         Assert.Contains("rate curve not yet measured", body.Text!);
     }
+
+    [Fact]
+    public void MainWindow_HasAnyInstalledEngine_ignores_unsafe_Piper_directory_names()
+    {
+        using var tmp = new TempDirectory();
+        string modelsRoot = Path.Combine(tmp.Path, "models");
+        string unsafeDir = Path.Combine(modelsRoot, "piper", "my voice");
+        Directory.CreateDirectory(unsafeDir);
+        File.WriteAllText(Path.Combine(unsafeDir, "my voice.onnx"), "fake");
+        File.WriteAllText(Path.Combine(unsafeDir, "my voice.onnx.json"), "{}");
+
+        Assert.False(MainWindow.HasAnyInstalledEngine(modelsRoot));
+
+        string safeDir = Path.Combine(modelsRoot, "piper", "en_US-lessac-medium");
+        Directory.CreateDirectory(safeDir);
+        File.WriteAllText(Path.Combine(safeDir, "en_US-lessac-medium.onnx"), "fake");
+        File.WriteAllText(Path.Combine(safeDir, "en_US-lessac-medium.onnx.json"), "{}");
+
+        Assert.True(MainWindow.HasAnyInstalledEngine(modelsRoot));
+    }
+
+    [AvaloniaFact]
+    public async Task StatusTab_resolves_sample_rate_for_ExpandsStylesAsVoices_engine()
+    {
+        using var tmp = new TempDirectory();
+        var status = new StatusPayload(
+            SpeechState.Idle, false, true, "M4", "en", "0.3.2",
+            Engine: "supertonic", Precision: "fp32", ResidentModelMb: 650, MaxResidentModelMb: 1500,
+            LoadedEngines: ["supertonic"]);
+
+        var client = TestHelpers.CreateFakeClient(req => req.Verb switch
+        {
+            RequestVerb.Status => new Response { Ok = true, Status = status },
+            RequestVerb.Config => new Response { Ok = true, Config = TestHelpers.MakeConfig(tmp.Path) },
+            RequestVerb.Voices => new Response
+            {
+                Ok = true,
+                Voices = new VoicesPayload(
+                    [TestHelpers.MakeVoice("supertonic", "supertonic", "Supertonic", isDefault: false, sampleRate: 44100)],
+                    [], "/tmp/store"),
+            },
+            _ => new Response { Ok = true },
+        });
+
+        var reader = new ReaderTab(client);
+        var tab = new StatusTab(client, reader);
+        using var window = TestHelpers.HostInWindow(tab);
+        await TestHelpers.FlushAsync();
+
+        var body = TestHelpers.GetPrivateField<TextBlock>(tab, "_body");
+        Assert.Contains("44100 Hz", body.Text!);
+    }
 }
