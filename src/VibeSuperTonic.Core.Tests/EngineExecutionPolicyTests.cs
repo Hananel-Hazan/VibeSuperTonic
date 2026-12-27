@@ -275,4 +275,91 @@ public sealed class EngineExecutionPolicyTests
         Assert.Equal(ExecutionProviders.Cpu, decision.Provider);
         Assert.Contains("device reset", decision.Reason);
     }
+
+    [Fact]
+    public void DescribeWindowsBenchmarkApplicability_never_claims_yes_for_non_supertonic_engines()
+    {
+        // Supertonic: unchanged semantics.
+        Assert.Equal("yes", EngineExecutionPolicy.DescribeWindowsBenchmarkApplicability(
+            VoiceEngine.Supertonic, "fp32", gpuEligible: true, useDirectMl: true,
+            skippedForBattery: false, threadsSetByHand: false, staleReasons: []));
+
+        string stHand = EngineExecutionPolicy.DescribeWindowsBenchmarkApplicability(
+            VoiceEngine.Supertonic, "fp32", gpuEligible: true, useDirectMl: true,
+            skippedForBattery: false, threadsSetByHand: true, staleReasons: []);
+        Assert.Contains("not in force", stHand);
+        Assert.Contains("set by hand", stHand);
+
+        string stale = EngineExecutionPolicy.DescribeWindowsBenchmarkApplicability(
+            VoiceEngine.Phonon, "int8", gpuEligible: false, useDirectMl: true,
+            skippedForBattery: false, threadsSetByHand: false, staleReasons: ["CPU changed"]);
+        Assert.StartsWith("NO —", stale);
+
+        string unknown = EngineExecutionPolicy.DescribeWindowsBenchmarkApplicability(
+            VoiceEngine.Supertonic, "fp32", gpuEligible: true, useDirectMl: true,
+            skippedForBattery: false, threadsSetByHand: false, staleReasons: ["probe failed"],
+            describeFailure: "probe failed");
+        Assert.StartsWith("unknown —", unknown);
+
+        // CPU-only non-Supertonic engines (Phonon, Kokoro INT8) MUST NOT say "yes".
+        string phonon = EngineExecutionPolicy.DescribeWindowsBenchmarkApplicability(
+            VoiceEngine.Phonon, "int8", gpuEligible: false, useDirectMl: true,
+            skippedForBattery: false, threadsSetByHand: false, staleReasons: []);
+        Assert.NotEqual("yes", phonon);
+        Assert.StartsWith("no for the active voice", phonon);
+        Assert.Contains("Phonon (int8)", phonon);
+        Assert.Contains("CPU", phonon);
+
+        string kokoroInt8 = EngineExecutionPolicy.DescribeWindowsBenchmarkApplicability(
+            VoiceEngine.Kokoro, "int8", gpuEligible: false, useDirectMl: true,
+            skippedForBattery: false, threadsSetByHand: false, staleReasons: []);
+        Assert.NotEqual("yes", kokoroInt8);
+        Assert.StartsWith("no for the active voice", kokoroInt8);
+        Assert.Contains("Kokoro (int8)", kokoroInt8);
+
+        // GPU-eligible non-Supertonic engines with DirectML on AC apply provider only, NOT threads.
+        string kokoroFp32 = EngineExecutionPolicy.DescribeWindowsBenchmarkApplicability(
+            VoiceEngine.Kokoro, "fp32", gpuEligible: true, useDirectMl: true,
+            skippedForBattery: false, threadsSetByHand: false, staleReasons: []);
+        Assert.NotEqual("yes", kokoroFp32);
+        Assert.StartsWith("provider only —", kokoroFp32);
+        Assert.Contains("Kokoro (fp32)", kokoroFp32);
+
+        // GPU-eligible on battery: calls out battery skip honestly.
+        string blueBattery = EngineExecutionPolicy.DescribeWindowsBenchmarkApplicability(
+            VoiceEngine.BlueTts, "int8", gpuEligible: true, useDirectMl: true,
+            skippedForBattery: true, threadsSetByHand: false, staleReasons: []);
+        Assert.StartsWith("provider only on AC", blueBattery);
+        Assert.Contains("battery", blueBattery);
+
+        // GPU-eligible with DirectML switched off or threads set by hand: benchmark does not apply.
+        string piperDmlOff = EngineExecutionPolicy.DescribeWindowsBenchmarkApplicability(
+            VoiceEngine.Piper, "fp32", gpuEligible: true, useDirectMl: false,
+            skippedForBattery: false, threadsSetByHand: false, staleReasons: []);
+        Assert.StartsWith("no for the active voice", piperDmlOff);
+        Assert.Contains("DirectML is switched off", piperDmlOff);
+
+        string blueHand = EngineExecutionPolicy.DescribeWindowsBenchmarkApplicability(
+            VoiceEngine.BlueTts, "int8", gpuEligible: true, useDirectMl: true,
+            skippedForBattery: false, threadsSetByHand: true, staleReasons: []);
+        Assert.StartsWith("no for the active voice", blueHand);
+        Assert.Contains("set by hand", blueHand);
+    }
+
+    [Theory]
+    [InlineData("he", "שלום")]
+    [InlineData("he_IL", "שלום")]
+    [InlineData("ar", "مرحبا")]
+    [InlineData("ru-RU", "Привет")]
+    [InlineData("cmn", "你好")]
+    [InlineData("zh_CN", "你好")]
+    [InlineData("ja", "こんにちは")]
+    [InlineData("ko", "안녕")]
+    [InlineData("hi", "नमस्ते")]
+    [InlineData("en-us", "Hi.")]
+    [InlineData(null, "Hi.")]
+    public void WarmupWordForLanguage_returns_expected_native_script_word(string? lang, string expected)
+    {
+        Assert.Equal(expected, VoiceSampleText.WarmupWordForLanguage(lang));
+    }
 }

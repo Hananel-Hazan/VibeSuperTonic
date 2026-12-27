@@ -42,9 +42,12 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
     private readonly int _interOpThreads;
 
     private readonly object _gate = new();
+    private readonly BackgroundWorkTracker _backgroundDisposals = new();
     private ISynthesizer _current;
     private ExecutionDecision _decision;
     private bool _disposed;
+
+    internal TimeSpan DisposeDrainTimeout { get; set; } = BackgroundWorkTracker.DefaultDrainTimeout;
 
     public EngineGpuFallbackSynthesizer(
         string engineLabel,
@@ -437,15 +440,18 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
             old = _current;
             _current = built;
             _decision = next;
-        }
 
-        if (old is not null)
-        {
-            Task.Run(() =>
+            // Track inside _gate so a concurrent Dispose() cannot return before the
+            // failed GPU session's native teardown finishes.
+            if (old is not null)
             {
-                try { old.Dispose(); }
-                catch (Exception ex) { _log($"inference ({_engineLabel}): releasing failed GPU session failed: {ex.Message}"); }
-            });
+                ISynthesizer doomed = old;
+                _backgroundDisposals.Track(() =>
+                {
+                    try { doomed.Dispose(); }
+                    catch (Exception ex) { _log($"inference ({_engineLabel}): releasing failed GPU session failed: {ex.Message}"); }
+                });
+            }
         }
 
         _log($"inference ({_engineLabel}): {previous.Describe()} -> {next.Describe()}");
@@ -478,6 +484,7 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
             _disposed = true;
             current = _current;
         }
-        current.Dispose();
+        try { current.Dispose(); }
+        finally { _backgroundDisposals.Drain(DisposeDrainTimeout); }
     }
 }

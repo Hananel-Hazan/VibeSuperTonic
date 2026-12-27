@@ -314,4 +314,29 @@ public sealed class MultiEngineLauncherTests
         Assert.Equal(BlueTtsAssets.DefaultCfgScale, resolved.CfgScale!.Value, 2);
         Assert.Equal(1.25f, resolved.DspRate, 3);
     }
+
+    [Fact]
+    public void InferenceReport_DescribeBenchmarkApplicability_matches_non_supertonic_policies()
+    {
+        Assert.Equal("yes", VibeSuperTonic.Launcher.Integrity.InferenceReport.DescribeBenchmarkApplicability(
+            VoiceEngine.Supertonic, "fp32", gpuEligible: true, useDirectMl: true,
+            skippedForBattery: false, threadsSetByHand: false, staleReasons: []));
+
+        string phonon = VibeSuperTonic.Launcher.Integrity.InferenceReport.DescribeBenchmarkApplicability(
+            VoiceEngine.Phonon, "int8", gpuEligible: false, useDirectMl: true,
+            skippedForBattery: false, threadsSetByHand: false, staleReasons: []);
+        Assert.NotEqual("yes", phonon);
+        Assert.StartsWith("no for the active voice", phonon);
+
+        string kokoroInt8 = VibeSuperTonic.Launcher.Integrity.InferenceReport.DescribeBenchmarkApplicability(
+            VoiceEngine.Kokoro, "int8", gpuEligible: false, useDirectMl: true,
+            skippedForBattery: false, threadsSetByHand: false, staleReasons: []);
+        Assert.NotEqual("yes", kokoroInt8);
+        Assert.StartsWith("no for the active voice", kokoroInt8);
+
+        string blueTts = VibeSuperTonic.Launcher.Integrity.InferenceReport.DescribeBenchmarkApplicability(
+            VoiceEngine.BlueTts, "int8", gpuEligible: true, useDirectMl: true,
+            skippedForBattery: false, threadsSetByHand: false, staleReasons: []);
+        Assert.StartsWith("provider only —", blueTts);
+    }
 }

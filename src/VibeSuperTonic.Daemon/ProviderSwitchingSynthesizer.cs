@@ -45,12 +45,15 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
     private readonly string? _languageOverride;
 
     private readonly object _gate = new();
+    private readonly BackgroundWorkTracker _backgroundDisposals = new();
     private ISynthesizer _current;
     private ExecutionDecision _decision;
     private volatile bool _hasLoadedSession;
     private int _activeCalls;
     private bool _pendingUnlatchReevaluate;
     private bool _disposed;
+
+    internal TimeSpan DisposeDrainTimeout { get; set; } = BackgroundWorkTracker.DefaultDrainTimeout;
 
     /// <summary>
     /// The inter-op thread count the CURRENT session was built with. Held so a
@@ -198,32 +201,22 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
             if (canUnload is not null && !canUnload())
             {
                 abortedFresh = fresh;
+                TrackDisposeLocked(abortedFresh, "unused unloaded session");
             }
             else
             {
                 old = _current;
                 _current = fresh;
                 _hasLoadedSession = false;
+                TrackDisposeLocked(old, "idle session");
             }
         }
 
         if (abortedFresh is not null)
-        {
-            Task.Run(() =>
-            {
-                try { abortedFresh.Dispose(); }
-                catch { /* unused replacement */ }
-            });
             return false;
-        }
 
         if (old is not null)
         {
-            Task.Run(() =>
-            {
-                try { old.Dispose(); }
-                catch (Exception ex) { _log($"inference: releasing idle session failed: {ex.Message}"); }
-            });
             _log("inference: unloaded idle Supertonic session");
             return true;
         }
@@ -343,11 +336,7 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
             // After the swap: the old session has no callers left — the session is
             // idle and every render goes through _current — and disposing it is
             // seconds of native teardown we should not hold the gate for.
-            Task.Run(() =>
-            {
-                try { old.Dispose(); }
-                catch (Exception ex) { _log($"inference: releasing the previous session failed: {ex.Message}"); }
-            });
+            TrackDisposeLocked(old, "the previous session");
 
             _log($"inference: {previous.Describe()} -> {next.Describe()}");
             return true;
@@ -509,6 +498,44 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
             Record(Stopwatch.GetElapsedTime(started), result.Pcm.Length, result.SampleRate);
 
         return result;
+    }
+
+    /// <summary>
+    /// Run a minimal synthetic warmup inference through <see cref="WithGpuFallback{T}"/>
+    /// (so GPU kernel JIT and any broken-GPU CPU fallback happen before the first hotkey press)
+    /// without recording cold warmup timings into <c>usage-stats.json</c>.
+    /// </summary>
+    internal void Warmup(
+        string text,
+        SupertonicOptions options,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _activeCalls++;
+        }
+
+        try
+        {
+            _ = WithGpuFallback(
+                s =>
+                {
+                    var detailed = s.SynthesizeDetailed(text, options, cancellationToken);
+                    lock (_gate)
+                    {
+                        if (ReferenceEquals(_current, s))
+                            _hasLoadedSession = true;
+                    }
+                    return detailed;
+                },
+                cancellationToken);
+        }
+        finally
+        {
+            EndActiveCall();
+        }
     }
 
     public bool CanStream(SynthesisOptions options)
@@ -1011,12 +1038,9 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
             _hasLoadedSession = false;
 
             // Off the gate: tearing down a session on a wedged GPU can block, and
-            // this one is by definition on a GPU that has just failed.
-            Task.Run(() =>
-            {
-                try { old.Dispose(); }
-                catch (Exception ex) { _log($"inference: releasing the previous session failed: {ex.Message}"); }
-            });
+            // this one is by definition on a GPU that has just failed. Tracked under
+            // _gate so Dispose() drains native teardown before process exit.
+            TrackDisposeLocked(old, "the previous session");
 
             _log($"inference: {previous.Describe()} -> {next.Describe()}");
             return built;
@@ -1098,6 +1122,15 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
         }
     }
 
+    private void TrackDisposeLocked(ISynthesizer doomed, string what)
+    {
+        _backgroundDisposals.Track(() =>
+        {
+            try { doomed.Dispose(); }
+            catch (Exception ex) { _log($"inference: releasing {what} failed: {ex.Message}"); }
+        });
+    }
+
     public void Dispose()
     {
         ISynthesizer current;
@@ -1108,7 +1141,8 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
             _pendingUnlatchReevaluate = false;
             current = _current;
         }
-        current.Dispose();
+        try { current.Dispose(); }
+        finally { _backgroundDisposals.Drain(DisposeDrainTimeout); }
     }
 }
 

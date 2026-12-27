@@ -9,6 +9,16 @@ using VibeSuperTonic.Core.Synthesis.Piper;
 namespace VibeSuperTonic.Daemon;
 
 /// <summary>
+/// One lightweight synthetic warmup pass executed at the end of
+/// <see cref="EngineRegistry.PreloadAsync"/> while idle to eliminate first-press
+/// GPU kernel JIT, voice-style, and phonemizer cold stalls.
+/// </summary>
+public readonly record struct PreloadWarmupStep(
+    string Text,
+    SynthesisOptions Options,
+    bool GpuOnly = true);
+
+/// <summary>
 /// Pluggable backend factory registered with <see cref="EngineRegistry"/> for one
 /// <see cref="VoiceEngine"/>.
 ///
@@ -299,9 +309,12 @@ public class EngineRegistry : IStreamingSynthesizer
     private readonly Func<int> _maxResidentModelMb;
     private readonly Func<int> _idleUnloadSeconds;
     private readonly Func<string, string?> _precisionForVoice;
+    private readonly Func<VoiceEngine, string?, IReadOnlyList<PreloadWarmupStep>>? _resolveWarmupSteps;
     private readonly bool _evictPreviousPiperOnSelect;
 
     private readonly object _gate = new();
+    private readonly BackgroundWorkTracker _backgroundWork = new();
+    private readonly CancellationTokenSource _disposeCts = new();
     private readonly Dictionary<VoiceEngine, IEngineProvider> _providers = new();
     private readonly Dictionary<string, LoadedSlot> _slots = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _slotLoadGates = new(StringComparer.OrdinalIgnoreCase);
@@ -364,6 +377,9 @@ public class EngineRegistry : IStreamingSynthesizer
     /// <summary>Deterministic test hook invoked inside calibration kickoff after path resolution and before mutating registry state.</summary>
     internal Action<string>? BeforeCalibrationKickoffForTest { get; set; }
 
+    /// <summary>Bounded wait used by <see cref="Dispose"/> to drain off-gate background disposals and unloads.</summary>
+    internal TimeSpan BackgroundDisposeDrainTimeout { get; set; } = BackgroundWorkTracker.DefaultDrainTimeout;
+
     public EngineRegistry(
         ISynthesizer supertonic,
         PiperVoiceStore piperStore,
@@ -382,7 +398,8 @@ public class EngineRegistry : IStreamingSynthesizer
         Func<int>? phonikudRamMb = null,
         Func<Func<bool>?, bool>? tryUnloadPhonikudGuarded = null,
         Func<string?, ExecutionDecision>? resolvePiperExecution = null,
-        Func<int>? resolvePiperInterOp = null)
+        Func<int>? resolvePiperInterOp = null,
+        Func<VoiceEngine, string?, IReadOnlyList<PreloadWarmupStep>>? resolveWarmupSteps = null)
     {
         _supertonic = supertonic ?? throw new ArgumentNullException(nameof(supertonic));
         _piperStore = piperStore ?? throw new ArgumentNullException(nameof(piperStore));
@@ -393,6 +410,7 @@ public class EngineRegistry : IStreamingSynthesizer
         _maxResidentModelMb = maxResidentModelMb ?? (() => DefaultMaxResidentModelMb);
         _idleUnloadSeconds = idleUnloadSeconds ?? (() => DefaultIdleUnloadSeconds);
         _precisionForVoice = precisionForVoice ?? (_ => null);
+        _resolveWarmupSteps = resolveWarmupSteps;
         _evictPreviousPiperOnSelect = evictPreviousPiperOnSelect;
         _current = supertonic;
         _lastActivityMs = _nowMs();
@@ -967,7 +985,7 @@ public class EngineRegistry : IStreamingSynthesizer
                     if (ownsBuilt)
                     {
                         ownsBuilt = false;
-                        DisposeAsyncOffGate(built, $"removed {targetSlotKey}");
+                        DisposeOutsideGate(built, $"removed {targetSlotKey}");
                     }
                     return new Selection(false, 0,
                         $"{EngineCapabilities.For(provider.Engine).DisplayName} voice '{effectiveId.Bare}' is no longer installed.");
@@ -1012,7 +1030,7 @@ public class EngineRegistry : IStreamingSynthesizer
                             if (ownsBuilt)
                             {
                                 ownsBuilt = false;
-                                DisposeAsyncOffGate(built, $"removed {targetSlotKey}");
+                                DisposeOutsideGate(built, $"removed {targetSlotKey}");
                             }
                             return new Selection(false, 0,
                                 $"{EngineCapabilities.For(provider.Engine).DisplayName} voice '{effectiveId.Bare}' is no longer installed.");
@@ -1055,7 +1073,7 @@ public class EngineRegistry : IStreamingSynthesizer
                     if (ownsBuilt)
                     {
                         ownsBuilt = false;
-                        DisposeAsyncOffGate(built, $"disposed {slot.SlotKey}");
+                        DisposeSyncOffGate(built, $"disposed {slot.SlotKey}");
                     }
                     return new Selection(false, 0, "the engine registry has been shut down");
                 }
@@ -1065,7 +1083,7 @@ public class EngineRegistry : IStreamingSynthesizer
                     if (ownsBuilt)
                     {
                         ownsBuilt = false;
-                        DisposeAsyncOffGate(built, $"retry-exhausted {slot.SlotKey}");
+                        DisposeOutsideGate(built, $"retry-exhausted {slot.SlotKey}");
                     }
                     return new Selection(false, 0,
                         $"the voice store kept changing while loading '{effectiveId.Bare}'; please retry.");
@@ -1076,7 +1094,7 @@ public class EngineRegistry : IStreamingSynthesizer
                     if (ownsBuilt)
                     {
                         ownsBuilt = false;
-                        DisposeAsyncOffGate(built, $"unused {slot.SlotKey}");
+                        DisposeOutsideGate(built, $"unused {slot.SlotKey}");
                     }
                     return NeedsIdleSelection(busyCurrent, busyCachedRate, requestedId);
                 }
@@ -1428,7 +1446,7 @@ public class EngineRegistry : IStreamingSynthesizer
                     if (ownsBuilt)
                     {
                         ownsBuilt = false;
-                        DisposeAsyncOffGate(built, $"removed {slotKey}");
+                        DisposeOutsideGate(built, $"removed {slotKey}");
                     }
                     throw new InvalidOperationException(
                         $"{EngineCapabilities.For(provider.Engine).DisplayName} voice '{voice.Bare}' is no longer installed.");
@@ -1469,7 +1487,7 @@ public class EngineRegistry : IStreamingSynthesizer
                             if (ownsBuilt)
                             {
                                 ownsBuilt = false;
-                                DisposeAsyncOffGate(built, $"removed {slotKey}");
+                                DisposeOutsideGate(built, $"removed {slotKey}");
                             }
                             throw new InvalidOperationException(
                                 $"{EngineCapabilities.For(provider.Engine).DisplayName} voice '{voice.Bare}' is no longer installed.");
@@ -1514,7 +1532,7 @@ public class EngineRegistry : IStreamingSynthesizer
                     if (ownsBuilt)
                     {
                         ownsBuilt = false;
-                        DisposeAsyncOffGate(built, $"disposed {slot.SlotKey}");
+                        DisposeSyncOffGate(built, $"disposed {slot.SlotKey}");
                     }
                     throw new ObjectDisposedException(nameof(EngineRegistry));
                 }
@@ -1524,7 +1542,7 @@ public class EngineRegistry : IStreamingSynthesizer
                     if (ownsBuilt)
                     {
                         ownsBuilt = false;
-                        DisposeAsyncOffGate(built, $"retry-exhausted {slot.SlotKey}");
+                        DisposeOutsideGate(built, $"retry-exhausted {slot.SlotKey}");
                     }
                     throw new InvalidOperationException(
                         $"The voice store kept changing while loading '{voice.Bare}'; please retry.");
@@ -1884,21 +1902,29 @@ public class EngineRegistry : IStreamingSynthesizer
         return unloaded;
     }
 
-    private static void ScheduleIdleMemoryTrim()
+    private void ScheduleIdleMemoryTrim()
     {
-        Task.Run(() =>
+        lock (_gate)
         {
-            try
+            if (_disposed) return;
+            _backgroundWork.Track(() =>
             {
-                // Brief pause so any concurrent DisposeAsyncOffGate finishes releasing native ORT buffers.
-                Thread.Sleep(150);
-                GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-                GC.WaitForPendingFinalizers();
-                GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-                TrimLinuxMallocArena();
-            }
-            catch { /* best-effort OS memory return */ }
-        });
+                try
+                {
+                    // Brief pause so any concurrent DisposeAsyncOffGate finishes releasing native ORT buffers,
+                    // waking immediately when Dispose() cancels _disposeCts.
+                    if (_disposeCts.Token.WaitHandle.WaitOne(150) || Volatile.Read(ref _disposed))
+                        return;
+                    GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                    GC.WaitForPendingFinalizers();
+                    if (Volatile.Read(ref _disposed)) return;
+                    GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                    if (!Volatile.Read(ref _disposed))
+                        TrimLinuxMallocArena();
+                }
+                catch { /* best-effort OS memory return */ }
+            });
+        }
     }
 
     private static void TrimLinuxMallocArena()
@@ -1948,91 +1974,91 @@ public class EngineRegistry : IStreamingSynthesizer
                 _retiredExternals.Remove(VoiceEngine.Piper);
                 _externalUseGeneration[VoiceEngine.Piper] = _externalUseGeneration.GetValueOrDefault(VoiceEngine.Piper) + 1;
             }
-        }
-        CancelCalibrationOffGate(prev);
 
-        _ = Task.Run(() =>
-        {
-            ISynthesizer? built = null;
-            try
+            _backgroundWork.Track(() =>
             {
-                cts.Token.ThrowIfCancellationRequested();
-                progress?.Invoke($"calibrating {voiceId} — measuring its rate curve");
-                built = _buildPiper(modelPath);
-                var innerBuilt = built is IExecutionDecisionSource execSrc ? execSrc.InnerSynthesizer : built;
-                var voice = (innerBuilt as Onnx.Ort.PiperSynthesizer)?.Voice ?? _piperStore.Config(voiceId);
-                if (voice is null)
+                ISynthesizer? built = null;
+                try
                 {
-                    _log($"calibrate: '{voiceId}' has no readable voice config");
-                    return;
-                }
-
-                // Cover hand-built fake synthesizers whose config wasn't readable until _buildPiper ran.
-                if (!usesExternal && voice.IsPhonikud)
-                {
-                    lock (_gate)
+                    cts.Token.ThrowIfCancellationRequested();
+                    progress?.Invoke($"calibrating {voiceId} — measuring its rate curve");
+                    built = _buildPiper(modelPath);
+                    var innerBuilt = built is IExecutionDecisionSource execSrc ? execSrc.InnerSynthesizer : built;
+                    var voice = (innerBuilt as Onnx.Ort.PiperSynthesizer)?.Voice ?? _piperStore.Config(voiceId);
+                    if (voice is null)
                     {
-                        if (!_disposed)
-                        {
-                            usesExternal = true;
-                            _pinnedExternals[VoiceEngine.Piper] = _pinnedExternals.GetValueOrDefault(VoiceEngine.Piper) + 1;
-                            _retiredExternals.Remove(VoiceEngine.Piper);
-                            _externalUseGeneration[VoiceEngine.Piper] = _externalUseGeneration.GetValueOrDefault(VoiceEngine.Piper) + 1;
-                        }
-                    }
-                }
-
-                string probeText = PiperCalibrator.ProbeTextFor(voice, voiceId);
-                var curve = PiperCalibrator.Measure(
-                    scale => AverageSeconds(built, voiceId, voice, scale, probeText, cts.Token),
-                    DateTimeOffset.UtcNow,
-                    voice.LengthScale,
-                    probeText: probeText,
-                    cancellationToken: cts.Token);
-
-                if (!MaySaveCalibration(voiceId, modelPath, path, cts))
-                {
-                    _log($"calibrate: '{voiceId}' cancelled before save — voice was removed");
-                    return;
-                }
-
-                BeforeCalibrationSaveForTest?.Invoke(voiceId);
-
-                if (curve.TrySave(path, out string? error))
-                {
-                    if (!MaySaveCalibration(voiceId, modelPath, path, cts))
-                    {
-                        try { if (File.Exists(path)) File.Delete(path); } catch { }
-                        _log($"calibrate: '{voiceId}' cancelled during save — cleaned up {path}");
+                        _log($"calibrate: '{voiceId}' has no readable voice config");
                         return;
                     }
-                    _log($"calibrate: '{voiceId}' delivers up to {curve.MaxRate:F2}x, " +
-                         $"{curve.Points.Count} points, saved to {path}");
-                    progress?.Invoke($"calibrated {voiceId} — up to {curve.MaxRate:F2}x");
+
+                    // Cover hand-built fake synthesizers whose config wasn't readable until _buildPiper ran.
+                    if (!usesExternal && voice.IsPhonikud)
+                    {
+                        lock (_gate)
+                        {
+                            if (!_disposed)
+                            {
+                                usesExternal = true;
+                                _pinnedExternals[VoiceEngine.Piper] = _pinnedExternals.GetValueOrDefault(VoiceEngine.Piper) + 1;
+                                _retiredExternals.Remove(VoiceEngine.Piper);
+                                _externalUseGeneration[VoiceEngine.Piper] = _externalUseGeneration.GetValueOrDefault(VoiceEngine.Piper) + 1;
+                            }
+                        }
+                    }
+
+                    string probeText = PiperCalibrator.ProbeTextFor(voice, voiceId);
+                    var curve = PiperCalibrator.Measure(
+                        scale => AverageSeconds(built, voiceId, voice, scale, probeText, cts.Token),
+                        DateTimeOffset.UtcNow,
+                        voice.LengthScale,
+                        probeText: probeText,
+                        cancellationToken: cts.Token);
+
+                    if (!MaySaveCalibration(voiceId, modelPath, path, cts))
+                    {
+                        _log($"calibrate: '{voiceId}' cancelled before save — voice was removed");
+                        return;
+                    }
+
+                    BeforeCalibrationSaveForTest?.Invoke(voiceId);
+
+                    if (curve.TrySave(path, out string? error))
+                    {
+                        if (!MaySaveCalibration(voiceId, modelPath, path, cts))
+                        {
+                            try { if (File.Exists(path)) File.Delete(path); } catch { }
+                            _log($"calibrate: '{voiceId}' cancelled during save — cleaned up {path}");
+                            return;
+                        }
+                        _log($"calibrate: '{voiceId}' delivers up to {curve.MaxRate:F2}x, " +
+                             $"{curve.Points.Count} points, saved to {path}");
+                        progress?.Invoke($"calibrated {voiceId} — up to {curve.MaxRate:F2}x");
+                    }
+                    else
+                    {
+                        _log($"calibrate: measured '{voiceId}' but could not save it to {path}: {error}");
+                        progress?.Invoke($"measured {voiceId} but could not save the curve: {error}");
+                    }
                 }
-                else
+                catch (OperationCanceledException)
                 {
-                    _log($"calibrate: measured '{voiceId}' but could not save it to {path}: {error}");
-                    progress?.Invoke($"measured {voiceId} but could not save the curve: {error}");
+                    _log($"calibrate: '{voiceId}' cancelled");
                 }
-            }
-            catch (OperationCanceledException)
-            {
-                _log($"calibrate: '{voiceId}' cancelled");
-            }
-            catch (Exception ex)
-            {
-                _log($"calibrate: could not measure '{voiceId}': {ex.GetType().Name}: " +
-                     $"{ex.Message.Split('\n')[0].Trim()}");
-            }
-            finally
-            {
-                (built as IDisposable)?.Dispose();
-                if (usesExternal)
-                    ReleaseExternalPin(VoiceEngine.Piper);
-                ReleaseCalibrationToken(voiceId, cts);
-            }
-        });
+                catch (Exception ex)
+                {
+                    _log($"calibrate: could not measure '{voiceId}': {ex.GetType().Name}: " +
+                         $"{ex.Message.Split('\n')[0].Trim()}");
+                }
+                finally
+                {
+                    (built as IDisposable)?.Dispose();
+                    if (usesExternal)
+                        ReleaseExternalPin(VoiceEngine.Piper);
+                    ReleaseCalibrationToken(voiceId, cts);
+                }
+            });
+        }
+        CancelCalibrationOffGate(prev);
 
         return true;
     }
@@ -2188,7 +2214,7 @@ public class EngineRegistry : IStreamingSynthesizer
             _externalUseGeneration[VoiceEngine.Piper] = _externalUseGeneration.GetValueOrDefault(VoiceEngine.Piper) + 1;
         }
 
-        _ = Task.Run(() =>
+        _backgroundWork.Track(() =>
         {
             try
             {
@@ -2316,7 +2342,6 @@ public class EngineRegistry : IStreamingSynthesizer
 
     private void ReleaseExternalPin(VoiceEngine engine)
     {
-        ExternalUnloadRequest? retiredExternal = null;
         lock (_gate)
         {
             if (_pinnedExternals.TryGetValue(engine, out int extCount))
@@ -2324,12 +2349,13 @@ public class EngineRegistry : IStreamingSynthesizer
                 if (extCount <= 1)
                 {
                     _pinnedExternals.Remove(engine);
-                    if (_retiredExternals.Remove(engine)
+                    if (!_disposed
+                        && _retiredExternals.Remove(engine)
                         && _providers.TryGetValue(engine, out var prov)
                         && prov.IsExternalResident()
                         && !IsExternalResourceInUseLocked(engine, protectedSlotKey: null, busy: false))
                     {
-                        retiredExternal = CreateEvictionUnloadRequestLocked(prov);
+                        TrackExternalUnloadLocked(CreateEvictionUnloadRequestLocked(prov));
                     }
                 }
                 else
@@ -2338,9 +2364,6 @@ public class EngineRegistry : IStreamingSynthesizer
                 }
             }
         }
-
-        if (retiredExternal is { } req)
-            UnloadExternalAsyncOffGate(req);
     }
 
     private void Release(
@@ -2351,7 +2374,6 @@ public class EngineRegistry : IStreamingSynthesizer
         bool touchActivity = false,
         VoiceEngine engineKind = VoiceEngine.Unspecified)
     {
-        ExternalUnloadRequest? retiredExternal = null;
         lock (_gate)
         {
             if (touchActivity && !_disposed)
@@ -2366,12 +2388,13 @@ public class EngineRegistry : IStreamingSynthesizer
                 if (extCount <= 1)
                 {
                     _pinnedExternals.Remove(extEng);
-                    if (_retiredExternals.Remove(extEng)
+                    if (!_disposed
+                        && _retiredExternals.Remove(extEng)
                         && _providers.TryGetValue(extEng, out var prov)
                         && prov.IsExternalResident()
                         && !IsExternalResourceInUseLocked(extEng, protectedSlotKey: null, busy: false))
                     {
-                        retiredExternal = CreateEvictionUnloadRequestLocked(prov);
+                        TrackExternalUnloadLocked(CreateEvictionUnloadRequestLocked(prov));
                     }
                 }
                 else
@@ -2409,14 +2432,12 @@ public class EngineRegistry : IStreamingSynthesizer
                 }
             }
         }
-
-        if (retiredExternal is { } req)
-            UnloadExternalAsyncOffGate(req);
     }
 
-    private void UnloadExternalAsyncOffGate(ExternalUnloadRequest req)
+    /// <summary>Caller holds <c>_gate</c> and has verified <c>!_disposed</c>.</summary>
+    private void TrackExternalUnloadLocked(ExternalUnloadRequest req)
     {
-        Task.Run(() =>
+        _backgroundWork.Track(() =>
         {
             try { TryUnloadExternalGuarded(req); }
             catch (Exception ex) { _log($"engine: unloading '{req.Provider.ExternalResidentName}' failed: {ex.Message}"); }
@@ -2466,17 +2487,38 @@ public class EngineRegistry : IStreamingSynthesizer
             return;
         }
 
-        DisposeAsyncOffGate(synth, what);
+        TrackDisposeLocked(synth, what);
     }
 
-    private void DisposeAsyncOffGate(ISynthesizer synth, string what)
+    /// <summary>Caller holds <c>_gate</c>. Queues tracked off-gate native teardown so <see cref="Dispose"/> drains it.</summary>
+    private void TrackDisposeLocked(ISynthesizer synth, string what)
     {
-        Task.Run(() =>
+        _backgroundWork.Track(() => DisposeSyncOffGate(synth, what));
+    }
+
+    /// <summary>Caller does NOT hold <c>_gate</c>. Tracks off-gate disposal if live, else disposes synchronously.</summary>
+    private void DisposeOutsideGate(ISynthesizer synth, string what)
+    {
+        lock (_gate)
         {
-            try { synth.Dispose(); }
-            catch (Exception ex) { _log($"engine: releasing {what} failed: {ex.Message}"); }
-            finally { TrimLinuxMallocArena(); }
-        });
+            if (!_disposed)
+            {
+                TrackDisposeLocked(synth, what);
+                return;
+            }
+        }
+        DisposeSyncOffGate(synth, what);
+    }
+
+    private void DisposeSyncOffGate(ISynthesizer synth, string what)
+    {
+        try { synth.Dispose(); }
+        catch (Exception ex) { _log($"engine: releasing {what} failed: {ex.Message}"); }
+        finally
+        {
+            if (!Volatile.Read(ref _disposed))
+                TrimLinuxMallocArena();
+        }
     }
 
     // ----------------------------------------- IStreamingSynthesizer, delegated
@@ -2659,12 +2701,14 @@ public class EngineRegistry : IStreamingSynthesizer
     public async Task PreloadAsync(CancellationToken cancellationToken = default)
     {
         ISynthesizer current;
+        VoiceEngine activeEngine;
         string? activeVoiceBare;
         VoiceEngine? pinnedExternal = null;
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             current = _current;
+            activeEngine = _currentEngine;
             activeVoiceBare = _currentVoiceBare;
             _pins[current] = _pins.GetValueOrDefault(current) + 1;
             bool usesExternal = _currentEngine == VoiceEngine.Supertonic
@@ -2697,25 +2741,53 @@ public class EngineRegistry : IStreamingSynthesizer
                 }
                 catch (OperationCanceledException) { throw; }
                 catch { /* non-fatal: first Synthesize falls back cleanly to full prefill */ }
+                return;
             }
-            // For Kokoro on a GPU provider (CUDA / OpenVINO / WebGPU), run a tiny 1-word
-            // warmup pass while idle so cuDNN/GPU kernel compilation, the Misaki lexicon,
-            // and the active voice style pack finish in the background instead of adding
-            // ~350 ms to the user's very first hotkey press. Runs through `current` (the
-            // GPU fallback wrapper) so broken-GPU runtime kernel faults also recover
-            // automatically before the first press.
-            else if (inner is Onnx.Shared.Kokoro.KokoroSynthesizer
-                     && current is IExecutionDecisionSource kokoroSrc
-                     && ExecutionProviders.IsGpu(kokoroSrc.CurrentDecision.Provider)
-                     && !string.IsNullOrWhiteSpace(activeVoiceBare)
-                     && _sessionIdle() == SpeechStateProbe.Idle)
+
+            // For GPU-accelerated engines (Kokoro, BlueTTS, Piper, Supertonic) and BlueTTS
+            // lazy phonemizers (polyg2p / RenikudPlus), run minimal 1-word / 1-step warmup
+            // pass(es) while idle through `current` (the GPU fallback wrapper) so cuDNN/CUDA
+            // kernel compilation, voice styles, and phonemizers finish in the background and
+            // broken-GPU runtime faults recover automatically before the first hotkey press.
+            IReadOnlyList<PreloadWarmupStep>? steps = _resolveWarmupSteps?.Invoke(activeEngine, activeVoiceBare);
+            if (steps is null
+                && inner is Onnx.Shared.Kokoro.KokoroSynthesizer
+                && !string.IsNullOrWhiteSpace(activeVoiceBare))
             {
+                string lang = KokoroVocab.LanguageFromVoiceId(activeVoiceBare);
+                steps =
+                [
+                    new PreloadWarmupStep(
+                        VoiceSampleText.WarmupWordForLanguage(lang),
+                        new KokoroOptions(activeVoiceBare, lang, Speed: 1.0f, SilenceSeconds: 0f),
+                        GpuOnly: true),
+                ];
+            }
+
+            if (steps is not { Count: > 0 })
+                return;
+
+            foreach (var step in steps)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (_sessionIdle() != SpeechStateProbe.Idle)
+                    break;
+
+                if (step.GpuOnly && !IsRunningOnGpu(current, activeEngine))
+                    continue;
+
                 try
                 {
-                    string lang = KokoroVocab.LanguageFromVoiceId(activeVoiceBare);
-                    var warmOpts = new KokoroOptions(activeVoiceBare, lang, Speed: 1.0f, SilenceSeconds: 0f);
-                    await Task.Run(() => _ = current.SynthesizeDetailed("Hi.", warmOpts, cancellationToken), cancellationToken)
-                        .ConfigureAwait(false);
+                    if (current is ProviderSwitchingSynthesizer switcher && step.Options is SupertonicOptions stOpts)
+                    {
+                        await Task.Run(() => switcher.Warmup(step.Text, stOpts, cancellationToken), cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await Task.Run(() => _ = current.SynthesizeDetailed(step.Text, step.Options, cancellationToken), cancellationToken)
+                            .ConfigureAwait(false);
+                    }
                 }
                 catch (OperationCanceledException) { throw; }
                 catch { /* non-fatal: first real utterance still runs cleanly */ }
@@ -2727,10 +2799,19 @@ public class EngineRegistry : IStreamingSynthesizer
         }
     }
 
+    private bool IsRunningOnGpu(ISynthesizer current, VoiceEngine activeEngine)
+    {
+        if (current is IExecutionDecisionSource execSrc)
+            return ExecutionProviders.IsGpu(execSrc.CurrentDecision.Provider);
+        if (current is ProviderSwitchingSynthesizer switcher)
+            return ExecutionProviders.IsGpu(switcher.Decision.Provider);
+
+        var (dec, _) = ResolveExecutionFor(activeEngine);
+        return dec is not null && ExecutionProviders.IsGpu(dec.Provider);
+    }
+
     public void Dispose()
     {
-        try { _idleTimer?.Dispose(); } catch { }
-
         List<ISynthesizer> release = [];
         CancellationTokenSource[] calibrations;
         lock (_gate)
@@ -2758,6 +2839,19 @@ public class EngineRegistry : IStreamingSynthesizer
             _currentSampleRate = 0;
         }
 
+        try { _disposeCts.Cancel(); } catch { }
+
+        if (_idleTimer is not null)
+        {
+            try
+            {
+                using var timerDone = new ManualResetEvent(false);
+                if (_idleTimer.Dispose(timerDone))
+                    timerDone.WaitOne(BackgroundDisposeDrainTimeout);
+            }
+            catch { }
+        }
+
         foreach (var cts in calibrations)
         {
             try { cts.Cancel(); } catch { }
@@ -2766,6 +2860,12 @@ public class EngineRegistry : IStreamingSynthesizer
         foreach (var synth in release)
         {
             try { synth.Dispose(); } catch { /* going away either way */ }
+        }
+
+        bool drained = _backgroundWork.Drain(BackgroundDisposeDrainTimeout);
+        if (drained)
+        {
+            try { _disposeCts.Dispose(); } catch { }
         }
     }
 

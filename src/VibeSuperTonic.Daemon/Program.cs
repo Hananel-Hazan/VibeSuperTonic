@@ -421,7 +421,8 @@ using var engines = new EngineRegistry(
     tryUnloadPhonikudGuarded: canUnload => phonikudPhonemizer.TryUnloadWhenIdle(canUnload),
     phonikudRamMb: () => phonikudPhonemizer.ResidentRamMb,
     resolvePiperExecution: p => executionCoordinator.Decide(VoiceEngine.Piper, p),
-    resolvePiperInterOp: () => executionCoordinator.InterOpThreads);
+    resolvePiperInterOp: () => executionCoordinator.InterOpThreads,
+    resolveWarmupSteps: (eng, bare) => config.BuildStartupWarmupSteps(eng, bare, voice, language));
 
 // ------------------------------------------------------------ Kokoro & Phonon
 //

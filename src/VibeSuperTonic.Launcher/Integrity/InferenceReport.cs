@@ -151,14 +151,17 @@ internal sealed class InferenceReport
         string providerText;
         string providerWhy;
         string threadsText;
+        string activePrecision = EngineCapabilities.For(activeEngine).ResolvePrecision(resolvedForVoice.Precision);
+        bool gpuEligible = true;
+        bool skippedForBattery = decision.SkippedForBattery;
 
         if (activeEngine != VoiceEngine.Supertonic)
         {
             string modelsRoot = MachineFacts.ModelsRoot;
-            string precision = ResolveInstalledPrecision(activeEngine, modelsRoot, resolvedForVoice.Precision);
-            bool gpuEligible = EngineExecutionPolicy.IsGpuEligible(activeEngine, precision, ExecutionProviders.DirectMl);
+            activePrecision = ResolveInstalledPrecision(activeEngine, modelsRoot, resolvedForVoice.Precision);
+            gpuEligible = EngineExecutionPolicy.IsGpuEligible(activeEngine, activePrecision, ExecutionProviders.DirectMl);
             useDml = decision.Provider == ExecutionProviders.DirectMl && gpuEligible;
-            bool skippedForBattery = gpuEligible && decision.SkippedForBattery;
+            skippedForBattery = gpuEligible && decision.SkippedForBattery;
 
             threads = byHand
                 ? resolvedForVoice.OnnxThreads
@@ -181,7 +184,7 @@ internal sealed class InferenceReport
                             ? "from settings"
                             : $"benchmark {ShortDate(stored!.MeasuredUtc)}";
 
-            configured.Add(new("Active engine", $"{EngineCapabilities.For(activeEngine).DisplayName} ({precision})"));
+            configured.Add(new("Active engine", $"{EngineCapabilities.For(activeEngine).DisplayName} ({activePrecision})"));
         }
         else
         {
@@ -254,16 +257,16 @@ internal sealed class InferenceReport
                 $"{stored.Provider.ToUpperInvariant()}, {pick}, measured {ShortDate(stored.MeasuredUtc)}"
               + $" on {stored.Machine.Cpu} ({stored.Machine.LogicalProcessors} logical processors)"));
 
-            if (stale.Count > 0)
-                configured.Add(new("  Applies here?",
-                    describeFailure is null
-                        ? $"NO — {string.Join("; ", stale)}"
-                        : $"unknown — {stale[0]}"));
-            else if (byHand)
-                configured.Add(new("  Applies here?",
-                    "yes, but it is not in force — ONNX threads is set by hand, which wins by design"));
-            else
-                configured.Add(new("  Applies here?", "yes"));
+            configured.Add(new("  Applies here?",
+                DescribeBenchmarkApplicability(
+                    activeEngine,
+                    activePrecision,
+                    gpuEligible,
+                    settings.UseDirectML,
+                    skippedForBattery,
+                    byHand,
+                    stale,
+                    describeFailure)));
 
             // The band and the noise it was measured through. This is the pair W1
             // exists to keep honest: a pick made inside a band narrower than the
@@ -366,6 +369,25 @@ internal sealed class InferenceReport
     /// <summary>The date half of a round-trip UTC stamp, for a human reading a row.</summary>
     private static string ShortDate(string measuredUtc) =>
         measuredUtc.Length >= 10 ? measuredUtc[..10] : measuredUtc;
+
+    internal static string DescribeBenchmarkApplicability(
+        VoiceEngine activeEngine,
+        string? precision,
+        bool gpuEligible,
+        bool useDirectMl,
+        bool skippedForBattery,
+        bool threadsSetByHand,
+        IReadOnlyList<string> staleReasons,
+        string? describeFailure = null) =>
+        EngineExecutionPolicy.DescribeWindowsBenchmarkApplicability(
+            activeEngine,
+            precision,
+            gpuEligible,
+            useDirectMl,
+            skippedForBattery,
+            threadsSetByHand,
+            staleReasons,
+            describeFailure);
 
     private static string ResolveInstalledPrecision(VoiceEngine engine, string modelsRoot, string? requestedPrecision) => engine switch
     {

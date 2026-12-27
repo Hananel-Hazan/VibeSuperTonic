@@ -78,6 +78,23 @@ public static class VoiceSampleText
         };
     }
 
+    /// <summary>
+    /// Minimal single-word warmup prompt in the voice's native script so startup GPU/phonemizer
+    /// warmup produces non-empty phonemes across every supported engine and language.
+    /// </summary>
+    public static string WarmupWordForLanguage(string? languageCode) =>
+        NormalizePrimary(languageCode) switch
+        {
+            "he" or "iw" or "yi" => "שלום",
+            "ar" => "مرحبا",
+            "ru" or "uk" => "Привет",
+            "zh" or "cmn" => "你好",
+            "ja" => "こんにちは",
+            "ko" => "안녕",
+            "hi" => "नमस्ते",
+            _ => "Hi.",
+        };
+
     /// <summary>Extract the lowercase primary ISO 639-1 tag from codes like <c>"he_IL"</c>, <c>"en-GB"</c>, <c>"he"</c>.</summary>
     public static string? NormalizePrimary(string? languageCode)
     {

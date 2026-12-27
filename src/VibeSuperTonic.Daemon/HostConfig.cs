@@ -1406,6 +1406,187 @@ public sealed class HostConfig
             s.SynthesisSilenceSec);
     }
 
+    /// <summary>
+    /// Build minimal 1-word / 1-step startup warmup passes for the active engine so
+    /// first-press GPU kernel JIT, voice-style loading, and BlueTTS lazy phonemizers
+    /// finish during background preload rather than stalling the user's first hotkey press.
+    /// </summary>
+    public IReadOnlyList<PreloadWarmupStep> BuildStartupWarmupSteps(
+        VoiceEngine activeEngine,
+        string? activeVoiceBare,
+        string? voiceOverride = null,
+        string? languageOverride = null)
+    {
+        var state = _state;
+        switch (activeEngine)
+        {
+            case VoiceEngine.Kokoro:
+            {
+                if (string.IsNullOrWhiteSpace(activeVoiceBare)) return [];
+                string lang = KokoroLanguageForVoice(activeVoiceBare);
+                return
+                [
+                    new PreloadWarmupStep(
+                        VoiceSampleText.WarmupWordForLanguage(lang),
+                        new KokoroOptions(activeVoiceBare, lang, Speed: 1.0f, SilenceSeconds: 0f),
+                        GpuOnly: true),
+                ];
+            }
+
+            case VoiceEngine.Piper:
+            {
+                if (string.IsNullOrWhiteSpace(activeVoiceBare)) return [];
+                var cfg = PiperVoices.Config(activeVoiceBare);
+                if (cfg is null) return [];
+                string word = cfg.IsPhonikud
+                    ? "שלום"
+                    : VoiceSampleText.WarmupWordForLanguage(cfg.LanguageCode);
+                return
+                [
+                    new PreloadWarmupStep(
+                        word,
+                        new PiperOptions(
+                            activeVoiceBare,
+                            LengthScale: cfg.LengthScale,
+                            NoiseScale: cfg.NoiseScale,
+                            NoiseW: cfg.NoiseW,
+                            SpeakerId: 0,
+                            SilenceSeconds: 0f),
+                        GpuOnly: true),
+                ];
+            }
+
+            case VoiceEngine.BlueTts:
+            {
+                if (string.IsNullOrWhiteSpace(activeVoiceBare)) return [];
+                string qualified = VoiceId.ForBlueTts(activeVoiceBare).ToString();
+                var scoped = SettingsFor(state, qualified);
+                string rawLang = !string.IsNullOrWhiteSpace(languageOverride)
+                    ? languageOverride.Trim()
+                    : LanguageForVoice(state, qualified, scoped);
+                string activeLang = BlueTtsAssets.NormalizeModelLanguage(rawLang);
+                float cfgScale = Math.Clamp(
+                    scoped.CfgScale, (float)KnobRanges.CfgScaleMin, (float)KnobRanges.CfgScaleMax);
+
+                bool hasHebrewPack = BlueTtsVoices.HasHebrewPack;
+                bool warmHebrew = hasHebrewPack && IsHebrewConfiguredForBlueTts(state, qualified, activeLang);
+                string? nonHebrewLang = activeLang != "he"
+                    ? activeLang
+                    : (IsNonHebrewConfiguredForBlueTts(state, qualified) ? "en" : null);
+
+                PreloadWarmupStep StepFor(string lang) => new(
+                    VoiceSampleText.WarmupWordForLanguage(lang),
+                    new BlueTtsOptions(
+                        activeVoiceBare,
+                        Language: lang,
+                        TotalStep: 1,
+                        Speed: 1.0f,
+                        CfgScale: cfgScale,
+                        AllowInlineCodeSwitch: false,
+                        SilenceSeconds: 0f),
+                    GpuOnly: false);
+
+                var steps = new List<PreloadWarmupStep>(2);
+                if (activeLang == "he")
+                {
+                    if (warmHebrew) steps.Add(StepFor("he"));
+                    if (nonHebrewLang is not null) steps.Add(StepFor(nonHebrewLang));
+                    if (steps.Count == 0) steps.Add(StepFor("en"));
+                }
+                else
+                {
+                    steps.Add(StepFor(nonHebrewLang ?? "en"));
+                    if (warmHebrew) steps.Add(StepFor("he"));
+                }
+                return steps;
+            }
+
+            case VoiceEngine.Supertonic:
+            {
+                string? bare = ResolveInstalledSupertonicWarmupVoice(state, voiceOverride);
+                if (bare is null) return [];
+                var scoped = SettingsFor(state, VoiceId.ForSupertonic(bare).ToString());
+                string lang = SupertonicLanguages.Normalize(
+                    !string.IsNullOrWhiteSpace(languageOverride) ? languageOverride : scoped.Language);
+                return
+                [
+                    new PreloadWarmupStep(
+                        VoiceSampleText.WarmupWordForLanguage(lang),
+                        new SupertonicOptions(bare, lang, TotalStep: 1, Speed: 1.0f, SilenceSeconds: 0f),
+                        GpuOnly: true),
+                ];
+            }
+
+            default:
+                return [];
+        }
+    }
+
+    private bool IsHebrewConfiguredForBlueTts(ConfigState state, string activeBlueTtsVoice, string activeLang)
+    {
+        if (string.Equals(activeLang, "he", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (!state.Settings.AutoDetectLanguage)
+            return false;
+
+        string? mapped = ScriptDetector.LookupLanguageVoice(
+            state.Settings.LanguageVoices, "he", ScriptDetector.Hebr);
+        if (!string.IsNullOrWhiteSpace(mapped))
+        {
+            string target = IsMappedVoiceAvailable(state, activeBlueTtsVoice, mapped)
+                ? mapped.Trim()
+                : ResolveFallbackVoice(state, activeBlueTtsVoice, "he");
+            return ResolveEngine(state, target) == VoiceEngine.BlueTts;
+        }
+
+        // Unmapped Hebrew with AutoDetectLanguage + active BlueTTS voice + Hebrew pack installed
+        // routes to the active BlueTTS voice in ChooseUnmappedVoice.
+        return true;
+    }
+
+    private bool IsNonHebrewConfiguredForBlueTts(ConfigState state, string activeBlueTtsVoice)
+    {
+        if (!state.Settings.AutoDetectLanguage)
+            return false;
+
+        string? mapped = ScriptDetector.LookupLanguageVoice(
+            state.Settings.LanguageVoices, "en", ScriptDetector.Latn);
+        if (!string.IsNullOrWhiteSpace(mapped))
+        {
+            string target = IsMappedVoiceAvailable(state, activeBlueTtsVoice, mapped)
+                ? mapped.Trim()
+                : ResolveFallbackVoice(state, activeBlueTtsVoice, "en");
+            return ResolveEngine(state, target) == VoiceEngine.BlueTts;
+        }
+
+        return true;
+    }
+
+    private string? ResolveInstalledSupertonicWarmupVoice(ConfigState state, string? voiceOverride)
+    {
+        string stylesDir = Path.Combine(ModelsRoot, "voice_styles");
+        if (!Directory.Exists(stylesDir)) return null;
+
+        string? TryCandidate(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw) || !VoiceId.TryParse(raw, out var parsed))
+                return null;
+            if (parsed.Engine is not (VoiceEngine.Supertonic or VoiceEngine.Unspecified))
+                return null;
+            if (!StorePath.IsSafeVoiceId(parsed.Bare))
+                return null;
+            string? stylePath = StorePath.Under(stylesDir, parsed.Bare + ".json");
+            return stylePath is not null && File.Exists(stylePath) ? parsed.Bare : null;
+        }
+
+        string startup = string.IsNullOrWhiteSpace(voiceOverride)
+            ? ConfiguredVoiceOf(state.Settings)
+            : voiceOverride.Trim();
+        return TryCandidate(startup)
+            ?? TryCandidate(state.Settings.DefaultVoice)
+            ?? TryCandidate("M1");
+    }
+
     private static long MtimeTicks(string path)
     {
         try { return File.Exists(path) ? File.GetLastWriteTimeUtc(path).Ticks : long.MinValue; }

@@ -206,4 +206,53 @@ public static class EngineExecutionPolicy
 
         return new ExecutionDecision(threads, gpuProvider, gpuReason, FromProfile: false);
     }
+
+    /// <summary>
+    /// Honest human-readable description for Windows <c>InferenceReport</c>'s
+    /// <c>Benchmark -> Applies here?</c> row so non-Supertonic engines using their own
+    /// execution policy (e.g. Phonon or Kokoro INT8 on CPU, or GPU-eligible engines using
+    /// their own thread defaults) never misleadingly report plain <c>"yes"</c>.
+    /// </summary>
+    public static string DescribeWindowsBenchmarkApplicability(
+        VoiceEngine activeEngine,
+        string? precision,
+        bool gpuEligible,
+        bool useDirectMl,
+        bool skippedForBattery,
+        bool threadsSetByHand,
+        IReadOnlyList<string> staleReasons,
+        string? describeFailure = null)
+    {
+        if (staleReasons is { Count: > 0 })
+        {
+            return describeFailure is null
+                ? $"NO — {string.Join("; ", staleReasons)}"
+                : $"unknown — {staleReasons[0]}";
+        }
+
+        if (activeEngine is VoiceEngine.Supertonic or VoiceEngine.Unspecified)
+        {
+            return threadsSetByHand
+                ? "yes, but it is not in force — ONNX threads is set by hand, which wins by design"
+                : "yes";
+        }
+
+        var descriptor = EngineCapabilities.For(activeEngine);
+        string resolvedPrecision = descriptor.ResolvePrecision(precision);
+        string engineLabel = $"{descriptor.DisplayName} ({resolvedPrecision})";
+
+        if (!gpuEligible)
+            return $"no for the active voice — {engineLabel} runs on CPU with its own thread policy (benchmark applies to Supertonic voices)";
+
+        if (!useDirectMl)
+            return $"no for the active voice — DirectML is switched off and {engineLabel} uses its own thread policy (benchmark applies to Supertonic voices)";
+
+        if (threadsSetByHand)
+            return $"no for the active voice — ONNX threads is set by hand and {engineLabel} uses its own thread policy (benchmark applies to Supertonic when ONNX threads is 0)";
+
+        if (skippedForBattery)
+            return $"provider only on AC (DirectML skipped on battery) — {engineLabel} uses its own thread policy (full benchmark applies to Supertonic voices)";
+
+        return $"provider only — {engineLabel} uses its own thread policy (full benchmark applies to Supertonic voices)";
+    }
 }

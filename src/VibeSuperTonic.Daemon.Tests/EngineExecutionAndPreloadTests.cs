@@ -4,6 +4,7 @@ using VibeSuperTonic.Core.Ipc;
 using VibeSuperTonic.Core.Models;
 using VibeSuperTonic.Core.Session;
 using VibeSuperTonic.Core.Synthesis;
+using VibeSuperTonic.Core.Synthesis.BlueTts;
 using VibeSuperTonic.Core.Synthesis.Kokoro;
 using VibeSuperTonic.Core.Synthesis.Phonon;
 using VibeSuperTonic.Core.Synthesis.Piper;
@@ -82,12 +83,57 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
         curve.TrySave(Path.Combine(dir, PiperVoiceStore.CalibrationFileName), out _);
     }
 
+    private void InstallFakeBlueTts(string voice = "noa", bool includeHebrewPack = false)
+    {
+        string dir = BlueTtsAssets.DirectoryFor(ModelsRoot);
+        string voicesDir = BlueTtsAssets.VoicesDirectoryFor(ModelsRoot);
+        Directory.CreateDirectory(voicesDir);
+        foreach (string f in BlueTtsAssets.SharedCoreFiles)
+            File.WriteAllText(Path.Combine(dir, f), "{}");
+        File.WriteAllBytes(Path.Combine(dir, BlueTtsAssets.VectorEstimatorInt8FileName), [1, 2, 3]);
+        File.WriteAllText(Path.Combine(voicesDir, voice + ".json"), "{}");
+        if (includeHebrewPack)
+        {
+            Directory.CreateDirectory(BlueTtsAssets.RenikudDirectoryFor(ModelsRoot));
+            File.WriteAllBytes(BlueTtsAssets.RenikudModelPathFor(ModelsRoot), [1, 2, 3]);
+        }
+    }
+
+    private void InstallFakeSupertonic(string voice = "M1")
+    {
+        string onnxDir = Path.Combine(ModelsRoot, "onnx");
+        string stylesDir = Path.Combine(ModelsRoot, "voice_styles");
+        Directory.CreateDirectory(onnxDir);
+        Directory.CreateDirectory(stylesDir);
+        File.WriteAllText(Path.Combine(onnxDir, "tts.json"), "{}");
+        File.WriteAllBytes(Path.Combine(onnxDir, "vocoder.onnx"), [1, 2, 3]);
+        File.WriteAllText(Path.Combine(stylesDir, voice + ".json"), "{}");
+    }
+
+    private sealed class FakeBlueTtsHebrewPhonemizer : IBlueTtsHebrewPhonemizer
+    {
+        public Func<bool>? OnUnload;
+        public bool IsLoaded { get; set; }
+        public int ResidentRamMb => IsLoaded ? BlueTtsAssets.RenikudEstimatedRamMb : 0;
+        public string Phonemize(string text, CancellationToken cancellationToken = default) => text;
+        public bool TryUnloadWhenIdle(Func<bool>? canUnload = null)
+        {
+            if (canUnload is not null && !canUnload()) return false;
+            bool ok = OnUnload?.Invoke() ?? true;
+            if (ok) IsLoaded = false;
+            return ok;
+        }
+        public void Dispose() { }
+    }
+
     private sealed class FakeSynth(
         int sampleRate = 24000,
         Func<short[]>? onSynth = null,
         Action? onPreload = null,
         bool streaming = false,
-        Func<IAsyncEnumerable<StreamingAudioBlock>>? onStream = null) : IStreamingSynthesizer
+        Func<IAsyncEnumerable<StreamingAudioBlock>>? onStream = null,
+        Action<string, SynthesisOptions>? onSynthInput = null,
+        Action? onDispose = null) : IStreamingSynthesizer
     {
         public int SampleRate => sampleRate;
         public int SynthCalls;
@@ -102,6 +148,7 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
         public SynthesisResult SynthesizeDetailed(string text, SynthesisOptions options, CancellationToken ct = default)
         {
             Interlocked.Increment(ref SynthCalls);
+            onSynthInput?.Invoke(text, options);
             short[] pcm = onSynth is not null ? onSynth() : [10, 20, 30];
             return new SynthesisResult(pcm, sampleRate, null);
         }
@@ -125,7 +172,11 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
             onPreload?.Invoke();
         }, ct);
 
-        public void Dispose() => Disposed = true;
+        public void Dispose()
+        {
+            onDispose?.Invoke();
+            Disposed = true;
+        }
     }
 
     private sealed class NullSink : IAudioSink
@@ -864,5 +915,345 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
 
         Assert.Equal(0, stSynth.PreloadCalls);
         Assert.False(server.Invoke(new Request { Verb = RequestVerb.Status }).Status!.ModelLoaded);
+    }
+
+    // --------------------------------------------------- Startup warmup across all GPU engines
+
+    [Fact]
+    public void BuildStartupWarmupSteps_bluetts_en_only_skips_hebrew_and_bilingual_warms_en_then_he()
+    {
+        // 1. Without Hebrew pack: EN-only step, zero Hebrew step.
+        InstallFakeBlueTts("noa", includeHebrewPack: false);
+        var cfgNoHe = LoadedConfig("""{ "VoiceId": "bluetts:noa", "AutoDetectLanguage": true, "LanguageVoices": { "he": "bluetts:noa", "en": "bluetts:noa" } }""");
+        var stepsNoHe = cfgNoHe.BuildStartupWarmupSteps(VoiceEngine.BlueTts, "noa");
+        Assert.Single(stepsNoHe);
+        var enOnlyOpt = Assert.IsType<BlueTtsOptions>(stepsNoHe[0].Options);
+        Assert.Equal("en", enOnlyOpt.Language);
+        Assert.Equal(1, enOnlyOpt.TotalStep);
+        Assert.Equal("Hi.", stepsNoHe[0].Text);
+
+        // 2. Language=he WITHOUT Hebrew pack: safely falls back to EN warmup instead of failing on missing RenikudPlus.
+        var cfgHeNoPack = LoadedConfig("""{ "VoiceId": "bluetts:noa", "Language": "he", "AutoDetectLanguage": false }""");
+        var stepsHeNoPack = cfgHeNoPack.BuildStartupWarmupSteps(VoiceEngine.BlueTts, "noa");
+        Assert.Single(stepsHeNoPack);
+        Assert.Equal("en", Assert.IsType<BlueTtsOptions>(stepsHeNoPack[0].Options).Language);
+
+        // 3. With Hebrew pack installed, AutoDetectLanguage=false, Language=en: still EN-only (0 MB RenikudPlus).
+        InstallFakeBlueTts("noa", includeHebrewPack: true);
+        var cfgEnExplicit = LoadedConfig("""{ "VoiceId": "bluetts:noa", "Language": "en", "AutoDetectLanguage": false }""");
+        var stepsEnExplicit = cfgEnExplicit.BuildStartupWarmupSteps(VoiceEngine.BlueTts, "noa");
+        Assert.Single(stepsEnExplicit);
+        Assert.Equal("en", Assert.IsType<BlueTtsOptions>(stepsEnExplicit[0].Options).Language);
+
+        // 4. Live bilingual config (AutoDetectLanguage=true, LanguageVoices he+en -> bluetts:noa): EN then HE!
+        var cfgBilingual = LoadedConfig("""{ "VoiceId": "bluetts:noa", "AutoDetectLanguage": true, "LanguageVoices": { "he": "bluetts:noa", "en": "bluetts:noa" } }""");
+        var stepsBilingual = cfgBilingual.BuildStartupWarmupSteps(VoiceEngine.BlueTts, "noa");
+        Assert.Equal(2, stepsBilingual.Count);
+        var s0 = Assert.IsType<BlueTtsOptions>(stepsBilingual[0].Options);
+        var s1 = Assert.IsType<BlueTtsOptions>(stepsBilingual[1].Options);
+        Assert.Equal(("Hi.", "en", 1), (stepsBilingual[0].Text, s0.Language, s0.TotalStep));
+        Assert.Equal(("שלום", "he", 1), (stepsBilingual[1].Text, s1.Language, s1.TotalStep));
+
+        // 5. AutoDetectLanguage=true but Hebrew routed to installed Piper voice: do NOT warm BlueTTS Hebrew!
+        InstallFakePiper("he_IL-shaul-phonikud", phonikud: true);
+        var cfgHeOnPiper = LoadedConfig("""{ "VoiceId": "bluetts:noa", "AutoDetectLanguage": true, "LanguageVoices": { "he": "piper:he_IL-shaul-phonikud", "en": "bluetts:noa" } }""");
+        var stepsHeOnPiper = cfgHeOnPiper.BuildStartupWarmupSteps(VoiceEngine.BlueTts, "noa");
+        Assert.Single(stepsHeOnPiper);
+        Assert.Equal("en", Assert.IsType<BlueTtsOptions>(stepsHeOnPiper[0].Options).Language);
+
+        // 6. Pure Hebrew BlueTTS config (Language=he, AutoDetectLanguage=false): single HE warmup.
+        var cfgPureHe = LoadedConfig("""{ "VoiceId": "bluetts:noa", "Language": "he", "AutoDetectLanguage": false }""");
+        var stepsPureHe = cfgPureHe.BuildStartupWarmupSteps(VoiceEngine.BlueTts, "noa");
+        Assert.Single(stepsPureHe);
+        Assert.Equal(("שלום", "he"), (stepsPureHe[0].Text, Assert.IsType<BlueTtsOptions>(stepsPureHe[0].Options).Language));
+    }
+
+    [Fact]
+    public async Task PreloadAsync_warms_bluetts_piper_and_supertonic_without_polluting_usage_stats_or_running_while_busy()
+    {
+        InstallFakeBlueTts("noa", includeHebrewPack: true);
+        InstallFakePiper("he_IL-shaul-phonikud", phonikud: true);
+        InstallFakeSupertonic("F2");
+
+        // --- A. BlueTTS bilingual GPU warmup runs both EN and HE steps (and triggers GPU fallback if GPU fails).
+        var blueCfg = LoadedConfig("""{ "VoiceId": "bluetts:noa", "AutoDetectLanguage": true, "LanguageVoices": { "he": "bluetts:noa", "en": "bluetts:noa" } }""");
+        var blueWarmCalls = new List<(string Provider, string Text, string Lang)>();
+        bool blueGpuFailedOnce = false;
+        var blueCoord = new EngineExecutionCoordinator(
+            blueCfg, null, ExecutionProviders.Cuda, startupGpuUnavailable: null, log: _ => { },
+            processorCount: () => 20, powerState: () => PowerStates.Ac);
+
+        using (var reg = new EngineRegistry(
+            new FakeSynth(44100), blueCfg.PiperVoices, _ => new FakeSynth(22050),
+            () => SpeechStateProbe.Idle, _ => { },
+            precisionForVoice: v => blueCfg.PrecisionFor(v),
+            startIdleTimer: false,
+            resolveWarmupSteps: (eng, bare) => blueCfg.BuildStartupWarmupSteps(eng, bare)))
+        {
+            reg.RegisterProvider(new BlueTtsEngineProvider(
+                blueCfg.BlueTtsVoices,
+                precision => blueCoord.BuildWithFallback(
+                    VoiceEngine.BlueTts,
+                    precision,
+                    (prov, _, _) => new FakeSynth(44100, onSynthInput: (txt, opts) =>
+                    {
+                        var bo = Assert.IsType<BlueTtsOptions>(opts);
+                        blueWarmCalls.Add((prov, txt, bo.Language));
+                        if (prov == ExecutionProviders.Cuda && !blueGpuFailedOnce)
+                        {
+                            blueGpuFailedOnce = true;
+                            throw new InvalidOperationException("CUDA failure 700: illegal memory access");
+                        }
+                    })),
+                resolveExecution: p => blueCoord.Decide(VoiceEngine.BlueTts, p),
+                resolveInterOp: () => blueCoord.InterOpThreads));
+
+            Assert.Null(reg.SelectAtStartup("bluetts:noa").Error);
+            await reg.PreloadAsync(CancellationToken.None);
+
+            // Step 1 tried CUDA -> failed -> fell back to CPU and retried EN; Step 2 ran HE on CPU!
+            Assert.True(blueCoord.IsEngineGpuLatchedOff(VoiceEngine.BlueTts));
+            Assert.Equal(3, blueWarmCalls.Count);
+            Assert.Equal((ExecutionProviders.Cuda, "Hi.", "en"), blueWarmCalls[0]);
+            Assert.Equal((ExecutionProviders.Cpu, "Hi.", "en"), blueWarmCalls[1]);
+            Assert.Equal((ExecutionProviders.Cpu, "שלום", "he"), blueWarmCalls[2]);
+        }
+
+        // --- B. Piper GPU warmup runs on CUDA, skips on CPU, and skips when session is Busy.
+        var piperCfg = LoadedConfig("""{ "VoiceId": "piper:he_IL-shaul-phonikud" }""");
+        var piperCalls = new List<(string Text, string Voice)>();
+        string piperPower = PowerStates.Ac;
+        SpeechStateProbe piperProbe = SpeechStateProbe.Idle;
+        var piperCoord = new EngineExecutionCoordinator(
+            piperCfg, null, ExecutionProviders.Cuda, startupGpuUnavailable: null, log: _ => { },
+            processorCount: () => 20, powerState: () => piperPower);
+
+        using (var reg = new EngineRegistry(
+            new FakeSynth(44100), piperCfg.PiperVoices,
+            _ => piperCoord.BuildWithFallback(
+                VoiceEngine.Piper,
+                EngineCapabilities.PrecisionFp32,
+                (_, _, _) => new FakeSynth(22050, onSynthInput: (txt, opts) =>
+                {
+                    var po = Assert.IsType<PiperOptions>(opts);
+                    piperCalls.Add((txt, po.VoiceId));
+                })),
+            () => piperProbe, _ => { },
+            startIdleTimer: false,
+            resolvePiperExecution: p => piperCoord.Decide(VoiceEngine.Piper, p),
+            resolvePiperInterOp: () => piperCoord.InterOpThreads,
+            resolveWarmupSteps: (eng, bare) => piperCfg.BuildStartupWarmupSteps(eng, bare)))
+        {
+            Assert.Null(reg.SelectAtStartup("piper:he_IL-shaul-phonikud").Error);
+
+            // Busy session -> skip warmup!
+            piperProbe = SpeechStateProbe.Busy;
+            await reg.PreloadAsync(CancellationToken.None);
+            Assert.Empty(piperCalls);
+
+            // Idle + CUDA -> runs Phonikud Hebrew warmup!
+            piperProbe = SpeechStateProbe.Idle;
+            await reg.PreloadAsync(CancellationToken.None);
+            Assert.Single(piperCalls);
+            Assert.Equal(("שלום", "he_IL-shaul-phonikud"), piperCalls[0]);
+
+            // Battery (CPU) -> rebuilds CPU slot, GpuOnly warmup skips!
+            piperPower = PowerStates.Battery;
+            Assert.Null(reg.Select("piper:he_IL-shaul-phonikud").Error);
+            await reg.PreloadAsync(CancellationToken.None);
+            Assert.Single(piperCalls);
+        }
+
+        // --- C. Supertonic GPU warmup runs via ProviderSwitchingSynthesizer.Warmup WITHOUT writing usage-stats.json.
+        var stCfg = LoadedConfig("""{ "VoiceId": "supertonic:F2", "DefaultVoice": "F2", "Language": "en" }""");
+        var stCalls = new List<(string Text, string Voice, int Steps)>();
+        var stInner = new FakeSynth(44100, onSynthInput: (txt, opts) =>
+        {
+            var so = Assert.IsType<SupertonicOptions>(opts);
+            stCalls.Add((txt, so.VoiceId, so.TotalStep));
+        });
+        var gpuDecision = new ExecutionDecision(2, ExecutionProviders.Cuda, "GPU active", FromProfile: true);
+        using var switcher = new ProviderSwitchingSynthesizer(
+            stCfg, gpuDecision, stInner, (_, _) => stInner, gpuUnavailable: null,
+            () => SpeechStateProbe.Idle, _ => { });
+        using var stReg = new EngineRegistry(
+            switcher, stCfg.PiperVoices, _ => new FakeSynth(22050),
+            () => SpeechStateProbe.Idle, _ => { },
+            startIdleTimer: false,
+            supertonicSwitcher: switcher,
+            resolveWarmupSteps: (eng, bare) => stCfg.BuildStartupWarmupSteps(eng, bare));
+
+        Assert.Null(stReg.SelectAtStartup("supertonic:F2").Error);
+        await stReg.PreloadAsync(CancellationToken.None);
+        switcher.FlushUsage();
+
+        Assert.Single(stCalls);
+        Assert.Equal(("Hi.", "F2", 1), stCalls[0]);
+        Assert.True(switcher.IsSessionLoaded);
+        Assert.False(File.Exists(LinuxDataPaths.UsageStatsFile(DataDir)),
+            "Supertonic GPU warmup must not pollute usage-stats.json with cold-compile timings.");
+    }
+
+    // --------------------------------------------------- Off-gate disposal drain on shutdown
+
+    [Fact]
+    public async Task EngineRegistry_Dispose_drains_off_gate_eviction_and_external_unload_before_returning()
+    {
+        InstallFakeKokoro("af_alloy", includeFp32: true);
+        InstallFakeBlueTts("noa", includeHebrewPack: true);
+
+        // --- Case 1: LRU-evicted slot running slow native disposal off-gate must complete before Dispose() returns.
+        using var evictionDisposeStarted = new ManualResetEventSlim(false);
+        using var allowEvictionDisposeFinish = new ManualResetEventSlim(false);
+        bool evictionDisposeCompleted = false;
+
+        var slowKokoro = new FakeSynth(24000, onDispose: () =>
+        {
+            evictionDisposeStarted.Set();
+            allowEvictionDisposeFinish.Wait(TimeSpan.FromSeconds(5));
+            Volatile.Write(ref evictionDisposeCompleted, true);
+        });
+        var fastBlue = new FakeSynth(44100);
+        var cfg = LoadedConfig();
+
+        // Budget 800 MB fits Kokoro FP32 (710 MB), then adding BlueTTS (475 MB) evicts Kokoro off-gate!
+        var reg1 = new EngineRegistry(
+            new FakeSynth(44100), cfg.PiperVoices, _ => new FakeSynth(22050),
+            () => SpeechStateProbe.Idle, _ => { },
+            maxResidentModelMb: () => 800,
+            precisionForVoice: v => cfg.PrecisionFor(v),
+            startIdleTimer: false);
+        reg1.RegisterProvider(new KokoroEngineProvider(cfg.KokoroVoices, (_, _) => slowKokoro));
+        reg1.RegisterProvider(new BlueTtsEngineProvider(cfg.BlueTtsVoices, _ => fastBlue));
+
+        Assert.Null(reg1.Select("kokoro:af_alloy").Error);
+        Assert.Null(reg1.Select("bluetts:noa").Error);
+
+        Assert.True(evictionDisposeStarted.Wait(TimeSpan.FromSeconds(5)), "Eviction off-gate disposal should start.");
+
+        var disposeTask1 = Task.Run(() => reg1.Dispose());
+        await Task.Delay(80);
+        Assert.False(disposeTask1.IsCompleted, "EngineRegistry.Dispose() must wait for in-flight off-gate slot disposal.");
+
+        allowEvictionDisposeFinish.Set();
+        await disposeTask1.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(Volatile.Read(ref evictionDisposeCompleted),
+            "Evicted slot disposal must have finished before EngineRegistry.Dispose() returned.");
+
+        // --- Case 2: Retired external resource unload (e.g. RenikudPlus released on last lease) must also drain.
+        using var extUnloadStarted = new ManualResetEventSlim(false);
+        using var allowExtUnloadFinish = new ManualResetEventSlim(false);
+        bool extUnloadCompleted = false;
+
+        var slowRenikud = new FakeBlueTtsHebrewPhonemizer
+        {
+            IsLoaded = true,
+            OnUnload = () =>
+            {
+                extUnloadStarted.Set();
+                allowExtUnloadFinish.Wait(TimeSpan.FromSeconds(5));
+                Volatile.Write(ref extUnloadCompleted, true);
+                return true;
+            },
+        };
+
+        var reg2 = new EngineRegistry(
+            new FakeSynth(44100), cfg.PiperVoices, _ => new FakeSynth(22050),
+            () => SpeechStateProbe.Idle, _ => { },
+            precisionForVoice: v => cfg.PrecisionFor(v),
+            startIdleTimer: false);
+        reg2.RegisterProvider(new BlueTtsEngineProvider(cfg.BlueTtsVoices, _ => new FakeSynth(44100), renikud: slowRenikud));
+
+        Assert.Null(reg2.Select("bluetts:noa", out var lease).Error);
+        Assert.NotNull(lease);
+        // UnloadVoice while pinned retires the external resource until the lease releases.
+        Assert.True(reg2.UnloadVoice("bluetts:noa", unloadSharedSlot: true));
+        lease!.Dispose();
+
+        Assert.True(extUnloadStarted.Wait(TimeSpan.FromSeconds(5)), "Retired external unload should start on lease release.");
+
+        var disposeTask2 = Task.Run(() => reg2.Dispose());
+        await Task.Delay(80);
+        Assert.False(disposeTask2.IsCompleted, "EngineRegistry.Dispose() must wait for in-flight off-gate external unload.");
+
+        allowExtUnloadFinish.Set();
+        await disposeTask2.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(Volatile.Read(ref extUnloadCompleted),
+            "Off-gate external unload must have finished before EngineRegistry.Dispose() returned.");
+    }
+
+    [Fact]
+    public async Task Fallback_and_switcher_Dispose_drain_pending_background_gpu_disposals_before_returning()
+    {
+        // --- A. EngineGpuFallbackSynthesizer drains failed-GPU session disposal on Dispose().
+        using var gpuDisposeStarted = new ManualResetEventSlim(false);
+        using var allowGpuDisposeFinish = new ManualResetEventSlim(false);
+        bool gpuDisposeCompleted = false;
+
+        var badGpu = new FakeSynth(
+            24000,
+            onSynth: () => throw new InvalidOperationException("CUDA failure 100: device lost"),
+            onDispose: () =>
+            {
+                gpuDisposeStarted.Set();
+                allowGpuDisposeFinish.Wait(TimeSpan.FromSeconds(5));
+                Volatile.Write(ref gpuDisposeCompleted, true);
+            });
+        var goodCpu = new FakeSynth(24000);
+
+        var fallback = new EngineGpuFallbackSynthesizer(
+            "bluetts",
+            new ExecutionDecision(4, ExecutionProviders.Cuda, "GPU", FromProfile: false),
+            1,
+            (prov, _, _) => prov == ExecutionProviders.Cuda ? badGpu : goodCpu,
+            () => new ExecutionDecision(4, ExecutionProviders.Cpu, "GPU fallback", FromProfile: false),
+            _ => { },
+            () => { },
+            _ => { });
+
+        _ = fallback.Synthesize("hi", new BlueTtsOptions("noa", "en"));
+        Assert.True(gpuDisposeStarted.Wait(TimeSpan.FromSeconds(5)));
+
+        var fbDisposeTask = Task.Run(() => fallback.Dispose());
+        await Task.Delay(80);
+        Assert.False(fbDisposeTask.IsCompleted, "EngineGpuFallbackSynthesizer.Dispose() must wait for background failed-GPU teardown.");
+
+        allowGpuDisposeFinish.Set();
+        await fbDisposeTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(Volatile.Read(ref gpuDisposeCompleted));
+
+        // --- B. ProviderSwitchingSynthesizer drains idle-unloaded session disposal on Dispose().
+        using var stDisposeStarted = new ManualResetEventSlim(false);
+        using var allowStDisposeFinish = new ManualResetEventSlim(false);
+        bool stDisposeCompleted = false;
+
+        var cfg = LoadedConfig("""{ "DefaultVoice": "M1" }""");
+        var firstSt = new FakeSynth(44100, onDispose: () =>
+        {
+            stDisposeStarted.Set();
+            allowStDisposeFinish.Wait(TimeSpan.FromSeconds(5));
+            Volatile.Write(ref stDisposeCompleted, true);
+        });
+        var secondSt = new FakeSynth(44100);
+        var switcher = new ProviderSwitchingSynthesizer(
+            cfg,
+            new ExecutionDecision(2, ExecutionProviders.Cuda, "GPU", FromProfile: false),
+            firstSt,
+            (_, _) => secondSt,
+            gpuUnavailable: null,
+            () => SpeechStateProbe.Idle,
+            _ => { });
+
+        _ = switcher.Synthesize("hello", new SupertonicOptions("M1", "en"));
+        Assert.True(switcher.TryUnloadWhenIdle());
+        Assert.True(stDisposeStarted.Wait(TimeSpan.FromSeconds(5)));
+
+        var stDisposeTask = Task.Run(() => switcher.Dispose());
+        await Task.Delay(80);
+        Assert.False(stDisposeTask.IsCompleted, "ProviderSwitchingSynthesizer.Dispose() must wait for background idle teardown.");
+
+        allowStDisposeFinish.Set();
+        await stDisposeTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(Volatile.Read(ref stDisposeCompleted));
     }
 }
