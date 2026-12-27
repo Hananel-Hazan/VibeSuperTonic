@@ -113,4 +113,50 @@ public sealed class PreSwarmAuditRegressionTests
         var body = TestHelpers.GetPrivateField<TextBlock>(tab, "_body");
         Assert.Contains("44100 Hz", body.Text!);
     }
+
+    [Fact]
+    public void MainWindow_HasAnyInstalledEngine_ignores_padded_whitespace_Piper_directory_names()
+    {
+        using var tmp = new TempDirectory();
+        string modelsRoot = Path.Combine(tmp.Path, "models");
+        string paddedDir = Path.Combine(modelsRoot, "piper", " en_US-padded ");
+        Directory.CreateDirectory(paddedDir);
+        File.WriteAllText(Path.Combine(paddedDir, " en_US-padded .onnx"), "fake");
+        File.WriteAllText(Path.Combine(paddedDir, " en_US-padded .onnx.json"), "{}");
+
+        Assert.False(MainWindow.HasAnyInstalledEngine(modelsRoot));
+    }
+
+    [AvaloniaFact]
+    public async Task StatusTab_does_not_treat_unknown_engine_as_ExpandsStylesAsVoices()
+    {
+        using var tmp = new TempDirectory();
+        var status = new StatusPayload(
+            SpeechState.Idle, false, true, "v1", "en", "0.3.2",
+            Engine: "future_unknown_engine", Precision: "fp32", ResidentModelMb: 100, MaxResidentModelMb: 1500,
+            LoadedEngines: []);
+
+        var client = TestHelpers.CreateFakeClient(req => req.Verb switch
+        {
+            RequestVerb.Status => new Response { Ok = true, Status = status },
+            RequestVerb.Config => new Response { Ok = true, Config = TestHelpers.MakeConfig(tmp.Path) },
+            RequestVerb.Voices => new Response
+            {
+                Ok = true,
+                Voices = new VoicesPayload(
+                    [TestHelpers.MakeVoice("other_voice", "future_unknown_engine", "Other", isDefault: false, sampleRate: 16000)],
+                    [], "/tmp/store"),
+            },
+            _ => new Response { Ok = true },
+        });
+
+        var reader = new ReaderTab(client);
+        var tab = new StatusTab(client, reader);
+        using var window = TestHelpers.HostInWindow(tab);
+        await TestHelpers.FlushAsync();
+
+        var body = TestHelpers.GetPrivateField<TextBlock>(tab, "_body");
+        Assert.DoesNotContain("16000 Hz", body.Text!);
+        Assert.Contains("unknown", body.Text!);
+    }
 }

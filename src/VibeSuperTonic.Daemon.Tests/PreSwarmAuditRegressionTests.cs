@@ -1759,7 +1759,8 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
             Assert.True(switcher.IsSessionLoaded);
         }
 
-        // 2. Unlatch clears GPU latch immediately while _activeCalls >= 1 and rebuilds GPU on next idle check.
+        // 2. Unlatch clears GPU latch immediately while Busy and rebuilds GPU on next idle check.
+        var probe = SpeechStateProbe.Busy;
         int unlatchBuilds = 0;
         using (var switcher = new ProviderSwitchingSynthesizer(
             config,
@@ -1773,15 +1774,16 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
                     : new TrackedSynth(44100);
             },
             gpuUnavailable: null,
-            sessionIdle: () => SpeechStateProbe.Idle,
+            sessionIdle: () => probe,
             log: _ => { }))
         {
             Assert.Throws<InvalidDataException>(() => switcher.Synthesize("boom", new SupertonicOptions("M1", "en")));
-            // Unlatch restored GPU availability even though rebuild was deferred while _activeCalls > 0.
+            // Unlatch restored GPU availability even though rebuild was deferred while session was Busy.
             Assert.Contains(ExecutionProviders.Cuda, switcher.SweepableGpuProviders);
             Assert.Equal(1, unlatchBuilds); // only the CPU fallback built during the throwing call
 
-            // Now that _activeCalls == 0, ReevaluateWhenIdle immediately rebuilds back onto CUDA.
+            // Once session becomes Idle, ReevaluateWhenIdle immediately rebuilds back onto CUDA.
+            probe = SpeechStateProbe.Idle;
             Assert.True(switcher.ReevaluateWhenIdle());
             Assert.Equal(2, unlatchBuilds);
             Assert.Equal(ExecutionProviders.Cuda, switcher.Decision.Provider);
@@ -1818,6 +1820,307 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
             new Onnx.Shared.Piper.PhonikudPhonemizer("/tmp/m.onnx", "/tmp/tok.json", "not-a-provider"));
         Assert.Throws<ArgumentException>(() =>
             new Onnx.Shared.Piper.PhonikudPhonemizer("/tmp/m.onnx", "/tmp/tok.json", ExecutionProviders.DirectMl));
+    }
+
+    // --------------------- Round 2 Review Fix Regression Tests
+
+    [Fact]
+    public async Task Review_ProviderSwitchingSynthesizer_Unlatch_restores_GPU_when_sole_caller_unwinds_and_defers_while_concurrent_or_busy()
+    {
+        File.WriteAllText(Path.Combine(Data, "settings.json"), """{"Provider":"gpu"}""");
+        var config = new HostConfig(Data, Models);
+        config.Reload(force: true);
+
+        // 1. Sole caller while Idle: after Unlatch unwinds (_activeCalls -> 0), Decision & _current are restored to CUDA immediately!
+        int builds = 0;
+        using (var switcher = new ProviderSwitchingSynthesizer(
+            config,
+            new ExecutionDecision(2, ExecutionProviders.Cuda, "gpu", FromProfile: false),
+            new TrackedSynth(44100, onSynth: _ => throw new InvalidDataException("corrupt model")),
+            (_, prov) =>
+            {
+                builds++;
+                return prov == ExecutionProviders.Cpu
+                    ? new TrackedSynth(44100, onSynth: _ => throw new InvalidDataException("corrupt model"))
+                    : new TrackedSynth(44100);
+            },
+            gpuUnavailable: null,
+            sessionIdle: () => SpeechStateProbe.Idle,
+            log: _ => { }))
+        {
+            Assert.Throws<InvalidDataException>(() => switcher.Synthesize("boom", new SupertonicOptions("M1", "en")));
+
+            Assert.Equal(ExecutionProviders.Cuda, switcher.Decision.Provider);
+            Assert.DoesNotContain("no GPU available", switcher.Decision.Reason, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains(ExecutionProviders.Cuda, switcher.SweepableGpuProviders);
+            Assert.Equal(2, builds); // 1 CPU fallback + 1 immediate CUDA restore after _activeCalls reached 0
+        }
+
+        // 2. Concurrent active call in flight while Idle: Unlatch must NOT dispose CPU underneath the concurrent call;
+        //    it rebuilds CUDA automatically once the concurrent call completes (_activeCalls -> 0).
+        using var synthEntered = new ManualResetEventSlim(false);
+        using var synthExit = new ManualResetEventSlim(false);
+        using var preloadEntered = new ManualResetEventSlim(false);
+        using var preloadExit = new ManualResetEventSlim(false);
+        var cpuFallback = new DelegatingCpuUnlatchSynth(synthEntered, synthExit, preloadEntered, preloadExit);
+        int concBuilds = 0;
+        using (var switcher = new ProviderSwitchingSynthesizer(
+            config,
+            new ExecutionDecision(2, ExecutionProviders.Cuda, "gpu", FromProfile: false),
+            new TrackedSynth(44100, onSynth: _ => throw new InvalidDataException("corrupt model")),
+            (_, prov) =>
+            {
+                concBuilds++;
+                return prov == ExecutionProviders.Cpu ? cpuFallback : new TrackedSynth(44100);
+            },
+            gpuUnavailable: null,
+            sessionIdle: () => SpeechStateProbe.Idle,
+            log: _ => { }))
+        {
+            // Thread A fails on GPU -> falls back to CPU -> pauses inside CPU synth before throwing same exception.
+            var failTask = Task.Run(() => Assert.Throws<InvalidDataException>(() =>
+                switcher.Synthesize("boom", new SupertonicOptions("M1", "en"))));
+            Assert.True(synthEntered.Wait(TimeSpan.FromSeconds(3)));
+
+            // Thread B starts PreloadAsync on the CPU fallback so _activeCalls == 2.
+            var concurrentTask = switcher.PreloadAsync();
+            Assert.True(preloadEntered.Wait(TimeSpan.FromSeconds(3)));
+
+            // Let Thread A throw and unwind Unlatch while Thread B is STILL inside PreloadAsync (_activeCalls == 1).
+            synthExit.Set();
+            await failTask;
+
+            // GPU latch is cleared, but CPU fallback MUST NOT have been swapped/disposed underneath Thread B!
+            Assert.Contains(ExecutionProviders.Cuda, switcher.SweepableGpuProviders);
+            Assert.Equal(1, concBuilds);
+            Assert.False(cpuFallback.Disposed);
+
+            // Once Thread B completes (_activeCalls -> 0), EndActiveCall automatically restores CUDA!
+            preloadExit.Set();
+            await concurrentTask;
+            Assert.Equal(ExecutionProviders.Cuda, switcher.Decision.Provider);
+            Assert.DoesNotContain("no GPU available", switcher.Decision.Reason, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(2, concBuilds);
+        }
+
+        // 3. Busy session: Unlatch clears GPU latch immediately, does NOT rebuild while Busy, then rebuilds once Idle.
+        var probe = SpeechStateProbe.Busy;
+        int busyBuilds = 0;
+        using (var switcher = new ProviderSwitchingSynthesizer(
+            config,
+            new ExecutionDecision(2, ExecutionProviders.Cuda, "gpu", FromProfile: false),
+            new TrackedSynth(44100, onSynth: _ => throw new InvalidDataException("corrupt model")),
+            (_, prov) =>
+            {
+                busyBuilds++;
+                return prov == ExecutionProviders.Cpu
+                    ? new TrackedSynth(44100, onSynth: _ => throw new InvalidDataException("corrupt model"))
+                    : new TrackedSynth(44100);
+            },
+            gpuUnavailable: null,
+            sessionIdle: () => probe,
+            log: _ => { }))
+        {
+            Assert.Throws<InvalidDataException>(() => switcher.Synthesize("boom", new SupertonicOptions("M1", "en")));
+            Assert.Contains(ExecutionProviders.Cuda, switcher.SweepableGpuProviders);
+            Assert.Equal(1, busyBuilds); // deferred while Busy
+
+            probe = SpeechStateProbe.Idle;
+            Assert.True(switcher.ReevaluateWhenIdle());
+            Assert.Equal(2, busyBuilds);
+            Assert.Equal(ExecutionProviders.Cuda, switcher.Decision.Provider);
+        }
+    }
+
+    private sealed class DelegatingCpuUnlatchSynth(
+        ManualResetEventSlim synthEntered,
+        ManualResetEventSlim synthExit,
+        ManualResetEventSlim preloadEntered,
+        ManualResetEventSlim preloadExit) : ISynthesizer
+    {
+        public int SampleRate => 44100;
+        public bool Disposed { get; private set; }
+        public short[] Synthesize(string text, SynthesisOptions options, CancellationToken ct = default)
+        {
+            synthEntered.Set();
+            synthExit.Wait(TimeSpan.FromSeconds(5));
+            throw new InvalidDataException("corrupt model");
+        }
+        public Task PreloadAsync(CancellationToken ct = default) => Task.Run(() =>
+        {
+            preloadEntered.Set();
+            preloadExit.Wait(TimeSpan.FromSeconds(5));
+            ObjectDisposedException.ThrowIf(Disposed, this);
+        }, ct);
+        public void Dispose() => Disposed = true;
+    }
+
+    [Fact]
+    public void Review_ProviderSwitchingSynthesizer_WithGpuFallback_handles_GPU_failure_after_replacement_swap()
+    {
+        File.WriteAllText(Path.Combine(Data, "settings.json"), """{"Provider":"gpu"}""");
+        var config = new HostConfig(Data, Models);
+        config.Reload(force: true);
+
+        ProviderSwitchingSynthesizer? switcherRef = null;
+        var builtProviders = new List<string>();
+        var staleCpu = new TrackedSynth(44100, onSynth: _ =>
+        {
+            Assert.True(switcherRef!.ReevaluateForReplacementTest());
+            throw new ObjectDisposedException("old CPU session swapped out");
+        });
+
+        using var switcher = switcherRef = new ProviderSwitchingSynthesizer(
+            config,
+            new ExecutionDecision(2, ExecutionProviders.Cpu, "cpu", FromProfile: false),
+            staleCpu,
+            (_, prov) =>
+            {
+                builtProviders.Add(prov);
+                return prov == ExecutionProviders.Cuda
+                    ? new TrackedSynth(44100, onSynth: _ => throw new InvalidOperationException("CUDA failure 100: device lost"))
+                    : new TrackedSynth(44100);
+            },
+            gpuUnavailable: null,
+            sessionIdle: () => SpeechStateProbe.Idle,
+            log: _ => { });
+
+        var result = switcher.SynthesizeDetailed("hello", new SupertonicOptions("M1", "en"));
+        Assert.NotEmpty(result.Pcm);
+        Assert.Equal([ExecutionProviders.Cuda, ExecutionProviders.Cpu], builtProviders);
+        Assert.Equal(ExecutionProviders.Cpu, switcher.Decision.Provider);
+        Assert.Empty(switcher.SweepableGpuProviders);
+    }
+
+    [Fact]
+    public async Task Review_ProviderSwitchingSynthesizer_Dispose_does_not_trigger_FallBackToCpu_or_leak_session()
+    {
+        File.WriteAllText(Path.Combine(Data, "settings.json"), """{"Provider":"gpu"}""");
+        var config = new HostConfig(Data, Models);
+        config.Reload(force: true);
+
+        using var entered = new ManualResetEventSlim(false);
+        using var exit = new ManualResetEventSlim(false);
+        var gpuFirst = new BlockingPreloadAndSynth(entered, exit);
+        int builds = 0;
+
+        var switcher = new ProviderSwitchingSynthesizer(
+            config,
+            new ExecutionDecision(2, ExecutionProviders.Cuda, "gpu", FromProfile: false),
+            gpuFirst,
+            (_, _) => { builds++; return new TrackedSynth(44100); },
+            gpuUnavailable: null,
+            sessionIdle: () => SpeechStateProbe.Idle,
+            log: _ => { });
+
+        var preloadTask = switcher.PreloadAsync();
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(3)));
+
+        // Disposing the switcher while PreloadAsync is in flight disposes gpuFirst -> ObjectDisposedException.
+        switcher.Dispose();
+        exit.Set();
+
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => preloadTask);
+        Assert.Equal(0, builds);
+        Assert.False(switcher.ReevaluateWhenIdle());
+    }
+
+    [Fact]
+    public void Review_EngineRegistry_SelectSupertonic_and_warm_PinVoice_never_leak_lease_on_post_pin_exception()
+    {
+        InstallPiperVoice("en_US-leakcheck-medium", calibrated: true);
+        var builtPiper = new List<TrackedSynth>();
+        bool throwOnSupertonicSwitchLog = false;
+        int unloadThrows = 0;
+
+        using var reg = new EngineRegistry(
+            new TrackedSynth(44100),
+            new PiperVoiceStore(Models),
+            _ => { var s = new TrackedSynth(22050); builtPiper.Add(s); return s; },
+            () => SpeechStateProbe.Idle,
+            msg =>
+            {
+                if (throwOnSupertonicSwitchLog && msg.StartsWith("engine: piper -> supertonic", StringComparison.Ordinal))
+                    throw new InvalidOperationException("simulated post-pin Supertonic log failure");
+            },
+            maxResidentModelMb: () => unloadThrows > 0 ? 1 : 2000,
+            startIdleTimer: false,
+            isPhonikudResident: () => true,
+            tryUnloadPhonikudGuarded: _ =>
+            {
+                if (unloadThrows > 0)
+                {
+                    unloadThrows--;
+                    throw new InvalidOperationException("simulated external unload throw");
+                }
+                return true;
+            });
+
+        // 1. SelectSupertonic throwing after PinSpecificLocked must return Selection.Error, null lease, and zero pin leak!
+        Assert.Null(reg.Select("piper:en_US-leakcheck-medium").Error);
+        throwOnSupertonicSwitchLog = true;
+        var stSel = reg.Select("supertonic:M1", out var stLease);
+        throwOnSupertonicSwitchLog = false;
+        Assert.NotNull(stSel.Error);
+        Assert.Null(stLease);
+
+        // 2. Warm PinVoice throwing inside UnloadExternals after PinSpecificLocked must dispose its warmLease!
+        unloadThrows = 1;
+        var pinLease = reg.PinVoice("piper:en_US-leakcheck-medium", out var pinErr);
+        Assert.Null(pinLease);
+        Assert.NotNull(pinErr);
+
+        // UnloadVoice must immediately dispose the Piper synth (proving warmLease did NOT leak a pin!).
+        Assert.True(reg.UnloadVoice("piper:en_US-leakcheck-medium"));
+        Assert.True(SpinWait.SpinUntil(() => builtPiper[0].Disposed, TimeSpan.FromSeconds(2)),
+            "Warm PinVoice leaked a pin when UnloadExternals threw!");
+    }
+
+    [Fact]
+    public void Review_EngineRegistry_AcquireLeaseForOptions_checks_provider_OwnsVoice_before_Create()
+    {
+        using var reg = new EngineRegistry(
+            new TrackedSynth(44100),
+            new PiperVoiceStore(Models),
+            _ => new TrackedSynth(22050),
+            () => SpeechStateProbe.Idle,
+            _ => { },
+            startIdleTimer: false);
+
+        var kokoro = new DynamicProvider(
+            VoiceEngine.Kokoro, 220, 24000,
+            (_, _) => new TrackedSynth(24000),
+            owns: v => string.Equals(v.Bare, "af_heart", StringComparison.OrdinalIgnoreCase));
+        reg.RegisterProvider(kokoro);
+
+        var ex = Assert.Throws<InvalidOperationException>(() =>
+            reg.SynthesizeDetailed("hello", new KokoroOptions("not_installed")));
+        Assert.Contains("not installed", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(0, kokoro.CreateCount);
+    }
+
+    [Fact]
+    public void Review_PiperVoiceStore_Rescan_ignores_leading_or_trailing_whitespace_directory_names()
+    {
+        InstallPiperVoice("en_US-lessac-medium");
+        foreach (string badId in new[] { " en_US-padded", "en_US-padded " })
+        {
+            string dir = Path.Combine(Models, PiperVoiceStore.FolderName, badId);
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(Path.Combine(dir, badId + ".onnx"), "fake");
+            File.WriteAllText(Path.Combine(dir, badId + ".onnx.json"), """
+                {
+                  "audio": { "sample_rate": 22050, "quality": "medium" },
+                  "espeak": { "voice": "en-us" },
+                  "inference": { "noise_scale": 0.667, "length_scale": 1, "noise_w": 0.8 },
+                  "phoneme_id_map": { "_": [0], "^": [1], "$": [2] },
+                  "num_speakers": 1
+                }
+                """);
+        }
+
+        var store = new PiperVoiceStore(Models);
+        Assert.Equal(["en_US-lessac-medium"], store.Voices);
     }
 
     // ----------------------------------------- Tiny synthetic ONNX helper

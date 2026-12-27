@@ -195,7 +195,7 @@ public sealed class PiperVoiceStore
                     foreach (string dir in Directory.GetDirectories(_root))
                     {
                         string id = Path.GetFileName(dir);
-                        if (!StorePath.IsSafeVoiceId(id)) continue;
+                        if (!StorePath.IsSafeVoiceId(id) || id.Length != id.Trim().Length) continue;
                         string model = Path.Combine(dir, id + ".onnx");
 
                         // Both files or neither. A directory holding weights

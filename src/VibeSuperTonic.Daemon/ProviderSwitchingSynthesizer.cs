@@ -49,6 +49,8 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
     private ExecutionDecision _decision;
     private volatile bool _hasLoadedSession;
     private int _activeCalls;
+    private bool _pendingUnlatchReevaluate;
+    private bool _disposed;
 
     /// <summary>
     /// The inter-op thread count the CURRENT session was built with. Held so a
@@ -166,7 +168,7 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
         ISynthesizer? abortedFresh = null;
         lock (_gate)
         {
-            if (!_hasLoadedSession || _activeCalls > 0 || _sessionIdle() != SpeechStateProbe.Idle)
+            if (_disposed || !_hasLoadedSession || _activeCalls > 0 || _sessionIdle() != SpeechStateProbe.Idle)
                 return false;
             if (canUnload is not null && !canUnload())
                 return false;
@@ -266,7 +268,7 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
 
         lock (_gate)
         {
-            if (_sessionIdle() != SpeechStateProbe.Idle || (!ignoreActiveCalls && _activeCalls > 0))
+            if (_disposed || _sessionIdle() != SpeechStateProbe.Idle || (!ignoreActiveCalls && _activeCalls > 0))
                 return false;
 
             var next = Decide();
@@ -451,7 +453,7 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
         {
             lock (_gate) _activeCalls++;
             try { return WithGpuFallback(static s => s.SampleRate); }
-            finally { lock (_gate) _activeCalls--; }
+            finally { EndActiveCall(); }
         }
     }
 
@@ -487,7 +489,7 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
         }
         finally
         {
-            lock (_gate) _activeCalls--;
+            EndActiveCall();
         }
 
         // A render that had to rebuild the session mid-flight measures the
@@ -684,7 +686,7 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
         }
         finally
         {
-            lock (_gate) _activeCalls--;
+            EndActiveCall();
         }
     }
 
@@ -780,42 +782,43 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
             provider = previous.Provider;
         }
 
-        try
+        bool retriedReplacement = false;
+        while (true)
         {
-            return call(current);
-        }
-        catch (ObjectDisposedException) when (Replaced(current) is { } replacement)
-        {
-            // Not the GPU: an idle-time swap disposed the session between the
-            // capture above and the call.
-            return call(replacement);
-        }
-        catch (Exception ex) when (
-            provider != ExecutionProviders.Cpu &&
-            ex is not OperationCanceledException &&
-            !cancellationToken.IsCancellationRequested &&
-            CouldBeTheProvider(ex))
-        {
-            var cpu = FallBackToCpu(ex, provider);
-            if (cpu is null) throw;
-            onFallback?.Invoke();
-
             try
             {
-                return call(cpu);
+                return call(current);
             }
-            catch (Exception again) when (again.GetType() == ex.GetType())
+            catch (ObjectDisposedException) when (
+                !retriedReplacement && TryGetReplacement(current, out var replacement, out var newDecision))
             {
-                Unlatch(previous, again);
-                throw;
+                // Not the GPU: a swap replaced the session between capture and use.
+                current = replacement;
+                previous = newDecision;
+                provider = newDecision.Provider;
+                retriedReplacement = true;
+            }
+            catch (Exception ex) when (
+                provider != ExecutionProviders.Cpu &&
+                ex is not OperationCanceledException &&
+                !cancellationToken.IsCancellationRequested &&
+                CouldBeTheProvider(ex))
+            {
+                var cpu = FallBackToCpu(ex, provider);
+                if (cpu is null) throw;
+                onFallback?.Invoke();
+
+                try
+                {
+                    return call(cpu);
+                }
+                catch (Exception again) when (again.GetType() == ex.GetType())
+                {
+                    Unlatch(previous, again);
+                    throw;
+                }
             }
         }
-    }
-
-    /// <summary>The session in force, when it is no longer <paramref name="captured"/>.</summary>
-    private ISynthesizer? Replaced(ISynthesizer captured)
-    {
-        lock (_gate) return ReferenceEquals(_current, captured) ? null : _current;
     }
 
     private bool TryGetReplacement(
@@ -823,7 +826,7 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
     {
         lock (_gate)
         {
-            if (ReferenceEquals(_current, captured))
+            if (_disposed || ReferenceEquals(_current, captured))
             {
                 replacement = null!;
                 decision = null!;
@@ -873,15 +876,34 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
         lock (_gate)
         {
             _gpuUnavailable = null;
+            _pendingUnlatchReevaluate = true;
             _log($"inference: the CPU failed the same way ({proof.GetType().Name}), so " +
                  $"{ExecutionProviders.Display(previous.Provider)} was not the problem — " +
                  "it stays available and the error below is the real one");
         }
+        // Rebuild is deferred to EndActiveCall() once the last active call unwinds
+        // (_activeCalls == 0) and only if the session is idle, so we never dispose
+        // _current underneath a concurrent call or mid-utterance.
+    }
 
-        // Between utterances, never inside one: this is called from a render that
-        // is about to throw, so the session is rebuilt on the next idle check
-        // rather than underneath the failure.
-        ReevaluateWhenIdle();
+    private void EndActiveCall()
+    {
+        bool shouldReevaluate = false;
+        lock (_gate)
+        {
+            _activeCalls--;
+            if (_activeCalls == 0 && _pendingUnlatchReevaluate && !_disposed)
+            {
+                _pendingUnlatchReevaluate = false;
+                shouldReevaluate = true;
+            }
+        }
+
+        if (shouldReevaluate)
+        {
+            try { ReevaluateWhenIdle(); }
+            catch { /* never mask an unwinding failure */ }
+        }
     }
 
     /// <summary>
@@ -937,6 +959,8 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
     {
         lock (_gate)
         {
+            if (_disposed) return null;
+
             // A multi-chunk utterance can arrive here more than once — one render
             // per chunk was already in flight when the first one failed. The first
             // caller through does the work; the rest take the session it left.
@@ -1061,14 +1085,20 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
         }
         finally
         {
-            lock (_gate) _activeCalls--;
+            EndActiveCall();
         }
     }
 
     public void Dispose()
     {
         ISynthesizer current;
-        lock (_gate) current = _current;
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _pendingUnlatchReevaluate = false;
+            current = _current;
+        }
         current.Dispose();
     }
 }

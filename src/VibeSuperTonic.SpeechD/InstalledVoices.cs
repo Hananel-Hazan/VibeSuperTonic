@@ -119,7 +119,7 @@ internal sealed class InstalledVoices
                 {
                     try
                     {
-                        if (!StorePath.IsSafeVoiceId(sub.Name)) continue;
+                        if (!StorePath.IsSafeVoiceId(sub.Name) || sub.Name.Length != sub.Name.Trim().Length) continue;
                         entries.Add(("pdir:" + sub.Name, sub.LastWriteTimeUtc.Ticks, 0));
                         var onnx = new FileInfo(Path.Combine(sub.FullName, sub.Name + ".onnx"));
                         bool hasOnnx = onnx.Exists;

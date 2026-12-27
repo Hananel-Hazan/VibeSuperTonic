@@ -179,4 +179,22 @@ public sealed class Stage0BMultiEngineVoiceTests : IDisposable
         Assert.Equal(0, proc3.ExitCode);
         Assert.Equal("6", stdout3);
     }
+
+    [Fact]
+    public void InstalledVoices_ignores_padded_whitespace_piper_directory_names()
+    {
+        string paddedDir = Path.Combine(Models, "piper", " en_US-padded ");
+        Directory.CreateDirectory(paddedDir);
+        File.WriteAllText(Path.Combine(paddedDir, " en_US-padded .onnx"), "x");
+        File.WriteAllText(Path.Combine(paddedDir, " en_US-padded .onnx.json"), "{}");
+
+        string goodDir = Path.Combine(Models, "piper", "en_US-lessac-medium");
+        Directory.CreateDirectory(goodDir);
+        File.WriteAllText(Path.Combine(goodDir, "en_US-lessac-medium.onnx"), "x");
+        File.WriteAllText(Path.Combine(goodDir, "en_US-lessac-medium.onnx.json"), "{}");
+
+        var voices = new InstalledVoices(Models).Read();
+        Assert.DoesNotContain(voices, v => v.RenderVoice.Contains("padded"));
+        Assert.Contains(voices, v => v.RenderVoice == "piper:en_US-lessac-medium");
+    }
 }

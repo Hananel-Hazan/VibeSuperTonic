@@ -388,7 +388,7 @@ public sealed class MainWindow : Window
                 foreach (string sub in Directory.EnumerateDirectories(piperDir))
                 {
                     string name = Path.GetFileName(sub);
-                    if (!StorePath.IsSafeVoiceId(name)) continue;
+                    if (!StorePath.IsSafeVoiceId(name) || name.Length != name.Trim().Length) continue;
                     string onnx = Path.Combine(sub, name + ".onnx");
                     if (File.Exists(onnx) && File.Exists(onnx + ".json"))
                         return true;
