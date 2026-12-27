@@ -144,8 +144,13 @@ public sealed partial class DaemonServer
         foreach (string id in installedIds)
         {
             var entry = catalog?.Find(id);
+            var cfg = _config.PiperVoices.Config(id);
             bool isDefault = defaultIsPiper
                 && string.Equals(def.Bare, id, StringComparison.OrdinalIgnoreCase);
+            int ramMb = entry is not null
+                ? catalog!.EstimatedRamMb(entry)
+                : EngineCapabilities.Piper.EstimatedRamMb()
+                  + (cfg?.IsPhonikud == true ? PhonikudAssets.DefaultEstimatedRamMb : 0);
 
             installed.Add(new VoiceEntry(
                 Id: VoiceId.ForPiper(id).WithSpeaker(isDefault ? def.Speaker : null).ToString(),
@@ -153,18 +158,18 @@ public sealed partial class DaemonServer
                 Name: entry?.Name ?? id,
                 Installed: true,
                 IsDefault: isDefault,
-                LanguageCode: entry?.Language.Code,
+                LanguageCode: entry?.Language.Code ?? cfg?.LanguageCode,
                 Language: entry?.Language.Display(),
                 Quality: entry?.Quality,
-                SampleRate: _config.PiperVoices.Config(id)?.SampleRate ?? entry?.SampleRate,
+                SampleRate: cfg?.SampleRate ?? entry?.SampleRate,
                 Bytes: installer.BytesOnDisk(id),
                 Licence: entry?.Licence.Name ?? "not in the catalog — installed by hand",
                 LicenceClass: entry?.Licence.Class,
                 LicenceUrl: entry?.Licence.Url,
-                Speakers: entry?.Speakers ?? _config.PiperVoices.Config(id)?.NumSpeakers,
+                Speakers: entry?.Speakers ?? cfg?.NumSpeakers,
                 SpeakerNames: entry?.SpeakerNames,
                 Calibrated: _config.PiperVoices.Calibration(id) is not null,
-                EstimatedRamMb: EngineCapabilities.Piper.EstimatedRamMb()));
+                EstimatedRamMb: ramMb));
         }
 
         // Discover any installed Kokoro, Phonon, and BlueTTS voices under models/<engine>/voices/.
@@ -193,13 +198,13 @@ public sealed partial class DaemonServer
                     Language: v.Language.Display(),
                     Quality: v.Quality,
                     SampleRate: v.SampleRate,
-                    Bytes: v.Bytes,
+                    Bytes: catalog.EstimatedDownloadBytes(v, _config.ModelsRoot),
                     Licence: v.Licence.Name,
                     LicenceClass: v.Licence.Class,
                     LicenceUrl: v.Licence.Url,
                     Speakers: v.Speakers,
                     SpeakerNames: v.SpeakerNames,
-                    EstimatedRamMb: EngineCapabilities.Piper.EstimatedRamMb()));
+                    EstimatedRamMb: catalog.EstimatedRamMb(v)));
             }
         }
 
@@ -385,12 +390,13 @@ public sealed partial class DaemonServer
                 }
             });
 
-            Log($"voice install: {voice.Id} ({voice.Bytes / (1024 * 1024)} MB, {voice.Licence.Name})");
+            long downloadBytes = catalog.EstimatedDownloadBytes(voice, _config.ModelsRoot);
+            Log($"voice install: {voice.Id} ({downloadBytes / (1024 * 1024)} MB, {voice.Licence.Name})");
 
             VoiceInstallResult result;
             try
             {
-                result = await installer.InstallAsync(voice, log, bytes, token);
+                result = await installer.InstallAsync(voice, log, bytes, token, catalog);
             }
             catch (OperationCanceledException)
             {
@@ -496,9 +502,10 @@ public sealed partial class DaemonServer
                 var result = installer.Remove(wanted.Bare);
                 if (result.Ok)
                 {
-                    OptCacheManager.PurgeOwner(
-                        OptCacheManager.CacheDirectoryFor(_config.ModelsRoot),
-                        "piper-" + wanted.Bare);
+                    string cacheDir = OptCacheManager.CacheDirectoryFor(_config.ModelsRoot);
+                    OptCacheManager.PurgeOwner(cacheDir, "piper-" + wanted.Bare);
+                    if (!installer.HasAnyInstalledPhonikudVoice())
+                        OptCacheManager.PurgeOwner(cacheDir, PhonikudAssets.DependencyId);
                     _engines?.InvalidateStores();
                     _config.PiperVoices.Invalidate();
                     Log($"voice remove: {result.Message}");

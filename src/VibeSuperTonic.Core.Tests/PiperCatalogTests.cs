@@ -125,12 +125,24 @@ public class PiperCatalogTests
     [Fact]
     public void Every_shipped_voice_names_the_espeak_voice_it_was_trained_on()
     {
-        // The packer runs each of these against the espeak data it is about to
-        // ship and refuses the archive if any produces no phonemes. A voice with
-        // an empty one is not caught by that check — it is silently removed FROM
-        // it, which is the failure this test exists to make loud.
-        foreach (var v in Shipped().Voices)
-            Assert.False(string.IsNullOrWhiteSpace(v.EspeakVoice), $"{v.Id} names no espeak voice");
+        // The packer runs each espeak voice against the espeak data it is about to
+        // ship and refuses the archive if any produces no phonemes. Phonikud voices
+        // must keep espeakVoice empty (never invoking espeak-ng) and declare their
+        // shared dependency instead.
+        var c = Shipped();
+        foreach (var v in c.Voices)
+        {
+            if (v.IsPhonikud)
+            {
+                Assert.True(string.IsNullOrWhiteSpace(v.EspeakVoice),
+                    $"{v.Id} is phonikud and must not set espeakVoice");
+                Assert.Contains(PhonikudAssets.DependencyId, v.SharedDependencies);
+            }
+            else
+            {
+                Assert.False(string.IsNullOrWhiteSpace(v.EspeakVoice), $"{v.Id} names no espeak voice");
+            }
+        }
     }
 
     [Fact]
@@ -152,12 +164,38 @@ public class PiperCatalogTests
     {
         // The revision is the whole reason the hashes stay valid. A URL that
         // slipped to main is one upstream can change under us, and it would keep
-        // working right up until they did.
+        // working right up until they did. Upstream rhasspy voices pin to the
+        // catalog's tag revision; external voices and shared dependencies pin to
+        // immutable 40-hex commit SHAs.
         var c = Shipped();
         string rev = c.Source!.Revision;
+        string rhasspyPrefix = $"https://huggingface.co/{c.Source.Repo}/";
         foreach (var v in c.Voices)
+        {
             foreach (var f in v.Files)
-                Assert.Contains($"/resolve/{rev}/", f.Url);
+            {
+                if (f.Url.StartsWith(rhasspyPrefix, StringComparison.OrdinalIgnoreCase))
+                    Assert.Contains($"/resolve/{rev}/", f.Url);
+                else
+                    Assert.Matches(@"/resolve/[0-9a-f]{40}/", f.Url);
+
+                foreach (string mirror in f.Mirrors)
+                    Assert.Matches(@"/resolve/[0-9a-f]{40}/", mirror);
+            }
+        }
+
+        foreach (var dep in c.SharedDependencies.Values)
+        {
+            Assert.NotEmpty(dep.Files);
+            foreach (var f in dep.Files)
+            {
+                Assert.True(f.Bytes > 0, $"shared:{dep.Id}/{f.Name} has no size");
+                Assert.Matches("^[0-9a-f]{64}$", f.Sha256);
+                Assert.Matches(@"/resolve/[0-9a-f]{40}/", f.Url);
+                foreach (string mirror in f.Mirrors)
+                    Assert.Matches(@"/resolve/[0-9a-f]{40}/", mirror);
+            }
+        }
     }
 
     [Fact]

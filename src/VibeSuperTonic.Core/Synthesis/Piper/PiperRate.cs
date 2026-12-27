@@ -241,6 +241,43 @@ public static class PiperCalibrator
         "Pack my box with five dozen liquor jugs.";
 
     /// <summary>
+    /// Hebrew calibration probe — classic Hebrew pangram (all 22 letters) plus a
+    /// natural second sentence so fixed leading/trailing silence is a small share
+    /// of total duration. Used for Phonikud and Hebrew Piper voices where the
+    /// English probe would produce near-empty phonemes.
+    /// </summary>
+    public const string HebrewProbeText =
+        "דג סקרן שט בים מאוכזב ולפתע מצא חברה. " +
+        "הילדים אהבו במיוחד את הסיפורים הללו שהמורה הקריאה בכיתה.";
+
+    /// <summary>Select an appropriate calibration probe for a voice config (and optional voice id).</summary>
+    public static string ProbeTextFor(PiperVoiceConfig? voice, string? voiceId = null)
+    {
+        if (voice is not null && voice.IsPhonikud)
+            return HebrewProbeText;
+
+        string? lang = voice?.LanguageCode;
+        if (string.IsNullOrWhiteSpace(lang) && !string.IsNullOrWhiteSpace(voiceId))
+        {
+            string bare = VoiceId.Parse(voiceId).Bare;
+            int dash = bare.IndexOf('-');
+            if (dash > 0) lang = bare[..dash];
+        }
+        if (string.IsNullOrWhiteSpace(lang))
+            lang = voice?.EspeakVoice;
+
+        return ProbeTextForLanguage(lang, voice?.IsPhonikud == true);
+    }
+
+    /// <summary>Select a calibration probe for a language tag (e.g. <c>"he_IL"</c>, <c>"he"</c>, <c>"en_US"</c>).</summary>
+    public static string ProbeTextForLanguage(string? languageCode, bool isPhonikud = false)
+    {
+        if (isPhonikud) return HebrewProbeText;
+        string? primary = VoiceSampleText.NormalizePrimary(languageCode);
+        return primary is "he" or "iw" ? HebrewProbeText : ProbeText;
+    }
+
+    /// <summary>
     /// Rungs <b>relative to the voice's own <c>length_scale</c></b>, descending,
     /// going well past the wall on purpose: the saturation point is found rather
     /// than assumed, because it differs per voice — 1.84x for

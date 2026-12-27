@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace VibeSuperTonic.Core.Text;
 
@@ -36,6 +37,12 @@ public sealed class WordPieceTokenizer
     private readonly HashSet<int> _specialIds;
     private readonly (string Token, int Id)[] _specialTokensLongestFirst;
     private readonly char[] _specialFirstChars;
+    private readonly bool _nfkc;
+    private readonly bool _stripAccentsNoDecompose;
+    private readonly bool _charLevelSplit;
+    private readonly IReadOnlyList<NormalizerReplaceRule> _replaceRules;
+
+    public readonly record struct NormalizerReplaceRule(string? Literal, Regex? Pattern, string Replacement);
 
     public string UnkToken { get; }
     public string ContinuingSubwordPrefix { get; }
@@ -43,6 +50,7 @@ public sealed class WordPieceTokenizer
     public bool Lowercase { get; }
     public bool StripAccents { get; }
     public bool HandleChineseChars { get; }
+    public bool CharLevelSplit => _charLevelSplit;
 
     public int VocabSize => _vocab.Count;
     public int UnkId { get; }
@@ -58,7 +66,11 @@ public sealed class WordPieceTokenizer
         bool lowercase = false,
         bool stripAccents = false,
         IEnumerable<string>? specialTokens = null,
-        bool handleChineseChars = true)
+        bool handleChineseChars = true,
+        bool nfkc = false,
+        bool stripAccentsNoDecompose = false,
+        bool charLevelSplit = false,
+        IReadOnlyList<NormalizerReplaceRule>? replaceRules = null)
     {
         ArgumentNullException.ThrowIfNull(vocab);
         if (vocab.Count == 0)
@@ -92,6 +104,10 @@ public sealed class WordPieceTokenizer
         Lowercase = lowercase;
         StripAccents = stripAccents;
         HandleChineseChars = handleChineseChars;
+        _nfkc = nfkc;
+        _stripAccentsNoDecompose = stripAccentsNoDecompose;
+        _charLevelSplit = charLevelSplit;
+        _replaceRules = replaceRules ?? Array.Empty<NormalizerReplaceRule>();
 
         ClsId = TryFindFirst("[CLS]", "<s>");
         SepId = TryFindFirst("[SEP]", "</s>");
@@ -232,36 +248,145 @@ public sealed class WordPieceTokenizer
         bool lowercase = false;
         bool stripAccents = false;
         bool handleChineseChars = true;
+        bool nfkc = false;
+        bool stripAccentsNoDecompose = false;
+        var replaceRules = new List<NormalizerReplaceRule>();
+
         if (root.TryGetProperty("normalizer", out var norm) && norm.ValueKind == JsonValueKind.Object)
         {
-            bool isBertNormalizer = norm.TryGetProperty("type", out var nt)
-                && nt.ValueKind == JsonValueKind.String
-                && string.Equals(nt.GetString(), "BertNormalizer", StringComparison.OrdinalIgnoreCase);
-
-            if (norm.TryGetProperty("lowercase", out var lc) && lc.ValueKind == JsonValueKind.True)
-                lowercase = true;
-
-            if (norm.TryGetProperty("strip_accents", out var sa))
-            {
-                stripAccents = sa.ValueKind switch
-                {
-                    JsonValueKind.True => true,
-                    JsonValueKind.False => false,
-                    // HuggingFace BertNormalizer defaults strip_accents: null to lowercase.
-                    JsonValueKind.Null => lowercase,
-                    _ => false,
-                };
-            }
-            else if (isBertNormalizer)
-            {
-                stripAccents = lowercase;
-            }
-
-            if (norm.TryGetProperty("handle_chinese_chars", out var hc) && hc.ValueKind == JsonValueKind.False)
-                handleChineseChars = false;
+            ParseNormalizerElement(
+                norm,
+                ref lowercase,
+                ref stripAccents,
+                ref handleChineseChars,
+                ref nfkc,
+                ref stripAccentsNoDecompose,
+                replaceRules);
         }
 
-        return new WordPieceTokenizer(vocab, unk, prefix, maxChars, lowercase, stripAccents, specialTokens, handleChineseChars);
+        bool charLevelSplit = false;
+        if (root.TryGetProperty("pre_tokenizer", out var preTok) && preTok.ValueKind == JsonValueKind.Object)
+        {
+            if (preTok.TryGetProperty("type", out var ptType)
+                && ptType.ValueKind == JsonValueKind.String
+                && string.Equals(ptType.GetString(), "Split", StringComparison.OrdinalIgnoreCase)
+                && preTok.TryGetProperty("pattern", out var pat)
+                && pat.ValueKind == JsonValueKind.Object
+                && pat.TryGetProperty("Regex", out var rxEl)
+                && rxEl.ValueKind == JsonValueKind.String
+                && rxEl.GetString() is { } rxStr
+                && rxStr.Contains("[\\s\\S]", StringComparison.Ordinal))
+            {
+                charLevelSplit = true;
+            }
+        }
+
+        return new WordPieceTokenizer(
+            vocab, unk, prefix, maxChars, lowercase, stripAccents, specialTokens, handleChineseChars,
+            nfkc, stripAccentsNoDecompose, charLevelSplit, replaceRules);
+    }
+
+    private static void ParseNormalizerElement(
+        JsonElement norm,
+        ref bool lowercase,
+        ref bool stripAccents,
+        ref bool handleChineseChars,
+        ref bool nfkc,
+        ref bool stripAccentsNoDecompose,
+        List<NormalizerReplaceRule> replaceRules)
+    {
+        string? normType = norm.TryGetProperty("type", out var nt) && nt.ValueKind == JsonValueKind.String
+            ? nt.GetString()
+            : null;
+
+        if (string.Equals(normType, "Sequence", StringComparison.OrdinalIgnoreCase)
+            && norm.TryGetProperty("normalizers", out var list)
+            && list.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in list.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.Object)
+                {
+                    ParseNormalizerElement(
+                        item,
+                        ref lowercase,
+                        ref stripAccents,
+                        ref handleChineseChars,
+                        ref nfkc,
+                        ref stripAccentsNoDecompose,
+                        replaceRules);
+                }
+            }
+            return;
+        }
+
+        if (string.Equals(normType, "NFKC", StringComparison.OrdinalIgnoreCase))
+        {
+            nfkc = true;
+            return;
+        }
+
+        if (string.Equals(normType, "Lowercase", StringComparison.OrdinalIgnoreCase))
+        {
+            lowercase = true;
+            return;
+        }
+
+        if (string.Equals(normType, "StripAccents", StringComparison.OrdinalIgnoreCase))
+        {
+            stripAccents = true;
+            // Standalone HuggingFace StripAccents strips NonSpacingMark without re-decomposing.
+            stripAccentsNoDecompose = true;
+            return;
+        }
+
+        if (string.Equals(normType, "Replace", StringComparison.OrdinalIgnoreCase)
+            && norm.TryGetProperty("pattern", out var pat)
+            && pat.ValueKind == JsonValueKind.Object)
+        {
+            string content = norm.TryGetProperty("content", out var contentEl) && contentEl.ValueKind == JsonValueKind.String
+                ? contentEl.GetString() ?? ""
+                : "";
+
+            if (pat.TryGetProperty("String", out var strEl) && strEl.ValueKind == JsonValueKind.String
+                && strEl.GetString() is { Length: > 0 } literal)
+            {
+                replaceRules.Add(new NormalizerReplaceRule(literal, null, content));
+            }
+            else if (pat.TryGetProperty("Regex", out var rxEl) && rxEl.ValueKind == JsonValueKind.String
+                     && rxEl.GetString() is { Length: > 0 } regexText)
+            {
+                replaceRules.Add(new NormalizerReplaceRule(
+                    null,
+                    new Regex(regexText, RegexOptions.Compiled | RegexOptions.CultureInvariant),
+                    content));
+            }
+            return;
+        }
+
+        bool isBertNormalizer = string.Equals(normType, "BertNormalizer", StringComparison.OrdinalIgnoreCase);
+
+        if (norm.TryGetProperty("lowercase", out var lc) && lc.ValueKind == JsonValueKind.True)
+            lowercase = true;
+
+        if (norm.TryGetProperty("strip_accents", out var sa))
+        {
+            stripAccents = sa.ValueKind switch
+            {
+                JsonValueKind.True => true,
+                JsonValueKind.False => false,
+                // HuggingFace BertNormalizer defaults strip_accents: null to lowercase.
+                JsonValueKind.Null => lowercase,
+                _ => false,
+            };
+        }
+        else if (isBertNormalizer)
+        {
+            stripAccents = lowercase;
+        }
+
+        if (norm.TryGetProperty("handle_chinese_chars", out var hc) && hc.ValueKind == JsonValueKind.False)
+            handleChineseChars = false;
     }
 
     public bool TryGetTokenId(string token, out int id) => _vocab.TryGetValue(token, out id);
@@ -302,7 +427,10 @@ public sealed class WordPieceTokenizer
 
         if (!string.IsNullOrEmpty(text))
         {
-            EncodeBodyWithSpecialTokens(text, output);
+            if (_charLevelSplit)
+                EncodeCharLevel(text, output);
+            else
+                EncodeBodyWithSpecialTokens(text, output);
         }
 
         if (addSpecialTokens && SepId is { } sep)
@@ -427,6 +555,176 @@ public sealed class WordPieceTokenizer
                 sb.Append(c);
         }
         return sb.ToString();
+    }
+
+    private void EncodeCharLevel(string text, List<WordPieceToken> output)
+    {
+        // Step 1: character-wise NFKC -> Lowercase -> StripAccents with exact UTF-16 source spans.
+        var chars = new List<char>(text.Length);
+        var starts = new List<int>(text.Length);
+        var ends = new List<int>(text.Length);
+
+        int i = 0;
+        while (i < text.Length)
+        {
+            int step = char.IsHighSurrogate(text[i]) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]) ? 2 : 1;
+            string piece = text.Substring(i, step);
+            if (_nfkc) piece = piece.Normalize(NormalizationForm.FormKC);
+            if (Lowercase) piece = piece.ToLowerInvariant();
+
+            if (StripAccents)
+            {
+                if (!_stripAccentsNoDecompose)
+                    piece = piece.Normalize(NormalizationForm.FormD);
+
+                int p = 0;
+                while (p < piece.Length)
+                {
+                    int pStep = char.IsHighSurrogate(piece[p]) && p + 1 < piece.Length && char.IsLowSurrogate(piece[p + 1]) ? 2 : 1;
+                    var cat = pStep == 2
+                        ? Rune.GetUnicodeCategory(new Rune(char.ConvertToUtf32(piece[p], piece[p + 1])))
+                        : CharUnicodeInfo.GetUnicodeCategory(piece[p]);
+                    if (cat != UnicodeCategory.NonSpacingMark)
+                    {
+                        for (int k = 0; k < pStep; k++)
+                        {
+                            chars.Add(piece[p + k]);
+                            starts.Add(i);
+                            ends.Add(i + step);
+                        }
+                    }
+                    p += pStep;
+                }
+            }
+            else
+            {
+                for (int k = 0; k < piece.Length; k++)
+                {
+                    chars.Add(piece[k]);
+                    starts.Add(i);
+                    ends.Add(i + step);
+                }
+            }
+
+            i += step;
+        }
+
+        string norm = new(chars.ToArray());
+        int[] normStarts = starts.ToArray();
+        int[] normEnds = ends.ToArray();
+
+        // Step 2: apply Replace normalizer rules in order, preserving source offset spans.
+        for (int r = 0; r < _replaceRules.Count && norm.Length > 0; r++)
+        {
+            var rule = _replaceRules[r];
+            (norm, normStarts, normEnds) = ApplyReplaceRule(norm, normStarts, normEnds, rule);
+        }
+
+        // Step 3: Split into atomic special tokens or single Unicode scalar characters.
+        int pos = 0;
+        while (pos < norm.Length)
+        {
+            if (_specialTokensLongestFirst.Length > 0 && Array.IndexOf(_specialFirstChars, norm[pos]) >= 0)
+            {
+                int matchedId = -1;
+                string? matchedTok = null;
+                for (int k = 0; k < _specialTokensLongestFirst.Length; k++)
+                {
+                    var (st, sid) = _specialTokensLongestFirst[k];
+                    if (pos + st.Length <= norm.Length
+                        && string.CompareOrdinal(norm, pos, st, 0, st.Length) == 0)
+                    {
+                        matchedTok = st;
+                        matchedId = sid;
+                        break;
+                    }
+                }
+
+                if (matchedTok is not null)
+                {
+                    int tokStart = normStarts[pos];
+                    int tokEnd = normEnds[pos + matchedTok.Length - 1];
+                    output.Add(new WordPieceToken(matchedId, matchedTok, tokStart, tokEnd, IsContinuation: false));
+                    pos += matchedTok.Length;
+                    continue;
+                }
+            }
+
+            int step = char.IsHighSurrogate(norm[pos]) && pos + 1 < norm.Length && char.IsLowSurrogate(norm[pos + 1]) ? 2 : 1;
+            string ch = norm.Substring(pos, step);
+            int chStart = normStarts[pos];
+            int chEnd = normEnds[pos + step - 1];
+
+            if (_vocab.TryGetValue(ch, out int id))
+                output.Add(new WordPieceToken(id, ch, chStart, chEnd, IsContinuation: false));
+            else
+                output.Add(new WordPieceToken(UnkId, UnkToken, chStart, chEnd, IsContinuation: false));
+
+            pos += step;
+        }
+    }
+
+    private static (string Text, int[] Starts, int[] Ends) ApplyReplaceRule(
+        string norm, int[] normStarts, int[] normEnds, NormalizerReplaceRule rule)
+    {
+        var matches = new List<(int Index, int Length)>();
+        if (rule.Literal is { Length: > 0 } lit)
+        {
+            int search = 0;
+            while (search <= norm.Length - lit.Length)
+            {
+                int idx = norm.IndexOf(lit, search, StringComparison.Ordinal);
+                if (idx < 0) break;
+                matches.Add((idx, lit.Length));
+                search = idx + lit.Length;
+            }
+        }
+        else if (rule.Pattern is { } rx)
+        {
+            foreach (Match m in rx.Matches(norm))
+            {
+                if (m.Length > 0)
+                    matches.Add((m.Index, m.Length));
+            }
+        }
+
+        if (matches.Count == 0)
+            return (norm, normStarts, normEnds);
+
+        var outChars = new List<char>(norm.Length);
+        var outStarts = new List<int>(norm.Length);
+        var outEnds = new List<int>(norm.Length);
+
+        int cursor = 0;
+        foreach (var (mIndex, mLen) in matches)
+        {
+            for (int k = cursor; k < mIndex; k++)
+            {
+                outChars.Add(norm[k]);
+                outStarts.Add(normStarts[k]);
+                outEnds.Add(normEnds[k]);
+            }
+
+            int spanStart = normStarts[mIndex];
+            int spanEnd = normEnds[mIndex + mLen - 1];
+            for (int k = 0; k < rule.Replacement.Length; k++)
+            {
+                outChars.Add(rule.Replacement[k]);
+                outStarts.Add(spanStart);
+                outEnds.Add(spanEnd);
+            }
+
+            cursor = mIndex + mLen;
+        }
+
+        for (int k = cursor; k < norm.Length; k++)
+        {
+            outChars.Add(norm[k]);
+            outStarts.Add(normStarts[k]);
+            outEnds.Add(normEnds[k]);
+        }
+
+        return (new string(outChars.ToArray()), outStarts.ToArray(), outEnds.ToArray());
     }
 
     private void EncodeBodyWithSpecialTokens(string text, List<WordPieceToken> output)

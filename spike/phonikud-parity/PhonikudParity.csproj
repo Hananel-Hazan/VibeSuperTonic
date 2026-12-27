@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Stage 1 parity spike — diffs our pure-C# PhonikudPhonemizer + PhonikudG2p +
+    PiperPhonemes.ToIds against upstream Python phonikud + phonikud-onnx across
+    200 unpointed Hebrew sentences, with five deliberate sabotages that must all
+    be caught before a pass is reported.
+
+    References our shipped VibeSuperTonic.Onnx.Ort (which compiles
+    Onnx.Shared/Piper/PhonikudPhonemizer.cs) and VibeSuperTonic.Core so the
+    spike tests the exact production code with zero duplicated implementation.
+  -->
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>vst-phonikud-parity</AssemblyName>
+    <RootNamespace>VibeSuperTonic.Spike.PhonikudParity</RootNamespace>
+    <RuntimeIdentifiers>linux-x64</RuntimeIdentifiers>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\VibeSuperTonic.Core\VibeSuperTonic.Core.csproj" />
+    <ProjectReference Include="..\..\src\VibeSuperTonic.Onnx.Ort\VibeSuperTonic.Onnx.Ort.csproj" />
+  </ItemGroup>
+
+</Project>

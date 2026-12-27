@@ -8,11 +8,13 @@ using VibeSuperTonic.Core.Ipc;
 using VibeSuperTonic.Core.Session;
 using VibeSuperTonic.Core.Settings;
 using VibeSuperTonic.Core.Synthesis;
+using VibeSuperTonic.Core.Synthesis.Piper;
 using VibeSuperTonic.Core.Telemetry;
 using VibeSuperTonic.Daemon;
 using VibeSuperTonic.Linux.Audio;
 using VibeSuperTonic.Onnx.Ort;
 using VibeSuperTonic.Onnx.Shared;
+using VibeSuperTonic.Onnx.Shared.Piper;
 using VibeSuperTonic.Piper;
 
 // vibesupertonicd — holds the warm model for the life of the login session.
@@ -350,6 +352,18 @@ DaemonLog.Write(config.PiperVoices.Voices.Count > 0 || espeak.Path is not null
 var phonemizer = new Lazy<EspeakPhonemizer>(
     () => new EspeakPhonemizer(espeak), LazyThreadSafetyMode.ExecutionAndPublication);
 
+// Pure-C# Phonikud Hebrew diacritizer + IPA phonemizer. Construction performs
+// zero disk I/O and loads zero weights; the ~294 MB INT8 ONNX model loads lazily
+// on the first Phonikud voice utterance and unloads cleanly under LRU/idle sweeps.
+// Declared before `engines` so `engines.Dispose()` drains Piper synthesizers first.
+using var phonikudPhonemizer = PhonikudPhonemizer.FromModelsRoot(
+    modelsRoot,
+    ExecutionProviders.Cpu,
+    intraOpThreads: switcher.Decision.Threads,
+    interOpThreads: CpuBudget.InterOpThreads(config.Settings.OnnxInterOpThreads),
+    optCacheDir: optCacheDir,
+    maxOptCacheBytes: MaxOptCacheBytes());
+
 // CPU, and the same thread count the Supertonic decision arrived at. P2 measured
 // CUDA buying the `high` tier 399 -> 116 ms and the `medium` tier only
 // 72 -> 61 ms for 350 MB of resident set, so the provider is worth choosing per
@@ -359,7 +373,8 @@ using var engines = new EngineRegistry(
     synth,
     config.PiperVoices,
     modelPath => new PiperSynthesizer(
-        modelPath, phonemizer.Value,
+        modelPath,
+        cfg => cfg.IsPhonikud ? (IPhonemizer)phonikudPhonemizer : phonemizer.Value,
         ExecutionProviders.Cpu,
         intraOpThreads: switcher.Decision.Threads,
         interOpThreads: CpuBudget.InterOpThreads(config.Settings.OnnxInterOpThreads),
@@ -371,7 +386,10 @@ using var engines = new EngineRegistry(
     maxResidentModelMb: () => config.Settings.MaxResidentModelMb,
     idleUnloadSeconds: () => config.Settings.IdleUnloadSeconds,
     precisionForVoice: v => config.PrecisionFor(v),
-    supertonicSwitcher: switcher);
+    supertonicSwitcher: switcher,
+    isPhonikudResident: () => phonikudPhonemizer.IsLoaded,
+    tryUnloadPhonikud: () => phonikudPhonemizer.TryUnloadWhenIdle(),
+    phonikudRamMb: () => phonikudPhonemizer.ResidentRamMb);
 
 // Opened on the first request that needs to play, not here. Opening here meant a
 // machine whose audio server was unreachable got an unhandled exception and a

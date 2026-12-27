@@ -15,6 +15,43 @@
       "public"
     ]
   },
+  "sharedDependencies": {
+    "phonikud": {
+      "id": "phonikud",
+      "name": "Phonikud Hebrew diacritizer (INT8)",
+      "folder": "phonikud",
+      "estimatedRamMb": 640,
+      "licence": {
+        "name": "MIT (Phonikud ONNX model; G2P rules CC BY 4.0)",
+        "class": "public",
+        "url": "https://huggingface.co/Phonikud/phonikud-onnx"
+      },
+      "source": {
+        "repo": "Phonikud/phonikud-onnx",
+        "revision": "b806189fe1fc0085b1012b7560ffb5e8ecfd72a2"
+      },
+      "files": [
+        {
+          "name": "phonikud-1.0.int8.onnx",
+          "url": "https://huggingface.co/Phonikud/phonikud-onnx/resolve/b806189fe1fc0085b1012b7560ffb5e8ecfd72a2/phonikud-1.0.int8.onnx",
+          "mirrors": [
+            "https://huggingface.co/thewh1teagle/phonikud-onnx/resolve/b806189fe1fc0085b1012b7560ffb5e8ecfd72a2/phonikud-1.0.int8.onnx"
+          ],
+          "sha256": "113afb58d3140502aa1e7691cdc6b240b56cf97e5852fc870e1a7fb5a400dd62",
+          "bytes": 307844158
+        },
+        {
+          "name": "tokenizer.json",
+          "url": "https://huggingface.co/Phonikud/phonikud/resolve/aef4b260fe8d522525b4f2896af90605ce58e274/tokenizer.json",
+          "mirrors": [
+            "https://huggingface.co/dicta-il/dictabert-large-char-menaked/resolve/4dfc20b94565d7868e1c8c00bf039d38c071a062/tokenizer.json"
+          ],
+          "sha256": "8e62e3b46c924e14fc32c749ef8944c311411ce9c4dc01c5b606953a169140ba",
+          "bytes": 18016
+        }
+      ]
+    }
+  },
   "voices": [
     {
       "id": "ca_ES-upc_ona-medium",
@@ -3532,6 +3569,48 @@
           "mirrors": [],
           "sha256": "5a47cc0789e91267d17666bbec842dd92950669271a09023eb6970ee364cf88a",
           "bytes": 4158
+        }
+      ]
+    },
+    {
+      "id": "he_IL-shaul-phonikud",
+      "name": "shaul",
+      "language": {
+        "code": "he_IL",
+        "english": "Hebrew",
+        "native": "עברית",
+        "country": "Israel"
+      },
+      "quality": "phonikud",
+      "sampleRate": 22050,
+      "phonemeType": "phonikud",
+      "espeakVoice": "",
+      "sharedDependencies": [
+        "phonikud"
+      ],
+      "speakers": 1,
+      "speakerNames": [],
+      "licence": {
+        "name": "CC BY-NC 4.0 (Phonikud Shaul, academic/educational non-commercial; Phonikud ONNX is MIT)",
+        "class": "nc",
+        "url": "https://huggingface.co/Phonikud/phonikud-tts-checkpoints"
+      },
+      "files": [
+        {
+          "name": "he_IL-shaul-phonikud.onnx",
+          "url": "https://huggingface.co/Phonikud/phonikud-tts-checkpoints/resolve/ff64ba389a3833c49a85c58fc51a7060a6984b87/shaul.onnx",
+          "mirrors": [
+            "https://huggingface.co/OpenVoiceOS-Model-Exports/vits-he_il-shaul-phonikud/resolve/956b40bafffae02542d33edc920971ea5c7da8e4/model.onnx"
+          ],
+          "sha256": "7bcbd364b0bc357df8ef6c7c873e48f22897df16ec6c9d8f9d7ef792f6ae03c9",
+          "bytes": 63516050
+        },
+        {
+          "name": "he_IL-shaul-phonikud.onnx.json",
+          "url": "https://huggingface.co/OpenVoiceOS-Model-Exports/vits-he_il-shaul-phonikud/resolve/956b40bafffae02542d33edc920971ea5c7da8e4/config.json",
+          "mirrors": [],
+          "sha256": "1f8867a0dd221d664d65a8f54576774f41a3422f108790bf8563b08de4af74d1",
+          "bytes": 2921
         }
       ]
     },

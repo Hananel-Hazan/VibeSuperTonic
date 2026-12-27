@@ -105,23 +105,36 @@ public static class OptCacheManager
         return false;
     }
 
-    /// <summary>16 hex characters naming one (source file, ORT version, CPU features) triple.</summary>
-    public static string Key(string sourcePath)
+    /// <summary>16 hex characters naming one (source file, ORT version, CPU features[, opt level]) tuple.</summary>
+    public static string Key(string sourcePath, GraphOptimizationLevel optimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL)
     {
         var source = new FileInfo(sourcePath);
-        string material = string.Join("|",
-            source.Name,
-            source.Length.ToString(CultureInfo.InvariantCulture),
-            source.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture),
-            OrtVersion.Value,
-            CpuFeatures);
+        string material = optimizationLevel == GraphOptimizationLevel.ORT_ENABLE_ALL
+            ? string.Join("|",
+                source.Name,
+                source.Length.ToString(CultureInfo.InvariantCulture),
+                source.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture),
+                OrtVersion.Value,
+                CpuFeatures)
+            : string.Join("|",
+                source.Name,
+                source.Length.ToString(CultureInfo.InvariantCulture),
+                source.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture),
+                OrtVersion.Value,
+                CpuFeatures,
+                optimizationLevel.ToString());
         byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(material));
         return Convert.ToHexString(hash, 0, 8).ToLowerInvariant();
     }
 
     /// <summary>Full path of the cached optimised graph inside <paramref name="cacheDir"/>.</summary>
-    public static string PathFor(string sourcePath, string cacheDir, string stem, string? ownerTag = null) =>
-        Path.Combine(cacheDir, Prefix(stem, ownerTag) + Key(sourcePath) + ".onnx");
+    public static string PathFor(
+        string sourcePath,
+        string cacheDir,
+        string stem,
+        string? ownerTag = null,
+        GraphOptimizationLevel optimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL) =>
+        Path.Combine(cacheDir, Prefix(stem, ownerTag) + Key(sourcePath, optimizationLevel) + ".onnx");
 
     /// <summary>
     /// Load a CPU <see cref="InferenceSession"/> using <paramref name="cacheDir"/>
@@ -135,7 +148,8 @@ public static class OptCacheManager
         Func<SessionOptions> newOptions,
         out bool cacheHit,
         string? ownerTag = null,
-        long maxCacheBytes = DefaultMaxBytes)
+        long maxCacheBytes = DefaultMaxBytes,
+        GraphOptimizationLevel optimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
         ArgumentException.ThrowIfNullOrWhiteSpace(cacheDir);
@@ -147,11 +161,11 @@ public static class OptCacheManager
         {
             cacheHit = false;
             using var directOpts = newOptions();
-            directOpts.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL;
+            directOpts.GraphOptimizationLevel = optimizationLevel;
             return new InferenceSession(sourcePath, directOpts);
         }
 
-        string final = PathFor(sourcePath, cacheDir, stem, ownerTag);
+        string final = PathFor(sourcePath, cacheDir, stem, ownerTag, optimizationLevel);
 
         if (File.Exists(final))
         {
@@ -180,7 +194,7 @@ public static class OptCacheManager
         if (!IsDirWritable(cacheDir))
         {
             using var plainRo = newOptions();
-            plainRo.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL;
+            plainRo.GraphOptimizationLevel = optimizationLevel;
             return new InferenceSession(sourcePath, plainRo);
         }
 
@@ -191,7 +205,7 @@ public static class OptCacheManager
         try
         {
             using var options = newOptions();
-            options.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL;
+            options.GraphOptimizationLevel = optimizationLevel;
             options.OptimizedModelFilePath = temp;
             built = new InferenceSession(sourcePath, options);
         }
@@ -199,7 +213,7 @@ public static class OptCacheManager
         {
             TryDelete(temp);
             using var plain = newOptions();
-            plain.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL;
+            plain.GraphOptimizationLevel = optimizationLevel;
             return new InferenceSession(sourcePath, plain);
         }
 

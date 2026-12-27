@@ -208,16 +208,26 @@ public sealed class PiperVoiceConfig
         var ids = new Dictionary<string, int[]>(StringComparer.Ordinal);
         foreach (var entry in map.EnumerateObject())
         {
-            if (entry.Value.ValueKind != JsonValueKind.Array)
-                throw new InvalidDataException($"Piper voice config phoneme_id_map['{entry.Name}'] is not an array{where}");
-            var list = new List<int>();
-            foreach (var id in entry.Value.EnumerateArray())
+            if (entry.Value.ValueKind == JsonValueKind.Array)
             {
-                if (id.ValueKind != JsonValueKind.Number || !id.TryGetInt32(out int pid))
-                    throw new InvalidDataException($"Piper voice config phoneme_id_map['{entry.Name}'] has non-integer id{where}");
-                list.Add(pid);
+                var list = new List<int>();
+                foreach (var id in entry.Value.EnumerateArray())
+                {
+                    if (id.ValueKind != JsonValueKind.Number || !id.TryGetInt32(out int pid))
+                        throw new InvalidDataException($"Piper voice config phoneme_id_map['{entry.Name}'] has non-integer id{where}");
+                    list.Add(pid);
+                }
+                ids[entry.Name] = list.ToArray();
             }
-            ids[entry.Name] = list.ToArray();
+            else if (entry.Value.ValueKind == JsonValueKind.Number && entry.Value.TryGetInt32(out int scalarId))
+            {
+                // Phonikud / phoonnx exports encode single-id symbols as scalar integers.
+                ids[entry.Name] = [scalarId];
+            }
+            else
+            {
+                throw new InvalidDataException($"Piper voice config phoneme_id_map['{entry.Name}'] is neither an array nor an integer{where}");
+            }
         }
 
         // The three the id assembly indexes unconditionally. Checked here so a
@@ -240,7 +250,11 @@ public sealed class PiperVoiceConfig
                                && langCodeEl.ValueKind == JsonValueKind.String
                                && langCodeEl.GetString() is { Length: > 0 } lc
             ? lc
-            : null;
+            : root.TryGetProperty("lang_code", out var topLangEl)
+              && topLangEl.ValueKind == JsonValueKind.String
+              && topLangEl.GetString() is { Length: > 0 } topLc
+                ? topLc
+                : null;
 
         return new PiperVoiceConfig(sampleRate, espeak, numSpeakers,
             noiseScale, lengthScale, noiseW, ids, quality, normalizedPhonemeType, languageCode);

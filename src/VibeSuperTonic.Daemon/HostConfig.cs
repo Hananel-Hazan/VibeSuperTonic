@@ -790,8 +790,12 @@ public sealed class HostConfig
             {
                 int dash = parsed.Bare.IndexOf('-');
                 if (dash > 0) return parsed.Bare[..dash];
-                if (PiperVoices.Config(parsed.Bare) is { } pv && !string.IsNullOrWhiteSpace(pv.EspeakVoice))
-                    return pv.EspeakVoice;
+                if (PiperVoices.Config(parsed.Bare) is { } pv)
+                {
+                    if (!string.IsNullOrWhiteSpace(pv.LanguageCode)) return pv.LanguageCode;
+                    if (!string.IsNullOrWhiteSpace(pv.EspeakVoice)) return pv.EspeakVoice;
+                    if (pv.IsPhonikud) return "he";
+                }
                 return "en";
             }
             case VoiceEngine.Kokoro:
@@ -916,9 +920,13 @@ public sealed class HostConfig
         {
             int dash = id.IndexOf('-');
             string prefix = dash > 0 ? id[..dash] : "";
-            string? espeak = PiperVoices.Config(id)?.EspeakVoice;
+            var cfg = PiperVoices.Config(id);
+            string? espeak = cfg?.EspeakVoice;
+            string? langTag = cfg?.LanguageCode;
             if ((prefix.Length > 0 && PronunciationRule.MatchesLanguage(langCode, prefix))
-                || (!string.IsNullOrWhiteSpace(espeak) && PronunciationRule.MatchesLanguage(langCode, espeak)))
+                || (!string.IsNullOrWhiteSpace(langTag) && PronunciationRule.MatchesLanguage(langCode, langTag))
+                || (!string.IsNullOrWhiteSpace(espeak) && PronunciationRule.MatchesLanguage(langCode, espeak))
+                || (cfg?.IsPhonikud == true && PronunciationRule.MatchesLanguage(langCode, "he")))
             {
                 return VoiceId.ForPiper(id).ToString();
             }

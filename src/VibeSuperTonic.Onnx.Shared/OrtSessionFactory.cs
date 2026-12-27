@@ -17,7 +17,8 @@ public sealed record OrtSessionConfig(
     string? CacheOwnerTag = null,
     long MaxOptCacheBytes = OptCacheManager.DefaultMaxBytes,
     bool EnableCpuMemArena = true,
-    bool EnableMemoryPattern = true);
+    bool EnableMemoryPattern = true,
+    GraphOptimizationLevel GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL);
 
 /// <summary>
 /// Unified ONNX Runtime <see cref="InferenceSession"/> factory shared across all
@@ -80,12 +81,13 @@ public static class OrtSessionFactory
                 NewOptions,
                 out cacheHit,
                 config.CacheOwnerTag,
-                config.MaxOptCacheBytes);
+                config.MaxOptCacheBytes,
+                config.GraphOptimizationLevel);
         }
 
         cacheHit = false;
         using var options = NewOptions();
-        options.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL;
+        options.GraphOptimizationLevel = config.GraphOptimizationLevel;
         if (!isCpu)
             OrtProviders.Append(options, provider, config.DeviceId);
 

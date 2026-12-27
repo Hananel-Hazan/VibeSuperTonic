@@ -296,7 +296,11 @@ else
 import json, os, sys
 want = set()
 c = json.load(open(sys.argv[1]))
-cat = {v.get("espeakVoice", "") for v in c["voices"]} - {""}
+cat = {
+    v.get("espeakVoice", "")
+    for v in c["voices"]
+    if str(v.get("phonemeType", "espeak")).strip().lower() == "espeak"
+} - {""}
 if not cat:
     sys.exit("the catalog names no espeakVoice; regenerate it with build/gen-piper-catalog.py")
 want |= cat
@@ -360,7 +364,11 @@ if (( full_data )); then
     mapfile -t voices < <(python3 -c '
 import json, os, sys
 c = json.load(open(sys.argv[1]))
-want = {v.get("espeakVoice", "") for v in c["voices"]} - {""}
+want = {
+    v.get("espeakVoice", "")
+    for v in c["voices"]
+    if str(v.get("phonemeType", "espeak")).strip().lower() == "espeak"
+} - {""}
 if os.path.exists(sys.argv[2]):
     corpus = json.load(open(sys.argv[2]))
     want |= {e["espeak_voice"] for e in corpus.get("entries", []) if e.get("espeak_voice")}

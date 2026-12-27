@@ -16,7 +16,7 @@ All four target engines loaded and synthesized cleanly on our pinned `1.22.1` ru
 | Engine | License | Languages | Disk Download | Clean CPU RAM (RSS) | Measured CPU Speed | Key Upgrade Over Supertonic 3 |
 | --- | --- | --- | --- | --- | --- | --- |
 | **Supertonic 3** *(current)* | OpenRAIL-M *(archived Jul 2026)* | 31 (no HE, no ZH) | 380 MB | 641 MB | 4.0x RT (12-step) / 9.1x RT (5-step) | Broad multilingual baseline, 10 voices |
-| **Phonikud + Piper-VITS** | MIT | Hebrew (`shaul`) | 61 MB voice + 294 MB Phonikud INT8 | 838 MB | **22.5x RT** (RTF 0.044) | First permissive MIT unpointed Hebrew voice; reuses `PiperSynthesizer` |
+| **Phonikud + Piper-VITS** | MIT (diacritizer) + CC BY-NC 4.0 (`shaul` voice) | Hebrew (`shaul`) | 61 MB voice + 294 MB Phonikud INT8 | 838 MB | **22.5x RT** (RTF 0.044) | First pure-C# unpointed Hebrew Piper-VITS voice; reuses `PiperSynthesizer` (no `espeak-ng`) |
 | **Kokoro 82M (timestamped)** | Apache 2.0 | 8 (29 EN + ES/FR/HI/IT/PT + ZH/JA) | 311 MB FP32 / 88 MB INT8 | 704 MB FP32 / 215 MB INT8 | **4.2x RT** (FP32) / 1.6x RT (INT8) | Warm English, 55 voices, **exact per-word `durations` timing** |
 | **Phonon 31M** | Apache 2.0 | English only (open weights) | 79 MB (37M INT8 + 42M FP32 Mimi) | **140 MB** | **20–22x RT** (~25 ms 1st block) | True streaming, ultra-low latency, 165+ voices, zero external G2P |
 | **BlueTTS V3** | MIT + Apache 2.0 | 7 (HE, EN, ES, IT, DE, RU, YI) | 188 MB INT8 (+297 MB RenikudPlus INT8 for HE) | 475 MB EN / 1,271 MB EN+HE | **12–16x RT** (INT8) / 7–9.5x RT (FP32) | Natural EN + HE + inline mixed HE/EN, 15 voices, offline voice cloning |
@@ -96,12 +96,12 @@ Every one of these real codebase hazards is addressed directly in the stage desi
   - `SpeechD`: `InstalledVoices` + `VoiceList` scan all engines (installed voices only) with accurate language/gender metadata; update `build/speechd-install.sh:136` `count_voices`.
   - **Gate:** Zero-regression benchmark check (Supertonic 3 & Piper RTF/TTFB <= +2%, cold daemon RSS <= +3 MB, `vst-ctl --version` <= floor + 35 ms).
 
-### Stage 1 — Phonikud + Piper-VITS (MIT Hebrew)
-*Proves the entire Stage 0 stack end-to-end with lowest risk and immediately ships clean MIT Hebrew.*
-- Implement `Onnx.Shared/Piper/PhonikudPhonemizer.cs` (`IPhonemizer`, pure C# ~800 LOC, MIT) using `WordPieceTokenizer` + `phonikud-1.0.int8.onnx` (294 MB, lazy-loaded, LRU/idle-unloadable).
-- Update `PiperVoiceConfig`, `PiperSynthesizer`, `PiperCalibrator` (language-keyed `ProbeText` with Hebrew pangram!), `piper-voices.json`, `build/check-piper-catalog.py`, `build/pack-tar.sh:595-630`, and `build/build-espeak.sh:295-313` to support `phoneme_type: "phonikud"` without invoking `espeak-ng`.
-- Add `he_IL-shaul-phonikud` (60.6 MB, MIT) + shared `phonikud-1.0.int8.onnx` dependency (pinned commit SHA + SHA-256 + mirrors) to catalog.
-- **Parity & Tests:** `spike/phonikud-parity/` (200 unpointed Hebrew sentences, 100% phoneme-ID parity vs Python `phonikud`, 5 sabotages) + Hebrew calibration + UI Sample + `ReaderTab` RTL & niqqud/geresh/gershayim tests.
+### Stage 1 — Phonikud + Piper-VITS (Hebrew) — **DONE** (2026-12-25)
+*Proves the entire Stage 0 stack end-to-end with lowest risk and immediately ships pure-C# unpointed Hebrew (Pre-Swarm Audit pending in Step 3).*
+- Implemented `Core/Synthesis/Piper/PhonikudG2p.cs` (CC BY 4.0 attribution to `thewh1teagle/phonikud`) and `Onnx.Shared/Piper/PhonikudPhonemizer.cs` (`IPhonemizer`, pure C#, compiled into Linux `Onnx.Ort` and Windows `Engine`) using `WordPieceTokenizer` + `phonikud-1.0.int8.onnx` (MIT, 294 MB, lazy-loaded, `OrtDrainGate`-guarded, `ORT_ENABLE_BASIC` pinned to avoid ORT 1.22.1 INT8 BERT fusion drift, LRU and idle-unloadable).
+- Updated `PiperVoiceConfig`, `PiperSynthesizer`, `PiperCalibrator` (language-keyed `ProbeText` with Hebrew pangram), `PiperCatalog` / `PiperVoiceInstaller`, `EngineRegistry`, `DaemonServer.Voices`, `HostConfig`, `VoicesTab` (dynamic tier filter + Hebrew Sample), `TuneTab` (Hebrew Save & Test), `piper-voices.json`, `build/gen-piper-catalog.py`, `build/check-piper-catalog.py`, `build/pack-tar.sh:595-630`, and `build/build-espeak.sh:295-313` to support `phoneme_type: "phonikud"` without invoking `espeak-ng`.
+- Added `he_IL-shaul-phonikud` (60.6 MB, upstream `Phonikud/phonikud-tts-checkpoints/shaul.onnx` — **CC BY-NC 4.0**, marked `"class": "nc"` per Policy C / Trap 7) + shared `phonikud-1.0.int8.onnx` (MIT) & `tokenizer.json` dependency (pinned commit SHAs + verified SHA-256 + mirrors) to `piper-voices.json`.
+- **Parity & Tests:** `spike/phonikud-parity/` (**200/200** unpointed Hebrew sentences, 100% vocalized + phoneme-ID parity vs Python `phonikud` + `phonikud_onnx`, **6/6** sabotages caught under `--negative-control`) + live Hebrew synthesis & 7-point monotonic Hebrew calibration + UI Sample/Test + `ReaderTab` RTL & niqqud/geresh/gershayim + mixed HE/EN routing + SpeechD discovery tests (2,810/2,810 Linux tests green, 0 warnings Linux + Windows, `pack-tar.sh` + `check-budgets.sh` green).
 
 ### Stage 2 — Kokoro 82M Timestamped (8 Languages + Exact Word Highlighting)
 *Parallelizable with Stage 3 after Stage 1 merges.*

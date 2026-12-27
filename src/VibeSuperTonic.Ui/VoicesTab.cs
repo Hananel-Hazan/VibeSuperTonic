@@ -131,7 +131,7 @@ public sealed class VoicesTab : UserControl
         _search.TextChanged += (_, _) => RenderAvailable();
         _engineFilter.SelectionChanged += (_, _) => { if (!_loading) Render(); };
         _language.SelectionChanged += (_, _) => { if (!_loading) RenderAvailable(); };
-        _quality.SelectionChanged += (_, _) => RenderAvailable();
+        _quality.SelectionChanged += (_, _) => { if (!_loading) RenderAvailable(); };
 
         refresh.SetValue(DockPanel.DockProperty, Dock.Left);
         refresh.Margin = new Thickness(0, 0, 8, 0);
@@ -268,6 +268,22 @@ public sealed class VoicesTab : UserControl
                 .ToList();
             engines.Insert(0, "all engines");
 
+            var standardTiers = new[] { "high", "medium", "low", "x_low" };
+            var availableTiers = payload.Available
+                .Select(v => v.Quality)
+                .Where(q => !string.IsNullOrWhiteSpace(q))
+                .Select(q => q!)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            var tiers = new List<string> { "any tier" };
+            foreach (string t in standardTiers)
+                if (availableTiers.Count == 0 || availableTiers.Contains(t, StringComparer.OrdinalIgnoreCase))
+                    tiers.Add(t);
+            foreach (string t in availableTiers
+                .Where(q => !standardTiers.Contains(q, StringComparer.OrdinalIgnoreCase))
+                .OrderBy(q => q, StringComparer.OrdinalIgnoreCase))
+                tiers.Add(t);
+
             _loading = true;
             try
             {
@@ -278,6 +294,10 @@ public sealed class VoicesTab : UserControl
                 string? chosen = _language.SelectedItem as string;
                 _language.ItemsSource = languages;
                 _language.SelectedItem = chosen is not null && languages.Contains(chosen) ? chosen : languages[0];
+
+                string? chosenTier = _quality.SelectedItem as string;
+                _quality.ItemsSource = tiers;
+                _quality.SelectedItem = chosenTier is not null && tiers.Contains(chosenTier) ? chosenTier : tiers[0];
             }
             finally
             {

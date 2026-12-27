@@ -1,3 +1,5 @@
+using VibeSuperTonic.Core.Synthesis.Piper;
+
 namespace VibeSuperTonic.Core.Models;
 
 /// <summary>What became of an install or a remove, in the shape a client reports.</summary>
@@ -147,11 +149,19 @@ public sealed class PiperVoiceInstaller
     /// <param name="voice">The catalog entry — the only source of a URL and a hash.</param>
     /// <param name="log">Per-file lines, as the first-run flow produces.</param>
     /// <param name="bytes">Byte-level progress for the file in flight.</param>
+    public Task<VoiceInstallResult> InstallAsync(
+        PiperCatalogVoice voice,
+        IProgress<string>? log,
+        IProgress<DownloadProgress>? bytes,
+        CancellationToken ct) =>
+        InstallAsync(voice, log, bytes, ct, catalog: null);
+
     public async Task<VoiceInstallResult> InstallAsync(
         PiperCatalogVoice voice,
         IProgress<string>? log,
         IProgress<DownloadProgress>? bytes,
-        CancellationToken ct)
+        CancellationToken ct,
+        PiperCatalog? catalog)
     {
         ArgumentNullException.ThrowIfNull(voice);
 
@@ -166,11 +176,31 @@ public sealed class PiperVoiceInstaller
             return new VoiceInstallResult(false, voice.Id,
                 $"the catalog entry '{voice.Id}' names an unsafe file path. Nothing was downloaded.");
 
+        Manifest manifest;
+        try
+        {
+            manifest = PiperCatalog.ManifestFor(voice, StoreFolderName, catalog);
+        }
+        catch (Exception ex)
+        {
+            return new VoiceInstallResult(false, voice.Id,
+                $"cannot prepare manifest for '{voice.Id}': {ex.Message}");
+        }
+
         string dir = DirectoryFor(voice.Id);
 
         try
         {
             Directory.CreateDirectory(dir);
+            foreach (var entry in manifest.Files)
+            {
+                if (StorePath.Under(_modelsRoot, entry.Path) is not { } targetPath)
+                    return new VoiceInstallResult(false, voice.Id,
+                        $"the catalog entry '{voice.Id}' names a path escaping the models directory. Nothing was downloaded.");
+                string? parent = Path.GetDirectoryName(targetPath);
+                if (!string.IsNullOrEmpty(parent))
+                    Directory.CreateDirectory(parent);
+            }
         }
         catch (Exception ex)
         {
@@ -178,7 +208,6 @@ public sealed class PiperVoiceInstaller
                 $"cannot create {dir}: {ex.Message}");
         }
 
-        var manifest = PiperCatalog.ManifestFor(voice, StoreFolderName);
         bool ok;
         try
         {
@@ -199,7 +228,29 @@ public sealed class PiperVoiceInstaller
                 $"{voice.Id} did not install — no source produced a verified file", dir);
         }
 
-        if (!IsInstalled(voice.Id))
+        bool allSharedPresent = true;
+        if (voice.SharedDependencies is { Count: > 0 } && catalog is not null)
+        {
+            foreach (string depId in voice.SharedDependencies)
+            {
+                if (!catalog.SharedDependencies.TryGetValue(depId, out var dep))
+                {
+                    allSharedPresent = false;
+                    break;
+                }
+                foreach (var df in dep.Files)
+                {
+                    if (StorePath.Under(_modelsRoot, $"{dep.Folder}/{df.Name}") is not { } full
+                        || !File.Exists(full))
+                    {
+                        allSharedPresent = false;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (!IsInstalled(voice.Id) || !allSharedPresent)
         {
             await PruneAsync(voice, manifest, CancellationToken.None);
             // Belt and braces: the downloader said yes and the store's own rule
@@ -243,6 +294,8 @@ public sealed class PiperVoiceInstaller
         if (!Directory.Exists(dir))
             return new VoiceInstallResult(false, id, $"{id} is not installed");
 
+        bool wasPhonikud = IsPhonikudVoiceOnDisk(id);
+
         long freed = BytesOnDisk(id);
         try
         {
@@ -253,8 +306,51 @@ public sealed class PiperVoiceInstaller
             return new VoiceInstallResult(false, id, $"could not remove {id}: {ex.Message}", dir);
         }
 
+        // If the removed voice used the shared Phonikud ONNX model and no remaining
+        // installed Piper voice needs Phonikud, reclaim models/phonikud/ (~294 MB).
+        if (wasPhonikud && !HasAnyInstalledPhonikudVoice())
+        {
+            string phonikudDir = PhonikudAssets.DirectoryFor(_modelsRoot);
+            if (Directory.Exists(phonikudDir))
+            {
+                try
+                {
+                    long sharedBytes = new DirectoryInfo(phonikudDir)
+                        .EnumerateFiles("*", SearchOption.AllDirectories)
+                        .Sum(f => f.Length);
+                    Directory.Delete(phonikudDir, recursive: true);
+                    freed += sharedBytes;
+                }
+                catch { /* non-fatal; voice itself is already removed */ }
+            }
+        }
+
         return new VoiceInstallResult(true, id,
             $"{id} removed — {freed / (1024 * 1024)} MB freed", dir);
+    }
+
+    /// <summary>True when at least one currently installed Piper voice uses Phonikud.</summary>
+    public bool HasAnyInstalledPhonikudVoice()
+    {
+        foreach (string installedId in Installed())
+        {
+            if (IsPhonikudVoiceOnDisk(installedId))
+                return true;
+        }
+        return false;
+    }
+
+    private bool IsPhonikudVoiceOnDisk(string voiceId)
+    {
+        try
+        {
+            string cfgPath = Path.Combine(DirectoryFor(voiceId), voiceId.Trim() + ".onnx.json");
+            return File.Exists(cfgPath) && PiperVoiceConfig.Load(cfgPath).IsPhonikud;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     /// <summary>
@@ -288,15 +384,18 @@ public sealed class PiperVoiceInstaller
 
             foreach (var entry in manifest.Files)
             {
-                // Resolved rather than combined, AND constrained strictly under
-                // this voice's own directory: this loop DELETES, so a crafted
-                // entry must never touch another voice or the shared ONNX store.
-                if (StorePath.Under(_modelsRoot, entry.Path) is not { } full
-                    || !full.StartsWith(dirPrefix, StringComparison.Ordinal))
+                if (StorePath.Under(_modelsRoot, entry.Path) is not { } full)
                     continue;
                 if (!File.Exists(full)) continue;
                 if (await ModelDownloader.VerifyAsync(full, entry, ct)) continue;
-                try { File.Delete(full); } catch { }
+                // Only delete corrupt/unverified files under the voice directory OR
+                // under an explicitly declared shared dependency folder (never touching
+                // unrelated stores or verified shared models used by other voices).
+                if (full.StartsWith(dirPrefix, StringComparison.Ordinal)
+                    || entry.Path.StartsWith(PhonikudAssets.FolderName + "/", StringComparison.OrdinalIgnoreCase))
+                {
+                    try { File.Delete(full); } catch { }
+                }
             }
 
             if (IsInstalled(voice.Id)) return;

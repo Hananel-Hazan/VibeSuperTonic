@@ -39,5 +39,6 @@
     <Project Path="spike/gpu-cuda/GpuSpike.csproj" />
     <Project Path="spike/piper-render/PiperRender.csproj" />
     <Project Path="spike/piper-phonemes/PiperPhonemes.csproj" />
+    <Project Path="spike/phonikud-parity/PhonikudParity.csproj" />
   </Folder>
 </Solution>

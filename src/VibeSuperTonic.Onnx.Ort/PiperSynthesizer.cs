@@ -5,6 +5,8 @@ using VibeSuperTonic.Core.Audio;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Synthesis.Piper;
 using VibeSuperTonic.Onnx.Shared;
+using VibeSuperTonic.Onnx.Shared.Piper;
+using VibeSuperTonic.Piper;
 
 namespace VibeSuperTonic.Onnx.Ort;
 
@@ -81,9 +83,35 @@ public sealed class PiperSynthesizer : ISynthesizer
         string? optCacheDir = null,
         string? cacheOwnerTag = null,
         long maxOptCacheBytes = OptCacheManager.DefaultMaxBytes)
+        : this(
+            modelPath,
+            _ => phonemizer ?? throw new ArgumentNullException(nameof(phonemizer)),
+            provider,
+            intraOpThreads,
+            interOpThreads,
+            optCacheDir,
+            cacheOwnerTag,
+            maxOptCacheBytes)
+    {
+    }
+
+    /// <summary>
+    /// Config-driven overload that picks the phonemizer from the loaded
+    /// <see cref="PiperVoiceConfig"/> (e.g. <see cref="PhonikudPhonemizer"/> for
+    /// <c>phoneme_type: "phonikud"</c> without ever touching <c>espeak-ng</c>).
+    /// </summary>
+    public PiperSynthesizer(
+        string modelPath,
+        Func<PiperVoiceConfig, IPhonemizer> phonemizerFactory,
+        string provider = ExecutionProviders.Cpu,
+        int intraOpThreads = 0,
+        int interOpThreads = 1,
+        string? optCacheDir = null,
+        string? cacheOwnerTag = null,
+        long maxOptCacheBytes = OptCacheManager.DefaultMaxBytes)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(modelPath);
-        ArgumentNullException.ThrowIfNull(phonemizer);
+        ArgumentNullException.ThrowIfNull(phonemizerFactory);
         if (!ExecutionProviders.IsKnown(provider))
             throw new ArgumentException(
                 $"unknown execution provider '{provider}'; expected " +
@@ -99,7 +127,15 @@ public sealed class PiperSynthesizer : ISynthesizer
         // model load inside the press-to-speech budget.
         _config = PiperVoiceConfig.Load(modelPath + ".json");
         _emptySentenceIdCount = PiperPhonemes.ToIds(Array.Empty<string>(), _config.PhonemeIdMap).Length;
-        _phonemizer = phonemizer;
+
+        var resolvedPhonemizer = phonemizerFactory(_config)
+            ?? throw new InvalidOperationException($"Phonemizer factory returned null for Piper voice '{modelPath}'.");
+        if (_config.IsPhonikud && resolvedPhonemizer is EspeakPhonemizer)
+            throw new InvalidOperationException(
+                $"Piper voice '{Path.GetFileNameWithoutExtension(modelPath)}' uses phoneme_type 'phonikud' " +
+                "and must not be phonemized with espeak-ng.");
+
+        _phonemizer = resolvedPhonemizer;
         _provider = provider;
         _intraOpThreads = Math.Max(0, intraOpThreads);
         _interOpThreads = Math.Max(0, interOpThreads);
@@ -128,7 +164,12 @@ public sealed class PiperSynthesizer : ISynthesizer
         // Phonemised before the session is touched: it is the cheap half, it can
         // legitimately produce nothing (punctuation-only text), and there is no
         // reason to build a 140 MB session to render silence.
-        var sentences = _phonemizer.Phonemize(_config.EspeakVoice, text);
+        string phonemizerVoice = _config.IsPhonikud
+            ? (string.IsNullOrWhiteSpace(_config.LanguageCode) ? "he" : _config.LanguageCode)
+            : _config.EspeakVoice;
+        var sentences = _phonemizer is PhonikudPhonemizer phonikud
+            ? phonikud.Phonemize(phonemizerVoice, text, cancellationToken)
+            : _phonemizer.Phonemize(phonemizerVoice, text);
         cancellationToken.ThrowIfCancellationRequested();
         if (sentences.Count == 0) return [];
 

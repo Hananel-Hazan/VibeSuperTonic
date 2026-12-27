@@ -1,8 +1,56 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using VibeSuperTonic.Core.Synthesis;
+using VibeSuperTonic.Core.Synthesis.Piper;
 
 namespace VibeSuperTonic.Core.Models;
+
+/// <summary>
+/// Shared on-disk filenames and folder for the Phonikud Hebrew ONNX diacritizer
+/// (<c>models/phonikud/</c>). Single owner so installer, store, daemon, and
+/// phonemizer never disagree on paths.
+/// </summary>
+public static class PhonikudAssets
+{
+    public const string DependencyId = "phonikud";
+    public const string FolderName = "phonikud";
+    public const string ModelFileName = "phonikud-1.0.int8.onnx";
+    public const string TokenizerFileName = "tokenizer.json";
+    public const int DefaultEstimatedRamMb = 640;
+
+    public static string DirectoryFor(string modelsRoot) =>
+        Path.Combine(modelsRoot, FolderName);
+
+    public static string ModelPathFor(string modelsRoot) =>
+        Path.Combine(modelsRoot, FolderName, ModelFileName);
+
+    public static string TokenizerPathFor(string modelsRoot) =>
+        Path.Combine(modelsRoot, FolderName, TokenizerFileName);
+
+    public static bool IsInstalled(string modelsRoot) =>
+        !string.IsNullOrWhiteSpace(modelsRoot)
+        && File.Exists(ModelPathFor(modelsRoot))
+        && File.Exists(TokenizerPathFor(modelsRoot));
+}
+
+/// <summary>
+/// A shared model dependency referenced by one or more catalog voices (e.g.
+/// <c>phonikud</c>'s shared <c>phonikud-1.0.int8.onnx</c> + <c>tokenizer.json</c>
+/// downloaded once into <c>models/phonikud/</c>).
+/// </summary>
+public sealed class PiperSharedDependency
+{
+    [JsonPropertyName("id")]             public string Id { get; set; } = "";
+    [JsonPropertyName("name")]           public string Name { get; set; } = "";
+    [JsonPropertyName("folder")]         public string Folder { get; set; } = "";
+    [JsonPropertyName("estimatedRamMb")] public int EstimatedRamMb { get; set; }
+    [JsonPropertyName("licence")]        public PiperLicence Licence { get; set; } = new("", "", "");
+    [JsonPropertyName("source")]         public PiperCatalogSource? Source { get; set; }
+    [JsonPropertyName("files")]          public List<PiperCatalogFile> Files { get; set; } = new();
+
+    [JsonIgnore]
+    public long Bytes => Files.Sum(f => f.Bytes);
+}
 
 /// <summary>
 /// One downloadable file of a voice. Deliberately the same five fields
@@ -109,6 +157,20 @@ public sealed class PiperCatalogVoice
     /// </summary>
     [JsonPropertyName("espeakVoice")]  public string EspeakVoice { get; set; } = "";
 
+    /// <summary>
+    /// Phonemizer kind: <c>"espeak"</c> (default when omitted) or <c>"phonikud"</c>.
+    /// Phonikud voices never invoke <c>espeak-ng</c>.
+    /// </summary>
+    [JsonPropertyName("phonemeType")]  public string PhonemeType { get; set; } = PiperVoiceConfig.EspeakPhonemeType;
+
+    /// <summary>True when this catalog voice uses the Phonikud Hebrew phonemizer.</summary>
+    [JsonIgnore]
+    public bool IsPhonikud =>
+        string.Equals(PhonemeType, PiperVoiceConfig.PhonikudPhonemeType, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Optional ids of entries in <see cref="PiperCatalog.SharedDependencies"/> required by this voice.</summary>
+    [JsonPropertyName("sharedDependencies")] public List<string> SharedDependencies { get; set; } = new();
+
     [JsonPropertyName("speakers")]     public int Speakers { get; set; } = 1;
 
     /// <summary>
@@ -168,9 +230,10 @@ public sealed class PiperCatalog
 {
     public const string FileName = "piper-voices.json";
 
-    [JsonPropertyName("version")] public string Version { get; set; } = "1";
-    [JsonPropertyName("source")]  public PiperCatalogSource? Source { get; set; }
-    [JsonPropertyName("voices")]  public List<PiperCatalogVoice> Voices { get; set; } = new();
+    [JsonPropertyName("version")]            public string Version { get; set; } = "1";
+    [JsonPropertyName("source")]             public PiperCatalogSource? Source { get; set; }
+    [JsonPropertyName("sharedDependencies")] public Dictionary<string, PiperSharedDependency> SharedDependencies { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    [JsonPropertyName("voices")]             public List<PiperCatalogVoice> Voices { get; set; } = new();
 
     public static PiperCatalog? TryLoad(string baseDir)
     {
@@ -206,11 +269,30 @@ public sealed class PiperCatalog
     /// </summary>
     private static PiperCatalog Sanitised(PiperCatalog c)
     {
+        var cleanDeps = new Dictionary<string, PiperSharedDependency>(StringComparer.OrdinalIgnoreCase);
+        if (c.SharedDependencies is not null)
+        {
+            foreach (var (key, dep) in c.SharedDependencies)
+            {
+                if (dep is null || string.IsNullOrWhiteSpace(key)) continue;
+                if (!StorePath.IsSafeVoiceId(dep.Folder)) continue;
+                if (dep.Files is null || dep.Files.Count == 0) continue;
+                if (!dep.Files.All(f => StorePath.IsSafeFileName(f.Name)
+                                        && Uri.TryCreate(f.Url, UriKind.Absolute, out _)))
+                    continue;
+                if (string.IsNullOrWhiteSpace(dep.Id)) dep.Id = key;
+                cleanDeps[key] = dep;
+            }
+        }
+        c.SharedDependencies = cleanDeps;
+
         c.Voices = c.Voices
             .Where(v => !string.IsNullOrWhiteSpace(v.Id)
                         && v.Files.Count > 0
                         && v.Files.All(f => StorePath.IsSafeFileName(f.Name)
-                                            && Uri.TryCreate(f.Url, UriKind.Absolute, out _)))
+                                            && Uri.TryCreate(f.Url, UriKind.Absolute, out _))
+                        && (v.SharedDependencies is null
+                            || v.SharedDependencies.All(depId => cleanDeps.ContainsKey(depId))))
             .ToList();
         return c;
     }
@@ -268,7 +350,62 @@ public sealed class PiperCatalog
     /// The models-root-relative folder holding voices — <c>piper</c>. Passed
     /// rather than assumed so Core need not know the store's layout.
     /// </param>
-    public static Manifest ManifestFor(PiperCatalogVoice voice, string storeFolder)
+    /// <summary>
+    /// Total bytes to download for <paramref name="voice"/>, including any
+    /// required shared dependencies that are not already present under
+    /// <paramref name="modelsRoot"/>.
+    /// </summary>
+    public long EstimatedDownloadBytes(PiperCatalogVoice voice, string? modelsRoot = null)
+    {
+        ArgumentNullException.ThrowIfNull(voice);
+        long total = voice.Bytes;
+        if (voice.SharedDependencies is not { Count: > 0 }) return total;
+
+        foreach (string depId in voice.SharedDependencies)
+        {
+            if (!SharedDependencies.TryGetValue(depId, out var dep)) continue;
+            foreach (var f in dep.Files)
+            {
+                if (!string.IsNullOrWhiteSpace(modelsRoot)
+                    && StorePath.Under(modelsRoot, $"{dep.Folder}/{f.Name}") is { } existing
+                    && File.Exists(existing)
+                    && (f.Bytes <= 0 || new FileInfo(existing).Length == f.Bytes))
+                {
+                    continue;
+                }
+                total += f.Bytes;
+            }
+        }
+        return total;
+    }
+
+    /// <summary>
+    /// Estimated resident RAM in MiB for <paramref name="voice"/>, including
+    /// any shared phonemizer ONNX model (e.g. Phonikud INT8 ~640 MB + Piper ~200 MB).
+    /// </summary>
+    public int EstimatedRamMb(PiperCatalogVoice voice)
+    {
+        ArgumentNullException.ThrowIfNull(voice);
+        int ram = EngineCapabilities.Piper.EstimatedRamMb();
+        if (voice.SharedDependencies is { Count: > 0 })
+        {
+            foreach (string depId in voice.SharedDependencies)
+            {
+                if (SharedDependencies.TryGetValue(depId, out var dep) && dep.EstimatedRamMb > 0)
+                    ram += dep.EstimatedRamMb;
+            }
+        }
+        else if (voice.IsPhonikud)
+        {
+            ram += PhonikudAssets.DefaultEstimatedRamMb;
+        }
+        return ram;
+    }
+
+    public static Manifest ManifestFor(PiperCatalogVoice voice, string storeFolder) =>
+        ManifestFor(voice, storeFolder, catalog: null);
+
+    public static Manifest ManifestFor(PiperCatalogVoice voice, string storeFolder, PiperCatalog? catalog)
     {
         ArgumentNullException.ThrowIfNull(voice);
         ArgumentException.ThrowIfNullOrWhiteSpace(storeFolder);
@@ -282,7 +419,40 @@ public sealed class PiperCatalog
                 throw new ArgumentException($"'{f.Name}' is not a safe catalog file name", nameof(voice));
         }
 
-        var files = voice.Files
+        var files = new List<ManifestEntry>();
+
+        // Shared dependencies download BEFORE the voice's .onnx and .onnx.json so an
+        // interrupted install never leaves an apparently-installed voice whose shared
+        // phonemizer weights are missing.
+        if (voice.SharedDependencies is { Count: > 0 })
+        {
+            foreach (string depId in voice.SharedDependencies)
+            {
+                if (catalog is null || !catalog.SharedDependencies.TryGetValue(depId, out var dep))
+                    throw new InvalidOperationException(
+                        $"Catalog voice '{voice.Id}' requires shared dependency '{depId}', which is missing from the catalog.");
+
+                if (!StorePath.IsSafeVoiceId(dep.Folder))
+                    throw new ArgumentException($"'{dep.Folder}' is not a safe shared dependency folder", nameof(catalog));
+
+                foreach (var df in dep.Files)
+                {
+                    if (!StorePath.IsSafeFileName(df.Name))
+                        throw new ArgumentException($"'{df.Name}' is not a safe shared dependency file name", nameof(catalog));
+
+                    files.Add(new ManifestEntry
+                    {
+                        Path = $"{dep.Folder.Trim()}/{df.Name}",
+                        Url = df.Url,
+                        Mirrors = new List<string>(df.Mirrors),
+                        Sha256 = df.Sha256,
+                        Bytes = df.Bytes,
+                    });
+                }
+            }
+        }
+
+        files.AddRange(voice.Files
             .OrderBy(f => f.Name.EndsWith(".onnx", StringComparison.OrdinalIgnoreCase) ? 0 : 1)
             .Select(f => new ManifestEntry
             {
@@ -293,8 +463,7 @@ public sealed class PiperCatalog
                 Mirrors = new List<string>(f.Mirrors),
                 Sha256 = f.Sha256,
                 Bytes = f.Bytes,
-            })
-            .ToList();
+            }));
 
         return new Manifest { Version = "1", Files = files };
     }

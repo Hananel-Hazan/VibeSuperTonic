@@ -595,7 +595,11 @@ _assert_espeak() {
     mapfile -t voices < <(python3 -c '
 import json, sys
 c = json.load(open(sys.argv[1]))
-v = sorted({e.get("espeakVoice", "") for e in c["voices"]} - {""})
+v = sorted({
+    e.get("espeakVoice", "")
+    for e in c["voices"]
+    if str(e.get("phonemeType", "espeak")).strip().lower() == "espeak"
+} - {""})
 if not v:
     sys.exit("the catalog names no espeakVoice")
 print("\n".join(v))
