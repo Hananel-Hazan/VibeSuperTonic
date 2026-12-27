@@ -173,6 +173,11 @@ Every one of these real codebase hazards is addressed directly in the stage desi
   - Catalogs (4/4), parity `--negative-control` spikes (5/5), packaging & budgets (`pack-tar.sh`, `check-budgets.sh`: archive **64M**, `espeak/` **14M**, `polyg2p/` **2.9M** `GLIBC_2.33`, `vst-ctl` **9 ms**, `vst-speechd` **7 ms`), `budget-sabotage.sh` (**7/7 caught**), `check-speechd-payload.sh`, and bare `podman` `ubuntu:22.04` (`--cpus 2`) `smoke-test.sh` all PASS.
   - Isolated ABBA zero-regression vs authentic shipped `v0.3.2` AppImage: cold idle RSS **68.92 MB** vs 66.84 MB (**+2.08 MB**, `<= +3 MB`); warm Supertonic `M1` RTF paired delta **+1.32%** (`<= +2%`), warm Piper `en_US-ryan-medium` RTF paired delta **-1.72%** (`<= +2%`).
 
+### Post-Stage 5 — Voice Startup Latency & Reliability Pass (`/boost`) — **DONE** (2026-12-26)
+- **Empirical 65-row benchmark (`i7-12800H` 20T + `RTX A2000 8 GB` CUDA):** established `EngineExecutionPolicy` (`Supertonic`, `Kokoro FP32`, `Piper`, `BlueTTS` GPU-eligible with automatic CPU fallback via `EngineGpuFallbackSynthesizer`; `Kokoro INT8`, `Phonon INT8`, `Phonikud`, `RenikudPlus` CPU-only at `CpuBudget.RecommendedDefaultThreads` = 4 on 8+ cores).
+- **Budgets & preload:** raised 64-bit `DefaultMaxResidentModelMb64` `1500 -> 2560 MB` (32-bit stays `750 MB`) and `OptCacheManager.DefaultMaxBytes` `512 -> 1536 MB`; enabled non-blocking background startup preload + 1-word GPU/prefix warmup (`--no-preload` opt-out) and `PortalCopyKey.TryWarmSavedSession()`.
+- **Diagnostics & teardown hardening:** truthful active-engine provider/thread reporting across Linux `status`/`config`/`diagnostics` and Windows `InferenceReport` + `SupertonicAdapter` warm telemetry preservation; tracked/drained off-gate disposals and IPC handlers (`BackgroundWorkTracker`) + clean post-`Dispose()` `_exit()` on Linux GPU packs to eliminate `libhostpolicy` `SIGABRT`; suppressed false portable-home upgrade banner in `InstallFingerprint`; added `DbusReply` guard against `Tmds.DBus.Protocol 0.21.3` `NoReplyExpected` buffer-pool double-return corruption.
+
 ---
 
 ## 5. Hard Zero-Regression Budgets, Stress Suite & Code Audit Gates

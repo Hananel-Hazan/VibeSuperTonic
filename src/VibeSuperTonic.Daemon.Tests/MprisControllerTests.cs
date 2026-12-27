@@ -228,6 +228,177 @@ public sealed class MprisControllerTests
         });
     }
 
+    [Fact]
+    public async Task NoReplyExpected_calls_do_not_corrupt_dbus_buffer_pool_or_drop_connection()
+    {
+        // Regression for Tmds.DBus.Protocol 0.21.3 MethodContext.Reply bug: calling
+        // context.Reply on a NO_REPLY_EXPECTED request returned the MessageBuffer to
+        // MessageBufferPool.Shared and still sent it to the socket, triggering a double
+        // ReturnToPool() / Sequence.Reset() underneath concurrent TrayMenu.GetLayout and
+        // MprisController.GetAll writers ("Cannot advance before acquiring memory.") and
+        // dropping the tray session-bus connection.
+        using var bus = PrivateSessionBus.Start();
+        var errors = new ConcurrentQueue<string>();
+        int activates = 0;
+        int menuClicks = 0;
+        int mprisStops = 0;
+
+        using var trayConn = new Connection(bus.Address);
+        await trayConn.ConnectAsync();
+
+        var item = new StatusNotifierItem(
+            () => new TrayView(TrayState.Idle, false, "Idle"),
+            () => Interlocked.Increment(ref activates),
+            () => { },
+            msg => errors.Enqueue(msg));
+        var menu = new TrayMenu(
+            [
+                new MenuRow(1, () => "Read selection", () => Interlocked.Increment(ref menuClicks)),
+                new MenuRow(2, () => "Stop", () => { }),
+                new MenuRow(3, () => "", () => { }, IsSeparator: true),
+                new MenuRow(4, () => "Open window", () => { }),
+            ],
+            msg => errors.Enqueue(msg));
+        trayConn.AddMethodHandler(item);
+        trayConn.AddMethodHandler(menu);
+
+        using var mpris = new MprisController(
+            req =>
+            {
+                if (req.Verb == RequestVerb.Stop) Interlocked.Increment(ref mprisStops);
+                return Response.Success();
+            },
+            () => { },
+            () => true,
+            () => false,
+            () => 1.0,
+            msg => errors.Enqueue(msg),
+            busName: MprisController.DefaultBusName,
+            busAddress: bus.Address,
+            idleReleaseDelay: TimeSpan.FromSeconds(5));
+        using var client = new Connection(bus.Address);
+        await client.ConnectAsync();
+
+        await mpris.StartAsync();
+        mpris.OnSessionEvent(new SessionEvent { Kind = SessionEventKind.StateChanged, State = SpeechState.Speaking, Text = "Testing D-Bus replies" });
+        await WaitUntilAsync(async () => await GetNameOwnerAsync(client, mpris.BusName) is not null && mpris.IsOwned);
+
+        string trayDest = trayConn.UniqueName!;
+
+        // Send a burst of NO_REPLY_EXPECTED calls across all three handlers interleaved
+        // with normal large dictionary/struct replies (GetLayout, GetAll).
+        for (int i = 0; i < 40; i++)
+        {
+            SendNoReplyActivate(client, trayDest);
+            SendNoReplyMenuEvent(client, trayDest, 1, "clicked");
+            SendNoReplyMprisStop(client);
+
+            // Also verify normal large replies remain intact and never hit Sequence corruption.
+            uint rev = await client.CallMethodAsync(
+                BuildGetLayout(client, trayDest),
+                (Message m, object? _) => m.GetBodyReader().ReadUInt32()).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(rev >= 1);
+
+            var props = await GetAllMprisAsync(client, MprisController.DefaultBusName, MprisController.PlayerInterface)
+                .WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal("Playing", props["PlaybackStatus"].GetString());
+
+            var itemProps = await client.CallMethodAsync(
+                BuildGetAllItem(client, trayDest),
+                (Message m, object? _) => m.GetBodyReader().ReadDictionaryOfStringToVariantValue())
+                .WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal("vibesupertonic", itemProps["Id"].GetString());
+        }
+
+        await WaitUntilAsync(() => Task.FromResult(
+            Volatile.Read(ref activates) == 40
+            && Volatile.Read(ref menuClicks) == 40
+            && Volatile.Read(ref mprisStops) == 40));
+
+        Assert.Equal(40, Volatile.Read(ref activates));
+        Assert.Equal(40, Volatile.Read(ref menuClicks));
+        Assert.Equal(40, Volatile.Read(ref mprisStops));
+        Assert.DoesNotContain(errors, m =>
+            m.Contains("failed", StringComparison.OrdinalIgnoreCase)
+            || m.Contains("lost", StringComparison.OrdinalIgnoreCase)
+            || m.Contains("Exception", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static void SendNoReplyActivate(Connection conn, string dest)
+    {
+        using var w = conn.GetMessageWriter();
+        w.WriteMethodCallHeader(
+            destination: dest,
+            path: StatusNotifierItem.ItemPath,
+            @interface: "org.kde.StatusNotifierItem",
+            member: "Activate",
+            signature: "ii",
+            flags: MessageFlags.NoReplyExpected);
+        w.WriteInt32(0);
+        w.WriteInt32(0);
+        conn.TrySendMessage(w.CreateMessage());
+    }
+
+    private static void SendNoReplyMenuEvent(Connection conn, string dest, int id, string eventId)
+    {
+        using var w = conn.GetMessageWriter();
+        w.WriteMethodCallHeader(
+            destination: dest,
+            path: TrayMenu.MenuPath,
+            @interface: "com.canonical.dbusmenu",
+            member: "Event",
+            signature: "isvu",
+            flags: MessageFlags.NoReplyExpected);
+        w.WriteInt32(id);
+        w.WriteString(eventId);
+        w.WriteVariant(VariantValue.String(""));
+        w.WriteUInt32(0);
+        conn.TrySendMessage(w.CreateMessage());
+    }
+
+    private static void SendNoReplyMprisStop(Connection conn)
+    {
+        using var w = conn.GetMessageWriter();
+        w.WriteMethodCallHeader(
+            destination: MprisController.DefaultBusName,
+            path: MprisController.ObjectPath,
+            @interface: MprisController.PlayerInterface,
+            member: "Stop",
+            signature: "",
+            flags: MessageFlags.NoReplyExpected);
+        conn.TrySendMessage(w.CreateMessage());
+    }
+
+    private static Task<Dictionary<string, VariantValue>> GetAllMprisAsync(Connection client, string dest, string iface)
+    {
+        MessageBuffer Build()
+        {
+            using var w = client.GetMessageWriter();
+            w.WriteMethodCallHeader(dest, MprisController.ObjectPath, MprisController.PropertiesInterface, "GetAll", "s");
+            w.WriteString(iface);
+            return w.CreateMessage();
+        }
+        return client.CallMethodAsync(Build(), (Message m, object? _) => m.GetBodyReader().ReadDictionaryOfStringToVariantValue());
+    }
+
+    private static MessageBuffer BuildGetLayout(Connection client, string dest)
+    {
+        using var w = client.GetMessageWriter();
+        w.WriteMethodCallHeader(dest, TrayMenu.MenuPath, "com.canonical.dbusmenu", "GetLayout", "iias");
+        w.WriteInt32(0);
+        w.WriteInt32(-1);
+        w.WriteArray(Array.Empty<string>());
+        return w.CreateMessage();
+    }
+
+    private static MessageBuffer BuildGetAllItem(Connection client, string dest)
+    {
+        using var w = client.GetMessageWriter();
+        w.WriteMethodCallHeader(dest, StatusNotifierItem.ItemPath, MprisController.PropertiesInterface, "GetAll", "s");
+        w.WriteString("org.kde.StatusNotifierItem");
+        return w.CreateMessage();
+    }
+
     private static Task CallVoidAsync(Connection client, string dest, string iface, string member)
     {
         MessageBuffer Build()

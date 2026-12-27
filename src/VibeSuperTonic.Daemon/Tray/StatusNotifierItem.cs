@@ -51,7 +51,7 @@ internal sealed class StatusNotifierItem : IMethodHandler
         catch (Exception ex)
         {
             _log($"tray: {context.Request.MemberAsString} failed: {ex}");
-            if (!context.ReplySent) context.ReplyError("org.freedesktop.DBus.Error.Failed", ex.Message);
+            DbusReply.Error(context, "org.freedesktop.DBus.Error.Failed", ex.Message);
             return ValueTask.CompletedTask;
         }
     }
@@ -62,7 +62,7 @@ internal sealed class StatusNotifierItem : IMethodHandler
 
         if (context.IsDBusIntrospectRequest)
         {
-            context.ReplyIntrospectXml([IntrospectXml]);
+            DbusReply.IntrospectXml(context, [IntrospectXml]);
             return ValueTask.CompletedTask;
         }
 
@@ -70,6 +70,7 @@ internal sealed class StatusNotifierItem : IMethodHandler
         {
             case ("org.freedesktop.DBus.Properties", "GetAll"):
             {
+                if (!DbusReply.ShouldReply(context)) break;
                 var v = _view();
                 // Not `using var`: a using variable cannot be passed by ref, and
                 // by ref is the whole point — see WriteProperties.
@@ -92,8 +93,7 @@ internal sealed class StatusNotifierItem : IMethodHandler
             case (Interface, "Activate"):
             {
                 _activate();
-                using var writer = context.CreateReplyWriter("");
-                context.Reply(writer.CreateMessage());
+                DbusReply.Empty(context);
                 break;
             }
 
@@ -102,8 +102,7 @@ internal sealed class StatusNotifierItem : IMethodHandler
             case (Interface, "SecondaryActivate"):
             {
                 _secondaryActivate();
-                using var writer = context.CreateReplyWriter("");
-                context.Reply(writer.CreateMessage());
+                DbusReply.Empty(context);
                 break;
             }
 
@@ -111,13 +110,12 @@ internal sealed class StatusNotifierItem : IMethodHandler
             {
                 // The menu lives at the Menu property's path and the host opens
                 // it itself; there is nothing for us to do but answer.
-                using var writer = context.CreateReplyWriter("");
-                context.Reply(writer.CreateMessage());
+                DbusReply.Empty(context);
                 break;
             }
 
             default:
-                context.ReplyError("org.freedesktop.DBus.Error.UnknownMethod",
+                DbusReply.Error(context, "org.freedesktop.DBus.Error.UnknownMethod",
                     $"{request.InterfaceAsString}.{request.MemberAsString}");
                 break;
         }
@@ -127,6 +125,8 @@ internal sealed class StatusNotifierItem : IMethodHandler
 
     private void ReplyOneProperty(MethodContext context)
     {
+        if (!DbusReply.ShouldReply(context)) return;
+
         var reader = context.Request.GetBodyReader();
         reader.ReadString();                                  // interface
         string name = reader.ReadString();
@@ -153,7 +153,7 @@ internal sealed class StatusNotifierItem : IMethodHandler
                 break;
 
             default:
-                context.ReplyError("org.freedesktop.DBus.Error.UnknownProperty", name);
+                DbusReply.Error(context, "org.freedesktop.DBus.Error.UnknownProperty", name);
                 return;
         }
 

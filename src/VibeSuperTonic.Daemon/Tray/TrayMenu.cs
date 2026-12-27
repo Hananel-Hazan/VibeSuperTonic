@@ -65,7 +65,7 @@ internal sealed class TrayMenu : IMethodHandler
         catch (Exception ex)
         {
             _log($"tray menu: {context.Request.MemberAsString} failed: {ex}");
-            if (!context.ReplySent) context.ReplyError("org.freedesktop.DBus.Error.Failed", ex.Message);
+            DbusReply.Error(context, "org.freedesktop.DBus.Error.Failed", ex.Message);
             return ValueTask.CompletedTask;
         }
     }
@@ -76,7 +76,7 @@ internal sealed class TrayMenu : IMethodHandler
 
         if (context.IsDBusIntrospectRequest)
         {
-            context.ReplyIntrospectXml([IntrospectXml]);
+            DbusReply.IntrospectXml(context, [IntrospectXml]);
             return ValueTask.CompletedTask;
         }
 
@@ -103,6 +103,7 @@ internal sealed class TrayMenu : IMethodHandler
                 // "false" means the layout the host already has is still good.
                 // Ours changes on state, not on opening, and the LayoutUpdated
                 // signal is what says so.
+                if (!DbusReply.ShouldReply(context)) break;
                 using var writer = context.CreateReplyWriter("b");
                 writer.WriteBool(false);
                 context.Reply(writer.CreateMessage());
@@ -118,13 +119,12 @@ internal sealed class TrayMenu : IMethodHandler
                 if (eventId == "clicked")
                     _rows.FirstOrDefault(r => r.Id == id)?.Click();
 
-                using var writer = context.CreateReplyWriter("");
-                context.Reply(writer.CreateMessage());
+                DbusReply.Empty(context);
                 break;
             }
 
             default:
-                context.ReplyError("org.freedesktop.DBus.Error.UnknownMethod",
+                DbusReply.Error(context, "org.freedesktop.DBus.Error.UnknownMethod",
                     $"{request.InterfaceAsString}.{request.MemberAsString}");
                 break;
         }
@@ -134,6 +134,7 @@ internal sealed class TrayMenu : IMethodHandler
 
     private void ReplyProperties(MethodContext context)
     {
+        if (!DbusReply.ShouldReply(context)) return;
         using var writer = context.CreateReplyWriter("a{sv}");
         writer.WriteDictionary(Properties());
         context.Reply(writer.CreateMessage());
@@ -141,13 +142,14 @@ internal sealed class TrayMenu : IMethodHandler
 
     private void ReplyProperty(MethodContext context)
     {
+        if (!DbusReply.ShouldReply(context)) return;
         var reader = context.Request.GetBodyReader();
         reader.ReadString();                              // interface
         string name = reader.ReadString();
 
         if (!Properties().TryGetValue(name, out var value))
         {
-            context.ReplyError("org.freedesktop.DBus.Error.UnknownProperty", name);
+            DbusReply.Error(context, "org.freedesktop.DBus.Error.UnknownProperty", name);
             return;
         }
 
@@ -170,6 +172,7 @@ internal sealed class TrayMenu : IMethodHandler
     /// </summary>
     private void ReplyLayout(MethodContext context)
     {
+        if (!DbusReply.ShouldReply(context)) return;
         int parentId = context.Request.GetBodyReader().ReadInt32();
 
         using var writer = context.CreateReplyWriter("u(ia{sv}av)");
@@ -201,6 +204,7 @@ internal sealed class TrayMenu : IMethodHandler
 
     private void ReplyGroupProperties(MethodContext context)
     {
+        if (!DbusReply.ShouldReply(context)) return;
         var reader = context.Request.GetBodyReader();
         int[] ids = reader.ReadArrayOfInt32();
 

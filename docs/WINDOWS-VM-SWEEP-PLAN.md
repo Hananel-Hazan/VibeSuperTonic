@@ -1,6 +1,6 @@
 # Windows 10 VM One-Sweep Verification Plan
 
-**Status:** Pending next Windows 10 VM session (all Linux builds, 3,004 Linux tests, 3-round static code audit [0 HIGH / 0 MEDIUM / 0 LOW], and all 6 Windows cross-compile targets are already green).
+**Status:** Pending next Windows 10 VM session (all Linux builds, 3,078 Linux tests, 3-round static code audit [0 HIGH / 0 MEDIUM / 0 LOW], Linux startup-latency `/boost` pass, and all 6 Windows cross-compile targets are already green).
 
 **Purpose:** Single self-contained plan for an agent running inside a clean Windows 10 22H2 (64-bit) VM to verify **every** Windows-only build, packaging, SAPI 5 (`x64` + `x86`), DirectML fallback, memory ceiling, privacy, and multi-user check from Stages 0A through 5 in one sweep.
 
@@ -163,7 +163,10 @@
 
 - [ ] **6.1 64-bit & 32-bit SAPI live speech across all 5 engines:**
   Speak one sentence each in both 64-bit PowerShell and 32-bit `C:\Windows\SysWOW64\WindowsPowerShell\v1.0\powershell.exe` for Supertonic (`M1`), Phonikud Hebrew (`shaul`), Kokoro (`af_heart` + CJK `zf_*`/`jf_*`), Phonon (`alba`), and BlueTTS V3 (including mixed Hebrew+English). Verify clean pitch/tempo (no 24k/22.05k chipmunk distortion, no clipped edges).
-- [ ] **6.2 Control Panel UI checks:**
+- [ ] **6.2 Control Panel UI, `InferenceReport` & DirectML policy checks:**
+  - **Advanced tab defaults:** confirm untouched defaults display `2560 MB` (64-bit) / `750 MB` (32-bit) max resident models and `1536 MB` max ORT opt cache.
+  - **Status tab & `--config` truthfulness across active voices:** switch `DefaultVoice` across Supertonic (`M1`), Phonon (`phonon:alba`), Kokoro INT8 vs FP32 (`kokoro:af_heart`), BlueTTS (`bluetts:*`), and unqualified Phonikud-Piper (`he_IL-shaul-phonikud`). Verify `InferenceReport` (`Status` tab and `VibeSuperTonic.exe --config`) reports Phonon and Kokoro INT8 as CPU (`recommended default`, 4 threads on 8+ logical processors), never claims the Supertonic benchmark applies to non-Supertonic engines, and shows live `Provider` in the live-sessions section.
+  - **Warm Supertonic switch & watchdog telemetry:** speak Supertonic -> speak Phonon (CPU) -> speak Supertonic again inside one SAPI host; confirm live telemetry restores Supertonic's own provider/threads (not Phonon's CPU 4T) and DirectML watchdog remains intact.
   - **Tune tab:** select `Per engine: Kokoro 82M` (Diffusion Steps disabled, Precision enabled), `Per engine: BlueTTS V3` (CFG scale enabled, Hebrew language preserved), test reverting a non-default global Precision/CFG back to default in a narrower scope, and click **Test voice** on `Shaul (Hebrew)` -> clear Hebrew audio.
   - **Export tab:** export one Kokoro 24 kHz voice and one Phonikud 22.05 kHz voice to MP3 and AAC (verify clean pitch/speed); run **Preview** on a multi-paragraph text, move window while playing (stays responsive), cancel, and verify zero leftover temp `.wav` files in `$env:TEMP`.
 - [ ] **6.3 Real 32-bit SAPI reader spot check (Balabolka / NVDA / Narrator):**

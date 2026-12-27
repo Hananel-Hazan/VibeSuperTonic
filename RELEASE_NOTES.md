@@ -20,18 +20,22 @@ VibeSuperTonic-0.4.0-win.zip
 
 ## Memory, speed, and zero-regression discipline
 
-- **Bounded model RAM & idle unload.** All engines share one LRU memory budget (`MaxResidentModelMb`, default 1,500 MB on 64-bit / 750 MB single-active-engine on 32-bit Windows), automatic idle unload (`IdleUnloadSeconds`, default 300 s, reclaiming >93% of model memory on Linux), and a shared 512 MB LRU graph cache (`models/.optcache/`).
+- **Per-engine GPU & thread policy with automatic CPU fallback.** Full-precision Kokoro, Piper, BlueTTS V3, and Supertonic 3 now run on CUDA (Linux GPU pack) and DirectML (Windows) whenever available and allowed by power settings, with automatic CPU fallback if GPU session creation or inference fails. CPU-only workloads (Phonon 31M, Kokoro INT8, Phonikud, and RenikudPlus) use an independent thread budget (4 threads on 8+ core CPUs) instead of inheriting Supertonic's GPU helper thread count.
+- **Background startup preload & warmup.** The daemon loads and warms the active voice on a background worker right after binding its control socket (opt out with `--no-preload`), eliminating cold first-press ONNX and GPU kernel compile stalls while idle unload still releases memory when inactive. Wayland AutoCopy also silently restores a saved portal keyboard token at startup.
+- **Bounded model RAM & idle unload.** All engines share one LRU memory budget (`MaxResidentModelMb`, default 2,560 MB on 64-bit / 750 MB single-active-engine on 32-bit Windows), automatic idle unload (`IdleUnloadSeconds`, default 300 s, reclaiming >93% of model memory on Linux), and a shared 1,536 MB LRU graph cache (`models/.optcache/`) so switching between Kokoro FP32, Supertonic, BlueTTS, and Hebrew Piper+Phonikud no longer thrashes caches.
+- **Truthful active-engine diagnostics & clean shutdown.** Linux (`status`, `config`, `diagnostics`) and Windows (`Status` tab and `--config`) now report the active engine's actual provider and thread count rather than Supertonic's. Fixed a post-`Main` CUDA/cuDNN vs `libhostpolicy` `SIGABRT` on clean Linux daemon shutdown, suppressed a false home-directory-changed banner when upgrading portable-home AppImages from pre-0.4.0 builds, and guarded tray/MPRIS D-Bus handlers against `NoReplyExpected` buffer-pool corruption.
 - **DSP speedups & mixed-rate fidelity.** SIMD-accelerated PCM conversion and Catmull-Rom cubic resampling across mixed 22.05 / 24 / 44.1 kHz multi-engine utterances.
 - **Zero regression vs v0.3.2 on Linux:** cold idle RSS +2.08 MB (<= +3 MB ceiling), paired Supertonic 3 RTF +1.32% and Piper RTF -1.72% (both within <= +2%), Linux tarball 64 MiB (< 75 MiB), `vst-ctl` 9 ms / `vst-speechd` 7 ms.
 
 ## Windows SAPI 5 convergence
 
-- **All five engines natively inside SAPI 5 (`x64` and `x86`) and OneCore.** Removed static-constructor Supertonic preload so 32-bit readers stay safely below the 32-bit virtual-address ceiling; dynamic sample-rate negotiation preserves each voice's native rate; shared DirectML probing, recovery, CPU fallback, and hang watchdog across all engines.
+- **All five engines natively inside SAPI 5 (`x64` and `x86`) and OneCore.** Removed static-constructor Supertonic preload so 32-bit readers stay safely below the 32-bit virtual-address ceiling; dynamic sample-rate negotiation preserves each voice's native rate; shared DirectML probing, recovery, CPU fallback, and hang watchdog across all engines, with per-engine GPU eligibility keeping Phonon and Kokoro INT8 on CPU.
 - **Control Panel Voice Manager & dynamic SAPI registration.** New Voices tab to browse, download (SHA-256 verified with licence confirmation), sample, and remove voices across all five engines, with automatic SAPI5 + OneCore registration (`40D` HE, `804` ZH, `411` JA, `409` en-US, `809` en-GB) and clean `--unregister`. Windows ZIP stays 100% MIT + Apache-2.0 (zero `espeak-ng`, zero bundled weights).
 
 ## What has not been tested yet
 
-- **Windows 10 VM runtime pass.** All six Windows targets compile cleanly with zero warnings and passed three rounds of independent static code review (0 HIGH / 0 MEDIUM / 0 LOW), and the live Windows 10 VM pass (`x64` + `x86` `polyg2p.dll` MSVC build, `Launcher.Tests`, `TestHarness --stress`, and 32-bit SAPI readers) is tracked as one sweep in `docs/WINDOWS-VM-SWEEP-PLAN.md`.
+- **Windows 10 VM runtime pass.** All six Windows targets compile cleanly with zero warnings and passed three rounds of independent static code review (0 HIGH / 0 MEDIUM / 0 LOW); the live Windows 10 VM pass (`x64` + `x86` `polyg2p.dll` MSVC build, `Launcher.Tests`, `TestHarness --stress`, per-engine DirectML eligibility and `InferenceReport` checks, and 32-bit SAPI readers) is tracked as one sweep in `docs/WINDOWS-VM-SWEEP-PLAN.md`.
+- **Multi-day desktop soak test.** v0.4.0 is currently being soak-tested from branch `Dev` before merging to `main` and publishing final store releases.
 
 ---
 

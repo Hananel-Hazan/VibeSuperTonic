@@ -403,8 +403,7 @@ internal sealed class MprisController : IMethodHandler, IDisposable
         catch (Exception ex)
         {
             _log($"mpris: {context.Request.InterfaceAsString}.{context.Request.MemberAsString} failed: {ex}");
-            if (!context.ReplySent)
-                context.ReplyError("org.freedesktop.DBus.Error.Failed", ex.Message);
+            DbusReply.Error(context, "org.freedesktop.DBus.Error.Failed", ex.Message);
             return ValueTask.CompletedTask;
         }
     }
@@ -415,7 +414,7 @@ internal sealed class MprisController : IMethodHandler, IDisposable
 
         if (context.IsDBusIntrospectRequest)
         {
-            context.ReplyIntrospectXml([IntrospectXml]);
+            DbusReply.IntrospectXml(context, [IntrospectXml]);
             return ValueTask.CompletedTask;
         }
 
@@ -491,7 +490,7 @@ internal sealed class MprisController : IMethodHandler, IDisposable
                 break;
 
             default:
-                context.ReplyError("org.freedesktop.DBus.Error.UnknownMethod",
+                DbusReply.Error(context, "org.freedesktop.DBus.Error.UnknownMethod",
                     $"{request.InterfaceAsString}.{request.MemberAsString}");
                 break;
         }
@@ -499,14 +498,12 @@ internal sealed class MprisController : IMethodHandler, IDisposable
         return ValueTask.CompletedTask;
     }
 
-    private void ReplyEmpty(MethodContext context)
-    {
-        using var writer = context.CreateReplyWriter("");
-        context.Reply(writer.CreateMessage());
-    }
+    private static void ReplyEmpty(MethodContext context) => DbusReply.Empty(context);
 
     private void ReplyGetAll(MethodContext context, string iface)
     {
+        if (!DbusReply.ShouldReply(context)) return;
+
         Dictionary<string, VariantValue> props;
         switch (iface)
         {
@@ -517,7 +514,7 @@ internal sealed class MprisController : IMethodHandler, IDisposable
                 props = PlayerProperties();
                 break;
             default:
-                context.ReplyError("org.freedesktop.DBus.Error.UnknownInterface", iface);
+                DbusReply.Error(context, "org.freedesktop.DBus.Error.UnknownInterface", iface);
                 return;
         }
 
@@ -528,6 +525,8 @@ internal sealed class MprisController : IMethodHandler, IDisposable
 
     private void ReplyGet(MethodContext context, string iface, string prop)
     {
+        if (!DbusReply.ShouldReply(context)) return;
+
         Dictionary<string, VariantValue> props;
         switch (iface)
         {
@@ -538,13 +537,13 @@ internal sealed class MprisController : IMethodHandler, IDisposable
                 props = PlayerProperties();
                 break;
             default:
-                context.ReplyError("org.freedesktop.DBus.Error.UnknownInterface", iface);
+                DbusReply.Error(context, "org.freedesktop.DBus.Error.UnknownInterface", iface);
                 return;
         }
 
         if (!props.TryGetValue(prop, out var value))
         {
-            context.ReplyError("org.freedesktop.DBus.Error.UnknownProperty", $"{iface}.{prop}");
+            DbusReply.Error(context, "org.freedesktop.DBus.Error.UnknownProperty", $"{iface}.{prop}");
             return;
         }
 
@@ -580,7 +579,7 @@ internal sealed class MprisController : IMethodHandler, IDisposable
             return;
         }
 
-        context.ReplyError("org.freedesktop.DBus.Error.PropertyReadOnly", $"{iface}.{prop}");
+        DbusReply.Error(context, "org.freedesktop.DBus.Error.PropertyReadOnly", $"{iface}.{prop}");
     }
 
     private Dictionary<string, VariantValue> MediaPlayer2Properties() => new()
