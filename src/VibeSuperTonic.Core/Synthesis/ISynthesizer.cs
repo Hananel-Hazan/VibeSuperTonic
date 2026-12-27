@@ -32,7 +32,13 @@ public sealed record SynthesisResult(
 /// <param name="Pcm">16-bit mono PCM samples for this block at <paramref name="SampleRate"/>.</param>
 /// <param name="SampleRate">Sample rate of <paramref name="Pcm"/> in Hz.</param>
 /// <param name="IsFinal">True on the final block of the chunk.</param>
-/// <param name="WordTimings">Optional word timings associated with this block.</param>
+/// <param name="WordTimings">
+/// Optional word timings associated with this block, expressed in <b>block-local</b>
+/// raw input sample-frame coordinates relative to the start of this block's <paramref name="Pcm"/>
+/// (<c>[0, Pcm.Length]</c>), with <see cref="WordTiming.CharOffset"/> in chunk-text coordinates.
+/// <see cref="Session.SpeechSession"/> accumulates block lengths into chunk-relative raw frames
+/// before transforming through <see cref="Audio.StreamingChunkPostProcessor"/>.
+/// </param>
 public sealed record StreamingAudioBlock(
     short[] Pcm,
     int SampleRate,

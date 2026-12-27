@@ -388,7 +388,7 @@ using var engines = new EngineRegistry(
     precisionForVoice: v => config.PrecisionFor(v),
     supertonicSwitcher: switcher,
     isPhonikudResident: () => phonikudPhonemizer.IsLoaded,
-    tryUnloadPhonikud: () => phonikudPhonemizer.TryUnloadWhenIdle(),
+    tryUnloadPhonikudGuarded: canUnload => phonikudPhonemizer.TryUnloadWhenIdle(canUnload),
     phonikudRamMb: () => phonikudPhonemizer.ResidentRamMb);
 
 // Opened on the first request that needs to play, not here. Opening here meant a

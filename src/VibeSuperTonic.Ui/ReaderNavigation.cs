@@ -1,3 +1,4 @@
+using System.Globalization;
 using Avalonia.Input;
 using VibeSuperTonic.Core.Audio;
 
@@ -27,13 +28,17 @@ internal static class ReaderNavigation
 
     /// <summary>
     /// Determine whether <paramref name="text"/> is primarily right-to-left using
-    /// the UAX #9 first-strong-character rule (Hebrew, Arabic, Syriac, Thaana, NKo).
+    /// the UAX #9 first-strong-character rule (Hebrew, Arabic, Syriac, Thaana, NKo),
+    /// ignoring non-spacing combining marks and format characters such as BOM (<c>U+FEFF</c>).
     /// </summary>
     public static bool IsRtlDocument(string? text)
     {
         if (string.IsNullOrEmpty(text)) return false;
         foreach (char c in text)
         {
+            var cat = CharUnicodeInfo.GetUnicodeCategory(c);
+            if (cat is UnicodeCategory.NonSpacingMark or UnicodeCategory.Format)
+                continue;
             if (IsStrongRtl(c)) return true;
             if (IsStrongLtr(c)) return false;
         }
@@ -50,7 +55,7 @@ internal static class ReaderNavigation
           or (>= '\u08A0' and <= '\u08FF')      // Arabic Extended-A
           or (>= '\uFB1D' and <= '\uFB4F')      // Hebrew Presentation Forms
           or (>= '\uFB50' and <= '\uFDFF')      // Arabic Presentation Forms-A
-          or (>= '\uFE70' and <= '\uFEFF');     // Arabic Presentation Forms-B
+          or (>= '\uFE70' and <= '\uFEFE');     // Arabic Presentation Forms-B (excluding U+FEFF BOM)
 
     private static bool IsStrongLtr(char c) =>
         char.IsLetter(c) && !IsStrongRtl(c);

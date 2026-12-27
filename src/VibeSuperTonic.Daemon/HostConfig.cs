@@ -546,7 +546,7 @@ public sealed class HostConfig
         var id = VoiceId.Parse(string.IsNullOrWhiteSpace(voice) ? configured : voice);
         var resolvedEngine = ResolveEngine(state, voice);
         string engine = EngineCapabilities.KeyFor(resolvedEngine);
-        string key = SettingsScope.KeyFor(id);
+        string key = SettingsScope.KeyFor(new VoiceId(resolvedEngine, id.Bare));
 
         if (!SettingsScope.Has(state.RawSettings, SettingsScopeKind.Engine, engine, key)
             && !SettingsScope.Has(state.RawSettings, SettingsScopeKind.Voice, engine, key))

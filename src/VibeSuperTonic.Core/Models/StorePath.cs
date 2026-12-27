@@ -41,6 +41,14 @@ namespace VibeSuperTonic.Core.Models;
 public static class StorePath
 {
     /// <summary>
+    /// Platform-appropriate path prefix comparison: case-insensitive on Windows
+    /// (so differing drive-letter or folder casing does not falsely reject valid paths)
+    /// and case-sensitive ordinal on Unix.
+    /// </summary>
+    public static StringComparison PathComparison =>
+        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+    /// <summary>
     /// <paramref name="relative"/> resolved under <paramref name="root"/>, or
     /// null when it lands anywhere else. Callers report; they do not write.
     /// </summary>
@@ -69,7 +77,7 @@ public static class StorePath
         // The trailing separator is not decoration. Without it "/x/models" is a
         // prefix of "/x/models-backup/evil", and the check passes.
         string prefix = baseDir.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-        return full.StartsWith(prefix, StringComparison.Ordinal) ? full : null;
+        return full.StartsWith(prefix, PathComparison) ? full : null;
     }
 
     /// <summary>

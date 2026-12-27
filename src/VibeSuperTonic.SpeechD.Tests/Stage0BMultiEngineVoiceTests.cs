@@ -71,9 +71,15 @@ public sealed class Stage0BMultiEngineVoiceTests : IDisposable
         // Incomplete Phonon NOT listed until .onnx arrives.
         Assert.DoesNotContain(voices, v => v.RenderVoice.StartsWith("phonon:", StringComparison.Ordinal));
 
-        // BlueTTS exposes Hebrew and English rows with RenderLanguage.
-        Assert.Contains(voices, v => v.Name == "bluetts-speaker1-he" && v.Language == "he" && v.RenderLanguage == "he" && v.RenderVoice == "bluetts:speaker1");
-        Assert.Contains(voices, v => v.Name == "bluetts-speaker1-en" && v.Language == "en" && v.RenderLanguage == "en" && v.RenderVoice == "bluetts:speaker1");
+        // BlueTTS exposes all 7 supported languages with RenderLanguage.
+        foreach (string blueLang in new[] { "he", "en", "es", "it", "de", "ru", "yi" })
+        {
+            Assert.Contains(voices, v =>
+                v.Name == $"bluetts-speaker1-{blueLang}"
+                && v.Language == blueLang
+                && v.RenderLanguage == blueLang
+                && v.RenderVoice == "bluetts:speaker1");
+        }
 
         // Add Phonon .onnx -> cache invalidates automatically and Phonon voice appears!
         File.WriteAllText(Path.Combine(Models, "phonon", "phonon.onnx"), "x");
@@ -163,5 +169,14 @@ public sealed class Stage0BMultiEngineVoiceTests : IDisposable
         proc2.WaitForExit();
         Assert.Equal(0, proc2.ExitCode);
         Assert.Equal("6", stdout2);
+
+        // Paired .bin + .json files with the same stem MUST deduplicate (count stays 6, not 8)!
+        File.WriteAllText(Path.Combine(Models, "phonon", "voices", "en_default.json"), "{}");
+        File.WriteAllText(Path.Combine(Models, "bluetts", "voices", "s1.bin"), "x");
+        using var proc3 = Process.Start(psi)!;
+        string stdout3 = proc3.StandardOutput.ReadToEnd().Trim();
+        proc3.WaitForExit();
+        Assert.Equal(0, proc3.ExitCode);
+        Assert.Equal("6", stdout3);
     }
 }

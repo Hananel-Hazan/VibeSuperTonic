@@ -88,8 +88,15 @@ public sealed class PiperVoiceStore
     }
 
     /// <summary>Where this voice's measured curve is kept.</summary>
-    public string CalibrationPath(string voiceId) =>
-        Path.Combine(_root, voiceId, CalibrationFileName);
+    public string CalibrationPath(string voiceId)
+    {
+        if (!StorePath.IsSafeVoiceId(voiceId))
+            throw new ArgumentException($"'{voiceId}' is not a safe voice id.", nameof(voiceId));
+        string? path = StorePath.Under(_root, $"{voiceId.Trim()}/{CalibrationFileName}");
+        if (path is null)
+            throw new ArgumentException($"Calibration path for '{voiceId}' escapes the Piper store root.", nameof(voiceId));
+        return path;
+    }
 
     /// <summary>
     /// The voice's own config — its rate, its espeak voice, its inference
@@ -129,6 +136,7 @@ public sealed class PiperVoiceStore
     /// </summary>
     public PiperRateCalibration? Calibration(string voiceId)
     {
+        if (!StorePath.IsSafeVoiceId(voiceId)) return null;
         string path = CalibrationPath(voiceId);
         long mtime;
         try { mtime = File.Exists(path) ? File.GetLastWriteTimeUtc(path).Ticks : long.MinValue; }

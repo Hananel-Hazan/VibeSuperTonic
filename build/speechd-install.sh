@@ -148,12 +148,14 @@ count_voices() {
     has_onnx=0
     for f in "$models"/phonon/*.onnx; do [[ -f "$f" ]] && has_onnx=1; done
     if (( has_onnx )); then
-        for f in "$models"/phonon/voices/*.bin "$models"/phonon/voices/*.json; do [[ -f "$f" ]] && n=$((n + 1)); done
+        for f in "$models"/phonon/voices/*.bin; do [[ -f "$f" ]] && n=$((n + 1)); done
+        for f in "$models"/phonon/voices/*.json; do [[ -f "$f" && ! -f "${f%.json}.bin" ]] && n=$((n + 1)); done
     fi
     has_onnx=0
     for f in "$models"/bluetts/*.onnx; do [[ -f "$f" ]] && has_onnx=1; done
     if (( has_onnx )); then
-        for f in "$models"/bluetts/voices/*.json "$models"/bluetts/voices/*.bin; do [[ -f "$f" ]] && n=$((n + 1)); done
+        for f in "$models"/bluetts/voices/*.json; do [[ -f "$f" ]] && n=$((n + 1)); done
+        for f in "$models"/bluetts/voices/*.bin; do [[ -f "$f" && ! -f "${f%.bin}.json" ]] && n=$((n + 1)); done
     fi
     printf '%s\n' "$n"
 }

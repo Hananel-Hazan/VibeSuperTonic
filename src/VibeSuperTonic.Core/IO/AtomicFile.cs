@@ -51,13 +51,23 @@ public static class AtomicFile
         }
     }
 
-    public static void Write(string path, Action<Stream> writeContent, bool privatePermissions = false)
+    public static void Write(
+        string path,
+        Action<Stream> writeContent,
+        bool privatePermissions = false,
+        bool createDirectory = true)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
         ArgumentNullException.ThrowIfNull(writeContent);
 
         string? dir = Path.GetDirectoryName(path);
-        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            if (createDirectory)
+                Directory.CreateDirectory(dir);
+            else if (!Directory.Exists(dir))
+                throw new DirectoryNotFoundException($"Destination directory does not exist: {dir}");
+        }
 
         string tmp = TempPathFor(path);
         try

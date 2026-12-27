@@ -149,15 +149,28 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
     /// unloaded lazy instance and disposing the previous one off-gate. Returns false
     /// when already unloaded or busy.
     /// </summary>
-    public bool TryUnloadWhenIdle()
+    public bool TryUnloadWhenIdle() => TryUnloadWhenIdle(canUnload: null);
+
+    /// <summary>
+    /// Release the loaded underlying ONNX session while idle, verifying an optional
+    /// caller guard <paramref name="canUnload"/> before and after preparing the replacement
+    /// instance so a concurrent pin or SpeechD activity in <see cref="EngineRegistry"/>
+    /// atomically aborts the unload.
+    /// </summary>
+    public bool TryUnloadWhenIdle(Func<bool>? canUnload)
     {
         if (_sessionIdle() != SpeechStateProbe.Idle) return false;
+        if (canUnload is not null && !canUnload()) return false;
 
         ISynthesizer? old = null;
+        ISynthesizer? abortedFresh = null;
         lock (_gate)
         {
             if (!_hasLoadedSession || _activeCalls > 0 || _sessionIdle() != SpeechStateProbe.Idle)
                 return false;
+            if (canUnload is not null && !canUnload())
+                return false;
+
             ISynthesizer fresh;
             try
             {
@@ -169,9 +182,28 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
                 return false;
             }
 
-            old = _current;
-            _current = fresh;
-            _hasLoadedSession = false;
+            // Re-check after _build (which may have taken measurable time or yielded) so a
+            // concurrent pin cannot lose its session right before entering Synthesize.
+            if (canUnload is not null && !canUnload())
+            {
+                abortedFresh = fresh;
+            }
+            else
+            {
+                old = _current;
+                _current = fresh;
+                _hasLoadedSession = false;
+            }
+        }
+
+        if (abortedFresh is not null)
+        {
+            Task.Run(() =>
+            {
+                try { abortedFresh.Dispose(); }
+                catch { /* unused replacement */ }
+            });
+            return false;
         }
 
         if (old is not null)
@@ -396,17 +428,11 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
     // ------------------------------------------------------- ISynthesizer, delegated
 
     /// <summary>
-    /// Asked once at startup by <c>EngineRoutingSynthesizer.Select</c>, and that
-    /// is what makes it a GPU failure site: <c>OrtSynthesizer</c> loads the model
-    /// lazily, so this innocuous-looking property is where the ONNX session is
-    /// actually built and where <c>cudaSetDevice</c> is actually called.
-    ///
-    /// <para>Measured 2026-08-26 on the wedged A2000: unwrapped, the CUDA failure
-    /// came out of here as an unhandled exception on the startup path and killed
-    /// the daemon outright — the hotkey then started a daemon that died before it
-    /// could listen, over and over, which the desktop reports as a stream of
-    /// crash notifications. Strictly worse than the silent failure this change
-    /// set out to fix, and it lives one property away from it.</para>
+    /// Output sample rate in Hz of the active synthesizer, wrapped in
+    /// <see cref="WithGpuFallback{T}"/> so any backend whose <c>SampleRate</c>
+    /// touches a lazily initialized GPU session still falls back to CPU cleanly.
+    /// (<c>OrtSynthesizer.SampleRate</c> itself reads <c>tts.json</c> without
+    /// loading ONNX weights.)
     /// </summary>
     public int SampleRate => WithGpuFallback(static s => s.SampleRate);
 
@@ -468,40 +494,143 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         ISynthesizer current;
+        ExecutionDecision previous;
+        string provider;
         lock (_gate)
         {
             current = _current;
+            previous = _decision;
+            provider = previous.Provider;
             _activeCalls++;
         }
 
         try
         {
-            if (current is not IStreamingSynthesizer streaming || !streaming.CanStream(options))
+            bool fellBack = false;
+            Type? gpuFailureType = null;
+            bool retriedReplacement = false;
+
+            while (true)
             {
-                var result = SynthesizeDetailed(text, options, cancellationToken);
-                yield return new StreamingAudioBlock(result.Pcm, result.SampleRate, IsFinal: true, result.WordTimings);
+                if (current is not IStreamingSynthesizer streaming || !streaming.CanStream(options))
+                {
+                    var result = SynthesizeDetailed(text, options, cancellationToken);
+                    yield return new StreamingAudioBlock(result.Pcm, result.SampleRate, IsFinal: true, result.WordTimings);
+                    yield break;
+                }
+
+                long started = Stopwatch.GetTimestamp();
+                long totalSamples = 0;
+                int rate = 0;
+                bool yieldedAny = false;
+                bool shouldRetry = false;
+                IAsyncEnumerator<StreamingAudioBlock>? enumerator = null;
+
+                try
+                {
+                    try
+                    {
+                        enumerator = streaming.SynthesizeStreamAsync(text, options, cancellationToken)
+                            .GetAsyncEnumerator(cancellationToken);
+                    }
+                    catch (ObjectDisposedException) when (!retriedReplacement && Replaced(current) is { } replacement)
+                    {
+                        current = replacement;
+                        retriedReplacement = true;
+                        shouldRetry = true;
+                    }
+                    catch (Exception ex) when (
+                        !fellBack &&
+                        provider != ExecutionProviders.Cpu &&
+                        ex is not OperationCanceledException &&
+                        !cancellationToken.IsCancellationRequested &&
+                        CouldBeTheProvider(ex))
+                    {
+                        var cpu = FallBackToCpu(ex, provider);
+                        if (cpu is null) throw;
+                        fellBack = true;
+                        gpuFailureType = ex.GetType();
+                        current = cpu;
+                        provider = ExecutionProviders.Cpu;
+                        shouldRetry = true;
+                    }
+                    catch (Exception again) when (fellBack && again.GetType() == gpuFailureType)
+                    {
+                        Unlatch(previous, again);
+                        throw;
+                    }
+
+                    if (shouldRetry)
+                        continue;
+
+                    while (true)
+                    {
+                        bool hasNext;
+                        try
+                        {
+                            hasNext = await enumerator!.MoveNextAsync().ConfigureAwait(false);
+                        }
+                        catch (ObjectDisposedException) when (!yieldedAny && !retriedReplacement && Replaced(current) is { } replacement)
+                        {
+                            current = replacement;
+                            retriedReplacement = true;
+                            shouldRetry = true;
+                            break;
+                        }
+                        catch (Exception ex) when (
+                            !yieldedAny &&
+                            !fellBack &&
+                            provider != ExecutionProviders.Cpu &&
+                            ex is not OperationCanceledException &&
+                            !cancellationToken.IsCancellationRequested &&
+                            CouldBeTheProvider(ex))
+                        {
+                            var cpu = FallBackToCpu(ex, provider);
+                            if (cpu is null) throw;
+                            fellBack = true;
+                            gpuFailureType = ex.GetType();
+                            current = cpu;
+                            provider = ExecutionProviders.Cpu;
+                            shouldRetry = true;
+                            break;
+                        }
+                        catch (Exception again) when (!yieldedAny && fellBack && again.GetType() == gpuFailureType)
+                        {
+                            Unlatch(previous, again);
+                            throw;
+                        }
+
+                        if (!hasNext)
+                            break;
+
+                        var block = enumerator!.Current;
+                        yieldedAny = true;
+                        lock (_gate)
+                        {
+                            if (ReferenceEquals(_current, current))
+                                _hasLoadedSession = true;
+                        }
+                        if (block.SampleRate > 0) rate = block.SampleRate;
+                        totalSamples += block.Pcm.Length;
+                        yield return block;
+                    }
+                }
+                finally
+                {
+                    if (enumerator is not null)
+                    {
+                        try { await enumerator.DisposeAsync().ConfigureAwait(false); }
+                        catch (OperationCanceledException) { }
+                    }
+                }
+
+                if (shouldRetry)
+                    continue;
+
+                if (!fellBack && !cancellationToken.IsCancellationRequested && totalSamples > 0 && rate > 0)
+                    Record(Stopwatch.GetElapsedTime(started), (int)Math.Min(totalSamples, int.MaxValue), rate);
                 yield break;
             }
-
-            long started = Stopwatch.GetTimestamp();
-            long totalSamples = 0;
-            int rate = 0;
-
-            await foreach (var block in streaming.SynthesizeStreamAsync(text, options, cancellationToken)
-                               .WithCancellation(cancellationToken))
-            {
-                lock (_gate)
-                {
-                    if (ReferenceEquals(_current, current))
-                        _hasLoadedSession = true;
-                }
-                if (block.SampleRate > 0) rate = block.SampleRate;
-                totalSamples += block.Pcm.Length;
-                yield return block;
-            }
-
-            if (!cancellationToken.IsCancellationRequested && totalSamples > 0 && rate > 0)
-                Record(Stopwatch.GetElapsedTime(started), (int)Math.Min(totalSamples, int.MaxValue), rate);
         }
         finally
         {

@@ -32,6 +32,10 @@ public readonly record struct WordPieceToken(
 /// </summary>
 public sealed class WordPieceTokenizer
 {
+    /// <summary>Maximum allowed vocabulary token id to prevent sparse-table OOM on hostile tokenizer.json files.</summary>
+    public const int MaxVocabId = 2_000_000;
+    private static readonly TimeSpan ReplaceRegexTimeout = TimeSpan.FromSeconds(2);
+
     private readonly Dictionary<string, int> _vocab;
     private readonly string[] _idToToken;
     private readonly HashSet<int> _specialIds;
@@ -84,8 +88,9 @@ public sealed class WordPieceTokenizer
         int maxId = -1;
         foreach (var (token, id) in vocab)
         {
-            if (id < 0)
-                throw new ArgumentOutOfRangeException(nameof(vocab), $"Token '{token}' has negative id {id}.");
+            if (id < 0 || id > MaxVocabId)
+                throw new ArgumentOutOfRangeException(
+                    nameof(vocab), $"Token '{token}' has out-of-range id {id} (allowed: 0..{MaxVocabId}).");
             _vocab[token] = id;
             if (id > maxId) maxId = id;
         }
@@ -358,7 +363,7 @@ public sealed class WordPieceTokenizer
             {
                 replaceRules.Add(new NormalizerReplaceRule(
                     null,
-                    new Regex(regexText, RegexOptions.Compiled | RegexOptions.CultureInvariant),
+                    new Regex(regexText, RegexOptions.Compiled | RegexOptions.CultureInvariant, ReplaceRegexTimeout),
                     content));
             }
             return;

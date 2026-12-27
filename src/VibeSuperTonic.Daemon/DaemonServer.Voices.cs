@@ -304,6 +304,13 @@ public sealed partial class DaemonServer
         }
 
         var wanted = VoiceId.Parse(request.Voice);
+        if (!wanted.MayBePiper)
+        {
+            await WriteAsync(writer, Response.Fail(
+                $"'{request.Voice.Trim()}' is a {EngineCapabilities.For(wanted.Engine).DisplayName} voice, not a Piper catalog voice."));
+            return;
+        }
+
         if (Catalog() is not { } catalog)
         {
             await WriteAsync(writer, Response.Fail(
@@ -470,6 +477,12 @@ public sealed partial class DaemonServer
                 RefreshConfigLocked(force: false, out configReloaded);
 
                 var wanted = VoiceId.Parse(request.Voice);
+                if (!wanted.MayBePiper)
+                {
+                    return Response.Fail(
+                        $"'{request.Voice.Trim()}' is a {EngineCapabilities.For(wanted.Engine).DisplayName} voice — only installed Piper voices can be removed with voice remove.");
+                }
+
                 var installer = Installer();
 
                 if (!installer.IsInstalled(wanted.Bare))
@@ -508,6 +521,9 @@ public sealed partial class DaemonServer
                         OptCacheManager.PurgeOwner(cacheDir, PhonikudAssets.DependencyId);
                     _engines?.InvalidateStores();
                     _config.PiperVoices.Invalidate();
+                    // Re-run UnloadVoice AFTER removal & store invalidation so any concurrent
+                    // cold load that committed mid-remove cannot survive in EngineRegistry._slots.
+                    _engines?.UnloadVoice(wanted.ToString());
                     Log($"voice remove: {result.Message}");
                 }
 

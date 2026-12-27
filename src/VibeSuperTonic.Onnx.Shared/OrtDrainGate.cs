@@ -49,9 +49,13 @@ public sealed class OrtDrainGate
         }
     }
 
+    /// <summary>Optional test seam invoked inside <see cref="CreateRunOptions"/> to simulate failures.</summary>
+    internal static Action? CreateRunOptionsHookForTest { get; set; }
+
     public static (RunOptions Options, CancellationTokenRegistration Registration) CreateRunOptions(
         CancellationToken cancellationToken)
     {
+        CreateRunOptionsHookForTest?.Invoke();
         var runOptions = new RunOptions();
         try
         {

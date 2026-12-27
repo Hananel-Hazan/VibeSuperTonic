@@ -176,7 +176,8 @@ public sealed class StatusTab : UserControl
         }
         if (entry?.SampleRate is not { } rate) return "unknown";
 
-        string calibration = entry.Engine == "piper" && entry.Calibrated == false
+        string calibration = EngineCapabilities.For(entry.Engine).SpeedMode == EngineSpeedMode.CalibratedLengthScale
+                             && entry.Calibrated == false
             ? "   (rate curve not yet measured — a requested speed is approximate)"
             : "";
 

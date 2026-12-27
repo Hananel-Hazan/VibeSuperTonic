@@ -72,11 +72,13 @@ public sealed class PhonikudPhonemizer : IPhonemizer, IDisposable
 
     private static readonly string[] ShinClasses = ["\u05C1", "\u05C2"]; // shin, sin
 
+    private static readonly TimeSpan RegexTimeout = TimeSpan.FromSeconds(2);
+
     private static readonly Regex NikudStripRx = new(
-        "[\u0590-\u05C7|]", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        "[\u0590-\u05C7|]", RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
 
     private static readonly Regex ChunkSplitRx = new(
-        @"(\.|\n)", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        @"(\.|\n)", RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
 
     private sealed class SessionHolder : IDisposable
     {
@@ -175,11 +177,12 @@ public sealed class PhonikudPhonemizer : IPhonemizer, IDisposable
     internal int NativeDisposals => Volatile.Read(ref _nativeDisposals) + (_holder?.NativeDisposals ?? 0);
     internal int LoadCount => Volatile.Read(ref _loadCount);
 
-    /// <summary>True when the ONNX diacritizer session is currently resident in memory.</summary>
-    public bool IsLoaded
-    {
-        get { lock (_gate) return _holder is not null && !_disposed; }
-    }
+    /// <summary>
+    /// True when the ONNX diacritizer session is currently resident in memory.
+    /// Lock-free volatile read so callers holding their own lock (e.g. <c>EngineRegistry._gate</c>)
+    /// never invert lock order with <see cref="TryUnloadWhenIdle(Func{bool}?)"/>.
+    /// </summary>
+    public bool IsLoaded => !Volatile.Read(ref _disposed) && Volatile.Read(ref _holder) is not null;
 
     /// <summary>Estimated resident RAM in MiB (<see cref="DefaultEstimatedRamMb"/> when loaded, 0 when unloaded).</summary>
     public int ResidentRamMb => IsLoaded ? DefaultEstimatedRamMb : 0;
@@ -391,15 +394,24 @@ public sealed class PhonikudPhonemizer : IPhonemizer, IDisposable
     /// Safe to call repeatedly; the next Hebrew utterance reloads the session lazily.
     /// </summary>
     /// <returns>True when a resident session was unloaded; false if already unloaded or busy.</returns>
-    public bool TryUnloadWhenIdle()
+    public bool TryUnloadWhenIdle() => TryUnloadWhenIdle(canUnload: null);
+
+    /// <summary>
+    /// Release the resident ONNX session when idle, re-checking an optional caller guard
+    /// <paramref name="canUnload"/> inside the phonemizer gate before detaching the session
+    /// so a concurrent pin or activity in <c>EngineRegistry</c> atomically aborts the unload.
+    /// </summary>
+    public bool TryUnloadWhenIdle(Func<bool>? canUnload)
     {
         SessionHolder? detached;
         lock (_gate)
         {
             if (_disposed || _holder is null || _holder.HasInFlightCalls)
                 return false;
+            if (canUnload is not null && !canUnload())
+                return false;
             detached = _holder;
-            _holder = null;
+            Volatile.Write(ref _holder, null);
         }
 
         detached.Dispose();
@@ -413,9 +425,9 @@ public sealed class PhonikudPhonemizer : IPhonemizer, IDisposable
         lock (_gate)
         {
             if (_disposed) return;
-            _disposed = true;
+            Volatile.Write(ref _disposed, true);
             detached = _holder;
-            _holder = null;
+            Volatile.Write(ref _holder, null);
             _tokenizer = null;
         }
 
@@ -664,7 +676,7 @@ public sealed class PhonikudPhonemizer : IPhonemizer, IDisposable
                 else
                 {
                     _tokenizer = tokenizer;
-                    _holder = createdHolder;
+                    Volatile.Write(ref _holder, createdHolder);
                     Interlocked.Increment(ref _loadCount);
 
                     if (!createdHolder.TryAcquire(out acquiredSession))

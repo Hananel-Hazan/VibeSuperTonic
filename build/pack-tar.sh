@@ -893,6 +893,27 @@ lists the complete set of configure flags used.
 THE VOICES ARE A DIFFERENT QUESTION AGAIN. Neither this licence nor MIT says
 anything about them — each Piper voice carries its own terms, shown in the
 Voices tab before anything downloads. See LICENSE-MODELS.txt.
+
+
+Phonikud (Hebrew G2P) — CC BY 4.0 attribution
+=============================================
+
+For Hebrew Phonikud voices (phoneme_type "phonikud"), VibeSuperTonic does NOT
+invoke espeak-ng. Instead, its built-in pure-C# Hebrew grapheme-to-phoneme
+(G2P) converter is adapted and ported to C# from Phonikud by thewh1teagle:
+
+  project   Phonikud by thewh1teagle
+  source    https://github.com/thewh1teagle/phonikud
+  terms     Creative Commons Attribution 4.0 International (CC BY 4.0)
+            https://creativecommons.org/licenses/by/4.0/
+  changes   Ported Python G2P rules, lexicon tables, and FST to C#, integrated
+            a clean-room MIT Modern Hebrew number speller, and hardened regex
+            and Unicode handling.
+
+The accompanying Phonikud ONNX diacritizer model (phonikud-1.0.int8.onnx and
+tokenizer.json, ~294 MB, MIT license) is NOT included in this archive; it is
+downloaded automatically on demand the first time you install a Hebrew
+Phonikud voice, verified by pinned SHA-256 hashes.
 EOF
 
 cat > "$staging/INSTALL.txt" <<'EOF'
@@ -923,12 +944,14 @@ No runtime to install. All four binaries carry what they need.
 
 LICENSING, IN ONE PARAGRAPH
 ---------------------------
-VibeSuperTonic's own code is MIT. This archive also contains espeak-ng, which is
-GPL-3.0-or-later, so the archive AS A WHOLE is under those terms — see
-LICENSE-PHONEMIZER.txt, which also says where to get its source. No voice models
-are in here at all: the Supertonic voices download on first run under Supertone's
-OpenRAIL-M terms (LICENSE-MODELS.txt), and each Piper voice carries its own
-licence, shown in the Voices tab before anything is downloaded.
+VibeSuperTonic's own code is MIT (with CC BY 4.0 attribution for the C# port
+of thewh1teagle/phonikud Hebrew G2P — see LICENSE.txt and LICENSE-PHONEMIZER.txt).
+This archive also contains espeak-ng, which is GPL-3.0-or-later, so the archive
+AS A WHOLE is under those terms — see LICENSE-PHONEMIZER.txt, which also says
+where to get its source. No voice models are in here at all: the Supertonic
+voices download on first run under Supertone's OpenRAIL-M terms
+(LICENSE-MODELS.txt), and each Piper voice carries its own licence, shown in
+the Voices tab before anything is downloaded.
 
 
 UPGRADING? STOP THE DAEMON FIRST
@@ -1034,11 +1057,15 @@ in front of them — and which is where you CHOOSE the voice to speak with, sinc
 the window is the only thing that writes that setting.
 
 Each Piper voice states its own terms — most are CC0, some require attribution,
-ten are NonCommercial — and you accept them before any bytes arrive. They are
-not the same terms as the Supertonic models and not the same as this program's.
+@PIPER_NC_VOICES@ are NonCommercial — and you accept them before any bytes arrive.
+They are not the same terms as the Supertonic models and not the same as this
+program's.
 
-The phonemiser they need is already in this folder (espeak/). Nothing to install,
-and no distro package to match.
+The phonemiser most Piper voices need is already in this folder (espeak/).
+Nothing to install, and no distro package to match. Hebrew Phonikud voices do
+not use espeak/; installing your first Hebrew Phonikud voice automatically
+downloads the one-time ~294 MB shared Phonikud diacritizer model (MIT) alongside
+the voice.
 
 
 Optional: a voice for your screen reader (Speech Dispatcher)
@@ -1204,12 +1231,13 @@ EOF
 piper_counts="$(python3 -c '
 import json, sys
 v = json.load(open(sys.argv[1]))["voices"]
-print(len(v), len({e["language"]["code"] for e in v}))
+nc = sum(1 for e in v if e.get("licence", {}).get("class") == "nc")
+print(len(v), len({e["language"]["code"] for e in v}), nc)
 ' "$staging/piper-voices.json")"
-read -r piper_n piper_langs <<<"$piper_counts"
-[[ "$piper_n" =~ ^[0-9]+$ && "$piper_langs" =~ ^[0-9]+$ ]] \
+read -r piper_n piper_langs piper_nc <<<"$piper_counts"
+[[ "$piper_n" =~ ^[0-9]+$ && "$piper_langs" =~ ^[0-9]+$ && "$piper_nc" =~ ^[0-9]+$ ]] \
     || die "could not count the catalog's voices for INSTALL.txt (got: $piper_counts)"
-sed -i -e "s/@PIPER_VOICES@/$piper_n/" -e "s/@PIPER_LANGS@/$piper_langs/" "$staging/INSTALL.txt"
+sed -i -e "s/@PIPER_VOICES@/$piper_n/" -e "s/@PIPER_LANGS@/$piper_langs/" -e "s/@PIPER_NC_VOICES@/$piper_nc/" "$staging/INSTALL.txt"
 [[ "$(grep -c '@PIPER_' "$staging/INSTALL.txt" || true)" == 0 ]] \
     || die "INSTALL.txt still has an unreplaced @PIPER_ placeholder"
 

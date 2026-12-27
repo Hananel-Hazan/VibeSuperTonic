@@ -267,6 +267,11 @@ public sealed class PiperCatalog
     /// file with no source is not a thing that can be downloaded, and a
     /// hand-edited catalog is the likely author of all four.
     /// </summary>
+    private static bool IsHttpOrHttpsUrl(string? url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var uri)
+        && (string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase));
+
     private static PiperCatalog Sanitised(PiperCatalog c)
     {
         var cleanDeps = new Dictionary<string, PiperSharedDependency>(StringComparer.OrdinalIgnoreCase);
@@ -277,9 +282,10 @@ public sealed class PiperCatalog
                 if (dep is null || string.IsNullOrWhiteSpace(key)) continue;
                 if (!StorePath.IsSafeVoiceId(dep.Folder)) continue;
                 if (dep.Files is null || dep.Files.Count == 0) continue;
-                if (!dep.Files.All(f => StorePath.IsSafeFileName(f.Name)
-                                        && Uri.TryCreate(f.Url, UriKind.Absolute, out _)))
+                if (!dep.Files.All(f => StorePath.IsSafeFileName(f.Name) && IsHttpOrHttpsUrl(f.Url)))
                     continue;
+                foreach (var f in dep.Files)
+                    f.Mirrors = f.Mirrors?.Where(IsHttpOrHttpsUrl).ToList() ?? [];
                 if (string.IsNullOrWhiteSpace(dep.Id)) dep.Id = key;
                 cleanDeps[key] = dep;
             }
@@ -287,13 +293,17 @@ public sealed class PiperCatalog
         c.SharedDependencies = cleanDeps;
 
         c.Voices = c.Voices
-            .Where(v => !string.IsNullOrWhiteSpace(v.Id)
+            .Where(v => StorePath.IsSafeVoiceId(v.Id)
                         && v.Files.Count > 0
-                        && v.Files.All(f => StorePath.IsSafeFileName(f.Name)
-                                            && Uri.TryCreate(f.Url, UriKind.Absolute, out _))
+                        && v.Files.All(f => StorePath.IsSafeFileName(f.Name) && IsHttpOrHttpsUrl(f.Url))
                         && (v.SharedDependencies is null
                             || v.SharedDependencies.All(depId => cleanDeps.ContainsKey(depId))))
             .ToList();
+        foreach (var v in c.Voices)
+        {
+            foreach (var f in v.Files)
+                f.Mirrors = f.Mirrors?.Where(IsHttpOrHttpsUrl).ToList() ?? [];
+        }
         return c;
     }
 

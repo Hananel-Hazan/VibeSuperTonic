@@ -59,6 +59,7 @@ public sealed class StreamingChunkPostProcessor
     private long _nextOutIndex;
 
     private bool _flushed;
+    private bool _sonicBypassedOnFlush;
 
     /// <summary>Leading silence samples trimmed at stream onset.</summary>
     public int TrimmedLeadSamples { get; private set; }
@@ -71,6 +72,26 @@ public sealed class StreamingChunkPostProcessor
 
     /// <summary>Target output sample rate in Hz.</summary>
     public int OutputSampleRate => _targetRate;
+
+    /// <summary>
+    /// Deterministic ratio of post-DSP output samples per post-lead-trim raw input
+    /// sample (<c>targetRate / (sourceRate * stretchFactor)</c> when Sonic and
+    /// resampling are active, accounting for unity tolerances and short-chunk grip bypass).
+    /// </summary>
+    public double EffectiveOutputScale =>
+        (_useSonic && !_sonicBypassedOnFlush ? 1.0 / _sonicFactor : 1.0)
+        * (_useResample ? 1.0 / _resampleFactor : 1.0);
+
+    /// <summary>
+    /// Map a chunk-relative raw source-rate input frame index into its expected
+    /// chunk-relative post-DSP output frame index across leading-silence trim,
+    /// Sonic time-stretch, pitch shift, and resampling.
+    /// </summary>
+    public long MapInputFrameToOutputFrame(long rawInputFrame)
+    {
+        long shifted = Math.Max(0L, rawInputFrame - TrimmedLeadSamples);
+        return Math.Max(0L, (long)Math.Round(shifted * EffectiveOutputScale));
+    }
 
     public StreamingChunkPostProcessor(
         int sourceRate,
@@ -204,6 +225,7 @@ public sealed class StreamingChunkPostProcessor
         {
             if (_sonicGripBuf is not null)
             {
+                _sonicBypassedOnFlush = true;
                 if (_sonicGripBuf.Count > 0)
                     PushResample(CollectionsMarshal.AsSpan(_sonicGripBuf), output);
                 _sonicGripBuf = null;

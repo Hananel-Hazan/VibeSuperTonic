@@ -205,7 +205,8 @@ public sealed class PiperRateCalibration
             var dto = new Dto(ProbeText, MeasuredUtc,
                 Points.Select(p => new PointDto(p.LengthScale, p.DeliveredRate)).ToArray());
             AtomicFile.Write(path,
-                stream => JsonSerializer.Serialize(stream, dto, PiperRateJsonContext.Default.Dto));
+                stream => JsonSerializer.Serialize(stream, dto, PiperRateJsonContext.Default.Dto),
+                createDirectory: false);
             error = null;
             return true;
         }

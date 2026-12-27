@@ -678,9 +678,10 @@ public sealed class SpeechSession : IDisposable
                         {
                             StreamingChunkPostProcessor? streamDsp = null;
                             int activeRate = current.Run.SampleRate;
-                            List<WordTiming>? pendingTimings = null;
-                            int pendingInputSamples = 0;
-                            int prevTrimmedLead = 0;
+                            List<(int CharOffset, int CharLength, long RawStart, long RawEnd)>? pendingRawTimings = null;
+                            long cumulativeInputSamples = 0;
+                            long emittedOutputSamples = 0;
+                            bool sawModelTimings = false;
                             bool streamFailed = false;
                             var enumerator = streamingSynth
                                 .SynthesizeStreamAsync(current.Text, current.Run.Synthesis, token)
@@ -695,16 +696,19 @@ public sealed class SpeechSession : IDisposable
 
                                     if (block.WordTimings is { Count: > 0 })
                                     {
-                                        pendingTimings ??= new List<WordTiming>(block.WordTimings.Count);
+                                        sawModelTimings = true;
+                                        pendingRawTimings ??= new(block.WordTimings.Count);
                                         foreach (var wt in block.WordTimings)
                                         {
-                                            pendingTimings.Add(new WordTiming(
+                                            pendingRawTimings.Add((
                                                 wt.CharOffset,
                                                 wt.CharLength,
-                                                wt.StartFrame + pendingInputSamples,
-                                                wt.EndFrame + pendingInputSamples));
+                                                cumulativeInputSamples + wt.StartFrame,
+                                                cumulativeInputSamples + wt.EndFrame));
                                         }
                                     }
+
+                                    cumulativeInputSamples += block.Pcm.Length;
 
                                     if (block.Pcm.Length > 0)
                                     {
@@ -718,24 +722,45 @@ public sealed class SpeechSession : IDisposable
                                             keepLeadMs: keepLead,
                                             keepTrailMs: keepTrail);
 
-                                        pendingInputSamples += block.Pcm.Length;
-
                                         short[] outPcm = streamDsp.ProcessBlock(block.Pcm);
                                         if (outPcm.Length > 0)
                                         {
-                                            int leadDelta = streamDsp.TrimmedLeadSamples - prevTrimmedLead;
-                                            prevTrimmedLead = streamDsp.TrimmedLeadSamples;
-                                            int trimmedIn = Math.Max(0, pendingInputSamples - leadDelta);
+                                            long blockOutStart = emittedOutputSamples;
+                                            long blockOutEnd = blockOutStart + outPcm.Length;
+                                            List<WordTiming>? readyTimings = null;
 
-                                            IReadOnlyList<WordTiming>? mapped = pendingTimings is { Count: > 0 }
-                                                ? ChunkPostProcessor.TransformWordTimings(
-                                                    pendingTimings, leadDelta, trimmedIn, outPcm.Length)
-                                                : null;
-                                            pendingTimings?.Clear();
-                                            pendingInputSamples = 0;
+                                            if (pendingRawTimings is { Count: > 0 })
+                                            {
+                                                int kept = 0;
+                                                for (int t = 0; t < pendingRawTimings.Count; t++)
+                                                {
+                                                    var item = pendingRawTimings[t];
+                                                    long mappedStart = streamDsp.MapInputFrameToOutputFrame(item.RawStart);
+                                                    long mappedEnd = Math.Max(mappedStart, streamDsp.MapInputFrameToOutputFrame(item.RawEnd));
 
+                                                    // Release only timings whose mapped output frame falls within the
+                                                    // audio actually emitted so far; hold later timings while _trailBuf,
+                                                    // Sonic, or the resampler buffers their samples.
+                                                    if (mappedStart < blockOutEnd)
+                                                    {
+                                                        readyTimings ??= new List<WordTiming>(pendingRawTimings.Count - t);
+                                                        int localStart = (int)Math.Clamp(mappedStart - blockOutStart, 0, outPcm.Length);
+                                                        int localEnd = (int)Math.Clamp(mappedEnd - blockOutStart, localStart, outPcm.Length);
+                                                        readyTimings.Add(new WordTiming(item.CharOffset, item.CharLength, localStart, localEnd));
+                                                    }
+                                                    else
+                                                    {
+                                                        pendingRawTimings[kept++] = item;
+                                                    }
+                                                }
+                                                if (kept < pendingRawTimings.Count)
+                                                    pendingRawTimings.RemoveRange(kept, pendingRawTimings.Count - kept);
+                                            }
+
+                                            emittedOutputSamples = blockOutEnd;
                                             rendered.Add(new RenderedItem(
-                                                i, outPcm, mapped, IsStreaming: true, IsChunkFinal: false), token);
+                                                i, outPcm, readyTimings, IsStreaming: true, IsChunkFinal: false,
+                                                SuppressProportional: sawModelTimings), token);
                                         }
                                     }
 
@@ -756,16 +781,29 @@ public sealed class SpeechSession : IDisposable
 
                             token.ThrowIfCancellationRequested();
                             short[] tail = streamDsp is not null ? streamDsp.Flush() : [];
-                            IReadOnlyList<WordTiming>? tailTimings = null;
-                            if (pendingTimings is { Count: > 0 })
+                            List<WordTiming>? tailTimings = null;
+                            if (pendingRawTimings is { Count: > 0 })
                             {
-                                int leadDelta = (streamDsp?.TrimmedLeadSamples ?? 0) - prevTrimmedLead;
-                                int trimmedIn = Math.Max(0, pendingInputSamples - leadDelta);
-                                tailTimings = ChunkPostProcessor.TransformWordTimings(
-                                    pendingTimings, leadDelta, trimmedIn, tail.Length);
+                                tailTimings = new List<WordTiming>(pendingRawTimings.Count);
+                                foreach (var item in pendingRawTimings)
+                                {
+                                    if (streamDsp is not null)
+                                    {
+                                        long mappedStart = streamDsp.MapInputFrameToOutputFrame(item.RawStart);
+                                        long mappedEnd = Math.Max(mappedStart, streamDsp.MapInputFrameToOutputFrame(item.RawEnd));
+                                        int localStart = (int)Math.Clamp(mappedStart - emittedOutputSamples, 0, tail.Length);
+                                        int localEnd = (int)Math.Clamp(mappedEnd - emittedOutputSamples, localStart, tail.Length);
+                                        tailTimings.Add(new WordTiming(item.CharOffset, item.CharLength, localStart, localEnd));
+                                    }
+                                    else
+                                    {
+                                        tailTimings.Add(new WordTiming(item.CharOffset, item.CharLength, 0, 0));
+                                    }
+                                }
                             }
                             rendered.Add(new RenderedItem(
-                                i, tail, WordTimings: tailTimings, IsStreaming: true, IsChunkFinal: true), token);
+                                i, tail, WordTimings: tailTimings, IsStreaming: true, IsChunkFinal: true,
+                                SuppressProportional: sawModelTimings), token);
                         }
                         else
                         {
@@ -888,7 +926,8 @@ public sealed class SpeechSession : IDisposable
                         blockStartFrame: streamFrame,
                         blockFrames: item.Pcm.Length,
                         isFinal: item.IsChunkFinal,
-                        wordTimings: item.WordTimings);
+                        wordTimings: item.WordTimings,
+                        suppressProportional: item.SuppressProportional);
                     scheduler.AddRange(planned);
                     streamFrame += item.Pcm.Length;
 
@@ -1115,7 +1154,8 @@ public sealed class SpeechSession : IDisposable
         short[] Pcm,
         IReadOnlyList<WordTiming>? WordTimings,
         bool IsStreaming,
-        bool IsChunkFinal);
+        bool IsChunkFinal,
+        bool SuppressProportional = false);
 
     public void Dispose()
     {

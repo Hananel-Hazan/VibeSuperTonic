@@ -271,6 +271,7 @@ public sealed class StreamingBoundaryPlanner
     private bool _emittedAnyAudio;
     private bool _usedModelTimings;
     private int _nextWordIndex;
+    private int _emittedCharEnd;
     private long _lastFrame;
 
     public StreamingBoundaryPlanner(
@@ -321,7 +322,8 @@ public sealed class StreamingBoundaryPlanner
         long blockStartFrame,
         int blockFrames,
         bool isFinal,
-        IReadOnlyList<WordTiming>? wordTimings = null)
+        IReadOnlyList<WordTiming>? wordTimings = null,
+        bool suppressProportional = false)
     {
         ArgumentNullException.ThrowIfNull(into);
         if (blockStartFrame < 0) throw new ArgumentOutOfRangeException(nameof(blockStartFrame));
@@ -347,6 +349,9 @@ public sealed class StreamingBoundaryPlanner
                 BoundaryKind.Sentence));
         }
 
+        if (suppressProportional)
+            _usedModelTimings = true;
+
         if (wordTimings is { Count: > 0 })
         {
             int emitted = 0;
@@ -362,9 +367,19 @@ public sealed class StreamingBoundaryPlanner
                 int charLen = charEnd - charOffset;
                 if (charLen <= 0) continue;
 
+                // Never emit a duplicate or backward word when late model timings arrive
+                // after an earlier untimed block already emitted word(s) proportionally.
+                if (charOffset < _emittedCharEnd)
+                {
+                    while (_nextWordIndex < _words.Count && _words[_nextWordIndex].Start < charEnd)
+                        _nextWordIndex++;
+                    continue;
+                }
+
                 long frame = Math.Clamp(blockStartFrame + wt.StartFrame, floorFrame, blockEndFrame);
                 if (frame < _lastFrame) frame = _lastFrame;
                 _lastFrame = frame;
+                _emittedCharEnd = Math.Max(_emittedCharEnd, charEnd);
 
                 into.Add(new BoundaryEvent(
                     frame,
@@ -377,7 +392,7 @@ public sealed class StreamingBoundaryPlanner
                     _nextWordIndex++;
             }
 
-            if (emitted > 0)
+            if (emitted > 0 || suppressProportional)
             {
                 _usedModelTimings = true;
                 return;
@@ -396,6 +411,7 @@ public sealed class StreamingBoundaryPlanner
                 long prop = _chunkStartFrame + elapsedChunkFrames * start / n;
                 long frame = Math.Clamp(prop, Math.Max(_lastFrame, blockStartFrame), blockEndFrame);
                 _lastFrame = frame;
+                _emittedCharEnd = Math.Max(_emittedCharEnd, start + length);
 
                 into.Add(new BoundaryEvent(
                     frame,
@@ -421,6 +437,7 @@ public sealed class StreamingBoundaryPlanner
 
             long frame = Math.Clamp(targetFrame, Math.Max(_lastFrame, blockStartFrame), maxFrameInBlock);
             _lastFrame = frame;
+            _emittedCharEnd = Math.Max(_emittedCharEnd, start + length);
             _nextWordIndex++;
 
             into.Add(new BoundaryEvent(

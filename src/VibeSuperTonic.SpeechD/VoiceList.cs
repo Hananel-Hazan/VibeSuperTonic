@@ -246,7 +246,7 @@ internal static class VoiceList
 
         if (blueTtsVoiceIds is { Count: > 0 })
         {
-            string[] blueLangs = ["he", "en"];
+            string[] blueLangs = ["he", "en", "es", "it", "de", "ru", "yi"];
             foreach (string lang in blueLangs)
             {
                 int rank = 0;

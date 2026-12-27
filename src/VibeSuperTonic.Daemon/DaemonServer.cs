@@ -1078,6 +1078,9 @@ public sealed partial class DaemonServer : IDisposable
         string? routeNotice = null;
         bool multiRun = false;
 
+        bool hasSupertonicOnnx = Directory.Exists(Path.Combine(_config.ModelsRoot, "onnx"));
+        bool missingModels = false;
+
         lock (_configGate)
         {
             if (_config.Settings.AutoDetectLanguage
@@ -1086,6 +1089,18 @@ public sealed partial class DaemonServer : IDisposable
             {
                 var initialRuns = _config.ResolveScriptRuns(
                     text, requestedVoice, requestedLanguage, rateScale, out routeNotice);
+                if (!hasSupertonicOnnx)
+                {
+                    foreach (var r in initialRuns)
+                    {
+                        var rEngine = _config.ResolveEngine(r.Voice);
+                        if (rEngine == VoiceEngine.Supertonic || !_config.IsVoiceInstalled(r.Voice))
+                        {
+                            missingModels = true;
+                            break;
+                        }
+                    }
+                }
                 var first = initialRuns[0];
                 plan = first.Plan;
                 effectiveVoice = first.Voice;
@@ -1103,6 +1118,14 @@ public sealed partial class DaemonServer : IDisposable
         refusal = null;
         sessionOptions = null!;
 
+        if (missingModels)
+        {
+            refusal = Refuse(
+                $"no models under {_config.ModelsRoot}. Open VibeSuperTonic and " +
+                "install a voice or download the model set.");
+            return null;
+        }
+
         if (_engines is { } engines)
         {
             var selection = engines.Select(effectiveVoice);
@@ -1115,7 +1138,7 @@ public sealed partial class DaemonServer : IDisposable
 
             if (selection.Error is { } error)
             {
-                refusal = Response.Fail(error);
+                refusal = Refuse(error);
                 return null;
             }
 
@@ -1343,7 +1366,9 @@ public sealed partial class DaemonServer : IDisposable
 
         // THE VOICE THE SWEEP MEASURES, not the one that is speaking.
         var now = MachineFacts.Current(
-            _config.ModelsRoot, totalStep, benchmarkVoice, effectiveLanguage);
+            _config.ModelsRoot, totalStep, benchmarkVoice, effectiveLanguage,
+            engine: EngineCapabilities.Supertonic.Key,
+            precision: EngineCapabilities.Supertonic.DefaultPrecision);
 
         var staleness = stored.StalenessAgainst(now);
 
@@ -2118,26 +2143,34 @@ public sealed partial class DaemonServer : IDisposable
     /// <paramref name="requestedVoice"/> exist on disk: any non-Supertonic install
     /// (Piper, Kokoro, Phonon, BlueTTS) can speak without Supertonic's <c>onnx/</c>.
     /// </summary>
-    private Response? CheckModelsReadyLocked(string? requestedVoice, out bool configReloaded)
+    private Response? CheckModelsReadyLocked(string? requestedVoice, string? requestedLanguage, out bool configReloaded)
     {
         RefreshConfigLocked(force: false, out configReloaded);
 
         if (Directory.Exists(Path.Combine(_config.ModelsRoot, "onnx")))
             return null;
 
-        // Allow non-Supertonic installs when the target voice (or any non-Supertonic
-        // engine routed to by the request) is installed on disk.
+        // Allow non-Supertonic installs when the target voice (or AutoDetectLanguage
+        // script routing with at least one installed non-Supertonic engine) can serve
+        // the utterance; PlanUtterance validates every resolved run before speaking.
         string effective;
         VoiceEngine resolvedEngine;
         bool installed;
+        bool allowAutoDetectRouting;
         lock (_configGate)
         {
             effective = NonBlank(requestedVoice) ?? EffectiveVoice;
             resolvedEngine = _config.ResolveEngine(effective);
             installed = resolvedEngine != VoiceEngine.Supertonic && _config.IsVoiceInstalled(effective);
+            bool explicitVoice = !string.IsNullOrWhiteSpace(NonBlank(requestedVoice) ?? NonBlank(_options.VoiceOverride));
+            bool explicitLang = !string.IsNullOrWhiteSpace(NonBlank(requestedLanguage) ?? NonBlank(_options.LanguageOverride));
+            allowAutoDetectRouting = !explicitVoice
+                && !explicitLang
+                && _config.Settings.AutoDetectLanguage
+                && _config.HasAnyInstalledEngine();
         }
 
-        if (installed)
+        if (installed || allowAutoDetectRouting)
             return null;
 
         return Refuse(
@@ -2235,7 +2268,7 @@ public sealed partial class DaemonServer : IDisposable
             try { _session.Completion.Wait(3000); } catch { /* faulted or cancelled; it is done */ }
         }
 
-        if (CheckModelsReadyLocked(request.Voice, out configReloaded) is { } refusal)
+        if (CheckModelsReadyLocked(request.Voice, request.Language, out configReloaded) is { } refusal)
             return refusal;
 
         _switch?.ReevaluateWhenIdle();

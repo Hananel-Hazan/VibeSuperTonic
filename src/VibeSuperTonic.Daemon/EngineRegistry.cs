@@ -55,6 +55,13 @@ public interface IEngineProvider
     /// <summary>Release an externally owned singleton or shared auxiliary model when idle (e.g. Supertonic, Phonikud).</summary>
     bool TryUnloadExternal() => false;
 
+    /// <summary>
+    /// Release an externally owned singleton or shared auxiliary model when idle, verifying
+    /// an optional caller predicate <paramref name="canUnload"/> before committing the unload.
+    /// </summary>
+    bool TryUnloadExternal(Func<bool>? canUnload) =>
+        (canUnload is null || canUnload()) && TryUnloadExternal();
+
     /// <summary>True when an externally owned singleton or shared auxiliary model currently holds resident weights.</summary>
     bool IsExternalResident() => false;
 
@@ -96,6 +103,7 @@ public sealed class SupertonicEngineProvider : IEngineProvider
     public int KnownSampleRate(VoiceId voice) => 0;
     public ISynthesizer Create(VoiceId voice, string? precision) => _supertonic;
     public bool TryUnloadExternal() => _switcher?.TryUnloadWhenIdle() ?? false;
+    public bool TryUnloadExternal(Func<bool>? canUnload) => _switcher?.TryUnloadWhenIdle(canUnload) ?? false;
     public bool IsExternalResident() => _switcher?.IsSessionLoaded ?? false;
 }
 
@@ -106,6 +114,7 @@ public sealed class PiperEngineProvider : IEngineProvider
     private readonly Func<string, ISynthesizer> _buildPiper;
     private readonly Func<bool>? _isPhonikudResident;
     private readonly Func<bool>? _tryUnloadPhonikud;
+    private readonly Func<Func<bool>?, bool>? _tryUnloadPhonikudGuarded;
     private readonly Func<int>? _phonikudRamMb;
 
     public PiperEngineProvider(
@@ -113,12 +122,14 @@ public sealed class PiperEngineProvider : IEngineProvider
         Func<string, ISynthesizer> buildPiper,
         Func<bool>? isPhonikudResident = null,
         Func<bool>? tryUnloadPhonikud = null,
-        Func<int>? phonikudRamMb = null)
+        Func<int>? phonikudRamMb = null,
+        Func<Func<bool>?, bool>? tryUnloadPhonikudGuarded = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _buildPiper = buildPiper ?? throw new ArgumentNullException(nameof(buildPiper));
         _isPhonikudResident = isPhonikudResident;
         _tryUnloadPhonikud = tryUnloadPhonikud;
+        _tryUnloadPhonikudGuarded = tryUnloadPhonikudGuarded;
         _phonikudRamMb = phonikudRamMb;
     }
 
@@ -148,7 +159,17 @@ public sealed class PiperEngineProvider : IEngineProvider
 
     public string ExternalResidentName => PhonikudAssets.DependencyId;
 
-    public bool TryUnloadExternal() => _tryUnloadPhonikud?.Invoke() ?? false;
+    public bool TryUnloadExternal() =>
+        _tryUnloadPhonikudGuarded?.Invoke(null) ?? _tryUnloadPhonikud?.Invoke() ?? false;
+
+    public bool TryUnloadExternal(Func<bool>? canUnload)
+    {
+        if (_tryUnloadPhonikudGuarded is not null)
+            return _tryUnloadPhonikudGuarded(canUnload);
+        if (canUnload is not null && !canUnload())
+            return false;
+        return _tryUnloadPhonikud?.Invoke() ?? false;
+    }
 
     public bool UsesExternalResource(VoiceId voice) =>
         !string.IsNullOrWhiteSpace(voice.Bare) && _store.Config(voice.Bare)?.IsPhonikud == true;
@@ -240,12 +261,19 @@ public class EngineRegistry : IStreamingSynthesizer
     private readonly HashSet<string> _calibrationAttempted = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, CancellationTokenSource> _calibrationTokens = new(StringComparer.OrdinalIgnoreCase);
 
+    private readonly record struct ExternalUnloadRequest(
+        IEngineProvider Provider,
+        long Generation,
+        bool FromIdleSweep);
+
     private ISynthesizer _current;
     private VoiceEngine _currentEngine = VoiceEngine.Supertonic;
     private string? _currentVoiceBare;
     private string? _currentSlotKey;
     private int _currentSampleRate;
     private long _storeMutationGeneration;
+    private long _anyActivityGeneration;
+    private readonly Dictionary<VoiceEngine, long> _externalUseGeneration = new();
     private long _lastActivityMs;
     private long _lastSpeechdActivityMs = long.MinValue;
     private readonly Timer? _idleTimer;
@@ -253,6 +281,9 @@ public class EngineRegistry : IStreamingSynthesizer
 
     /// <summary>Installed Piper voices store, exposed for install/remove invalidation.</summary>
     public PiperVoiceStore Voices => _piperStore;
+
+    /// <summary>Deterministic test hook invoked right after <see cref="MaySaveCalibration"/> and before <c>TrySave</c>.</summary>
+    internal Action<string>? BeforeCalibrationSaveForTest { get; set; }
 
     public EngineRegistry(
         ISynthesizer supertonic,
@@ -269,7 +300,8 @@ public class EngineRegistry : IStreamingSynthesizer
         ProviderSwitchingSynthesizer? supertonicSwitcher = null,
         Func<bool>? isPhonikudResident = null,
         Func<bool>? tryUnloadPhonikud = null,
-        Func<int>? phonikudRamMb = null)
+        Func<int>? phonikudRamMb = null,
+        Func<Func<bool>?, bool>? tryUnloadPhonikudGuarded = null)
     {
         _supertonic = supertonic ?? throw new ArgumentNullException(nameof(supertonic));
         _piperStore = piperStore ?? throw new ArgumentNullException(nameof(piperStore));
@@ -285,7 +317,7 @@ public class EngineRegistry : IStreamingSynthesizer
         _lastActivityMs = _nowMs();
 
         RegisterProvider(new SupertonicEngineProvider(supertonic, supertonicSwitcher));
-        RegisterProvider(new PiperEngineProvider(piperStore, buildPiper, isPhonikudResident, tryUnloadPhonikud, phonikudRamMb));
+        RegisterProvider(new PiperEngineProvider(piperStore, buildPiper, isPhonikudResident, tryUnloadPhonikud, phonikudRamMb, tryUnloadPhonikudGuarded));
 
         if (startIdleTimer)
         {
@@ -317,10 +349,12 @@ public class EngineRegistry : IStreamingSynthesizer
     /// <summary>Invalidate cached filesystem voice discovery across all registered providers.</summary>
     public void InvalidateStores()
     {
-        Interlocked.Increment(ref _storeMutationGeneration);
         IEngineProvider[] providers;
         lock (_gate) providers = _providers.Values.ToArray();
         foreach (var p in providers) p.InvalidateStore();
+        // Bump generation INSIDE _gate AFTER invalidation so any concurrent cold load
+        // committing under _gate sees the mutation atomically and re-checks OwnsVoice off-gate.
+        lock (_gate) Interlocked.Increment(ref _storeMutationGeneration);
     }
 
     /// <summary>Which engine is currently active, as its canonical lowercase key.</summary>
@@ -386,9 +420,35 @@ public class EngineRegistry : IStreamingSynthesizer
     /// </summary>
     public void NotifySpeechdActivity()
     {
+        lock (_gate)
+        {
+            BumpActivityLocked(isSpeechd: true);
+        }
+    }
+
+    /// <summary>Under <c>_gate</c>. Records activity timestamps and monotonic generations.</summary>
+    private long BumpActivityLocked(VoiceEngine? externalEngine = null, bool isSpeechd = false)
+    {
         long now = _nowMs();
-        Volatile.Write(ref _lastSpeechdActivityMs, now);
         Volatile.Write(ref _lastActivityMs, now);
+        _anyActivityGeneration++;
+        if (isSpeechd)
+            Volatile.Write(ref _lastSpeechdActivityMs, now);
+        if (externalEngine is { } eng)
+            _externalUseGeneration[eng] = _externalUseGeneration.GetValueOrDefault(eng) + 1;
+        return now;
+    }
+
+    private void TouchLeaseActivity(string? slotKey, VoiceEngine engineKind, bool pinsExternal)
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            VoiceEngine? ext = engineKind == VoiceEngine.Supertonic || pinsExternal ? engineKind : null;
+            long now = BumpActivityLocked(externalEngine: ext);
+            if (slotKey is not null && _slots.TryGetValue(slotKey, out var slot))
+                slot.LastUsedMs = now;
+        }
     }
 
     /// <summary>What <see cref="Select"/> decided.</summary>
@@ -464,12 +524,17 @@ public class EngineRegistry : IStreamingSynthesizer
             if (provider.Engine == VoiceEngine.Supertonic)
             {
                 int rate = _supertonic.SampleRate;
+                List<ExternalUnloadRequest>? externalsToUnload = null;
+                EngineLease stLease;
                 lock (_gate)
                 {
                     ObjectDisposedException.ThrowIf(_disposed, this);
-                    Volatile.Write(ref _lastActivityMs, _nowMs());
-                    return PinSpecificLocked(_supertonic, VoiceEngine.Supertonic, null, rate, slotKey: null, usesExternal: true);
+                    BumpActivityLocked(externalEngine: VoiceEngine.Supertonic);
+                    stLease = PinSpecificLocked(_supertonic, VoiceEngine.Supertonic, null, rate, slotKey: null, usesExternal: true);
+                    EnforceRamBudgetLocked(protectedSlotKey: null, out externalsToUnload, protectedEngine: VoiceEngine.Supertonic);
                 }
+                UnloadExternals(externalsToUnload);
+                return stLease;
             }
 
             return GetOrLoadSlotAndPin(provider, parsed, precision, startCalibration: true, pinVoice: true);
@@ -553,7 +618,8 @@ public class EngineRegistry : IStreamingSynthesizer
 
         ISynthesizer? busyCurrent = null;
         int busyCachedRate = 0;
-        List<IEngineProvider>? externalsToUnload = null;
+        List<ExternalUnloadRequest>? externalsToUnload = null;
+        CancellationTokenSource? prevCalToCancel = null;
         Selection? fastResult = null;
         lock (_gate)
         {
@@ -564,7 +630,8 @@ public class EngineRegistry : IStreamingSynthesizer
             {
                 fastResult = ActivateSlotLocked(
                     warm, provider, effectiveId, pin, out lease,
-                    out busyCurrent, out busyCachedRate, out externalsToUnload);
+                    out busyCurrent, out busyCachedRate, out externalsToUnload,
+                    out prevCalToCancel);
             }
             else if (_sessionIdle() != SpeechStateProbe.Idle)
             {
@@ -573,6 +640,7 @@ public class EngineRegistry : IStreamingSynthesizer
             }
         }
 
+        CancelCalibrationOffGate(prevCalToCancel);
         if (busyCurrent is not null)
             return NeedsIdleSelection(busyCurrent, busyCachedRate, requestedId);
         if (fastResult is { } done)
@@ -590,18 +658,22 @@ public class EngineRegistry : IStreamingSynthesizer
             busyCurrent = null;
             busyCachedRate = 0;
             externalsToUnload = null;
+            prevCalToCancel = null;
             Selection? racedResult = null;
-            long genBeforeLoad = Volatile.Read(ref _storeMutationGeneration);
+            long genBeforeLoad;
             lock (_gate)
             {
                 if (_disposed)
                     return new Selection(false, 0, "the engine registry has been shut down");
 
+                genBeforeLoad = Volatile.Read(ref _storeMutationGeneration);
+
                 if (_slots.TryGetValue(targetSlotKey, out var raced))
                 {
                     racedResult = ActivateSlotLocked(
                         raced, provider, effectiveId, pin, out lease,
-                        out busyCurrent, out busyCachedRate, out externalsToUnload);
+                        out busyCurrent, out busyCachedRate, out externalsToUnload,
+                        out prevCalToCancel);
                 }
                 else if (_sessionIdle() != SpeechStateProbe.Idle)
                 {
@@ -610,6 +682,7 @@ public class EngineRegistry : IStreamingSynthesizer
                 }
             }
 
+            CancelCalibrationOffGate(prevCalToCancel);
             if (busyCurrent is not null)
                 return NeedsIdleSelection(busyCurrent, busyCachedRate, requestedId);
             if (racedResult is { } racedDone)
@@ -673,28 +746,53 @@ public class EngineRegistry : IStreamingSynthesizer
             busyCurrent = null;
             busyCachedRate = 0;
             externalsToUnload = null;
+            prevCalToCancel = null;
             bool disposedDuringLoad = false;
             Selection committed = default;
-            lock (_gate)
+
+            while (true)
             {
-                if (_disposed)
+                long currentGen = Volatile.Read(ref _storeMutationGeneration);
+                if (currentGen != genBeforeLoad)
                 {
-                    disposedDuringLoad = true;
+                    if (!provider.OwnsVoice(effectiveId))
+                    {
+                        if (slot.OwnedByRegistry)
+                            DisposeAsyncOffGate(built, $"removed {targetSlotKey}");
+                        return new Selection(false, 0,
+                            $"{EngineCapabilities.For(provider.Engine).DisplayName} voice '{effectiveId.Bare}' is no longer installed.");
+                    }
+                    genBeforeLoad = currentGen;
                 }
-                else if (_sessionIdle() != SpeechStateProbe.Idle)
+
+                bool mutatedBeforeCommit = false;
+                lock (_gate)
                 {
-                    busyCurrent = _current;
-                    busyCachedRate = _currentSampleRate;
+                    if (_disposed)
+                    {
+                        disposedDuringLoad = true;
+                    }
+                    else if (Volatile.Read(ref _storeMutationGeneration) != genBeforeLoad)
+                    {
+                        mutatedBeforeCommit = true;
+                    }
+                    else
+                    {
+                        // Insert into _slots ONLY inside ActivateSlotLocked after its single
+                        // _sessionIdle() check passes so a NeedsIdle flip never caches a disposed slot.
+                        committed = ActivateSlotLocked(
+                            slot, provider, effectiveId, pin, out lease,
+                            out busyCurrent, out busyCachedRate, out externalsToUnload,
+                            out prevCalToCancel, insertOnCommit: true);
+                    }
                 }
-                else
-                {
-                    _slots[targetSlotKey] = slot;
-                    committed = ActivateSlotLocked(
-                        slot, provider, effectiveId, pin, out lease,
-                        out busyCurrent, out busyCachedRate, out externalsToUnload);
-                }
+
+                if (mutatedBeforeCommit)
+                    continue;
+                break;
             }
 
+            CancelCalibrationOffGate(prevCalToCancel);
             if (disposedDuringLoad)
             {
                 if (slot.OwnedByRegistry)
@@ -740,7 +838,7 @@ public class EngineRegistry : IStreamingSynthesizer
         try { supertonicRate = _supertonic.SampleRate; }
         catch (Exception ex) { return SelectError(requestedId, ex); }
 
-        List<IEngineProvider>? externalsToUnload = null;
+        List<ExternalUnloadRequest>? externalsToUnload = null;
         Selection result = default;
         lock (_gate)
         {
@@ -749,12 +847,12 @@ public class EngineRegistry : IStreamingSynthesizer
 
             if (_currentEngine == VoiceEngine.Supertonic)
             {
-                Volatile.Write(ref _lastActivityMs, _nowMs());
+                BumpActivityLocked(externalEngine: VoiceEngine.Supertonic);
                 if (pin) lease = PinSpecificLocked(_supertonic, VoiceEngine.Supertonic, null, supertonicRate, slotKey: null, usesExternal: true);
-                return new Selection(false, supertonicRate, null);
+                EnforceRamBudgetLocked(protectedSlotKey: null, out externalsToUnload, protectedEngine: VoiceEngine.Supertonic);
+                result = new Selection(false, supertonicRate, null);
             }
-
-            if (_sessionIdle() != SpeechStateProbe.Idle)
+            else if (_sessionIdle() != SpeechStateProbe.Idle)
             {
                 busyCurrent = _current;
                 busyCachedRate = _currentSampleRate;
@@ -769,24 +867,25 @@ public class EngineRegistry : IStreamingSynthesizer
                 _currentVoiceBare = null;
                 _currentSlotKey = null;
                 _currentSampleRate = 0;
-                Volatile.Write(ref _lastActivityMs, _nowMs());
+                BumpActivityLocked(externalEngine: VoiceEngine.Supertonic);
 
                 if (_evictPreviousPiperOnSelect && prevSlotKey is not null
                     && _slots.Remove(prevSlotKey, out var prevSlot))
                 {
-                    DisposeOffGate(prevSlot.Synth, "the previous Piper voice");
+                    if (prevSlot.OwnedByRegistry)
+                        DisposeOffGate(prevSlot.Synth, "the previous Piper voice");
                     if (prevSlot.UsesExternalResource
                         && _providers.TryGetValue(prevSlot.Engine, out var prevProv)
                         && prevProv.IsExternalResident()
-                        && !IsExternalResourceInUseLocked(prevSlot.Engine, protectedSlotKey: null, busy: false))
+                        && !IsExternalResourceInUseLocked(prevSlot.Engine, protectedSlotKey: null, busy: false, protectedEngine: VoiceEngine.Supertonic))
                     {
-                        externalsToUnload ??= new List<IEngineProvider>(1);
-                        externalsToUnload.Add(prevProv);
+                        externalsToUnload ??= new List<ExternalUnloadRequest>(1);
+                        externalsToUnload.Add(CreateEvictionUnloadRequestLocked(prevProv));
                     }
                 }
                 else
                 {
-                    EnforceRamBudgetLocked(protectedSlotKey: null, out externalsToUnload);
+                    EnforceRamBudgetLocked(protectedSlotKey: null, out externalsToUnload, protectedEngine: VoiceEngine.Supertonic);
                 }
 
                 if (pin) lease = PinSpecificLocked(_supertonic, VoiceEngine.Supertonic, null, supertonicRate, slotKey: null, usesExternal: true);
@@ -811,20 +910,21 @@ public class EngineRegistry : IStreamingSynthesizer
         out EngineLease? lease,
         out ISynthesizer? busyCurrent,
         out int busyCachedRate,
-        out List<IEngineProvider>? externalsToUnload)
+        out List<ExternalUnloadRequest>? externalsToUnload,
+        out CancellationTokenSource? prevCalibrationToCancel,
+        bool insertOnCommit = false)
     {
         lease = null;
         busyCurrent = null;
         busyCachedRate = 0;
         externalsToUnload = null;
+        prevCalibrationToCancel = null;
 
         bool alreadyCurrent = string.Equals(_currentSlotKey, slot.SlotKey, StringComparison.OrdinalIgnoreCase)
                               && ReferenceEquals(_current, slot.Synth);
         if (alreadyCurrent)
         {
-            long now = _nowMs();
-            slot.LastUsedMs = now;
-            Volatile.Write(ref _lastActivityMs, now);
+            slot.LastUsedMs = BumpActivityLocked(externalEngine: slot.UsesExternalResource ? slot.Engine : null);
             if (pin) lease = PinSpecificLocked(slot.Synth, slot.Engine, slot.BareVoice, slot.SampleRate, slot.SlotKey, slot.UsesExternalResource);
             return new Selection(false, slot.SampleRate, null);
         }
@@ -836,6 +936,9 @@ public class EngineRegistry : IStreamingSynthesizer
             return default;
         }
 
+        if (insertOnCommit)
+            _slots[slot.SlotKey] = slot;
+
         string prevEngineKey = EngineCapabilities.KeyFor(_currentEngine);
         string? prevSlotKey = _currentSlotKey;
 
@@ -844,8 +947,7 @@ public class EngineRegistry : IStreamingSynthesizer
         _currentVoiceBare = slot.BareVoice;
         _currentSlotKey = slot.SlotKey;
         _currentSampleRate = slot.SampleRate;
-        slot.LastUsedMs = _nowMs();
-        Volatile.Write(ref _lastActivityMs, slot.LastUsedMs);
+        slot.LastUsedMs = BumpActivityLocked(externalEngine: slot.UsesExternalResource ? slot.Engine : null);
 
         if (slot.UsesExternalResource)
             _retiredExternals.Remove(slot.Engine);
@@ -854,14 +956,15 @@ public class EngineRegistry : IStreamingSynthesizer
             && !string.Equals(prevSlotKey, slot.SlotKey, StringComparison.OrdinalIgnoreCase)
             && _slots.Remove(prevSlotKey, out var evicted))
         {
-            DisposeOffGate(evicted.Synth, "the previous Piper voice");
+            if (evicted.OwnedByRegistry)
+                DisposeOffGate(evicted.Synth, "the previous Piper voice");
             if (evicted.UsesExternalResource
                 && _providers.TryGetValue(evicted.Engine, out var evictedProv)
                 && evictedProv.IsExternalResident()
                 && !IsExternalResourceInUseLocked(evicted.Engine, protectedSlotKey: slot.SlotKey, busy: false))
             {
-                externalsToUnload ??= new List<IEngineProvider>(1);
-                externalsToUnload.Add(evictedProv);
+                externalsToUnload ??= new List<ExternalUnloadRequest>(1);
+                externalsToUnload.Add(CreateEvictionUnloadRequestLocked(evictedProv));
             }
         }
         else
@@ -875,7 +978,7 @@ public class EngineRegistry : IStreamingSynthesizer
         _log($"engine: {prevEngineKey} -> {provider.Key} '{effectiveId.Bare}', {slot.SampleRate} Hz");
 
         if (slot.Engine == VoiceEngine.Piper && slot.BareVoice is not null)
-            StartCalibrationIfNeededLocked(slot.BareVoice, slot.Synth);
+            StartCalibrationIfNeededLocked(slot.BareVoice, slot.Synth, out prevCalibrationToCancel);
 
         return new Selection(true, slot.SampleRate, null);
     }
@@ -916,8 +1019,7 @@ public class EngineRegistry : IStreamingSynthesizer
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (_slots.TryGetValue(slotKey, out var existing))
             {
-                existing.LastUsedMs = _nowMs();
-                Volatile.Write(ref _lastActivityMs, existing.LastUsedMs);
+                existing.LastUsedMs = BumpActivityLocked(externalEngine: existing.UsesExternalResource ? existing.Engine : null);
                 return PinSpecificLocked(existing.Synth, existing.Engine, pinVoice ? existing.BareVoice : null, existing.SampleRate, existing.SlotKey, existing.UsesExternalResource);
             }
         }
@@ -926,14 +1028,14 @@ public class EngineRegistry : IStreamingSynthesizer
         loadGate.Wait();
         try
         {
-            long genBeforeLoad = Volatile.Read(ref _storeMutationGeneration);
+            long genBeforeLoad;
             lock (_gate)
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
+                genBeforeLoad = Volatile.Read(ref _storeMutationGeneration);
                 if (_slots.TryGetValue(slotKey, out var raced))
                 {
-                    raced.LastUsedMs = _nowMs();
-                    Volatile.Write(ref _lastActivityMs, raced.LastUsedMs);
+                    raced.LastUsedMs = BumpActivityLocked(externalEngine: raced.UsesExternalResource ? raced.Engine : null);
                     return PinSpecificLocked(raced.Synth, raced.Engine, pinVoice ? raced.BareVoice : null, raced.SampleRate, raced.SlotKey, raced.UsesExternalResource);
                 }
             }
@@ -976,27 +1078,55 @@ public class EngineRegistry : IStreamingSynthesizer
             };
 
             bool disposedDuringLoad = false;
-            List<IEngineProvider>? externalsToUnload = null;
+            List<ExternalUnloadRequest>? externalsToUnload = null;
+            CancellationTokenSource? prevCalToCancel = null;
             EngineLease? lease = null;
-            lock (_gate)
+
+            while (true)
             {
-                if (_disposed)
+                long currentGen = Volatile.Read(ref _storeMutationGeneration);
+                if (currentGen != genBeforeLoad)
                 {
-                    disposedDuringLoad = true;
+                    if (!provider.OwnsVoice(voice))
+                    {
+                        if (slot.OwnedByRegistry)
+                            DisposeAsyncOffGate(built, $"removed {slotKey}");
+                        throw new InvalidOperationException(
+                            $"{EngineCapabilities.For(provider.Engine).DisplayName} voice '{voice.Bare}' is no longer installed.");
+                    }
+                    genBeforeLoad = currentGen;
                 }
-                else
+
+                bool mutatedBeforeCommit = false;
+                lock (_gate)
                 {
-                    _slots[slotKey] = slot;
-                    if (slot.UsesExternalResource)
-                        _retiredExternals.Remove(slot.Engine);
-                    Volatile.Write(ref _lastActivityMs, slot.LastUsedMs);
-                    lease = PinSpecificLocked(slot.Synth, slot.Engine, pinVoice ? slot.BareVoice : null, slot.SampleRate, slot.SlotKey, slot.UsesExternalResource);
-                    EnforceRamBudgetLocked(protectedSlotKey: slotKey, out externalsToUnload);
-                    if (startCalibration && slot.Engine == VoiceEngine.Piper && slot.BareVoice is not null)
-                        StartCalibrationIfNeededLocked(slot.BareVoice, slot.Synth);
+                    if (_disposed)
+                    {
+                        disposedDuringLoad = true;
+                    }
+                    else if (Volatile.Read(ref _storeMutationGeneration) != genBeforeLoad)
+                    {
+                        mutatedBeforeCommit = true;
+                    }
+                    else
+                    {
+                        _slots[slotKey] = slot;
+                        if (slot.UsesExternalResource)
+                            _retiredExternals.Remove(slot.Engine);
+                        slot.LastUsedMs = BumpActivityLocked(externalEngine: slot.UsesExternalResource ? slot.Engine : null);
+                        lease = PinSpecificLocked(slot.Synth, slot.Engine, pinVoice ? slot.BareVoice : null, slot.SampleRate, slot.SlotKey, slot.UsesExternalResource);
+                        EnforceRamBudgetLocked(protectedSlotKey: slotKey, out externalsToUnload);
+                        if (startCalibration && slot.Engine == VoiceEngine.Piper && slot.BareVoice is not null)
+                            StartCalibrationIfNeededLocked(slot.BareVoice, slot.Synth, out prevCalToCancel);
+                    }
                 }
+
+                if (mutatedBeforeCommit)
+                    continue;
+                break;
             }
 
+            CancelCalibrationOffGate(prevCalToCancel);
             if (disposedDuringLoad)
             {
                 if (slot.OwnedByRegistry)
@@ -1048,10 +1178,11 @@ public class EngineRegistry : IStreamingSynthesizer
     }
 
     /// <summary>Under <c>_gate</c>. True when any resident slot or active pin relies on <paramref name="engine"/>'s external resource.</summary>
-    private bool IsExternalResourceInUseLocked(VoiceEngine engine, string? protectedSlotKey, bool busy)
+    private bool IsExternalResourceInUseLocked(
+        VoiceEngine engine, string? protectedSlotKey, bool busy, VoiceEngine? protectedEngine = null)
     {
         if (engine == VoiceEngine.Supertonic)
-            return busy || _currentEngine == VoiceEngine.Supertonic || _pins.ContainsKey(_supertonic);
+            return busy || protectedEngine == VoiceEngine.Supertonic || _currentEngine == VoiceEngine.Supertonic || _pins.ContainsKey(_supertonic);
 
         if (_pinnedExternals.GetValueOrDefault(engine) > 0)
             return true;
@@ -1059,11 +1190,45 @@ public class EngineRegistry : IStreamingSynthesizer
         return HasSlotUsingExternalLocked(engine, protectedSlotKey);
     }
 
-    private static void UnloadExternals(List<IEngineProvider>? externals)
+    /// <summary>Under <c>_gate</c>.</summary>
+    private ExternalUnloadRequest CreateEvictionUnloadRequestLocked(IEngineProvider provider) =>
+        new(provider, _externalUseGeneration.GetValueOrDefault(provider.Engine), FromIdleSweep: false);
+
+    private bool CanStillUnloadExternal(ExternalUnloadRequest req)
+    {
+        lock (_gate)
+        {
+            if (_disposed) return false;
+            if (req.FromIdleSweep)
+            {
+                if (_anyActivityGeneration != req.Generation) return false;
+                if (_sessionIdle() != SpeechStateProbe.Idle) return false;
+                if (req.Provider.Engine == VoiceEngine.Supertonic)
+                    return !_pins.ContainsKey(_supertonic);
+                return !IsExternalResourceInUseLocked(req.Provider.Engine, protectedSlotKey: null, busy: false);
+            }
+
+            if (_externalUseGeneration.GetValueOrDefault(req.Provider.Engine) != req.Generation)
+                return false;
+            bool busy = _sessionIdle() != SpeechStateProbe.Idle;
+            return !IsExternalResourceInUseLocked(req.Provider.Engine, protectedSlotKey: null, busy: busy);
+        }
+    }
+
+    private bool TryUnloadExternalGuarded(ExternalUnloadRequest req) =>
+        req.Provider.TryUnloadExternal(() => CanStillUnloadExternal(req));
+
+    private void UnloadExternals(List<ExternalUnloadRequest>? externals)
     {
         if (externals is null) return;
-        foreach (var p in externals)
-            p.TryUnloadExternal();
+        foreach (var req in externals)
+            TryUnloadExternalGuarded(req);
+    }
+
+    private static void CancelCalibrationOffGate(CancellationTokenSource? cts)
+    {
+        if (cts is not null)
+            try { cts.Cancel(); } catch { }
     }
 
     /// <summary>
@@ -1071,20 +1236,33 @@ public class EngineRegistry : IStreamingSynthesizer
     /// returns any idle external/shared engines (Supertonic, Phonikud) that the
     /// caller should unload <b>outside</b> <c>_gate</c>.
     /// </summary>
-    private void EnforceRamBudgetLocked(string? protectedSlotKey, out List<IEngineProvider>? externalsToUnload)
+    private void EnforceRamBudgetLocked(
+        string? protectedSlotKey,
+        out List<ExternalUnloadRequest>? externalsToUnload,
+        VoiceEngine? protectedEngine = null)
     {
         externalsToUnload = null;
         int budget = Math.Max(0, _maxResidentModelMb());
         if (budget <= 0) return;
 
         int total = ComputeResidentModelMbLocked();
-        // If the newly activated slot relies on a lazy shared resource (e.g. Phonikud)
-        // that has not materialized on its first Synthesize call yet, reserve its
-        // expected RAM up front so idle engines are evicted before the allocation lands.
+        // If the newly activated slot or cold Supertonic relies on a lazy external resource
+        // that has not materialized on its first Synthesize call yet, reserve its expected RAM
+        // up front so idle engines are evicted before the allocation lands.
+        VoiceEngine? prospectiveExternal = null;
         if (protectedSlotKey is not null
             && _slots.TryGetValue(protectedSlotKey, out var protectedSlot)
-            && protectedSlot.UsesExternalResource
-            && _providers.TryGetValue(protectedSlot.Engine, out var protectedProv)
+            && protectedSlot.UsesExternalResource)
+        {
+            prospectiveExternal = protectedSlot.Engine;
+        }
+        else if (protectedEngine == VoiceEngine.Supertonic)
+        {
+            prospectiveExternal = VoiceEngine.Supertonic;
+        }
+
+        if (prospectiveExternal is { } extEngine
+            && _providers.TryGetValue(extEngine, out var protectedProv)
             && !protectedProv.IsExternalResident())
         {
             total += Math.Max(0, protectedProv.ExternalEstimatedRamMb);
@@ -1132,11 +1310,11 @@ public class EngineRegistry : IStreamingSynthesizer
                 if (victim.UsesExternalResource
                     && _providers.TryGetValue(victim.Engine, out var victimProv)
                     && victimProv.IsExternalResident()
-                    && !IsExternalResourceInUseLocked(victim.Engine, protectedSlotKey, busy)
+                    && !IsExternalResourceInUseLocked(victim.Engine, protectedSlotKey, busy, protectedEngine)
                     && scheduledExternals.Add(victim.Engine))
                 {
-                    externalsToUnload ??= new List<IEngineProvider>(2);
-                    externalsToUnload.Add(victimProv);
+                    externalsToUnload ??= new List<ExternalUnloadRequest>(2);
+                    externalsToUnload.Add(CreateEvictionUnloadRequestLocked(victimProv));
                     int extMb = Math.Max(0, victimProv.ExternalResidentRamMb);
                     total -= extMb;
                     _log($"engine: scheduling unload of '{victimProv.ExternalResidentName}' (~{extMb} MB) to stay within {budget} MB budget");
@@ -1151,11 +1329,11 @@ public class EngineRegistry : IStreamingSynthesizer
             {
                 if (total <= budget) break;
                 if (!p.IsExternalResident() || scheduledExternals.Contains(p.Engine)) continue;
-                if (IsExternalResourceInUseLocked(p.Engine, protectedSlotKey, busy)) continue;
+                if (IsExternalResourceInUseLocked(p.Engine, protectedSlotKey, busy, protectedEngine)) continue;
 
                 scheduledExternals.Add(p.Engine);
-                externalsToUnload ??= new List<IEngineProvider>(2);
-                externalsToUnload.Add(p);
+                externalsToUnload ??= new List<ExternalUnloadRequest>(2);
+                externalsToUnload.Add(CreateEvictionUnloadRequestLocked(p));
                 int extMb = Math.Max(0, p.ExternalResidentRamMb);
                 total -= extMb;
                 reclaimedExternal = true;
@@ -1191,12 +1369,22 @@ public class EngineRegistry : IStreamingSynthesizer
             return 0;
 
         int unloaded = 0;
-        List<IEngineProvider>? externalsToUnload = null;
+        List<ExternalUnloadRequest>? externalsToUnload = null;
 
         lock (_gate)
         {
             if (_disposed) return 0;
-            if (_sessionIdle() != SpeechStateProbe.Idle) return 0;
+
+            // Re-read clock and activity markers INSIDE _gate so a concurrent
+            // NotifySpeechdActivity, Select, or PinVoice cannot be bypassed by a stale pre-check.
+            now = _nowMs();
+            lastSpeechd = Volatile.Read(ref _lastSpeechdActivityMs);
+            if (lastSpeechd != long.MinValue && now - lastSpeechd < (long)SpeechdSuppressionWindow.TotalMilliseconds)
+                return 0;
+            if (now - Volatile.Read(ref _lastActivityMs) < idleMs)
+                return 0;
+            if (_sessionIdle() != SpeechStateProbe.Idle)
+                return 0;
 
             var victims = new List<LoadedSlot>();
             foreach (var slot in _slots.Values)
@@ -1223,6 +1411,7 @@ public class EngineRegistry : IStreamingSynthesizer
                 unloaded++;
             }
 
+            long sweepGen = _anyActivityGeneration;
             foreach (var p in _providers.Values)
             {
                 if (!p.IsExternalResident()) continue;
@@ -1235,18 +1424,18 @@ public class EngineRegistry : IStreamingSynthesizer
                     continue;
                 }
 
-                externalsToUnload ??= new List<IEngineProvider>(2);
-                externalsToUnload.Add(p);
+                externalsToUnload ??= new List<ExternalUnloadRequest>(2);
+                externalsToUnload.Add(new ExternalUnloadRequest(p, sweepGen, FromIdleSweep: true));
             }
         }
 
         if (externalsToUnload is not null)
         {
-            foreach (var p in externalsToUnload)
+            foreach (var req in externalsToUnload)
             {
-                if (p.TryUnloadExternal())
+                if (TryUnloadExternalGuarded(req))
                 {
-                    _log($"engine: unloaded idle '{p.ExternalResidentName}' after {idleSec} s");
+                    _log($"engine: unloaded idle '{req.Provider.ExternalResidentName}' after {idleSec} s");
                     unloaded++;
                 }
             }
@@ -1266,20 +1455,22 @@ public class EngineRegistry : IStreamingSynthesizer
         bool usesExternal = _piperStore.Config(voiceId)?.IsPhonikud == true;
 
         CancellationTokenSource cts;
+        CancellationTokenSource? prev = null;
         lock (_gate)
         {
             if (_disposed) return false;
             if (!_calibrationAttempted.Add(voiceId)) return false;
-            if (_calibrationTokens.Remove(voiceId, out var prev))
-                try { prev.Cancel(); } catch { }
+            _calibrationTokens.Remove(voiceId, out prev);
             cts = new CancellationTokenSource();
             _calibrationTokens[voiceId] = cts;
             if (usesExternal)
             {
                 _pinnedExternals[VoiceEngine.Piper] = _pinnedExternals.GetValueOrDefault(VoiceEngine.Piper) + 1;
                 _retiredExternals.Remove(VoiceEngine.Piper);
+                _externalUseGeneration[VoiceEngine.Piper] = _externalUseGeneration.GetValueOrDefault(VoiceEngine.Piper) + 1;
             }
         }
+        CancelCalibrationOffGate(prev);
 
         string path = _piperStore.CalibrationPath(voiceId);
 
@@ -1308,6 +1499,7 @@ public class EngineRegistry : IStreamingSynthesizer
                             usesExternal = true;
                             _pinnedExternals[VoiceEngine.Piper] = _pinnedExternals.GetValueOrDefault(VoiceEngine.Piper) + 1;
                             _retiredExternals.Remove(VoiceEngine.Piper);
+                            _externalUseGeneration[VoiceEngine.Piper] = _externalUseGeneration.GetValueOrDefault(VoiceEngine.Piper) + 1;
                         }
                     }
                 }
@@ -1326,8 +1518,16 @@ public class EngineRegistry : IStreamingSynthesizer
                     return;
                 }
 
+                BeforeCalibrationSaveForTest?.Invoke(voiceId);
+
                 if (curve.TrySave(path, out string? error))
                 {
+                    if (!MaySaveCalibration(voiceId, modelPath, path, cts))
+                    {
+                        try { if (File.Exists(path)) File.Delete(path); } catch { }
+                        _log($"calibrate: '{voiceId}' cancelled during save — cleaned up {path}");
+                        return;
+                    }
                     _log($"calibrate: '{voiceId}' delivers up to {curve.MaxRate:F2}x, " +
                          $"{curve.Points.Count} points, saved to {path}");
                     progress?.Invoke($"calibrated {voiceId} — up to {curve.MaxRate:F2}x");
@@ -1393,11 +1593,11 @@ public class EngineRegistry : IStreamingSynthesizer
 
     private bool UnloadVoiceCore(VoiceEngine engine, string bare)
     {
-        Interlocked.Increment(ref _storeMutationGeneration);
-        IEngineProvider? externalToUnload = null;
+        ExternalUnloadRequest? externalToUnload = null;
         bool unloaded = false;
         lock (_gate)
         {
+            Interlocked.Increment(ref _storeMutationGeneration);
             var matching = _slots.Values
                 .Where(s => s.OwnedByRegistry
                             && s.Engine == engine
@@ -1429,7 +1629,7 @@ public class EngineRegistry : IStreamingSynthesizer
             if (_providers.TryGetValue(engine, out var prov) && prov.IsExternalResident())
             {
                 if (!IsExternalResourceInUseLocked(engine, protectedSlotKey: null, busy: false))
-                    externalToUnload = prov;
+                    externalToUnload = CreateEvictionUnloadRequestLocked(prov);
                 else if (engine != VoiceEngine.Supertonic
                          && !HasSlotUsingExternalLocked(engine)
                          && _pinnedExternals.GetValueOrDefault(engine) > 0)
@@ -1437,14 +1637,16 @@ public class EngineRegistry : IStreamingSynthesizer
             }
         }
 
-        if (externalToUnload is not null && externalToUnload.TryUnloadExternal())
+        if (externalToUnload is { } req && TryUnloadExternalGuarded(req))
             unloaded = true;
 
         return unloaded;
     }
 
-    private void StartCalibrationIfNeededLocked(string voiceId, ISynthesizer synth)
+    private void StartCalibrationIfNeededLocked(
+        string voiceId, ISynthesizer synth, out CancellationTokenSource? prevToCancel)
     {
+        prevToCancel = null;
         if (_disposed) return;
         if (!_calibrationAttempted.Add(voiceId)) return;
         if (_piperStore.Calibration(voiceId) is not null) return;
@@ -1452,8 +1654,7 @@ public class EngineRegistry : IStreamingSynthesizer
         var voice = (synth as Onnx.Ort.PiperSynthesizer)?.Voice ?? _piperStore.Config(voiceId);
         if (voice is null) return;
 
-        if (_calibrationTokens.Remove(voiceId, out var prev))
-            try { prev.Cancel(); } catch { }
+        _calibrationTokens.Remove(voiceId, out prevToCancel);
         var cts = new CancellationTokenSource();
         _calibrationTokens[voiceId] = cts;
 
@@ -1464,6 +1665,7 @@ public class EngineRegistry : IStreamingSynthesizer
         {
             _pinnedExternals[VoiceEngine.Piper] = _pinnedExternals.GetValueOrDefault(VoiceEngine.Piper) + 1;
             _retiredExternals.Remove(VoiceEngine.Piper);
+            _externalUseGeneration[VoiceEngine.Piper] = _externalUseGeneration.GetValueOrDefault(VoiceEngine.Piper) + 1;
         }
 
         _ = Task.Run(() =>
@@ -1488,9 +1690,19 @@ public class EngineRegistry : IStreamingSynthesizer
                     return;
                 }
 
+                BeforeCalibrationSaveForTest?.Invoke(voiceId);
+
                 if (curve.TrySave(path, out string? error))
+                {
+                    if (!MaySaveCalibration(voiceId, modelPath, path, cts))
+                    {
+                        try { if (File.Exists(path)) File.Delete(path); } catch { }
+                        _log($"calibrate: '{voiceId}' cancelled during save — cleaned up {path}");
+                        return;
+                    }
                     _log($"calibrate: '{voiceId}' delivers up to {curve.MaxRate:F2}x, " +
                          $"{curve.Points.Count} points, saved to {path}");
+                }
                 else
                     _log($"calibrate: measured '{voiceId}' but could not save it to {path}: {error}. " +
                          "It will be measured again on the next daemon start.");
@@ -1510,7 +1722,7 @@ public class EngineRegistry : IStreamingSynthesizer
             }
             finally
             {
-                Release(synth, voice: null, usesExternal ? VoiceEngine.Piper : null);
+                Release(synth, voice: null, usesExternal ? VoiceEngine.Piper : null, slotKey: null, touchActivity: false);
                 ReleaseCalibrationToken(voiceId, cts);
             }
         });
@@ -1567,6 +1779,8 @@ public class EngineRegistry : IStreamingSynthesizer
     {
         _pins[engine] = _pins.GetValueOrDefault(engine) + 1;
         if (voice is not null) _pinnedVoices[voice] = _pinnedVoices.GetValueOrDefault(voice) + 1;
+        if (kind == VoiceEngine.Supertonic || usesExternal)
+            _externalUseGeneration[kind] = _externalUseGeneration.GetValueOrDefault(kind) + 1;
         if (usesExternal && kind != VoiceEngine.Supertonic)
         {
             _pinnedExternals[kind] = _pinnedExternals.GetValueOrDefault(kind) + 1;
@@ -1577,7 +1791,7 @@ public class EngineRegistry : IStreamingSynthesizer
 
     private void ReleaseExternalPin(VoiceEngine engine)
     {
-        IEngineProvider? retiredExternal = null;
+        ExternalUnloadRequest? retiredExternal = null;
         lock (_gate)
         {
             if (_pinnedExternals.TryGetValue(engine, out int extCount))
@@ -1590,7 +1804,7 @@ public class EngineRegistry : IStreamingSynthesizer
                         && prov.IsExternalResident()
                         && !IsExternalResourceInUseLocked(engine, protectedSlotKey: null, busy: false))
                     {
-                        retiredExternal = prov;
+                        retiredExternal = CreateEvictionUnloadRequestLocked(prov);
                     }
                 }
                 else
@@ -1600,15 +1814,27 @@ public class EngineRegistry : IStreamingSynthesizer
             }
         }
 
-        if (retiredExternal is not null)
-            UnloadExternalAsyncOffGate(retiredExternal);
+        if (retiredExternal is { } req)
+            UnloadExternalAsyncOffGate(req);
     }
 
-    private void Release(ISynthesizer engine, string? voice, VoiceEngine? pinnedExternalEngine = null)
+    private void Release(
+        ISynthesizer engine,
+        string? voice,
+        VoiceEngine? pinnedExternalEngine = null,
+        string? slotKey = null,
+        bool touchActivity = false)
     {
-        IEngineProvider? retiredExternal = null;
+        ExternalUnloadRequest? retiredExternal = null;
         lock (_gate)
         {
+            if (touchActivity && !_disposed)
+            {
+                long now = BumpActivityLocked();
+                if (slotKey is not null && _slots.TryGetValue(slotKey, out var slot))
+                    slot.LastUsedMs = now;
+            }
+
             if (pinnedExternalEngine is { } extEng && _pinnedExternals.TryGetValue(extEng, out int extCount))
             {
                 if (extCount <= 1)
@@ -1619,7 +1845,7 @@ public class EngineRegistry : IStreamingSynthesizer
                         && prov.IsExternalResident()
                         && !IsExternalResourceInUseLocked(extEng, protectedSlotKey: null, busy: false))
                     {
-                        retiredExternal = prov;
+                        retiredExternal = CreateEvictionUnloadRequestLocked(prov);
                     }
                 }
                 else
@@ -1649,16 +1875,16 @@ public class EngineRegistry : IStreamingSynthesizer
             }
         }
 
-        if (retiredExternal is not null)
-            UnloadExternalAsyncOffGate(retiredExternal);
+        if (retiredExternal is { } req)
+            UnloadExternalAsyncOffGate(req);
     }
 
-    private void UnloadExternalAsyncOffGate(IEngineProvider provider)
+    private void UnloadExternalAsyncOffGate(ExternalUnloadRequest req)
     {
         Task.Run(() =>
         {
-            try { provider.TryUnloadExternal(); }
-            catch (Exception ex) { _log($"engine: unloading '{provider.ExternalResidentName}' failed: {ex.Message}"); }
+            try { TryUnloadExternalGuarded(req); }
+            catch (Exception ex) { _log($"engine: unloading '{req.Provider.ExternalResidentName}' failed: {ex.Message}"); }
         });
     }
 
@@ -1742,26 +1968,47 @@ public class EngineRegistry : IStreamingSynthesizer
         VoiceEngine target = EngineForOptions(options);
 
         ISynthesizer? synthToProbe = null;
+        bool pinnedForProbe = false;
         bool providerSupports = false;
         lock (_gate)
         {
+            if (_disposed) return false;
+
             if (target == VoiceEngine.Supertonic)
             {
                 synthToProbe = _supertonic;
+                _pins[_supertonic] = _pins.GetValueOrDefault(_supertonic) + 1;
+                pinnedForProbe = true;
             }
             else if (_providers.TryGetValue(target, out var provider))
             {
                 var vid = VoiceIdForOptions(options, target);
                 string slotKey = provider.SlotKey(vid, _precisionForVoice(vid.ToString()));
                 if (_slots.TryGetValue(slotKey, out var slot))
+                {
                     synthToProbe = slot.Synth;
+                    _pins[slot.Synth] = _pins.GetValueOrDefault(slot.Synth) + 1;
+                    pinnedForProbe = true;
+                }
                 else
+                {
                     providerSupports = provider.SupportsStreaming;
+                }
             }
         }
 
         if (synthToProbe is not null)
-            return synthToProbe is IStreamingSynthesizer s && s.CanStream(options);
+        {
+            try
+            {
+                return synthToProbe is IStreamingSynthesizer s && s.CanStream(options);
+            }
+            finally
+            {
+                if (pinnedForProbe)
+                    Release(synthToProbe, voice: null);
+            }
+        }
         return providerSupports;
     }
 
@@ -1787,11 +2034,17 @@ public class EngineRegistry : IStreamingSynthesizer
         if (engine == VoiceEngine.Supertonic)
         {
             int rate = _supertonic.SampleRate;
+            List<ExternalUnloadRequest>? externalsToUnload = null;
+            EngineLease stLease;
             lock (_gate)
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
-                return PinSpecificLocked(_supertonic, VoiceEngine.Supertonic, null, rate, slotKey: null);
+                BumpActivityLocked(externalEngine: VoiceEngine.Supertonic);
+                stLease = PinSpecificLocked(_supertonic, VoiceEngine.Supertonic, null, rate, slotKey: null, usesExternal: true);
+                EnforceRamBudgetLocked(protectedSlotKey: null, out externalsToUnload, protectedEngine: VoiceEngine.Supertonic);
             }
+            UnloadExternals(externalsToUnload);
+            return stLease;
         }
 
         IEngineProvider? provider;
@@ -1816,6 +2069,7 @@ public class EngineRegistry : IStreamingSynthesizer
             lock (_gate)
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
+                BumpActivityLocked();
                 if (ReferenceEquals(_current, current))
                     return PinSpecificLocked(current, _currentEngine, _currentVoiceBare, rate, _currentSlotKey);
                 int freshRate = _currentSampleRate > 0 ? _currentSampleRate : rate;
@@ -1850,11 +2104,26 @@ public class EngineRegistry : IStreamingSynthesizer
     private static VoiceId VoiceIdForOptions(SynthesisOptions options, VoiceEngine engine) =>
         new(engine, VoiceId.Parse(options.VoiceId).Bare);
 
-    public Task PreloadAsync(CancellationToken cancellationToken = default)
+    public async Task PreloadAsync(CancellationToken cancellationToken = default)
     {
         ISynthesizer current;
-        lock (_gate) current = _current;
-        return current.PreloadAsync(cancellationToken);
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            current = _current;
+            _pins[current] = _pins.GetValueOrDefault(current) + 1;
+            if (_currentEngine == VoiceEngine.Supertonic)
+                _externalUseGeneration[VoiceEngine.Supertonic] = _externalUseGeneration.GetValueOrDefault(VoiceEngine.Supertonic) + 1;
+        }
+
+        try
+        {
+            await current.PreloadAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            Release(current, voice: null);
+        }
     }
 
     public void Dispose()
@@ -1944,7 +2213,9 @@ public class EngineRegistry : IStreamingSynthesizer
             var engine = Volatile.Read(ref _engine) ?? throw new ObjectDisposedException(nameof(EngineLease));
             if (MatchesPinned(options))
             {
+                _owner.TouchLeaseActivity(_slotKey, _engineKind, _pinsExternal);
                 var detailed = engine.SynthesizeDetailed(text, options, cancellationToken);
+                _owner.TouchLeaseActivity(_slotKey, _engineKind, _pinsExternal);
                 return detailed.SampleRate > 0 ? detailed : detailed with { SampleRate = SampleRate };
             }
 
@@ -1968,17 +2239,20 @@ public class EngineRegistry : IStreamingSynthesizer
             var engine = Volatile.Read(ref _engine) ?? throw new ObjectDisposedException(nameof(EngineLease));
             if (MatchesPinned(options))
             {
+                _owner.TouchLeaseActivity(_slotKey, _engineKind, _pinsExternal);
                 if (engine is IStreamingSynthesizer streaming && streaming.CanStream(options))
                 {
                     await foreach (var block in streaming.SynthesizeStreamAsync(text, options, cancellationToken)
                                        .WithCancellation(cancellationToken))
                     {
+                        _owner.TouchLeaseActivity(_slotKey, _engineKind, _pinsExternal);
                         yield return block.SampleRate > 0 ? block : block with { SampleRate = SampleRate };
                     }
                     yield break;
                 }
 
                 var detailed = engine.SynthesizeDetailed(text, options, cancellationToken);
+                _owner.TouchLeaseActivity(_slotKey, _engineKind, _pinsExternal);
                 int rate = detailed.SampleRate > 0 ? detailed.SampleRate : SampleRate;
                 yield return new StreamingAudioBlock(detailed.Pcm, rate, IsFinal: true, detailed.WordTimings);
                 yield break;
@@ -2006,7 +2280,7 @@ public class EngineRegistry : IStreamingSynthesizer
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _engine, null) is { } engine)
-                _owner.Release(engine, _voice, _pinsExternal ? _engineKind : null);
+                _owner.Release(engine, _voice, _pinsExternal ? _engineKind : null, _slotKey, touchActivity: true);
         }
     }
 }

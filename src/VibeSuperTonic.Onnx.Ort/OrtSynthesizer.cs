@@ -151,12 +151,12 @@ public sealed class OrtSynthesizer : ISynthesizer
         var (tts, style) = _lifecycle.AcquireForCall(this, () =>
             (EnsureLoadedLocked(), EnsureStyleLoadedLocked(opts.VoiceId)));
 
-        var (runOptions, registration) = OrtDrainGate.CreateRunOptions(cancellationToken);
-        using var _1 = runOptions;
-        using var _2 = registration;
-
         try
         {
+            var (runOptions, registration) = OrtDrainGate.CreateRunOptions(cancellationToken);
+            using var _1 = runOptions;
+            using var _2 = registration;
+
             BeforeCallForTest?.Invoke();
             var (wav, _) = tts.Call(
                 text, opts.Language, style,

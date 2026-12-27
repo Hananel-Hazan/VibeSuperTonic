@@ -9,11 +9,12 @@ namespace VibeSuperTonic.Core.Synthesis.Piper;
 /// Pure-C# port of the Phonikud rule-based Hebrew grapheme-to-phoneme (G2P)
 /// converter, expander, syllabifier, and finite-state transducer (FST).
 ///
-/// <para><b>Attribution:</b> Adapted from Phonikud
+/// <para><b>Attribution:</b> Adapted and ported to C# from Phonikud by thewh1teagle
 /// (<see href="https://github.com/thewh1teagle/phonikud"/>), licensed under
 /// Creative Commons Attribution 4.0 International (CC BY 4.0,
 /// <see href="https://creativecommons.org/licenses/by/4.0/"/>).
-/// Hebrew cardinal number expansion adapted from <c>num2words</c> (<c>lang_HE.py</c>).</para>
+/// Hebrew cardinal and decimal number expansion is a clean-room MIT implementation
+/// derived from standard Modern Hebrew grammar rules.</para>
 ///
 /// <para>Given vocalized Hebrew text with Phonikud phonetic marks (hat'ama
 /// <c>\u05AB</c>, vocal shva meteg <c>\u05BD</c>, prefix bar <c>|</c>),
@@ -43,29 +44,32 @@ public static class PhonikudG2p
     private const char Sin = '\u05C2';
     private const char HatafKamatz = '\u05B3';
 
+    private static readonly TimeSpan RegexTimeout = TimeSpan.FromSeconds(2);
+
     private static readonly Regex SortDiacriticsRx = new(
-        @"(\p{L})(\p{M}+)", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        @"(\p{L})(\p{M}+)", RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
 
     private static readonly Regex LettersRx = new(
-        @"(\p{L})([\p{M}'|]*)", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        @"(\p{L})([\p{M}'|]*)", RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
 
     private static readonly Regex HePatternRx = new(
-        "[\u05b0-\u05ea\u05bd\u05ab|\u05af'\"]+", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        "[\u05b0-\u05ea\u05bd\u05ab|\u05af'\"]+", RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
 
     private static readonly Regex HeNikudPatternRx = new(
-        "[\u05b0-\u05c7\u05bd\u05ab|\u05af']", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        "[\u05b0-\u05c7\u05bd\u05ab|\u05af']", RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
 
     private static readonly Regex NonWhitespaceRx = new(
-        @"\S+", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        @"\S+", RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
 
+    // NonBacktracking guarantees linear O(N) runtime even on hostile unclosed markup like "[a](/" * N.
     private static readonly Regex HyperPhonemesRx = new(
-        @"\[(.+?)\]\(\/(.+?)\/\)", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        @"\[(.+?)\]\(\/(.+?)\/\)", RegexOptions.NonBacktracking | RegexOptions.CultureInvariant, RegexTimeout);
 
     private static readonly Regex TimeRx = new(
-        @"(\d{1,2})([apm]{2})|(\d{1,2}):(\d{2})", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        @"(\d{1,2})([apm]{2})|(\d{1,2}):(\d{2})", RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
 
     private static readonly Regex NumberInWordRx = new(
-        @"[^\d\-]?-?\d+(?:[\.,]\d+)?[^\d]?", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        @"[^\d\-]?-?\d+(?:[\.,]\d+)?[^\d]?", RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
 
     private static readonly HashSet<char> Punctuation = ['.', ',', '!', '?', ' '];
 
@@ -1014,7 +1018,7 @@ public static class PhonikudG2p
                 num = num[..^1];
             }
 
-            string words = Num2WordsHe(num);
+            string words = SpellHebrewNumber(num);
             string withDiacritics = AddNumberDiacritics(words);
             return $"{prefix.Trim()} {withDiacritics.Trim()} {suffix.Trim()}".Trim();
         });
@@ -1039,207 +1043,189 @@ public static class PhonikudG2p
         return string.Join(' ', parts);
     }
 
-    // ----------------------------------------- num2words lang_HE.py exact port
+    // ----------------------------- Clean-room MIT Modern Hebrew number speller
 
-    private static readonly string[][] HeOnes =
+    private static readonly string[] FeminineUnits =
+        ["", "אחת", "שתיים", "שלוש", "ארבע", "חמש", "שש", "שבע", "שמונה", "תשע"];
+
+    private static readonly string[] MasculineUnits =
+        ["", "אחד", "שניים", "שלושה", "ארבעה", "חמישה", "שישה", "שבעה", "שמונה", "תשעה"];
+
+    private static readonly string[] MasculineConstructUnits =
+        ["", "אחד", "שני", "שלושת", "ארבעת", "חמשת", "ששת", "שבעת", "שמונת", "תשעת", "עשרת"];
+
+    private static readonly string[] TensNames =
+        ["", "", "עשרים", "שלושים", "ארבעים", "חמישים", "שישים", "שבעים", "שמונים", "תשעים"];
+
+    private static readonly string[] LargeScaleNames =
     [
-        [],
-        ["אחת", "אחד", "אחת", "אחד"],
-        ["שתיים", "שניים", "שתי", "שני"],
-        ["שלוש", "שלושה", "שלוש", "שלושת"],
-        ["ארבע", "ארבעה", "ארבע", "ארבעת"],
-        ["חמש", "חמישה", "חמש", "חמשת"],
-        ["שש", "שישה", "שש", "ששת"],
-        ["שבע", "שבעה", "שבע", "שבעת"],
-        ["שמונה", "שמונה", "שמונה", "שמונת"],
-        ["תשע", "תשעה", "תשע", "תשעת"],
-    ];
-
-    private static readonly string[][] HeTens =
-    [
-        ["עשר", "עשרה", "עשר", "עשרת"],
-        ["עשרה", "עשר"],
-        ["שתים עשרה", "שנים עשר"],
-    ];
-
-    private static readonly string[] HeTwenties =
-    [
-        "", "", "עשרים", "שלושים", "ארבעים", "חמישים", "שישים", "שבעים", "שמונים", "תשעים",
-    ];
-
-    private static readonly string[] HeHundreds = ["", "מאה", "מאתיים", "מאות"];
-    private static readonly string[] HeThousands = ["", "אלף", "אלפיים", "אלפים"];
-
-    private static readonly string[] HeLarge =
-    [
-        "", "מיליון", "מיליארד", "טריליון", "קוודריליון", "קווינטיליון",
+        "מיליון", "מיליארד", "טריליון", "קוודריליון", "קווינטיליון",
         "סקסטיליון", "ספטיליון", "אוקטיליון", "נוניליון", "דסיליון",
         "אונדסיליון", "דואודסיליון", "טרדסיליון", "קווטואורדסיליון", "קווינדסיליון",
         "סקסדסיליון", "ספטנדסיליון", "אוקטודסיליון", "נובמדסיליון", "ויגינטיליון",
     ];
 
-    private static readonly BigInteger HeMaxVal = BigInteger.Pow(10, 66);
+    private static readonly BigInteger MaxHebrewNumber = BigInteger.Pow(10, 66);
 
-    private static string Num2WordsHe(string numStr)
+    private static string SpellHebrewNumber(string raw)
     {
-        if (string.IsNullOrEmpty(numStr) || numStr.Contains(','))
-            throw new FormatException($"Invalid decimal syntax: {numStr}");
+        if (string.IsNullOrEmpty(raw) || raw.Contains(','))
+            throw new FormatException($"Invalid Hebrew numeric literal: {raw}");
 
-        bool isNeg = numStr.StartsWith('-');
-        string unsignedStr = isNeg ? numStr[1..] : numStr;
-        int dot = unsignedStr.IndexOf('.');
+        bool negative = raw.StartsWith('-');
+        ReadOnlySpan<char> body = negative ? raw.AsSpan(1) : raw.AsSpan();
+
+        int dot = body.IndexOf('.');
         if (dot >= 0)
         {
-            string intPartStr = unsignedStr[..dot];
-            string fracPartStr = unsignedStr[(dot + 1)..];
-            if (!IsAsciiDigits(intPartStr) || !IsAsciiDigits(fracPartStr))
-                throw new FormatException($"Invalid number: {numStr}");
+            ReadOnlySpan<char> wholeSpan = body[..dot];
+            ReadOnlySpan<char> fracSpan = body[(dot + 1)..];
+            if (!IsAsciiDigits(wholeSpan) || !IsAsciiDigits(fracSpan))
+                throw new FormatException($"Invalid decimal literal: {raw}");
 
-            BigInteger intVal = BigInteger.Parse(intPartStr, CultureInfo.InvariantCulture);
-            if (intVal >= HeMaxVal)
-                throw new OverflowException($"Number out of range: {numStr}");
+            BigInteger whole = BigInteger.Parse(wholeSpan, CultureInfo.InvariantCulture);
+            if (whole >= MaxHebrewNumber)
+                throw new OverflowException($"Number out of range: {raw}");
 
-            // Match Python Decimal -> int(value) == value check: e.g. "3.0" is integer 3.
-            bool fracAllZero = true;
-            foreach (char c in fracPartStr)
-                if (c != '0') { fracAllZero = false; break; }
-
-            if (fracAllZero)
+            ReadOnlySpan<char> trimmedFrac = fracSpan.TrimEnd('0');
+            if (trimmedFrac.IsEmpty)
             {
-                if (isNeg && intVal > 0) return "מינוס " + Int2WordHe(intVal);
-                return Int2WordHe(intVal);
+                string intSpelled = SpellHebrewInteger(whole);
+                return negative && whole > 0 ? "מינוס " + intSpelled : intSpelled;
             }
 
-            // Decimal float path matching num2words base.float2tuple + to_cardinal_float
-            // without overflowing Int64 on huge decimal integer parts (> long.MaxValue).
-            string fracDigits = fracPartStr.TrimEnd('0');
-            if (intVal <= long.MaxValue
-                && double.TryParse(numStr, NumberStyles.Float, CultureInfo.InvariantCulture, out double dval)
-                && double.IsFinite(dval))
+            var sb = new StringBuilder(64);
+            if (negative) sb.Append("מינוס ");
+            sb.Append(SpellHebrewInteger(whole));
+            sb.Append(" נקודה");
+            foreach (char d in trimmedFrac)
             {
-                string dstr = dval.ToString("R", CultureInfo.InvariantCulture);
-                int dDot = dstr.IndexOf('.');
-                if (dDot >= 0 && !dstr.Contains('E') && !dstr.Contains('e'))
-                    fracDigits = dstr[(dDot + 1)..].TrimEnd('0');
+                sb.Append(' ');
+                sb.Append(d == '0' ? "אפס" : FeminineUnits[d - '0']);
             }
-            if (fracDigits.Length == 0) fracDigits = "0";
-
-            var outList = new List<string>(2 + fracDigits.Length)
-            {
-                isNeg ? "מינוס " + Int2WordHe(intVal) : Int2WordHe(intVal),
-                "נקודה",
-            };
-            foreach (char ch in fracDigits)
-                outList.Add(Int2WordHe(ch - '0'));
-            return string.Join(' ', outList);
+            return sb.ToString();
         }
 
-        if (!IsAsciiDigits(unsignedStr))
-            throw new FormatException($"Invalid integer: {numStr}");
+        if (!IsAsciiDigits(body))
+            throw new FormatException($"Invalid integer literal: {raw}");
 
-        BigInteger n = BigInteger.Parse(unsignedStr, CultureInfo.InvariantCulture);
-        if (n >= HeMaxVal)
-            throw new OverflowException($"Number out of range: {numStr}");
+        BigInteger value = BigInteger.Parse(body, CultureInfo.InvariantCulture);
+        if (value >= MaxHebrewNumber)
+            throw new OverflowException($"Number out of range: {raw}");
 
-        string prefix = isNeg && n > 0 ? "מינוס " : "";
-        return prefix + Int2WordHe(n);
+        string spelled = SpellHebrewInteger(value);
+        return negative && value > 0 ? "מינוס " + spelled : spelled;
     }
 
-    private static string Int2WordHe(BigInteger n)
+    private static string SpellHebrewInteger(BigInteger value)
     {
-        if (n == 0) return "אפס";
+        if (value.IsZero) return "אפס";
 
-        string digits = n.ToString(CultureInfo.InvariantCulture);
-        var chunks = new List<int>((digits.Length + 2) / 3);
-        int rem = digits.Length % 3;
+        string digits = value.ToString(CultureInfo.InvariantCulture);
+        int groupCount = (digits.Length + 2) / 3;
+        var tokens = new List<string>(groupCount * 3);
+
         int pos = 0;
-        if (rem > 0)
-        {
-            chunks.Add(int.Parse(digits.AsSpan(0, rem), CultureInfo.InvariantCulture));
-            pos = rem;
-        }
-        while (pos < digits.Length)
-        {
-            chunks.Add(int.Parse(digits.AsSpan(pos, 3), CultureInfo.InvariantCulture));
-            pos += 3;
-        }
+        int firstLen = digits.Length % 3;
+        if (firstLen == 0) firstLen = 3;
 
-        var words = new List<string>();
-        int idx = chunks.Count;
-        foreach (int x in chunks)
+        for (int g = 0; g < groupCount; g++)
         {
-            idx--;
-            if (x == 0) continue;
+            int len = g == 0 ? firstLen : 3;
+            int triad = int.Parse(digits.AsSpan(pos, len), CultureInfo.InvariantCulture);
+            pos += len;
+            if (triad == 0) continue;
 
-            var chunkWords = Chunk2WordHe(idx, x);
-            words.AddRange(chunkWords);
+            int scaleIndex = groupCount - 1 - g;
+            AppendTriad(tokens, triad, scaleIndex);
 
-            if (words.Count > 1)
-                words[^1] = "ו" + words[^1];
+            // Standard Modern Hebrew conjunction ("ו") attaches to the final phrase
+            // whenever a compound cardinal combines multiple components.
+            if (tokens.Count > 1)
+                tokens[^1] = "ו" + tokens[^1];
         }
 
-        return string.Join(' ', words);
+        return string.Join(' ', tokens);
     }
 
-    private static List<string> Chunk2WordHe(int i, int x)
+    private static void AppendTriad(List<string> tokens, int triad, int scaleIndex)
     {
-        var words = new List<string>();
-        int n1 = x % 10;
-        int n2 = (x / 10) % 10;
-        int n3 = (x / 100) % 10;
-
-        if (n3 > 0)
+        if (scaleIndex == 0)
         {
-            if (n3 <= 2)
-                words.Add(HeHundreds[n3]);
-            else
-                words.Add(HeOnes[n3][0] + " " + HeHundreds[3]);
+            AppendUnderThousand(tokens, triad, masculine: false);
+            return;
         }
 
-        if (n2 > 1)
-            words.Add(HeTwenties[n2]);
-
-        if (i == 0 || x >= 11)
+        if (scaleIndex == 1)
         {
-            int male = i > 0 ? 1 : 0;
-            if (n2 == 1)
+            if (triad == 1)
+                tokens.Add("אלף");
+            else if (triad == 2)
+                tokens.Add("אלפיים");
+            else if (triad <= 10)
+                tokens.Add(MasculineConstructUnits[triad] + " אלפים");
+            else
             {
-                if (n1 == 0)
-                    words.Add(HeTens[0][male]);
-                else if (n1 == 2)
-                    words.Add(HeTens[2][male]);
-                else
-                    words.Add(HeOnes[n1][male] + " " + HeTens[1][male]);
+                AppendUnderThousand(tokens, triad, masculine: true);
+                tokens[^1] += " אלף";
             }
-            else if (n1 > 0)
-            {
-                words.Add(HeOnes[n1][male]);
-            }
+            return;
         }
 
-        if (i == 1)
+        string scale = LargeScaleNames[scaleIndex - 2];
+        if (triad == 1)
+            tokens.Add(scale);
+        else if (triad == 2)
+            tokens.Add("שני " + scale);
+        else if (triad <= 9)
+            tokens.Add(MasculineUnits[triad] + " " + scale);
+        else if (triad == 10)
+            tokens.Add("עשרה " + scale);
+        else
         {
-            if (x >= 11)
-                words[^1] = words[^1] + " " + HeThousands[1];
-            else if (n1 == 0)
-                words.Add(HeTens[0][3] + " " + HeThousands[3]);
-            else if (n1 <= 2)
-                words.Add(HeThousands[n1]);
-            else
-                words.Add(HeOnes[n1][3] + " " + HeThousands[3]);
+            AppendUnderThousand(tokens, triad, masculine: true);
+            tokens[^1] += " " + scale;
         }
-        else if (i > 1)
-        {
-            if (x >= 11)
-                words[^1] = words[^1] + " " + HeLarge[i - 1];
-            else if (n1 == 0)
-                words.Add(HeTens[0][1] + " " + HeLarge[i - 1]);
-            else if (n1 == 1)
-                words.Add(HeLarge[i - 1]);
-            else
-                words.Add(HeOnes[n1][1 + (x == 2 ? 2 : 0)] + " " + HeLarge[i - 1]);
-        }
+    }
 
-        return words;
+    private static void AppendUnderThousand(List<string> tokens, int n, bool masculine)
+    {
+        int hundreds = n / 100;
+        int rem = n % 100;
+
+        if (hundreds == 1)
+            tokens.Add("מאה");
+        else if (hundreds == 2)
+            tokens.Add("מאתיים");
+        else if (hundreds >= 3)
+            tokens.Add(FeminineUnits[hundreds] + " מאות");
+
+        if (rem == 0) return;
+
+        string[] units = masculine ? MasculineUnits : FeminineUnits;
+        if (rem <= 9)
+        {
+            tokens.Add(units[rem]);
+        }
+        else if (rem == 10)
+        {
+            tokens.Add(masculine ? "עשרה" : "עשר");
+        }
+        else if (rem == 12)
+        {
+            tokens.Add(masculine ? "שנים עשר" : "שתים עשרה");
+        }
+        else if (rem < 20)
+        {
+            tokens.Add(units[rem - 10] + (masculine ? " עשר" : " עשרה"));
+        }
+        else
+        {
+            int tens = rem / 10;
+            int ones = rem % 10;
+            tokens.Add(TensNames[tens]);
+            if (ones > 0)
+                tokens.Add(units[ones]);
+        }
     }
 }

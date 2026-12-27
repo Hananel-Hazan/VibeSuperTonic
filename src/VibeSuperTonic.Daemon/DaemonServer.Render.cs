@@ -166,18 +166,16 @@ public sealed partial class DaemonServer
             }
         }
         using var engine = lease;
+        extraLeases = auxVoices is not null ? new List<EngineRegistry.EngineLease>(auxVoices.Count) : null;
+        using var _auxDisposer = extraLeases is not null ? new LeaseGroupDisposer(extraLeases) : null;
         if (auxVoices is not null && _engines is { } pinEngines)
         {
             foreach (string auxVoice in auxVoices)
             {
                 if (pinEngines.PinVoice(auxVoice) is { } auxLease)
-                {
-                    extraLeases ??= [];
-                    extraLeases.Add(auxLease);
-                }
+                    extraLeases!.Add(auxLease);
             }
         }
-        using var _auxDisposer = extraLeases is not null ? new LeaseGroupDisposer(extraLeases) : null;
         if (configReloaded) ConfigReloaded?.Invoke();
         if (fallbackNotice is { Length: > 0 })
             Log($"render: {fallbackNotice}");

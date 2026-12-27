@@ -412,8 +412,8 @@ public sealed class PiperVoiceInstaller
                 if (StorePath.Under(_modelsRoot, entry.Path) is not { } full)
                     continue;
 
-                bool isVoiceFile = full.StartsWith(dirPrefix, StringComparison.Ordinal);
-                bool isSharedFile = !isVoiceFile && sharedPrefixes.Any(p => full.StartsWith(p, StringComparison.Ordinal));
+                bool isVoiceFile = full.StartsWith(dirPrefix, StorePath.PathComparison);
+                bool isSharedFile = !isVoiceFile && sharedPrefixes.Any(p => full.StartsWith(p, StorePath.PathComparison));
 
                 if (!File.Exists(full))
                 {
@@ -442,7 +442,7 @@ public sealed class PiperVoiceInstaller
             foreach (var entry in manifest.Files)
             {
                 if (StorePath.Under(_modelsRoot, entry.Path) is not { } full
-                    || !full.StartsWith(dirPrefix, StringComparison.Ordinal))
+                    || !full.StartsWith(dirPrefix, StorePath.PathComparison))
                     continue;
                 if (File.Exists(full)) try { File.Delete(full); } catch { }
             }
