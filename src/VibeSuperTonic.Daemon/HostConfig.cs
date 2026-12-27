@@ -789,14 +789,18 @@ public sealed class HostConfig
             case VoiceEngine.Piper:
             {
                 int dash = parsed.Bare.IndexOf('-');
-                if (dash > 0) return parsed.Bare[..dash];
+                if (dash > 0)
+                {
+                    string prefix = parsed.Bare[..dash];
+                    if (IsLocalePrefix(prefix)) return prefix;
+                }
                 if (PiperVoices.Config(parsed.Bare) is { } pv)
                 {
                     if (!string.IsNullOrWhiteSpace(pv.LanguageCode)) return pv.LanguageCode;
                     if (!string.IsNullOrWhiteSpace(pv.EspeakVoice)) return pv.EspeakVoice;
                     if (pv.IsPhonikud) return "he";
                 }
-                return "en";
+                return dash > 0 ? parsed.Bare[..dash] : "en";
             }
             case VoiceEngine.Kokoro:
                 return KokoroLanguageForVoice(parsed.Bare);
@@ -807,6 +811,19 @@ public sealed class HostConfig
             default:
                 return SupertonicLanguages.Normalize(scoped.Language);
         }
+    }
+
+    internal static bool IsLocalePrefix(string prefix)
+    {
+        if (string.IsNullOrEmpty(prefix)) return false;
+        int sep = prefix.IndexOf('_');
+        if (sep < 0)
+            return prefix.Length is 2 or 3 && prefix.All(char.IsAsciiLetter);
+
+        string lang = prefix[..sep];
+        string region = prefix[(sep + 1)..];
+        return lang.Length is 2 or 3 && lang.All(char.IsAsciiLetter)
+               && region.Length is >= 2 and <= 4 && region.All(char.IsAsciiLetterOrDigit);
     }
 
     internal static string KokoroLanguageForVoice(string bareVoice)

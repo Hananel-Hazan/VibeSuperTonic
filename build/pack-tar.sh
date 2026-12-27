@@ -598,7 +598,7 @@ c = json.load(open(sys.argv[1]))
 v = sorted({
     e.get("espeakVoice", "")
     for e in c["voices"]
-    if str(e.get("phonemeType", "espeak")).strip().lower() == "espeak"
+    if str(e.get("phonemeType") or "espeak").strip().lower() == "espeak"
 } - {""})
 if not v:
     sys.exit("the catalog names no espeakVoice")

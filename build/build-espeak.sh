@@ -299,7 +299,7 @@ c = json.load(open(sys.argv[1]))
 cat = {
     v.get("espeakVoice", "")
     for v in c["voices"]
-    if str(v.get("phonemeType", "espeak")).strip().lower() == "espeak"
+    if str(v.get("phonemeType") or "espeak").strip().lower() == "espeak"
 } - {""}
 if not cat:
     sys.exit("the catalog names no espeakVoice; regenerate it with build/gen-piper-catalog.py")
@@ -367,7 +367,7 @@ c = json.load(open(sys.argv[1]))
 want = {
     v.get("espeakVoice", "")
     for v in c["voices"]
-    if str(v.get("phonemeType", "espeak")).strip().lower() == "espeak"
+    if str(v.get("phonemeType") or "espeak").strip().lower() == "espeak"
 } - {""}
 if os.path.exists(sys.argv[2]):
     corpus = json.load(open(sys.argv[2]))

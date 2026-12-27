@@ -217,13 +217,13 @@ public sealed class PiperVoiceInstaller
         {
             // A cancel is not a failure to report as one, but it does leave a
             // directory that may hold half a voice.
-            await PruneAsync(voice, manifest, CancellationToken.None);
+            await PruneAsync(voice, manifest, catalog, CancellationToken.None);
             throw;
         }
 
         if (!ok)
         {
-            await PruneAsync(voice, manifest, ct);
+            await PruneAsync(voice, manifest, catalog, CancellationToken.None);
             return new VoiceInstallResult(false, voice.Id,
                 $"{voice.Id} did not install — no source produced a verified file", dir);
         }
@@ -252,7 +252,7 @@ public sealed class PiperVoiceInstaller
 
         if (!IsInstalled(voice.Id) || !allSharedPresent)
         {
-            await PruneAsync(voice, manifest, CancellationToken.None);
+            await PruneAsync(voice, manifest, catalog, CancellationToken.None);
             // Belt and braces: the downloader said yes and the store's own rule
             // says no. That can only mean the manifest and the store disagree
             // about where a file lands, which is a wiring bug worth naming
@@ -375,30 +375,67 @@ public sealed class PiperVoiceInstaller
     /// catalog describes. The remedy is the same click again. The calibration
     /// goes with it, for the reason <see cref="Remove"/> gives.</para>
     /// </summary>
-    private async Task PruneAsync(PiperCatalogVoice voice, Manifest manifest, CancellationToken ct)
+    private async Task PruneAsync(
+        PiperCatalogVoice voice, Manifest manifest, PiperCatalog? catalog, CancellationToken ct)
     {
         try
         {
             string dir = DirectoryFor(voice.Id);
             string dirPrefix = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
 
+            var sharedPrefixes = new List<string>();
+            bool allSharedVerified = true;
+            if (voice.SharedDependencies is { Count: > 0 })
+            {
+                if (catalog is null)
+                {
+                    allSharedVerified = false;
+                }
+                else
+                {
+                    foreach (string depId in voice.SharedDependencies)
+                    {
+                        if (!catalog.SharedDependencies.TryGetValue(depId, out var dep)
+                            || StorePath.Under(_modelsRoot, dep.Folder) is not { } depDir)
+                        {
+                            allSharedVerified = false;
+                            continue;
+                        }
+                        sharedPrefixes.Add(
+                            Path.GetFullPath(depDir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar);
+                    }
+                }
+            }
+
             foreach (var entry in manifest.Files)
             {
                 if (StorePath.Under(_modelsRoot, entry.Path) is not { } full)
                     continue;
-                if (!File.Exists(full)) continue;
+
+                bool isVoiceFile = full.StartsWith(dirPrefix, StringComparison.Ordinal);
+                bool isSharedFile = !isVoiceFile && sharedPrefixes.Any(p => full.StartsWith(p, StringComparison.Ordinal));
+
+                if (!File.Exists(full))
+                {
+                    if (isSharedFile) allSharedVerified = false;
+                    continue;
+                }
+
                 if (await ModelDownloader.VerifyAsync(full, entry, ct)) continue;
+
                 // Only delete corrupt/unverified files under the voice directory OR
                 // under an explicitly declared shared dependency folder (never touching
                 // unrelated stores or verified shared models used by other voices).
-                if (full.StartsWith(dirPrefix, StringComparison.Ordinal)
-                    || entry.Path.StartsWith(PhonikudAssets.FolderName + "/", StringComparison.OrdinalIgnoreCase))
+                if (isSharedFile) allSharedVerified = false;
+                if (isVoiceFile || isSharedFile)
                 {
                     try { File.Delete(full); } catch { }
                 }
             }
 
-            if (IsInstalled(voice.Id)) return;
+            // A voice with missing or unverified shared dependencies (e.g. phonikud-1.0.int8.onnx
+            // failed while he_IL-shaul-phonikud.onnx/.json succeeded) MUST NOT remain installed.
+            if (IsInstalled(voice.Id) && allSharedVerified) return;
 
             // Remove remaining non-.part artifacts (e.g., a valid .onnx.json when .onnx failed)
             // while preserving *.part files so the next install can resume.

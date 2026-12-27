@@ -186,7 +186,7 @@ public static class PhonikudG2p
     {
         if (string.IsNullOrEmpty(text)) return "";
 
-        string s = text.Normalize(NormalizationForm.FormD);
+        string s = SafeNormalizeFormD(text);
         s = SortDiacriticsRx.Replace(s, static m =>
         {
             char[] marks = m.Groups[2].Value.ToCharArray();
@@ -195,6 +195,59 @@ public static class PhonikudG2p
         });
         s = s.Replace("״", "\"").Replace("׳", "'").Replace("־", "-");
         return s;
+    }
+
+    private static string SafeNormalizeFormD(string text)
+    {
+        bool hasLone = false;
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (char.IsHighSurrogate(c))
+            {
+                if (i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]))
+                    i++;
+                else
+                {
+                    hasLone = true;
+                    break;
+                }
+            }
+            else if (char.IsLowSurrogate(c))
+            {
+                hasLone = true;
+                break;
+            }
+        }
+        if (!hasLone)
+            return text.Normalize(NormalizationForm.FormD);
+
+        var sb = new StringBuilder(text.Length);
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (char.IsHighSurrogate(c))
+            {
+                if (i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]))
+                {
+                    sb.Append(c);
+                    sb.Append(text[++i]);
+                }
+                else
+                {
+                    sb.Append('\uFFFD');
+                }
+            }
+            else if (char.IsLowSurrogate(c))
+            {
+                sb.Append('\uFFFD');
+            }
+            else
+            {
+                sb.Append(c);
+            }
+        }
+        return sb.ToString().Normalize(NormalizationForm.FormD);
     }
 
     /// <summary>Remove standard Hebrew nikud and Phonikud non-standard diacritics.</summary>
@@ -725,7 +778,7 @@ public static class PhonikudG2p
 
             return HePatternRx.Replace(rawSource, static heMatch =>
             {
-                string source = heMatch.Value.Normalize(NormalizationForm.FormD);
+                string source = SafeNormalizeFormD(heMatch.Value);
                 if (BuiltInDictionary.TryGetValue(source, out string? direct))
                     return direct;
                 if (BuiltInDictionary.TryGetValue(RemoveNikud(source), out string? noNikud))
@@ -1042,6 +1095,10 @@ public static class PhonikudG2p
             if (!IsAsciiDigits(intPartStr) || !IsAsciiDigits(fracPartStr))
                 throw new FormatException($"Invalid number: {numStr}");
 
+            BigInteger intVal = BigInteger.Parse(intPartStr, CultureInfo.InvariantCulture);
+            if (intVal >= HeMaxVal)
+                throw new OverflowException($"Number out of range: {numStr}");
+
             // Match Python Decimal -> int(value) == value check: e.g. "3.0" is integer 3.
             bool fracAllZero = true;
             foreach (char c in fracPartStr)
@@ -1049,24 +1106,27 @@ public static class PhonikudG2p
 
             if (fracAllZero)
             {
-                BigInteger intVal = BigInteger.Parse(intPartStr, CultureInfo.InvariantCulture);
                 if (isNeg && intVal > 0) return "מינוס " + Int2WordHe(intVal);
                 return Int2WordHe(intVal);
             }
 
             // Decimal float path matching num2words base.float2tuple + to_cardinal_float
-            double dval = double.Parse(numStr, NumberStyles.Float, CultureInfo.InvariantCulture);
-            long pre = (long)Math.Truncate(dval);
-            string dstr = dval.ToString("R", CultureInfo.InvariantCulture);
+            // without overflowing Int64 on huge decimal integer parts (> long.MaxValue).
             string fracDigits = fracPartStr.TrimEnd('0');
-            int dDot = dstr.IndexOf('.');
-            if (dDot >= 0 && !dstr.Contains('E') && !dstr.Contains('e'))
-                fracDigits = dstr[(dDot + 1)..].TrimEnd('0');
+            if (intVal <= long.MaxValue
+                && double.TryParse(numStr, NumberStyles.Float, CultureInfo.InvariantCulture, out double dval)
+                && double.IsFinite(dval))
+            {
+                string dstr = dval.ToString("R", CultureInfo.InvariantCulture);
+                int dDot = dstr.IndexOf('.');
+                if (dDot >= 0 && !dstr.Contains('E') && !dstr.Contains('e'))
+                    fracDigits = dstr[(dDot + 1)..].TrimEnd('0');
+            }
             if (fracDigits.Length == 0) fracDigits = "0";
 
             var outList = new List<string>(2 + fracDigits.Length)
             {
-                pre < 0 ? "מינוס " + Int2WordHe(-pre) : (isNeg && pre == 0 ? "מינוס " + Int2WordHe(0) : Int2WordHe(pre)),
+                isNeg ? "מינוס " + Int2WordHe(intVal) : Int2WordHe(intVal),
                 "נקודה",
             };
             foreach (char ch in fracDigits)

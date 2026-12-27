@@ -229,4 +229,226 @@ public sealed class DaemonVoiceTests : IDisposable
             try { await serving; } catch (OperationCanceledException) { }
         }
     }
+
+    [Fact]
+    public async Task VoiceInstall_Phonikud_over_IPC_enforces_NC_licence_streams_shared_dep_with_mirror_failover_and_removes_cleanly()
+    {
+        Environment.SetEnvironmentVariable("XDG_RUNTIME_DIR", _socketDir);
+
+        byte[] pkModelBytes = new byte[64 * 1024];
+        Random.Shared.NextBytes(pkModelBytes);
+        byte[] pkTokBytes = Encoding.UTF8.GetBytes("{\"model\":{\"type\":\"WordPiece\",\"vocab\":{\"[UNK]\":0}}}");
+        byte[] shaulOnnxBytes = new byte[32 * 1024];
+        Random.Shared.NextBytes(shaulOnnxBytes);
+        byte[] shaulJsonBytes = Encoding.UTF8.GetBytes("""
+            {
+              "phoneme_type": "phonikud",
+              "lang_code": "he-IL",
+              "audio": { "sample_rate": 22050 },
+              "inference": { "noise_scale": 0.667, "length_scale": 1.0, "noise_w": 0.8 },
+              "phoneme_id_map": { "_": 0, "^": 1, "$": 2, " ": 3 },
+              "num_speakers": 1
+            }
+            """);
+        long overallExpected = pkModelBytes.Length + pkTokBytes.Length + shaulOnnxBytes.Length + shaulJsonBytes.Length;
+
+        using var http = new TcpListener(IPAddress.Loopback, 0);
+        http.Start();
+        int port = ((IPEndPoint)http.LocalEndpoint).Port;
+        using var httpCts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+
+        var httpServe = Task.Run(async () =>
+        {
+            while (!httpCts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await http.AcceptTcpClientAsync(httpCts.Token); }
+                catch (OperationCanceledException) { break; }
+
+                _ = Task.Run(async () =>
+                {
+                    using var _ = client;
+                    await using var stream = client.GetStream();
+                    using var reader = new StreamReader(stream, Encoding.ASCII, leaveOpen: true);
+                    string? requestLine = await reader.ReadLineAsync(httpCts.Token);
+                    while (await reader.ReadLineAsync(httpCts.Token) is { Length: > 0 }) { }
+
+                    string path = (requestLine ?? "").Split(' ').Skip(1).FirstOrDefault() ?? "/";
+                    (int status, byte[] body) = path switch
+                    {
+                        "/pk-primary.onnx" => (503, Encoding.ASCII.GetBytes("upstream busy")),
+                        "/pk-mirror.onnx" => (200, pkModelBytes),
+                        "/tokenizer.json" => (200, pkTokBytes),
+                        "/shaul.onnx" => (200, shaulOnnxBytes),
+                        "/shaul.onnx.json" => (200, shaulJsonBytes),
+                        _ => (404, Encoding.ASCII.GetBytes("not found")),
+                    };
+                    string reason = status == 200 ? "OK" : status == 503 ? "Service Unavailable" : "Not Found";
+                    string header =
+                        $"HTTP/1.1 {status} {reason}\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n";
+                    await stream.WriteAsync(Encoding.ASCII.GetBytes(header), httpCts.Token);
+                    await stream.WriteAsync(body, httpCts.Token);
+                    await stream.FlushAsync(httpCts.Token);
+                }, httpCts.Token);
+            }
+        });
+
+        const string voiceId = "he_IL-shaul-phonikud";
+        var catalog = new PiperCatalog
+        {
+            SharedDependencies = new Dictionary<string, PiperSharedDependency>(StringComparer.OrdinalIgnoreCase)
+            {
+                [PhonikudAssets.DependencyId] = new()
+                {
+                    Id = PhonikudAssets.DependencyId,
+                    Folder = PhonikudAssets.FolderName,
+                    EstimatedRamMb = 640,
+                    Licence = new("MIT", "public", "https://example.invalid/mit"),
+                    Files =
+                    [
+                        new()
+                        {
+                            Name = PhonikudAssets.ModelFileName,
+                            Url = $"http://127.0.0.1:{port}/pk-primary.onnx",
+                            Mirrors = [$"http://127.0.0.1:{port}/pk-mirror.onnx"],
+                            Sha256 = Sha256Hex(pkModelBytes),
+                            Bytes = pkModelBytes.Length,
+                        },
+                        new()
+                        {
+                            Name = PhonikudAssets.TokenizerFileName,
+                            Url = $"http://127.0.0.1:{port}/tokenizer.json",
+                            Sha256 = Sha256Hex(pkTokBytes),
+                            Bytes = pkTokBytes.Length,
+                        },
+                    ],
+                },
+            },
+            Voices =
+            [
+                new PiperCatalogVoice
+                {
+                    Id = voiceId,
+                    Name = "shaul",
+                    Quality = "phonikud",
+                    PhonemeType = "phonikud",
+                    EspeakVoice = "",
+                    SampleRate = 22050,
+                    SharedDependencies = [PhonikudAssets.DependencyId],
+                    Language = new("he_IL", "Hebrew", "עברית", "Israel"),
+                    Licence = new("CC BY-NC 4.0", "nc", "https://example.invalid/nc"),
+                    Files =
+                    [
+                        new()
+                        {
+                            Name = voiceId + ".onnx",
+                            Url = $"http://127.0.0.1:{port}/shaul.onnx",
+                            Sha256 = Sha256Hex(shaulOnnxBytes),
+                            Bytes = shaulOnnxBytes.Length,
+                        },
+                        new()
+                        {
+                            Name = voiceId + ".onnx.json",
+                            Url = $"http://127.0.0.1:{port}/shaul.onnx.json",
+                            Sha256 = Sha256Hex(shaulJsonBytes),
+                            Bytes = shaulJsonBytes.Length,
+                        },
+                    ],
+                },
+            ],
+        };
+
+        var config = new HostConfig(Data, Models);
+        config.Reload(force: true);
+
+        bool phonikudLoaded = false;
+        using var engines = new EngineRegistry(
+            new SilentSynth(44100),
+            config.PiperVoices,
+            _ => { phonikudLoaded = true; return new SilentSynth(22050); },
+            () => SpeechStateProbe.Idle,
+            _ => { },
+            startIdleTimer: false,
+            isPhonikudResident: () => phonikudLoaded,
+            tryUnloadPhonikud: () => { if (!phonikudLoaded) return false; phonikudLoaded = false; return true; },
+            phonikudRamMb: () => phonikudLoaded ? 640 : 0);
+        using var session = new SpeechSession(engines, new NoDevice());
+        using var server = new DaemonServer(
+            new DaemonOptions(Version: "test"), config, engines, session, engines: engines);
+        server.SetCatalogForTest(catalog);
+
+        server.Bind();
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var serving = server.RunAsync(serverCts.Token);
+
+        try
+        {
+            using var sock = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+            sock.Connect(new UnixDomainSocketEndPoint(Protocol.SocketPath()));
+            await using var stream = new NetworkStream(sock, ownsSocket: false);
+            using var writer = new StreamWriter(stream) { AutoFlush = true };
+            using var reader = new StreamReader(stream);
+
+            // 1. Licence gate MUST refuse without AcceptLicence and explicitly mention NON-COMMERCIAL.
+            await writer.WriteLineAsync(Protocol.Encode(new Request
+            {
+                Verb = RequestVerb.VoiceInstall,
+                Voice = "piper:" + voiceId,
+                AcceptLicence = false,
+            }));
+            var refused = Protocol.TryDecode<Response>((await reader.ReadLineAsync(serverCts.Token))!);
+            Assert.NotNull(refused);
+            Assert.False(refused.Ok);
+            Assert.Contains("NON-COMMERCIAL", refused.Error ?? "", StringComparison.OrdinalIgnoreCase);
+
+            // 2. Install with AcceptLicence streams overall 4-file progress and succeeds via mirror failover!
+            await writer.WriteLineAsync(Protocol.Encode(new Request
+            {
+                Verb = RequestVerb.VoiceInstall,
+                Voice = "piper:" + voiceId,
+                AcceptLicence = true,
+            }));
+            var byteProgress = new List<VoiceProgress>();
+            Response? terminal = null;
+            while (await reader.ReadLineAsync(serverCts.Token) is { } line)
+            {
+                var resp = Protocol.TryDecode<Response>(line);
+                Assert.NotNull(resp);
+                if (resp.VoiceProgress is { } vp)
+                {
+                    if (vp.BytesTotal > 0) byteProgress.Add(vp);
+                    continue;
+                }
+                terminal = resp;
+                break;
+            }
+
+            Assert.NotNull(terminal);
+            Assert.True(terminal.Ok, terminal.Error);
+            Assert.NotEmpty(byteProgress);
+            Assert.All(byteProgress, p => Assert.Equal(overallExpected, p.BytesTotal));
+            Assert.True(PhonikudAssets.IsInstalled(Models));
+            Assert.True(new PiperVoiceInstaller(Models).IsInstalled(voiceId));
+
+            // 3. Remove over IPC reclaims both piper/he_IL-shaul-phonikud/ and models/phonikud/.
+            await writer.WriteLineAsync(Protocol.Encode(new Request
+            {
+                Verb = RequestVerb.VoiceRemove,
+                Voice = "piper:" + voiceId,
+                Force = true,
+            }));
+            var removed = Protocol.TryDecode<Response>((await reader.ReadLineAsync(serverCts.Token))!);
+            Assert.NotNull(removed);
+            Assert.True(removed.Ok, removed.Error);
+            Assert.False(Directory.Exists(PhonikudAssets.DirectoryFor(Models)));
+        }
+        finally
+        {
+            httpCts.Cancel();
+            http.Stop();
+            try { await httpServe; } catch { }
+            serverCts.Cancel();
+            try { await serving; } catch (OperationCanceledException) { }
+        }
+    }
 }

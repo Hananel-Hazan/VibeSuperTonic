@@ -134,6 +134,10 @@ public sealed class PiperSynthesizer : ISynthesizer
             throw new InvalidOperationException(
                 $"Piper voice '{Path.GetFileNameWithoutExtension(modelPath)}' uses phoneme_type 'phonikud' " +
                 "and must not be phonemized with espeak-ng.");
+        if (!_config.IsPhonikud && resolvedPhonemizer is PhonikudPhonemizer)
+            throw new InvalidOperationException(
+                $"Piper voice '{Path.GetFileNameWithoutExtension(modelPath)}' uses phoneme_type '{_config.PhonemeType}' " +
+                "and must not be phonemized with Phonikud.");
 
         _phonemizer = resolvedPhonemizer;
         _provider = provider;
@@ -191,12 +195,12 @@ public sealed class PiperSynthesizer : ISynthesizer
             return (s, _outputNames!);
         });
 
-        var (runOptions, registration) = OrtDrainGate.CreateRunOptions(cancellationToken);
-        using var _1 = runOptions;
-        using var _2 = registration;
-
         try
         {
+            var (runOptions, registration) = OrtDrainGate.CreateRunOptions(cancellationToken);
+            using var _1 = runOptions;
+            using var _2 = registration;
+
             BeforeCallForTest?.Invoke();
 
             // Common single-sentence fast path: normalize directly from the

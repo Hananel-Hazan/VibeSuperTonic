@@ -53,11 +53,19 @@ public sealed class OrtDrainGate
         CancellationToken cancellationToken)
     {
         var runOptions = new RunOptions();
-        var registration = cancellationToken.Register(() =>
+        try
         {
-            try { runOptions.Terminate = true; } catch { /* already disposed; nothing to stop */ }
-        });
-        return (runOptions, registration);
+            var registration = cancellationToken.Register(() =>
+            {
+                try { runOptions.Terminate = true; } catch { /* already disposed; nothing to stop */ }
+            });
+            return (runOptions, registration);
+        }
+        catch
+        {
+            runOptions.Dispose();
+            throw;
+        }
     }
 
     public void Dispose(Func<bool, Action?> detachLocked)

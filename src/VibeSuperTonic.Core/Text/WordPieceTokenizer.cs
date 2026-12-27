@@ -547,12 +547,64 @@ public sealed class WordPieceTokenizer
         string s = Lowercase ? word.ToLowerInvariant() : word;
         if (!StripAccents) return s;
 
-        string decomposed = s.Normalize(NormalizationForm.FormD);
+        string decomposed = SanitizeLoneSurrogates(s).Normalize(NormalizationForm.FormD);
         var sb = new StringBuilder(decomposed.Length);
         foreach (char c in decomposed)
         {
             if (CharUnicodeInfo.GetUnicodeCategory(c) != UnicodeCategory.NonSpacingMark)
                 sb.Append(c);
+        }
+        return sb.ToString();
+    }
+
+    private static string SanitizeLoneSurrogates(string text)
+    {
+        bool hasLone = false;
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (char.IsHighSurrogate(c))
+            {
+                if (i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]))
+                    i++;
+                else
+                {
+                    hasLone = true;
+                    break;
+                }
+            }
+            else if (char.IsLowSurrogate(c))
+            {
+                hasLone = true;
+                break;
+            }
+        }
+        if (!hasLone) return text;
+
+        var sb = new StringBuilder(text.Length);
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (char.IsHighSurrogate(c))
+            {
+                if (i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]))
+                {
+                    sb.Append(c);
+                    sb.Append(text[++i]);
+                }
+                else
+                {
+                    sb.Append('\uFFFD');
+                }
+            }
+            else if (char.IsLowSurrogate(c))
+            {
+                sb.Append('\uFFFD');
+            }
+            else
+            {
+                sb.Append(c);
+            }
         }
         return sb.ToString();
     }
@@ -568,7 +620,8 @@ public sealed class WordPieceTokenizer
         while (i < text.Length)
         {
             int step = char.IsHighSurrogate(text[i]) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]) ? 2 : 1;
-            string piece = text.Substring(i, step);
+            bool loneSurrogate = step == 1 && char.IsSurrogate(text[i]);
+            string piece = loneSurrogate ? "\uFFFD" : text.Substring(i, step);
             if (_nfkc) piece = piece.Normalize(NormalizationForm.FormKC);
             if (Lowercase) piece = piece.ToLowerInvariant();
 

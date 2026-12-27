@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using VibeSuperTonic.Core.Models;
@@ -375,5 +377,244 @@ public sealed class Stage1PhonikudTests : IDisposable
         var rm2 = installer.Remove("he_IL-second-phonikud");
         Assert.True(rm2.Ok);
         Assert.False(Directory.Exists(PhonikudAssets.DirectoryFor(models)));
+    }
+
+    [Fact]
+    public void WordPieceTokenizer_and_PhonikudG2p_survive_unpaired_UTF16_surrogates_and_large_decimals()
+    {
+        var charTok = WordPieceTokenizer.FromTokenizerJson(PhonikudStyleTokenizerJson);
+        string withHighSurrogate = "שלום \uD83D עולם";
+        string withLowSurrogate = "שלום \uDE00 עולם";
+
+        var encodedHigh = charTok.EncodeWithOffsets(withHighSurrogate, addSpecialTokens: true);
+        Assert.True(encodedHigh.Count >= 2);
+        var encodedLow = charTok.EncodeWithOffsets(withLowSurrogate, addSpecialTokens: true);
+        Assert.True(encodedLow.Count >= 2);
+
+        // Standard BERT WordPiece with stripAccents: true must also survive lone surrogates.
+        var bertTok = new WordPieceTokenizer(
+            new Dictionary<string, int> { ["[UNK]"] = 0, ["hello"] = 1, ["world"] = 2 },
+            lowercase: true,
+            stripAccents: true);
+        var bertEncoded = bertTok.EncodeWithOffsets("hello \uD83D world");
+        Assert.Contains(bertEncoded, t => t.Token == "hello");
+        Assert.Contains(bertEncoded, t => t.Token == "world");
+
+        // PhonikudG2p.Normalize and Phonemize must not throw ArgumentException on lone surrogates.
+        string norm = PhonikudG2p.Normalize(withHighSurrogate);
+        Assert.NotEmpty(norm);
+        string phon = PhonikudG2p.Phonemize("שְׁלוֹם \uD83D עוֹלָם");
+        Assert.Contains("ʃlˈom", phon);
+        Assert.Contains("ʔolˈam", phon);
+
+        // Large decimal (> long.MaxValue) must expand cleanly without long truncation overflow.
+        string bigDecimal = PhonikudG2p.Phonemize("10000000000000000000.5");
+        Assert.Contains("nekudˈa", bigDecimal);
+        Assert.Contains("χamˈeʃ", bigDecimal);
+    }
+
+    [Fact]
+    public async Task PiperVoiceInstaller_failed_shared_dep_prunes_voice_and_mirror_failover_succeeds_over_HTTP()
+    {
+        byte[] pkModelBytes = Encoding.UTF8.GetBytes("real-phonikud-onnx-payload");
+        byte[] pkTokBytes = Encoding.UTF8.GetBytes("{\"model\":{\"type\":\"WordPiece\"}}");
+        byte[] voiceOnnx = Encoding.UTF8.GetBytes("real-shaul-onnx-payload");
+        byte[] voiceJson = Encoding.UTF8.GetBytes("""
+            { "phoneme_type": "phonikud", "lang_code": "he-IL", "audio": { "sample_rate": 22050 }, "phoneme_id_map": { "_": 0, "^": 1, "$": 2 } }
+            """);
+        static string Sha(byte[] b) => Convert.ToHexString(SHA256.HashData(b)).ToLowerInvariant();
+
+        var routes = new Dictionary<string, (int Status, byte[] Body)>(StringComparer.Ordinal)
+        {
+            ["/pk-fail.onnx"] = (503, Encoding.UTF8.GetBytes("unavailable")),
+            ["/pk-ok.onnx"] = (200, pkModelBytes),
+            ["/tok.json"] = (200, pkTokBytes),
+            ["/shaul.onnx"] = (200, voiceOnnx),
+            ["/shaul.onnx.json"] = (200, voiceJson),
+        };
+
+        using var server = new LoopbackHttpServer(routes);
+
+        // Case 1: Shared dep fails on both primary & mirror, while voice .onnx + .onnx.json succeed.
+        // PruneAsync MUST remove piper/he_IL-shaul-phonikud/ so no broken half-installed voice remains.
+        string modelsFail = Path.Combine(_root, "models-fail");
+        Directory.CreateDirectory(modelsFail);
+        var failCatalog = new PiperCatalog
+        {
+            SharedDependencies = new Dictionary<string, PiperSharedDependency>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["customdep"] = new()
+                {
+                    Id = "customdep",
+                    Folder = "customdep",
+                    EstimatedRamMb = 640,
+                    Files =
+                    [
+                        new() { Name = PhonikudAssets.ModelFileName, Url = server.Url("/pk-fail.onnx"), Sha256 = Sha(pkModelBytes), Bytes = pkModelBytes.Length },
+                        new() { Name = PhonikudAssets.TokenizerFileName, Url = server.Url("/tok.json"), Sha256 = Sha(pkTokBytes), Bytes = pkTokBytes.Length },
+                    ],
+                },
+            },
+        };
+        var failVoice = new PiperCatalogVoice
+        {
+            Id = "he_IL-shaul-phonikud",
+            Name = "shaul",
+            Quality = "phonikud",
+            PhonemeType = "phonikud",
+            SampleRate = 22050,
+            SharedDependencies = ["customdep"],
+            Licence = new("CC BY-NC 4.0", "nc", "https://example.test"),
+            Files =
+            [
+                new() { Name = "he_IL-shaul-phonikud.onnx", Url = server.Url("/shaul.onnx"), Sha256 = Sha(voiceOnnx), Bytes = voiceOnnx.Length },
+                new() { Name = "he_IL-shaul-phonikud.onnx.json", Url = server.Url("/shaul.onnx.json"), Sha256 = Sha(voiceJson), Bytes = voiceJson.Length },
+            ],
+        };
+        failCatalog.Voices.Add(failVoice);
+
+        // Pre-seed a corrupt file in models/customdep/ to confirm PruneAsync deletes corrupt non-phonikud shared dep files too.
+        string customDepDir = Path.Combine(modelsFail, "customdep");
+        Directory.CreateDirectory(customDepDir);
+        string corruptSharedPath = Path.Combine(customDepDir, PhonikudAssets.ModelFileName);
+        File.WriteAllText(corruptSharedPath, "corrupt-bytes");
+
+        var failInstaller = new PiperVoiceInstaller(modelsFail);
+        var failRes = await failInstaller.InstallAsync(failVoice, log: null, bytes: null, CancellationToken.None, failCatalog);
+        Assert.False(failRes.Ok);
+        Assert.False(failInstaller.IsInstalled("he_IL-shaul-phonikud"),
+            "Failed shared dependency download must NEVER leave the Phonikud voice marked installed!");
+        Assert.False(Directory.Exists(failInstaller.DirectoryFor("he_IL-shaul-phonikud")),
+            "Voice directory must be cleaned up when shared dependency failed.");
+        Assert.False(File.Exists(corruptSharedPath),
+            "Corrupt file in any declared shared dependency folder must be pruned.");
+        Assert.True(File.Exists(Path.Combine(customDepDir, PhonikudAssets.TokenizerFileName)),
+            "Verified shared dependency file should be preserved for retry.");
+
+        // Case 2: Primary fails (503) for phonikud-1.0.int8.onnx, mirror succeeds (200) -> full install succeeds.
+        string modelsMirror = Path.Combine(_root, "models-mirror");
+        Directory.CreateDirectory(modelsMirror);
+        var mirrorCatalog = new PiperCatalog
+        {
+            SharedDependencies = new Dictionary<string, PiperSharedDependency>(StringComparer.OrdinalIgnoreCase)
+            {
+                [PhonikudAssets.DependencyId] = new()
+                {
+                    Id = PhonikudAssets.DependencyId,
+                    Folder = PhonikudAssets.FolderName,
+                    EstimatedRamMb = 640,
+                    Files =
+                    [
+                        new()
+                        {
+                            Name = PhonikudAssets.ModelFileName,
+                            Url = server.Url("/pk-fail.onnx"),
+                            Mirrors = [server.Url("/pk-ok.onnx")],
+                            Sha256 = Sha(pkModelBytes),
+                            Bytes = pkModelBytes.Length,
+                        },
+                        new() { Name = PhonikudAssets.TokenizerFileName, Url = server.Url("/tok.json"), Sha256 = Sha(pkTokBytes), Bytes = pkTokBytes.Length },
+                    ],
+                },
+            },
+        };
+        var mirrorVoice = new PiperCatalogVoice
+        {
+            Id = "he_IL-shaul-phonikud",
+            Name = "shaul",
+            Quality = "phonikud",
+            PhonemeType = "phonikud",
+            SampleRate = 22050,
+            SharedDependencies = [PhonikudAssets.DependencyId],
+            Licence = new("CC BY-NC 4.0", "nc", "https://example.test"),
+            Files =
+            [
+                new() { Name = "he_IL-shaul-phonikud.onnx", Url = server.Url("/shaul.onnx"), Sha256 = Sha(voiceOnnx), Bytes = voiceOnnx.Length },
+                new() { Name = "he_IL-shaul-phonikud.onnx.json", Url = server.Url("/shaul.onnx.json"), Sha256 = Sha(voiceJson), Bytes = voiceJson.Length },
+            ],
+        };
+        mirrorCatalog.Voices.Add(mirrorVoice);
+
+        var mirrorInstaller = new PiperVoiceInstaller(modelsMirror);
+        var mirrorRes = await mirrorInstaller.InstallAsync(mirrorVoice, log: null, bytes: null, CancellationToken.None, mirrorCatalog);
+        Assert.True(mirrorRes.Ok, mirrorRes.Message);
+        Assert.True(mirrorInstaller.IsInstalled("he_IL-shaul-phonikud"));
+        Assert.True(PhonikudAssets.IsInstalled(modelsMirror));
+    }
+
+    private sealed class LoopbackHttpServer : IDisposable
+    {
+        private readonly TcpListener _listener;
+        private readonly Dictionary<string, (int Status, byte[] Body)> _routes;
+        private readonly CancellationTokenSource _cts = new();
+        private readonly Task _loop;
+
+        public int Port { get; }
+
+        public LoopbackHttpServer(Dictionary<string, (int Status, byte[] Body)> routes)
+        {
+            _routes = routes;
+            _listener = new TcpListener(IPAddress.Loopback, 0);
+            _listener.Start();
+            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            _loop = Task.Run(AcceptLoopAsync);
+        }
+
+        public string Url(string path) => $"http://127.0.0.1:{Port}{path}";
+
+        private async Task AcceptLoopAsync()
+        {
+            while (!_cts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await _listener.AcceptTcpClientAsync(_cts.Token); }
+                catch { break; }
+                _ = Task.Run(() => HandleClientAsync(client));
+            }
+        }
+
+        private async Task HandleClientAsync(TcpClient client)
+        {
+            try
+            {
+                using (client)
+                await using (var stream = client.GetStream())
+                using (var reader = new StreamReader(stream, Encoding.ASCII, leaveOpen: true))
+                {
+                    string? requestLine = await reader.ReadLineAsync();
+                    if (string.IsNullOrEmpty(requestLine)) return;
+                    while (true)
+                    {
+                        string? header = await reader.ReadLineAsync();
+                        if (string.IsNullOrEmpty(header)) break;
+                    }
+
+                    string[] parts = requestLine.Split(' ');
+                    string path = parts.Length >= 2 ? parts[1] : "/";
+                    var (status, body) = _routes.TryGetValue(path, out var hit)
+                        ? hit
+                        : (404, Encoding.ASCII.GetBytes("not found"));
+
+                    string reason = status == 200 ? "OK" : status == 503 ? "Service Unavailable" : "Not Found";
+                    string headers =
+                        $"HTTP/1.1 {status} {reason}\r\n" +
+                        $"Content-Length: {body.Length}\r\n" +
+                        "Connection: close\r\n\r\n";
+                    byte[] headerBytes = Encoding.ASCII.GetBytes(headers);
+                    await stream.WriteAsync(headerBytes);
+                    await stream.WriteAsync(body);
+                    await stream.FlushAsync();
+                }
+            }
+            catch { /* client closed */ }
+        }
+
+        public void Dispose()
+        {
+            _cts.Cancel();
+            try { _listener.Stop(); } catch { }
+            try { _loop.Wait(TimeSpan.FromSeconds(2)); } catch { }
+            _cts.Dispose();
+        }
     }
 }

@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+using System.Text;
 using VibeSuperTonic.Core.Audio;
 using VibeSuperTonic.Core.Ipc;
 using VibeSuperTonic.Core.Models;
@@ -487,5 +489,427 @@ public sealed class Stage1PhonikudDaemonTests : IDisposable
         Assert.False(Directory.Exists(PhonikudAssets.DirectoryFor(Models)));
         Assert.False(phonikudLoaded);
         Assert.Equal(1, phonikudUnloads);
+    }
+
+    // ----------------------------------------- Stage 1 deep review regression tests
+
+    private const string SyntheticPhonikudTokenizerJson = """
+    {
+      "normalizer": {
+        "type": "Sequence",
+        "normalizers": [
+          { "type": "NFKC" },
+          { "type": "Lowercase" },
+          { "type": "StripAccents" },
+          { "type": "Replace", "pattern": { "String": "<foreign>" }, "content": "[UNK]" },
+          { "type": "Replace", "pattern": { "Regex": "[^\u0590-\u05ff\u0000-\u007f]+" }, "content": "[UNK]" }
+        ]
+      },
+      "pre_tokenizer": {
+        "type": "Split",
+        "pattern": { "Regex": "(\\[UNK\\]|[\\s\\S])" },
+        "behavior": "Removed",
+        "invert": true
+      },
+      "added_tokens": [
+        { "id": 0, "content": "[UNK]", "special": true },
+        { "id": 1, "content": "[CLS]", "special": true },
+        { "id": 2, "content": "[SEP]", "special": true },
+        { "id": 3, "content": "[PAD]", "special": true }
+      ],
+      "model": {
+        "type": "WordPiece",
+        "unk_token": "[UNK]",
+        "continuing_subword_prefix": "##",
+        "max_input_chars_per_word": 100,
+        "vocab": {
+          "[UNK]": 0, "[CLS]": 1, "[SEP]": 2, "[PAD]": 3,
+          " ": 10, "!": 11, "f": 12, "i": 13, "a": 14,
+          "א": 20, "ב": 21, "ש": 22, "ל": 23, "ו": 24, "ם": 25
+        }
+      }
+    }
+    """;
+
+    private (string ModelPath, string TokenizerPath) WriteSyntheticPhonikudAssets()
+    {
+        string pkDir = PhonikudAssets.DirectoryFor(Models);
+        Directory.CreateDirectory(pkDir);
+        string modelPath = PhonikudAssets.ModelPathFor(Models);
+        string tokPath = PhonikudAssets.TokenizerPathFor(Models);
+        File.WriteAllBytes(modelPath, SyntheticPhonikudOnnx.Build(maxSeqLen: 2048));
+        File.WriteAllText(tokPath, SyntheticPhonikudTokenizerJson, Encoding.UTF8);
+        return (modelPath, tokPath);
+    }
+
+    [Fact]
+    public void PhonikudPhonemizer_PrepareChunks_never_splits_surrogate_pairs_or_combining_clusters()
+    {
+        // Surrogate pair ("😀" = 2 UTF-16 code units) straddling index 2045..2046.
+        string surrogateEdge = new string('א', PhonikudPhonemizer.MaxContextLength - 1) + "😀" + "ב";
+        var chunks = PhonikudPhonemizer.PrepareChunks(surrogateEdge);
+        Assert.Equal(surrogateEdge, string.Concat(chunks));
+        Assert.All(chunks, c =>
+        {
+            Assert.True(c.Length <= PhonikudPhonemizer.MaxContextLength);
+            Assert.False(char.IsHighSurrogate(c[^1]), "Chunk must not end on an unpaired high surrogate.");
+            Assert.False(char.IsLowSurrogate(c[0]), "Chunk must not start on an unpaired low surrogate.");
+        });
+
+        // Base letter + combining niqqud straddling index 2045..2047.
+        string niqqudEdge = new string('א', PhonikudPhonemizer.MaxContextLength - 1) + "ש\u05B8\u05BC" + "ב";
+        var nChunks = PhonikudPhonemizer.PrepareChunks(niqqudEdge);
+        Assert.Equal(niqqudEdge, string.Concat(nChunks));
+        Assert.All(nChunks, c =>
+        {
+            Assert.True(c.Length <= PhonikudPhonemizer.MaxContextLength);
+            Assert.NotEqual(
+                System.Globalization.UnicodeCategory.NonSpacingMark,
+                System.Globalization.CharUnicodeInfo.GetUnicodeCategory(c[0]));
+        });
+    }
+
+    [Fact]
+    public void PhonikudPhonemizer_synthetic_ONNX_does_not_duplicate_skipped_marks_before_multichar_tokens()
+    {
+        var (modelPath, tokPath) = WriteSyntheticPhonikudAssets();
+        using var pk = new PhonikudPhonemizer(modelPath, tokPath, ExecutionProviders.Cpu, intraOpThreads: 1);
+
+        // '\u0301' (combining acute) is stripped by StripAccents (creating a tok.Start > prevIndex gap),
+        // immediately followed by a multi-UTF-16-code-unit token ("😀" or "<foreign>").
+        string emojiResult = pk.AddDiacritics("א\u0301😀ב");
+        Assert.Equal(1, emojiResult.Count(c => c == '\u0301'));
+        Assert.Equal("א\u05B8\u0301😀ב\u05B8", emojiResult);
+
+        string foreignResult = pk.AddDiacritics("א\u0301<foreign>ב");
+        Assert.Equal(1, foreignResult.Count(c => c == '\u0301'));
+        Assert.Equal("א\u05B8\u0301<foreign>ב\u05B8", foreignResult);
+    }
+
+    [Fact]
+    public void PhonikudPhonemizer_synthetic_ONNX_subchunks_when_NFKC_expansion_exceeds_2048_tokens()
+    {
+        var (modelPath, tokPath) = WriteSyntheticPhonikudAssets();
+        using var pk = new PhonikudPhonemizer(modelPath, tokPath, ExecutionProviders.Cpu, intraOpThreads: 1);
+
+        // 1500 'ﬁ' chars (<= 2046 UTF-16 chars) expand under NFKC to 3000 chars -> 3002 tokens (> 2048 BERT limit!).
+        string ligatures = new string('\uFB01', 1500) + "שלום";
+        string result = pk.AddDiacritics(ligatures);
+        Assert.StartsWith(new string('\uFB01', 1500), result);
+        Assert.Contains("ש\u05C1\u05B8", result);
+    }
+
+    [Fact]
+    public async Task PhonikudPhonemizer_concurrent_AddDiacritics_TryUnloadWhenIdle_and_Dispose_stress()
+    {
+        var (modelPath, tokPath) = WriteSyntheticPhonikudAssets();
+        var pk = new PhonikudPhonemizer(modelPath, tokPath, ExecutionProviders.Cpu, intraOpThreads: 1)
+        {
+            DrainTimeout = TimeSpan.FromSeconds(5),
+        };
+
+        try
+        {
+            using var stopRace = new CancellationTokenSource();
+            var unloader = Task.Run(() =>
+            {
+                while (!stopRace.IsCancellationRequested)
+                {
+                    pk.TryUnloadWhenIdle();
+                    Thread.SpinWait(50);
+                }
+            });
+
+            var workers = Enumerable.Range(0, 6).Select(workerId => Task.Run(() =>
+            {
+                for (int i = 0; i < 20; i++)
+                {
+                    string outText = pk.AddDiacritics("שלום");
+                    Assert.Equal("ש\u05C1\u05B8ל\u05B8ו\u05B8ם\u05B8", outText);
+                }
+            })).ToArray();
+
+            await Task.WhenAll(workers);
+            stopRace.Cancel();
+            await unloader;
+
+            // Idle unload must succeed cleanly after workers finish.
+            if (pk.IsLoaded)
+                Assert.True(pk.TryUnloadWhenIdle());
+            Assert.False(pk.IsLoaded);
+            Assert.Equal(0, pk.ResidentRamMb);
+
+            // Reload once, then race in-flight inference against Dispose().
+            var entered = new ManualResetEventSlim(false);
+            var releaseRun = new ManualResetEventSlim(false);
+            pk.BeforeRunForTest = () =>
+            {
+                entered.Set();
+                releaseRun.Wait(TimeSpan.FromSeconds(5));
+            };
+
+            var inflight = Task.Run(() => pk.AddDiacritics("אב"));
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+
+            int disposalsBefore = pk.NativeDisposals;
+            var disposeTask = Task.Run(() => pk.Dispose());
+            await Task.Delay(50);
+            Assert.Equal(disposalsBefore, pk.NativeDisposals);
+
+            releaseRun.Set();
+            Assert.Equal("א\u05B8ב\u05B8", await inflight);
+            await disposeTask;
+
+            Assert.True(pk.NativeDisposals > disposalsBefore);
+            Assert.Throws<ObjectDisposedException>(() => pk.AddDiacritics("אב"));
+        }
+        finally
+        {
+            pk.Dispose();
+        }
+    }
+
+    [Fact]
+    public void PiperSynthesizer_refuses_PhonikudPhonemizer_for_espeak_voice()
+    {
+        var (pkModel, pkTok) = WriteSyntheticPhonikudAssets();
+        string espeakModel = InstallEspeakPiperVoice("en_US-lessac-medium");
+        using var pk = new PhonikudPhonemizer(pkModel, pkTok);
+
+        var ex = Assert.Throws<InvalidOperationException>(() => new PiperSynthesizer(espeakModel, pk));
+        Assert.Contains("Phonikud", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task EngineRegistry_StartCalibration_pins_Phonikud_and_VoiceRemove_unloads_retired_Phonikud_on_release()
+    {
+        InstallPhonikudPiperVoice("he_IL-shaul-phonikud", withCalibration: false);
+        InstallEspeakPiperVoice("en_US-lessac-medium");
+        var store = new PiperVoiceStore(Models);
+
+        long nowMs = 1_000;
+        bool phonikudLoaded = false;
+        int phonikudUnloads = 0;
+        var enteredCal = new ManualResetEventSlim(false);
+        var releaseCal = new ManualResetEventSlim(false);
+
+        var blockingSynth = new BlockingCalibrationSynth(22050, () =>
+        {
+            Volatile.Write(ref phonikudLoaded, true);
+            enteredCal.Set();
+            releaseCal.Wait(TimeSpan.FromSeconds(5));
+        });
+
+        using var registry = new EngineRegistry(
+            new StubSupertonic(),
+            store,
+            modelPath => modelPath.Contains("shaul", StringComparison.OrdinalIgnoreCase)
+                ? blockingSynth
+                : new CalibrationRecordingSynth(22050),
+            () => SpeechStateProbe.Idle,
+            _ => { },
+            maxResidentModelMb: () => 900,
+            idleUnloadSeconds: () => 300,
+            nowMs: () => nowMs,
+            startIdleTimer: false,
+            isPhonikudResident: () => Volatile.Read(ref phonikudLoaded),
+            tryUnloadPhonikud: () =>
+            {
+                if (!Volatile.Read(ref phonikudLoaded)) return false;
+                Volatile.Write(ref phonikudLoaded, false);
+                Interlocked.Increment(ref phonikudUnloads);
+                return true;
+            },
+            phonikudRamMb: () => Volatile.Read(ref phonikudLoaded) ? 640 : 0);
+
+        Assert.True(registry.StartCalibration("he_IL-shaul-phonikud"));
+        Assert.True(enteredCal.Wait(TimeSpan.FromSeconds(5)));
+
+        // Advance well past IdleUnloadSeconds while StartCalibration is in-flight -> MUST NOT unload Phonikud!
+        nowMs += 600_000;
+        registry.SweepIdleNow();
+        Assert.True(Volatile.Read(ref phonikudLoaded), "SweepIdleNow must not unload Phonikud during active StartCalibration!");
+        Assert.Equal(0, Volatile.Read(ref phonikudUnloads));
+
+        // Selecting another voice exceeding RAM budget while calibration holds Phonikud -> MUST NOT unload Phonikud!
+        Assert.Null(registry.Select("piper:en_US-lessac-medium").Error);
+        Assert.True(Volatile.Read(ref phonikudLoaded), "LRU eviction must not unload Phonikud during active StartCalibration!");
+
+        // Now simulate VoiceRemove cancelling calibration + calling UnloadVoice while calibration still unwinding.
+        registry.ForgetCalibration("he_IL-shaul-phonikud");
+        registry.UnloadVoice("piper:he_IL-shaul-phonikud");
+        // Still pinned until calibration exits:
+        Assert.True(Volatile.Read(ref phonikudLoaded));
+
+        // Let calibration unwind -> retired Phonikud MUST unload automatically once the last pin releases!
+        releaseCal.Set();
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (Volatile.Read(ref phonikudLoaded) && DateTime.UtcNow < deadline)
+            await Task.Delay(10);
+
+        Assert.False(Volatile.Read(ref phonikudLoaded), "Retired Phonikud must unload once cancelled calibration releases its pin!");
+        Assert.Equal(1, Volatile.Read(ref phonikudUnloads));
+    }
+
+    [Fact]
+    public void HostConfig_LanguageForVoice_resolves_custom_hyphenated_Phonikud_voice_name()
+    {
+        InstallPhonikudPiperVoice("shaul-phonikud");
+        var cfg = new HostConfig(Data, Models);
+        cfg.Reload(force: true);
+        Assert.Equal("he-IL", cfg.LanguageForVoice("piper:shaul-phonikud"));
+    }
+
+    private sealed class BlockingCalibrationSynth(int sampleRate, Action onFirstSynthesize) : ISynthesizer
+    {
+        private int _called;
+        public int SampleRate => sampleRate;
+
+        public short[] Synthesize(string text, SynthesisOptions options, CancellationToken cancellationToken = default)
+        {
+            if (Interlocked.Exchange(ref _called, 1) == 0)
+                onFirstSynthesize();
+            cancellationToken.ThrowIfCancellationRequested();
+            float scale = options is PiperOptions p ? p.LengthScale : 1.0f;
+            return new short[Math.Max(100, (int)(sampleRate * 2.0 * scale))];
+        }
+
+        public Task PreloadAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public void Dispose() { }
+    }
+
+    /// <summary>
+    /// Minimal valid ONNX IR v8 / opset 13 protobuf graph matching Phonikud's exact
+    /// input/output contract (<c>input_ids</c>, <c>attention_mask</c>, <c>token_type_ids</c> ->
+    /// <c>nikud_logits [1,S,29]</c>, <c>shin_logits [1,S,2]</c>, <c>additional_logits [1,S,3]</c>)
+    /// AND enforcing <c>S &lt;= maxSeqLen</c> via a real <c>Range</c> + <c>Gather</c> over a
+    /// <c>[maxSeqLen]</c> position table (just like BERT's position embedding table).
+    /// Always predicts Kamatz (class 11) and Shin (class 0) with no extra flags.
+    /// </summary>
+    private static class SyntheticPhonikudOnnx
+    {
+        private const int TensorFloat = 1;
+        private const int TensorInt64 = 7;
+
+        public static byte[] Build(int maxSeqLen = 2048)
+        {
+            var nikudBias = new float[29];
+            nikudBias[11] = 5.0f; // Kamatz (\u05B8)
+            float[] shinBias = [1.0f, 0.0f]; // Shin (\u05C1)
+            float[] addBias = [-1.0f, -1.0f, -1.0f];
+            var posTable = new float[maxSeqLen]; // all zeros
+
+            byte[][] initializers =
+            [
+                Int64Tensor("idx_one", [], [1]),
+                Int64Tensor("zero_scalar", [], [0]),
+                Int64Tensor("one_scalar", [], [1]),
+                Int64Tensor("axes_0_2", [2], [0, 2]),
+                FloatTensor("pos_table", [maxSeqLen], posTable),
+                FloatTensor("nikud_bias", [1, 1, 29], nikudBias),
+                FloatTensor("shin_bias", [1, 1, 2], shinBias),
+                FloatTensor("add_bias", [1, 1, 3], addBias),
+            ];
+
+            byte[][] nodes =
+            [
+                Node("Shape", ["input_ids"], ["shp"], "n_shape"),
+                Node("Gather", ["shp", "idx_one"], ["seq_len"], "n_seq"),
+                Node("Range", ["zero_scalar", "seq_len", "one_scalar"], ["pos_ids"], "n_range"),
+                Node("Gather", ["pos_table", "pos_ids"], ["pos_zero"], "n_pos_gather"),
+                Node("Unsqueeze", ["pos_zero", "axes_0_2"], ["pos_3d"], "n_unsq"),
+                Node("Add", ["pos_3d", "nikud_bias"], ["nikud_logits"], "n_nikud"),
+                Node("Add", ["pos_3d", "shin_bias"], ["shin_logits"], "n_shin"),
+                Node("Add", ["pos_3d", "add_bias"], ["additional_logits"], "n_add"),
+            ];
+
+            byte[][] inputs =
+            [
+                ValueInfo("input_ids", TensorInt64, [DimVal(1), DimParam("S")]),
+                ValueInfo("attention_mask", TensorInt64, [DimVal(1), DimParam("S")]),
+                ValueInfo("token_type_ids", TensorInt64, [DimVal(1), DimParam("S")]),
+            ];
+
+            byte[][] outputs =
+            [
+                ValueInfo("nikud_logits", TensorFloat, [DimVal(1), DimParam("S"), DimVal(29)]),
+                ValueInfo("shin_logits", TensorFloat, [DimVal(1), DimParam("S"), DimVal(2)]),
+                ValueInfo("additional_logits", TensorFloat, [DimVal(1), DimParam("S"), DimVal(3)]),
+            ];
+
+            var graphParts = new List<byte[]>();
+            foreach (var n in nodes) graphParts.Add(Bytes(1, n));
+            graphParts.Add(Str(2, "synthetic_phonikud"));
+            foreach (var init in initializers) graphParts.Add(Bytes(5, init));
+            foreach (var inp in inputs) graphParts.Add(Bytes(11, inp));
+            foreach (var outp in outputs) graphParts.Add(Bytes(12, outp));
+
+            return Concat(
+                Varint(1, 8),
+                Str(2, "vst-test"),
+                Bytes(7, Concat(graphParts.ToArray())),
+                Bytes(8, Varint(2, 13)));
+        }
+
+        private static byte[] Node(string op, string[] inputs, string[] outputs, string name)
+        {
+            var parts = new List<byte[]>();
+            foreach (string i in inputs) parts.Add(Str(1, i));
+            foreach (string o in outputs) parts.Add(Str(2, o));
+            parts.Add(Str(3, name));
+            parts.Add(Str(4, op));
+            return Concat(parts.ToArray());
+        }
+
+        private static byte[] FloatTensor(string name, long[] dims, float[] data)
+        {
+            var parts = new List<byte[]>();
+            foreach (long d in dims) parts.Add(Varint(1, (ulong)d));
+            parts.Add(Varint(2, TensorFloat));
+            parts.Add(Str(8, name));
+            parts.Add(Bytes(9, MemoryMarshal.AsBytes(data.AsSpan()).ToArray()));
+            return Concat(parts.ToArray());
+        }
+
+        private static byte[] Int64Tensor(string name, long[] dims, long[] data)
+        {
+            var parts = new List<byte[]>();
+            foreach (long d in dims) parts.Add(Varint(1, (ulong)d));
+            parts.Add(Varint(2, TensorInt64));
+            parts.Add(Str(8, name));
+            parts.Add(Bytes(9, MemoryMarshal.AsBytes(data.AsSpan()).ToArray()));
+            return Concat(parts.ToArray());
+        }
+
+        private static byte[] DimVal(long v) => Bytes(1, Varint(1, (ulong)v));
+        private static byte[] DimParam(string p) => Bytes(1, Str(2, p));
+
+        private static byte[] ValueInfo(string name, int elemType, byte[][] dims)
+        {
+            byte[] shape = Concat(dims);
+            byte[] tensorType = Concat(Varint(1, (ulong)elemType), Bytes(2, shape));
+            byte[] typeProto = Bytes(1, tensorType);
+            return Concat(Str(1, name), Bytes(2, typeProto));
+        }
+
+        private static byte[] Concat(params byte[][] parts) => parts.SelectMany(p => p).ToArray();
+
+        private static byte[] Raw(ulong v)
+        {
+            var bytes = new List<byte>();
+            do
+            {
+                byte b = (byte)(v & 0x7F);
+                v >>= 7;
+                if (v != 0) b |= 0x80;
+                bytes.Add(b);
+            } while (v != 0);
+            return bytes.ToArray();
+        }
+
+        private static byte[] Varint(int field, ulong value) => Concat(Raw((ulong)(field << 3)), Raw(value));
+        private static byte[] Bytes(int field, byte[] payload) =>
+            Concat(Raw((ulong)((field << 3) | 2)), Raw((ulong)payload.Length), payload);
+        private static byte[] Str(int field, string s) => Bytes(field, Encoding.UTF8.GetBytes(s));
     }
 }

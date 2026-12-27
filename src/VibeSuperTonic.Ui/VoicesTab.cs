@@ -297,7 +297,9 @@ public sealed class VoicesTab : UserControl
 
                 string? chosenTier = _quality.SelectedItem as string;
                 _quality.ItemsSource = tiers;
-                _quality.SelectedItem = chosenTier is not null && tiers.Contains(chosenTier) ? chosenTier : tiers[0];
+                _quality.SelectedItem = chosenTier is not null
+                    ? tiers.FirstOrDefault(t => string.Equals(t, chosenTier, StringComparison.OrdinalIgnoreCase)) ?? tiers[0]
+                    : tiers[0];
             }
             finally
             {
@@ -394,7 +396,7 @@ public sealed class VoicesTab : UserControl
         var shown = payload.Available.Where(v =>
             (engineFilter == "all engines" || string.Equals(v.Engine, engineFilter, StringComparison.OrdinalIgnoreCase)) &&
             (language == "all languages" || v.Language == language) &&
-            (quality == "any tier" || v.Quality == quality) &&
+            (quality == "any tier" || string.Equals(v.Quality, quality, StringComparison.OrdinalIgnoreCase)) &&
             (search.Length == 0
              || v.Id.Contains(search, StringComparison.OrdinalIgnoreCase)
              || (v.Language ?? "").Contains(search, StringComparison.OrdinalIgnoreCase)

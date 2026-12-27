@@ -42,6 +42,8 @@ import sys
 
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 SUPPORTED_PHONEME_TYPES = {"espeak", "phonikud"}
+FLOATING_REFS = ("/resolve/main/", "/resolve/master/", "/resolve/HEAD/")
+PHONIKUD_REQUIRED_FILES = {"phonikud-1.0.int8.onnx", "tokenizer.json"}
 
 
 def is_safe_segment(value):
@@ -60,14 +62,17 @@ def check_file_entry(owner, f, problems, expected_stem=None):
     url = f.get("url") or ""
     if not url.startswith("https://"):
         problems.append(f"{owner}/{name}: no https url")
-    if "/resolve/main/" in url:
-        problems.append(f"{owner}/{name}: url points at floating /resolve/main/ instead of a pinned revision")
+    for ref in FLOATING_REFS:
+        if ref in url:
+            problems.append(f"{owner}/{name}: url points at floating {ref} instead of a pinned revision")
 
     for mirror in f.get("mirrors") or []:
         if not isinstance(mirror, str) or not mirror.startswith("https://"):
             problems.append(f"{owner}/{name}: non-https mirror url {mirror!r}")
-        elif "/resolve/main/" in mirror:
-            problems.append(f"{owner}/{name}: mirror url points at floating /resolve/main/ instead of a pinned revision")
+        else:
+            for ref in FLOATING_REFS:
+                if ref in mirror:
+                    problems.append(f"{owner}/{name}: mirror url points at floating {ref} instead of a pinned revision")
 
     if not isinstance(f.get("bytes"), int) or f["bytes"] <= 0:
         problems.append(f"{owner}/{name}: no size")
@@ -111,8 +116,22 @@ def main():
         dep_files = dep.get("files") or []
         if not dep_files:
             problems.append(f"sharedDependencies[{dep_id!r}]: lists no files")
+        dep_file_names = set()
         for f in dep_files:
             check_file_entry(f"shared:{dep_id}", f, problems)
+            fname = f.get("name") or ""
+            if fname in dep_file_names:
+                problems.append(f"sharedDependencies[{dep_id!r}]: duplicate file {fname!r}")
+            dep_file_names.add(fname)
+        if dep_id.lower() == "phonikud":
+            if folder != "phonikud":
+                problems.append(
+                    f"sharedDependencies[{dep_id!r}]: folder must be 'phonikud' (got {folder!r}) "
+                    "to match PhonikudAssets.FolderName")
+            missing = sorted(PHONIKUD_REQUIRED_FILES - dep_file_names)
+            if missing:
+                problems.append(
+                    f"sharedDependencies[{dep_id!r}]: missing required Phonikud file(s): {', '.join(missing)}")
 
     if not voices:
         problems.append("the catalog lists no voices")

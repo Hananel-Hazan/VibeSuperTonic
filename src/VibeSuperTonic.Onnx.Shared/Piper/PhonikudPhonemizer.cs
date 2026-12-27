@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
 using Microsoft.ML.OnnxRuntime;
@@ -336,12 +337,54 @@ public sealed class PhonikudPhonemizer : IPhonemizer, IDisposable
             }
             else
             {
-                for (int i = 0; i < chunk.Length; i += MaxContextLength)
-                    result.Add(chunk.Substring(i, Math.Min(MaxContextLength, chunk.Length - i)));
+                int i = 0;
+                while (i < chunk.Length)
+                {
+                    int take = Math.Min(MaxContextLength, chunk.Length - i);
+                    int end = i + take;
+                    if (end < chunk.Length)
+                    {
+                        // Never split a UTF-16 surrogate pair across chunk boundaries.
+                        if (char.IsHighSurrogate(chunk[end - 1]) && char.IsLowSurrogate(chunk[end]))
+                            end--;
+
+                        // Keep combining marks (e.g. Hebrew niqqud) attached to their base character.
+                        if (end > i && end < chunk.Length && IsCombiningMark(chunk[end]))
+                        {
+                            int cut = end;
+                            while (cut > i && IsCombiningMark(chunk[cut - 1]))
+                                cut--;
+                            if (cut > i)
+                            {
+                                int baseStart = cut - 1;
+                                if (baseStart > i
+                                    && char.IsLowSurrogate(chunk[baseStart])
+                                    && char.IsHighSurrogate(chunk[baseStart - 1]))
+                                {
+                                    baseStart--;
+                                }
+                                if (baseStart > i)
+                                    end = baseStart;
+                            }
+                        }
+
+                        // Guarantee forward progress on pathological >2046-mark sequences.
+                        if (end <= i)
+                            end = i + take;
+                    }
+
+                    result.Add(chunk.Substring(i, end - i));
+                    i = end;
+                }
             }
         }
         return result;
     }
+
+    private static bool IsCombiningMark(char c) =>
+        CharUnicodeInfo.GetUnicodeCategory(c) is UnicodeCategory.NonSpacingMark
+            or UnicodeCategory.SpacingCombiningMark
+            or UnicodeCategory.EnclosingMark;
 
     /// <summary>
     /// Release the resident ONNX session when idle (no in-flight inference calls).
@@ -389,111 +432,14 @@ public sealed class PhonikudPhonemizer : IPhonemizer, IDisposable
         if (sentence.Length == 0) return "";
 
         var (holder, session, tokenizer) = AcquireSessionAndTokenizer(cancellationToken);
-        var (runOptions, registration) = OrtDrainGate.CreateRunOptions(cancellationToken);
-        using var _1 = runOptions;
-        using var _2 = registration;
-
         try
         {
-            BeforeRunForTest?.Invoke();
+            var (runOptions, registration) = OrtDrainGate.CreateRunOptions(cancellationToken);
+            using var _1 = runOptions;
+            using var _2 = registration;
 
-            var tokens = tokenizer.EncodeWithOffsets(sentence, addSpecialTokens: true);
-            int seqLen = tokens.Count;
-            if (seqLen == 0) return sentence;
-
-            var inputIds = new long[seqLen];
-            var attentionMask = new long[seqLen];
-            var tokenTypeIds = new long[seqLen];
-            for (int i = 0; i < seqLen; i++)
-            {
-                inputIds[i] = tokens[i].Id;
-                attentionMask[i] = 1;
-                tokenTypeIds[i] = 0;
-            }
-
-            var inputs = new List<NamedOnnxValue>(3)
-            {
-                NamedOnnxValue.CreateFromTensor("input_ids", new DenseTensor<long>(inputIds, [1, seqLen])),
-                NamedOnnxValue.CreateFromTensor("attention_mask", new DenseTensor<long>(attentionMask, [1, seqLen])),
-                NamedOnnxValue.CreateFromTensor("token_type_ids", new DenseTensor<long>(tokenTypeIds, [1, seqLen])),
-            };
-
-            cancellationToken.ThrowIfCancellationRequested();
-            using var results = session.Run(inputs, holder.OutputNames, runOptions);
-            cancellationToken.ThrowIfCancellationRequested();
-
-            ReadOnlySpan<float> nikudLogits = GetTensorSpan(results[holder.NikudIndex]);
-            ReadOnlySpan<float> shinLogits = GetTensorSpan(results[holder.ShinIndex]);
-            ReadOnlySpan<float> addLogits = GetTensorSpan(results[holder.AdditionalIndex]);
-
-            int nikudClasses = NikudClasses.Length; // 29
-            int shinClasses = ShinClasses.Length;   // 2
-            const int addClasses = 3;
-
-            var sb = new StringBuilder(sentence.Length * 3);
-            int prevIndex = 0;
-
-            for (int idx = 0; idx < seqLen; idx++)
-            {
-                var tok = tokens[idx];
-                if (tok.Start < 0 || tok.End < tok.Start || tok.Start < prevIndex)
-                    continue;
-
-                if (tok.Start > prevIndex)
-                    sb.Append(sentence, prevIndex, tok.Start - prevIndex);
-
-                if (tok.End - tok.Start != 1)
-                    continue;
-
-                char ch = sentence[tok.Start];
-                prevIndex = tok.End;
-
-                if (ch < 'א' || ch > 'ת')
-                {
-                    sb.Append(ch);
-                    continue;
-                }
-
-                int nikudPred = ArgMax(nikudLogits.Slice(idx * nikudClasses, nikudClasses));
-                int shinPred = ArgMax(shinLogits.Slice(idx * shinClasses, shinClasses));
-
-                string nikud = NikudClasses[nikudPred];
-                string shin = ch == 'ש' ? ShinClasses[shinPred] : "";
-
-                if (nikud == MatLectToken)
-                {
-                    if (ch is not ('א' or 'ו' or 'י'))
-                    {
-                        nikud = "";
-                    }
-                    else if (markMatresLectionis is not null)
-                    {
-                        nikud = markMatresLectionis;
-                    }
-                    else
-                    {
-                        sb.Append(ch);
-                        continue;
-                    }
-                }
-
-                int addBase = idx * addClasses;
-                bool hasStress = addLogits[addBase] > 0f;
-                bool hasVocalShva = addLogits[addBase + 1] > 0f;
-                bool hasPrefix = addLogits[addBase + 2] > 0f;
-
-                sb.Append(ch);
-                if (shin.Length > 0) sb.Append(shin);
-                if (nikud.Length > 0) sb.Append(nikud);
-                if (hasStress) sb.Append(StressChar);
-                if (hasVocalShva) sb.Append(VocalShvaChar);
-                if (hasPrefix) sb.Append(PrefixChar);
-            }
-
-            if (prevIndex < sentence.Length)
-                sb.Append(sentence, prevIndex, sentence.Length - prevIndex);
-
-            return sb.ToString();
+            return PredictSentenceWithSession(
+                holder, session, tokenizer, sentence, markMatresLectionis, runOptions, cancellationToken);
         }
         catch (OnnxRuntimeException) when (cancellationToken.IsCancellationRequested)
         {
@@ -503,6 +449,150 @@ public sealed class PhonikudPhonemizer : IPhonemizer, IDisposable
         {
             holder.Release();
         }
+    }
+
+    private string PredictSentenceWithSession(
+        SessionHolder holder,
+        InferenceSession session,
+        WordPieceTokenizer tokenizer,
+        string sentence,
+        string? markMatresLectionis,
+        RunOptions runOptions,
+        CancellationToken cancellationToken)
+    {
+        const int maxSequenceTokens = MaxContextLength + 2; // 2048 including [CLS] and [SEP]
+        cancellationToken.ThrowIfCancellationRequested();
+        var tokens = tokenizer.EncodeWithOffsets(sentence, addSpecialTokens: true);
+        int seqLen = tokens.Count;
+        if (seqLen == 0) return sentence;
+
+        // NFKC compatibility expansion (e.g. ligatures like U+FB01 'ﬁ' -> "fi" or U+FDFA)
+        // can expand a <=2046 UTF-16 chunk past BERT's 2048-token position embedding table.
+        // Sub-chunk cleanly on a safe UTF-16 boundary so ONNX Run never overflows Gather bounds.
+        if (seqLen > maxSequenceTokens)
+        {
+            if (sentence.Length <= 1)
+                return sentence;
+
+            int mid = sentence.Length / 2;
+            if (mid > 0 && mid < sentence.Length
+                && char.IsHighSurrogate(sentence[mid - 1])
+                && char.IsLowSurrogate(sentence[mid]))
+            {
+                mid = mid > 1 ? mid - 1 : mid + 1;
+            }
+            if (mid <= 0 || mid >= sentence.Length)
+                return sentence;
+
+            string left = PredictSentenceWithSession(
+                holder, session, tokenizer, sentence[..mid], markMatresLectionis, runOptions, cancellationToken);
+            string right = PredictSentenceWithSession(
+                holder, session, tokenizer, sentence[mid..], markMatresLectionis, runOptions, cancellationToken);
+            return left + right;
+        }
+
+        BeforeRunForTest?.Invoke();
+
+        var inputIds = new long[seqLen];
+        var attentionMask = new long[seqLen];
+        var tokenTypeIds = new long[seqLen];
+        for (int i = 0; i < seqLen; i++)
+        {
+            inputIds[i] = tokens[i].Id;
+            attentionMask[i] = 1;
+            tokenTypeIds[i] = 0;
+        }
+
+        var inputs = new List<NamedOnnxValue>(3)
+        {
+            NamedOnnxValue.CreateFromTensor("input_ids", new DenseTensor<long>(inputIds, [1, seqLen])),
+            NamedOnnxValue.CreateFromTensor("attention_mask", new DenseTensor<long>(attentionMask, [1, seqLen])),
+            NamedOnnxValue.CreateFromTensor("token_type_ids", new DenseTensor<long>(tokenTypeIds, [1, seqLen])),
+        };
+
+        cancellationToken.ThrowIfCancellationRequested();
+        using var results = session.Run(inputs, holder.OutputNames, runOptions);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        ReadOnlySpan<float> nikudLogits = GetTensorSpan(results[holder.NikudIndex]);
+        ReadOnlySpan<float> shinLogits = GetTensorSpan(results[holder.ShinIndex]);
+        ReadOnlySpan<float> addLogits = GetTensorSpan(results[holder.AdditionalIndex]);
+
+        int nikudClasses = NikudClasses.Length; // 29
+        int shinClasses = ShinClasses.Length;   // 2
+        const int addClasses = 3;
+
+        var sb = new StringBuilder(sentence.Length * 3);
+        int prevIndex = 0;
+
+        for (int idx = 0; idx < seqLen; idx++)
+        {
+            var tok = tokens[idx];
+            if (tok.Start < 0 || tok.End < tok.Start || tok.Start < prevIndex)
+                continue;
+
+            if (tok.Start > prevIndex)
+            {
+                sb.Append(sentence, prevIndex, tok.Start - prevIndex);
+                prevIndex = tok.Start;
+            }
+
+            if (tok.End - tok.Start != 1)
+            {
+                sb.Append(sentence, tok.Start, tok.End - tok.Start);
+                prevIndex = tok.End;
+                continue;
+            }
+
+            char ch = sentence[tok.Start];
+            prevIndex = tok.End;
+
+            if (ch < 'א' || ch > 'ת')
+            {
+                sb.Append(ch);
+                continue;
+            }
+
+            int nikudPred = ArgMax(nikudLogits.Slice(idx * nikudClasses, nikudClasses));
+            int shinPred = ArgMax(shinLogits.Slice(idx * shinClasses, shinClasses));
+
+            string nikud = NikudClasses[nikudPred];
+            string shin = ch == 'ש' ? ShinClasses[shinPred] : "";
+
+            if (nikud == MatLectToken)
+            {
+                if (ch is not ('א' or 'ו' or 'י'))
+                {
+                    nikud = "";
+                }
+                else if (markMatresLectionis is not null)
+                {
+                    nikud = markMatresLectionis;
+                }
+                else
+                {
+                    sb.Append(ch);
+                    continue;
+                }
+            }
+
+            int addBase = idx * addClasses;
+            bool hasStress = addLogits[addBase] > 0f;
+            bool hasVocalShva = addLogits[addBase + 1] > 0f;
+            bool hasPrefix = addLogits[addBase + 2] > 0f;
+
+            sb.Append(ch);
+            if (shin.Length > 0) sb.Append(shin);
+            if (nikud.Length > 0) sb.Append(nikud);
+            if (hasStress) sb.Append(StressChar);
+            if (hasVocalShva) sb.Append(VocalShvaChar);
+            if (hasPrefix) sb.Append(PrefixChar);
+        }
+
+        if (prevIndex < sentence.Length)
+            sb.Append(sentence, prevIndex, sentence.Length - prevIndex);
+
+        return sb.ToString();
     }
 
     private (SessionHolder Holder, InferenceSession Session, WordPieceTokenizer Tokenizer) AcquireSessionAndTokenizer(
