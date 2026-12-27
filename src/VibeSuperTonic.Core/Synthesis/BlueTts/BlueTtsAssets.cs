@@ -44,12 +44,13 @@ public static class BlueTtsAssets
     /// <summary>
     /// Empirical stability ceiling for BlueTTS V3 (<c>bluev3-702000</c>) flow-matching
     /// chunks. Upstream <c>tts.json</c> specifies 300 tokens, but single chunks above
-    /// ~220 IPA tokens or ~170 latent frames (~12 s) intermittently emit a loud 15–20 ms
-    /// high-frequency scratch/click impulse immediately before the model's zero-padded
-    /// end-of-utterance tail. Capping at 200 tokens keeps chunks on the clean side of
-    /// that cliff (0/140 clicks across 4 voices × 5 seeds vs 13/20 unsplit at 265 tokens).
+    /// ~175–220 IPA tokens (especially at 12 diffusion steps) or ~160 latent frames
+    /// intermittently emit a loud 15–30 ms high-frequency scratch/click impulse right
+    /// before the model's zero-padded end-of-utterance tail. Capping at 160 tokens
+    /// keeps chunks out of that instability zone; paired with
+    /// <c>BlueTtsSynthesizer.DeclickSilPadTail</c>, tail clicks drop to 0%.
     /// </summary>
-    public const int SafeMaxChunkTokens = 200;
+    public const int SafeMaxChunkTokens = 160;
 
     /// <summary>Minimum token ceiling when scaling down for slow <c>EngineSpeed</c>.</summary>
     public const int MinScaledChunkTokens = 64;

@@ -771,6 +771,62 @@ public sealed class Stage4BlueTtsDaemonTests : IDisposable
         Assert.True(toneEnergyA > 100f);
     }
 
+    [Fact]
+    public void BlueTtsSynthesizer_DeclickSilPadTail_suppresses_wall_burst_and_preserves_clean_sibilants()
+    {
+        const int sr = 44100;
+        const int f10 = sr / 100; // 441 samples
+
+        // Case 1: Clean speech + low-freq DC wander valley + 20 ms high-freq scratch burst right at SIL_PAD wall.
+        var burstWav = new float[100 * f10]; // 1.0 s total; 600 ms active + 400 ms SIL_PAD
+        int endNZ = 60 * f10 - 1;
+        // Normal voiced speech (0..540 ms)
+        for (int i = 0; i < 54 * f10; i++)
+            burstWav[i] = 0.25f * MathF.Sin(2f * MathF.PI * 220f * i / sr);
+        // Low-derivative DC wander valley (540..580 ms, mimics tok_150 seed=16)
+        for (int i = 54 * f10; i < 58 * f10; i++)
+            burstWav[i] = 0.04f;
+        // 20 ms high-frequency scratch impulse right before exact-zero SIL_PAD (580..600 ms)
+        for (int i = 58 * f10; i <= endNZ; i++)
+            burstWav[i] = ((i % 3) == 0 ? 0.4f : -0.35f);
+
+        bool suppressed = BlueTtsSynthesizer.DeclickSilPadTail(burstWav, sr);
+        Assert.True(suppressed);
+        // Entire burst region (580..600 ms) must now be zero, and the preceding sample cleanly tapered.
+        for (int i = 58 * f10; i <= endNZ; i++)
+            Assert.Equal(0f, burstWav[i]);
+        Assert.True(MathF.Abs(burstWav[58 * f10 - 1]) < 0.005f);
+        // Earlier speech (300 ms) untouched.
+        Assert.True(MathF.Abs(burstWav[30 * f10 + 10]) > 0.05f);
+
+        // Case 2: Clean continuous trailing sibilant ('s'/'sh') decaying into SIL_PAD must NOT trigger suppression.
+        var sibilantWav = new float[100 * f10];
+        for (int i = 0; i < 52 * f10; i++)
+            sibilantWav[i] = 0.2f * MathF.Sin(2f * MathF.PI * 220f * i / sr);
+        // 120 ms continuous sibilant (440..560 ms) followed by 40 ms clean decay (560..600 ms)
+        for (int i = 44 * f10; i < 56 * f10; i++)
+            sibilantWav[i] = ((i % 3) == 0 ? 0.25f : -0.25f);
+        for (int i = 56 * f10; i <= endNZ; i++)
+            sibilantWav[i] = 0.02f * (1f - (float)(i - 56 * f10) / (4 * f10));
+
+        bool falseTrigger = BlueTtsSynthesizer.DeclickSilPadTail(sibilantWav, sr);
+        Assert.False(falseTrigger);
+        // Clean boundary step tapered cleanly to 0 at endNZ.
+        Assert.True(MathF.Abs(sibilantWav[endNZ]) < 1e-4f);
+    }
+
+    [Fact]
+    public void BlueTtsSynthesizer_NormalizePauseColonsForInference_replaces_ascii_colon_and_keeps_ipa_length_mark()
+    {
+        string ipa = "maɪ ɹˌɛkəməndˈeɪʃən: jˈɛs, ˈɔːlwˌeɪz, bᵻkˈɔːz.";
+        string norm = BlueTtsSynthesizer.NormalizePauseColonsForInference(ipa);
+        Assert.DoesNotContain(":", norm);
+        Assert.Contains("ɹˌɛkəməndˈeɪʃən, jˈɛs,", norm);
+        // IPA long-vowel U+02D0 ('ː') MUST stay untouched!
+        Assert.Contains("ˈɔːlwˌeɪz", norm);
+        Assert.Contains("bᵻkˈɔːz", norm);
+    }
+
     private sealed class FakeHebrewPhonemizer : IBlueTtsHebrewPhonemizer
     {
         public bool Loaded { get; set; }

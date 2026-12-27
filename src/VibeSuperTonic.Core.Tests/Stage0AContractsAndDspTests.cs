@@ -438,6 +438,32 @@ public sealed class Stage0AContractsAndDspTests
         Assert.Equal(5000 + processed.WordTimings[1].StartFrame, events[2].Frame);
     }
 
+    [Fact]
+    public void ChunkPostProcessor_tapers_trimmed_non_zero_edges_to_zero_without_altering_untrimmed_edges()
+    {
+        const int sr = 44100;
+        const int f10 = sr / 100;
+        // 500 ms low-level non-zero DC wander (260 < SilenceRms=327) + 200 ms speech + 500 ms DC wander (260)
+        var pcm = new short[120 * f10];
+        for (int i = 0; i < pcm.Length; i++) pcm[i] = 260;
+        for (int i = 50 * f10; i < 70 * f10; i++)
+            pcm[i] = (short)(12000 * Math.Sin(2 * Math.PI * 300.0 * i / sr));
+
+        short[] trimmed = ChunkPostProcessor.Process(
+            pcm, sr, sr, stretchFactor: 1.0, pitchSemitones: 0.0, gain: 1.0f,
+            keepLeadMs: 100, keepTrailMs: 100);
+        Assert.True(trimmed.Length < pcm.Length);
+        // Both trimmed edges must taper cleanly to ~0 (no 260-unit step click into inter-chunk silence).
+        Assert.Equal(0, trimmed[0]);
+        Assert.Equal(0, trimmed[^1]);
+
+        short[] untrimmed = ChunkPostProcessor.Process(
+            pcm, sr, sr, stretchFactor: 1.0, pitchSemitones: 0.0, gain: 1.0f,
+            keepLeadMs: -1, keepTrailMs: -1);
+        Assert.Equal(260, untrimmed[0]);
+        Assert.Equal(260, untrimmed[^1]);
+    }
+
     // =========================================================================
     // 5. StreamingChunkPostProcessor (Click-Free Seams, Parity & Holdback)
     // =========================================================================

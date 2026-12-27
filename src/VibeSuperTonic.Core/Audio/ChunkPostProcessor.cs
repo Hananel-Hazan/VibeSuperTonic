@@ -120,6 +120,34 @@ public static class ChunkPostProcessor
 
         SpeechRate.ApplyGain(result, gain);
 
+        // Apply a short 3 ms cosine taper ONLY on edges that EdgeSilence actually trimmed,
+        // so cutting inside non-zero DC wander/room tone never creates a step click against
+        // InterChunkSilenceMs or the adjacent chunk (untouched when keepLeadMs/keepTrailMs < 0).
+        int outRate = targetRate > 0 ? targetRate : sourceRate;
+        if (result.Length > 0 && outRate > 0)
+        {
+            bool trimmedLead = trimStart > 0;
+            bool trimmedTrail = (trimStart + trimLen) < pcm.Length;
+            int fadeSamples = Math.Min(Math.Max(1, outRate * 3 / 1000), result.Length / 2);
+            if (trimmedLead && fadeSamples > 0)
+            {
+                for (int k = 0; k < fadeSamples; k++)
+                {
+                    double w = 0.5 * (1.0 - Math.Cos(Math.PI * k / fadeSamples));
+                    result[k] = (short)Math.Clamp(Math.Round(result[k] * w), short.MinValue, short.MaxValue);
+                }
+            }
+            if (trimmedTrail && fadeSamples > 0)
+            {
+                int endBase = result.Length - fadeSamples;
+                for (int k = 0; k < fadeSamples; k++)
+                {
+                    double w = 0.5 * (1.0 + Math.Cos(Math.PI * (k + 1) / fadeSamples));
+                    result[endBase + k] = (short)Math.Clamp(Math.Round(result[endBase + k] * w), short.MinValue, short.MaxValue);
+                }
+            }
+        }
+
         IReadOnlyList<WordTiming>? mapped = wordTimings is null
             ? null
             : TransformWordTimings(wordTimings, trimStart, trimLen, result.Length);
