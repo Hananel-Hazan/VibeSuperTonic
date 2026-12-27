@@ -78,7 +78,8 @@ internal sealed class ExportTab : UserControl
         var grid = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
-            Height = 168,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 4,
             RowCount = 4,
             Padding = new Padding(4),

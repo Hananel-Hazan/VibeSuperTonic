@@ -2,6 +2,7 @@ using System.Windows.Forms;
 using VibeSuperTonic.Core.Audio;
 using VibeSuperTonic.Core.Settings;
 using VibeSuperTonic.Core.Synthesis;
+using VibeSuperTonic.Core.Synthesis.BlueTts;
 using VibeSuperTonic.Launcher.Host;
 
 namespace VibeSuperTonic.Launcher.Ui;
@@ -99,7 +100,7 @@ internal sealed class TuneTab : UserControl
         _scope.SelectedIndexChanged += (_, _) => LoadFromSettings();
         scopeRow.Controls.Add(_scope, 1, 0);
 
-        _clearOverrides = new Button { Text = "Clear all engine & voice overrides", AutoSize = true, Anchor = AnchorStyles.Right, Margin = new Padding(0, 4, 8, 0) };
+        _clearOverrides = new Button { Text = "Clear all engine && voice overrides", AutoSize = true, Anchor = AnchorStyles.Right, Margin = new Padding(0, 4, 8, 0) };
         _clearOverrides.Click += (_, _) =>
         {
             var s = EngineSettingsRegistry.Load();
@@ -150,8 +151,8 @@ internal sealed class TuneTab : UserControl
         _precision.SelectedIndex = 0;
         body.Controls.Add(_precision, 1, row++);
 
-        (_cfgScale, _cfgScaleLabel) = AddSliderRow(body, row++, "CFG guidance (BlueTTS)", 10, 50, 30, helpText:
-            "Classifier-free guidance scale for BlueTTS V3 (1.0 – 5.0, default 3.0). Higher = crisper articulation.");
+        (_cfgScale, _cfgScaleLabel) = AddSliderRow(body, row++, "CFG guidance (BlueTTS)", 10, 80, (int)Math.Round(BlueTtsAssets.DefaultCfgScale * 10f), helpText:
+            $"Classifier-free guidance scale for BlueTTS V3 (1.0 – 8.0, default {BlueTtsAssets.DefaultCfgScale:F1}). Higher = crisper articulation.");
 
         body.Controls.Add(new Label { Text = "Default voice", AutoSize = true, Margin = new Padding(0, 8, 12, 0) }, 0, row);
         _defaultVoice = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 300 };
@@ -336,7 +337,7 @@ internal sealed class TuneTab : UserControl
             _dspRate.Value     = Math.Clamp((int)Math.Round(target.DspRate * 100), _dspRate.Minimum, _dspRate.Maximum);
             _pitch.Value       = Math.Clamp((int)Math.Round((target.PitchSemitones ?? 0f) * 2f), _pitch.Minimum, _pitch.Maximum);
             _volumeTrim.Value  = Math.Clamp((int)Math.Round(target.VolumeTrimDb), _volumeTrim.Minimum, _volumeTrim.Maximum);
-            _cfgScale.Value    = Math.Clamp((int)Math.Round((target.CfgScale ?? 3.0f) * 10f), _cfgScale.Minimum, _cfgScale.Maximum);
+            _cfgScale.Value    = Math.Clamp((int)Math.Round((target.CfgScale ?? BlueTtsAssets.DefaultCfgScale) * 10f), _cfgScale.Minimum, _cfgScale.Maximum);
 
             _precision.SelectedIndex = (target.Precision ?? "").Trim().ToLowerInvariant() switch
             {
@@ -419,7 +420,7 @@ internal sealed class TuneTab : UserControl
         snapshot.PitchSemitones = Math.Abs(pitchSemitones) < 0.0001f ? null : pitchSemitones;
         snapshot.VolumeTrimDb = _volumeTrim.Value;
         snapshot.Precision = precisionVal;
-        snapshot.CfgScale = Math.Abs(cfgVal - 3.0f) < 0.01f ? null : cfgVal;
+        snapshot.CfgScale = Math.Abs(cfgVal - BlueTtsAssets.DefaultCfgScale) < 0.01f ? null : cfgVal;
         if (_voices.Count > 0 && _defaultVoice.SelectedIndex >= 0 && _defaultVoice.SelectedIndex < _voices.Count)
             snapshot.DefaultVoice = _voices[_defaultVoice.SelectedIndex].QualifiedId;
         snapshot.Language = (_language.SelectedItem as LanguageOption)?.Code ?? SupertonicLanguages.Default;

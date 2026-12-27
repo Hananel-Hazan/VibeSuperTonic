@@ -31,6 +31,26 @@ if (-not $OutDir) { $OutDir = Join-Path $root 'build\polyg2p-win-out' }
 function Step($msg) { Write-Host "`n>>> $msg" -ForegroundColor Cyan }
 function Info($msg) { Write-Host "    $msg" }
 
+# Windows PowerShell 5.1 promotes native stderr lines to terminating errors when
+# $ErrorActionPreference = 'Stop' and the caller merges stderr (2>&1 | Tee-Object).
+# git, rustup, and cargo write normal progress to stderr, so run them under
+# Continue and fail strictly on non-zero $LASTEXITCODE.
+function Invoke-Native([string]$Exe, [string[]]$ArgList, [switch]$AllowFailure) {
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $global:LASTEXITCODE = 0
+        & $Exe @ArgList
+        $rc = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+    if (-not $AllowFailure -and $rc -ne 0) {
+        throw "$Exe $($ArgList -join ' ') failed with exit code $rc"
+    }
+    return $rc
+}
+
 foreach ($tool in 'cargo', 'rustc', 'rustup', 'git') {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
         throw "$tool is required on PATH to build polyg2p.dll"
@@ -68,15 +88,11 @@ if ($Clean) {
 # ------------------------------------------------------------------ source (LICENSE + NOTICE)
 Step "Verifying maxmelichov/polyg2p source at $Pin"
 if (-not (Test-Path -LiteralPath (Join-Path $srcDir '.git'))) {
-    & git clone --filter=blob:none $RepoUrl $srcDir
-    if ($LASTEXITCODE) { throw "git clone $RepoUrl failed" }
+    Invoke-Native 'git' @('clone', '--filter=blob:none', $RepoUrl, $srcDir) | Out-Null
 }
-& git -C $srcDir checkout -q $Pin 2>$null
-if ($LASTEXITCODE) {
-    & git -C $srcDir fetch -q origin $Pin
-    if ($LASTEXITCODE) { throw "git fetch $Pin failed" }
-    & git -C $srcDir checkout -q $Pin
-    if ($LASTEXITCODE) { throw "git checkout $Pin failed" }
+if ((Invoke-Native 'git' @('-C', $srcDir, 'checkout', '-q', $Pin) -AllowFailure) -ne 0) {
+    Invoke-Native 'git' @('-C', $srcDir, 'fetch', '-q', 'origin', $Pin) | Out-Null
+    Invoke-Native 'git' @('-C', $srcDir, 'checkout', '-q', $Pin) | Out-Null
 }
 $fullSha = (& git -C $srcDir rev-parse HEAD)
 if ($LASTEXITCODE) { throw "git rev-parse HEAD failed in $srcDir" }
@@ -105,8 +121,7 @@ $installedTargets = $installedTargetsList -join "`n"
 foreach ($t in $targets) {
     if ($installedTargets -notmatch [regex]::Escape($t.Triple)) {
         Info "installing target $($t.Triple)…"
-        & rustup target add $t.Triple
-        if ($LASTEXITCODE) { throw "rustup target add $($t.Triple) failed" }
+        Invoke-Native 'rustup' @('target', 'add', $t.Triple) | Out-Null
     }
 }
 
@@ -197,13 +212,14 @@ $sizeMap = @{}
 # ------------------------------------------------------------------ build & verify
 foreach ($t in $targets) {
     Step "Building polyg2p.dll ($($t.Arch) / $($t.Triple))"
-    & cargo build `
-        --manifest-path $tomlPath `
-        --release `
-        --locked `
-        --target $t.Triple `
-        --target-dir $targetDir
-    if ($LASTEXITCODE) { throw "cargo build for $($t.Triple) failed" }
+    Invoke-Native 'cargo' @(
+        'build',
+        '--manifest-path', $tomlPath,
+        '--release',
+        '--locked',
+        '--target', $t.Triple,
+        '--target-dir', $targetDir
+    ) | Out-Null
 
     $builtDll = Join-Path $targetDir "$($t.Triple)\release\polyg2p.dll"
     if (-not (Test-Path -LiteralPath $builtDll)) {
@@ -235,7 +251,8 @@ foreach ($t in $targets) {
 if ([Environment]::Is64BitProcess) {
     Step "Running live C-ABI behavioural probe on x64\polyg2p.dll"
     $x64DllPath = Join-Path $x64Out 'polyg2p.dll'
-    Add-Type -TypeDefinition @"
+    if (-not ([System.Management.Automation.PSTypeName]'Polyg2pBuildProbe').Type) {
+        Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -258,36 +275,49 @@ public static class Polyg2pBuildProbe
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void DestroyFn(IntPtr handle);
 
+    private static string PtrToUtf8(IntPtr ptr)
+    {
+        if (ptr == IntPtr.Zero) return "";
+        int len = 0;
+        while (Marshal.ReadByte(ptr, len) != 0) len++;
+        if (len == 0) return "";
+        byte[] buf = new byte[len];
+        Marshal.Copy(ptr, buf, 0, len);
+        return Encoding.UTF8.GetString(buf);
+    }
+
     public static void Verify(string dllPath)
     {
         IntPtr lib = LoadLibrary(dllPath);
         if (lib == IntPtr.Zero) throw new InvalidOperationException("LoadLibrary failed: " + Marshal.GetLastWin32Error());
         try
         {
-            var create = Marshal.GetDelegateForFunctionPointer<CreateFn>(GetProcAddress(lib, "polyg2p_create"));
-            var phonemize = Marshal.GetDelegateForFunctionPointer<PhonemizeFn>(GetProcAddress(lib, "polyg2p_phonemize"));
-            var freeStr = Marshal.GetDelegateForFunctionPointer<FreeFn>(GetProcAddress(lib, "polyg2p_free_string"));
-            var destroy = Marshal.GetDelegateForFunctionPointer<DestroyFn>(GetProcAddress(lib, "polyg2p_destroy"));
+            CreateFn create = (CreateFn)Marshal.GetDelegateForFunctionPointer(GetProcAddress(lib, "polyg2p_create"), typeof(CreateFn));
+            PhonemizeFn phonemize = (PhonemizeFn)Marshal.GetDelegateForFunctionPointer(GetProcAddress(lib, "polyg2p_phonemize"), typeof(PhonemizeFn));
+            FreeFn freeStr = (FreeFn)Marshal.GetDelegateForFunctionPointer(GetProcAddress(lib, "polyg2p_free_string"), typeof(FreeFn));
+            DestroyFn destroy = (DestroyFn)Marshal.GetDelegateForFunctionPointer(GetProcAddress(lib, "polyg2p_destroy"), typeof(DestroyFn));
 
             IntPtr h = create(IntPtr.Zero);
             if (h == IntPtr.Zero) throw new InvalidOperationException("polyg2p_create(NULL) returned NULL");
             try
             {
-                var cases = new (string Lang, string Text)[]
+                string[][] cases = new string[][]
                 {
-                    ("en", "Hello world."),
-                    ("es", "Hola mundo."),
-                    ("de", "Guten Tag."),
-                    ("it", "Ciao mondo."),
-                    ("ru", "Привет мир."),
+                    new string[] { "en", "Hello world." },
+                    new string[] { "es", "Hola mundo." },
+                    new string[] { "de", "Guten Tag." },
+                    new string[] { "it", "Ciao mondo." },
+                    new string[] { "ru", "\u041F\u0440\u0438\u0432\u0435\u0442 \u043C\u0438\u0440." },
                 };
-                foreach (var (lang, text) in cases)
+                for (int i = 0; i < cases.Length; i++)
                 {
+                    string lang = cases[i][0];
+                    string text = cases[i][1];
                     byte[] tb = Encoding.UTF8.GetBytes(text + "\0");
                     byte[] lb = Encoding.UTF8.GetBytes(lang + "\0");
                     IntPtr res = phonemize(h, tb, lb);
                     if (res == IntPtr.Zero) throw new InvalidOperationException("polyg2p_phonemize returned NULL for " + lang);
-                    string ipa = Marshal.PtrToStringUTF8(res) ?? "";
+                    string ipa = PtrToUtf8(res);
                     freeStr(res);
                     if (string.IsNullOrWhiteSpace(ipa)) throw new InvalidOperationException("empty IPA for " + lang);
                 }
@@ -310,6 +340,7 @@ public static class Polyg2pBuildProbe
     }
 }
 "@
+    }
     [Polyg2pBuildProbe]::Verify($x64DllPath)
     Info "live C-ABI probe passed (en, es, de, it, ru + null/unknown guards)"
 }

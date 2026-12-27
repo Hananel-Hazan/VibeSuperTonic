@@ -277,13 +277,16 @@ internal static class TelemetryWriter
         {
             if (_exitHandlerRegistered) return;
             // Sweep stale ".tmp" files left by a prior crashed instance with our
-            // PID (rare but real — Windows reuses PIDs). Unfiltered .tmp files
-            // accumulate forever otherwise.
+            // PID (rare but real — Windows reuses PIDs). Covers both legacy
+            // "{pid}.json.tmp" and AtomicFile's ".{pid}.json.{pid}.{guid}.tmp".
             try
             {
-                foreach (var tmp in Directory.EnumerateFiles(sessionsDir, $"{_pid}.json.tmp"))
+                foreach (var pattern in new[] { $"{_pid}.json*.tmp", $".{_pid}.json.*.tmp" })
                 {
-                    try { File.Delete(tmp); } catch { }
+                    foreach (var tmp in Directory.EnumerateFiles(sessionsDir, pattern))
+                    {
+                        try { File.Delete(tmp); } catch { }
+                    }
                 }
             }
             catch { /* best-effort */ }

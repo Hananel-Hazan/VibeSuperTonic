@@ -57,6 +57,76 @@ internal static class RepairPlanner
         }
         return result;
     }
+
+    /// <summary>
+    /// Runs failing repairs in check order (deduplicated by <see cref="CheckResult.RepairKey"/>).
+    /// Whenever a consent-gated prerequisite repair (for example installing the x86 .NET or
+    /// Visual C++ runtime) succeeds, checks are refreshed immediately so newly unlocked
+    /// repairs such as 32-bit voice registration run in the same batch — and before
+    /// <c>Machine benchmark</c>. Each non-null <c>RepairKey</c> runs at most once, and a
+    /// declined consent prompt is not repeated in the same batch.
+    /// </summary>
+    public static async Task ExecuteAllAsync(
+        IReadOnlyList<CheckResult> initialChecks,
+        Func<IReadOnlyList<CheckResult>> refreshChecks,
+        Func<CheckResult, bool> confirmConsent,
+        Action<string> log,
+        IProgress<string>? progress,
+        CancellationToken ct)
+    {
+        var current = initialChecks;
+        var executedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var declinedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var handledNullKeyTitles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        const int maxSteps = 64;
+        for (int step = 0; step < maxSteps; step++)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            CheckResult? next = null;
+            foreach (var r in Deduplicate(current))
+            {
+                if (r.RepairKey is not null)
+                {
+                    if (executedKeys.Contains(r.RepairKey) || declinedKeys.Contains(r.RepairKey))
+                        continue;
+                }
+                else if (handledNullKeyTitles.Contains(r.Title))
+                {
+                    continue;
+                }
+                next = r;
+                break;
+            }
+            if (next is null) break;
+
+            if (next.NeedsConsent && !confirmConsent(next))
+            {
+                if (next.RepairKey is not null) declinedKeys.Add(next.RepairKey);
+                else handledNullKeyTitles.Add(next.Title);
+                log($"--- Skipped: {next.Title} (not confirmed)");
+                continue;
+            }
+
+            if (next.RepairKey is not null) executedKeys.Add(next.RepairKey);
+            else handledNullKeyTitles.Add(next.Title);
+
+            log($"--- Repair: {next.Title} ---");
+            bool succeeded = false;
+            try
+            {
+                succeeded = await next.Repair!(progress, ct);
+            }
+            catch (Exception ex)
+            {
+                log($"  exception: {ex.Message}");
+            }
+
+            if (next.NeedsConsent && succeeded)
+                current = refreshChecks();
+        }
+    }
 }
 
 internal static class Checks

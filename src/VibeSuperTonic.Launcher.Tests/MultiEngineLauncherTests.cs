@@ -135,13 +135,13 @@ public sealed class MultiEngineLauncherTests
             Directory.CreateDirectory(heDir);
             File.WriteAllBytes(Path.Combine(heDir, "he_IL-shaul-phonikud.onnx"), new byte[] { 1 });
             File.WriteAllText(Path.Combine(heDir, "he_IL-shaul-phonikud.onnx.json"),
-                """{"audio":{"sample_rate":22050},"phoneme_type":"phonikud","phoneme_id_map":{"^":[1],"$":[2]}}""");
+                """{"audio":{"sample_rate":22050},"phoneme_type":"phonikud","phoneme_id_map":{"_":[0],"^":[1],"$":[2]}}""");
 
             string espeakDir = Path.Combine(models, "piper", "en_US-lessac-medium");
             Directory.CreateDirectory(espeakDir);
             File.WriteAllBytes(Path.Combine(espeakDir, "en_US-lessac-medium.onnx"), new byte[] { 1 });
             File.WriteAllText(Path.Combine(espeakDir, "en_US-lessac-medium.onnx.json"),
-                """{"audio":{"sample_rate":22050},"phoneme_type":"espeak","phoneme_id_map":{"^":[1],"$":[2]}}""");
+                """{"audio":{"sample_rate":22050},"espeak":{"voice":"en-us"},"phoneme_type":"espeak","phoneme_id_map":{"_":[0],"^":[1],"$":[2]}}""");
 
             // 4. BlueTTS V3 + Hebrew RenikudPlus pack
             Directory.CreateDirectory(Path.Combine(models, "bluetts", "voices"));
@@ -297,10 +297,10 @@ public sealed class MultiEngineLauncherTests
             DspRate = 1.25f,
         };
 
-        // User edits PerEngine["bluetts"] back to default auto precision and 3.0 CFG scale.
+        // User edits PerEngine["bluetts"] back to default auto precision and 4.0 CFG scale.
         var edited = global.Clone();
         edited.Precision = null; // UI maps "auto" -> null
-        edited.CfgScale = null;  // UI maps 3.0 -> null
+        edited.CfgScale = null;  // UI maps DefaultCfgScale (4.0) -> null
 
         var diff = VoiceOverride.FromDiff(edited, global, "bluetts");
         Assert.Equal(EngineCapabilities.PrecisionAuto, diff.Precision);
@@ -351,13 +351,13 @@ public sealed class MultiEngineLauncherTests
             Directory.CreateDirectory(heDir);
             File.WriteAllBytes(Path.Combine(heDir, "he_IL-shaul-phonikud.onnx"), [1]);
             File.WriteAllText(Path.Combine(heDir, "he_IL-shaul-phonikud.onnx.json"),
-                """{"audio":{"sample_rate":22050},"phoneme_type":"phonikud","phoneme_id_map":{"^":[1],"$":[2]}}""");
+                """{"audio":{"sample_rate":22050},"phoneme_type":"phonikud","phoneme_id_map":{"_":[0],"^":[1],"$":[2]}}""");
 
             string esDir = Path.Combine(tmp, "piper", "en_US-lessac-medium");
             Directory.CreateDirectory(esDir);
             File.WriteAllBytes(Path.Combine(esDir, "en_US-lessac-medium.onnx"), [1]);
             File.WriteAllText(Path.Combine(esDir, "en_US-lessac-medium.onnx.json"),
-                """{"audio":{"sample_rate":22050},"phoneme_type":"espeak","phoneme_id_map":{"^":[1],"$":[2]}}""");
+                """{"audio":{"sample_rate":22050},"espeak":{"voice":"en-us"},"phoneme_type":"espeak","phoneme_id_map":{"_":[0],"^":[1],"$":[2]}}""");
 
             Assert.Equal(VoiceEngine.Piper,
                 InferenceReport.ResolveActiveEngine(VoiceId.Parse("he_IL-shaul-phonikud"), tmp));

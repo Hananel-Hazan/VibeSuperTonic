@@ -89,6 +89,12 @@ function ProductVersion([string]$path) {
     return $v.Trim()
 }
 $launcher = Join-Path $Tree 'VibeSuperTonic.exe'
+$dataDir = Join-Path $Tree 'data'
+$preDataFiles = @(Get-ChildItem -LiteralPath $dataDir -Recurse -File -ErrorAction SilentlyContinue)
+if ($preDataFiles.Count -gt 0) {
+    Fail "data\ holds $($preDataFiles.Count) file(s), first $($preDataFiles[0].FullName.Substring($Tree.Length + 1)): runtime logs/settings must not ship in the ZIP"
+}
+$hadDataDir = Test-Path -LiteralPath $dataDir
 $asked = "MISSING"
 if (Test-Path -LiteralPath $launcher) {
     # Asked of the program, as pack-tar.sh asks its binaries: the file's resource
@@ -123,6 +129,11 @@ if (Test-Path -LiteralPath $launcher) {
         }
     }
     $proc.Dispose()
+    # Running VibeSuperTonic.exe --version creates data\logs\launcher.log inside $Tree;
+    # remove the probe-created data directory so the staged ZIP stays 100% clean.
+    if (-not $hadDataDir -and (Test-Path -LiteralPath $dataDir)) {
+        Remove-Item -LiteralPath $dataDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 $versions = [ordered]@{
     'VibeSuperTonic.exe --version'         = $asked

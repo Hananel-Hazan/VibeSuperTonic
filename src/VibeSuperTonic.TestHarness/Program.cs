@@ -23,6 +23,9 @@ internal static partial class Program
         // Internal: the child process of Step 12's item 67 case.
         if (args.Length == 2 && args[0] == "--b5-stdout-probe")
             return B5StdoutProbe(args[1]);
+        // Internal: cold-process child for Stress 6 orphan .tmp sweep.
+        if (args.Length == 1 && args[0] == "--stress6-orphan-probe")
+            return Stress6OrphanProbe();
         if (args.Contains("--stress"))
         {
             return RunStressSuite();
@@ -892,37 +895,88 @@ internal static partial class Program
     }
 
     /// <summary>
-    /// Plant an orphan <c>&lt;pid&gt;.json.tmp</c> for OUR PID before forcing
-    /// the engine to load (via Speak). The init sweep should remove it.
+    /// Plant orphan temp files (<c>&lt;pid&gt;.json.tmp</c> and AtomicFile's
+    /// <c>.&lt;pid&gt;.json.&lt;pid&gt;.&lt;tag&gt;.tmp</c>) in a fresh child process
+    /// BEFORE its first <c>Speak</c> so <c>TelemetryWriter.EnsureInitialized</c>
+    /// genuinely runs cold (Stress 1–5 already initialized the parent process).
     /// </summary>
     private static int Stress6_OrphanTmpSweep()
     {
         Console.WriteLine("=== Stress 6: orphan .tmp sweep on init ===");
         try
         {
-            int pid = Environment.ProcessId;
-            string dir = SessionsDir();
-            Directory.CreateDirectory(dir);
-            string orphan = Path.Combine(dir, $"{pid}.json.tmp");
-            File.WriteAllText(orphan, "left over from prior crash");
+            string exe = Environment.ProcessPath
+                ?? throw new InvalidOperationException("Cannot resolve TestHarness executable path.");
+            var psi = new ProcessStartInfo(exe, "--stress6-orphan-probe")
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true,
+            };
+            using var proc = Process.Start(psi)
+                ?? throw new InvalidOperationException("Failed to start Stress 6 child probe.");
+            var outTask = proc.StandardOutput.ReadToEndAsync();
+            var errTask = proc.StandardError.ReadToEndAsync();
+            if (!proc.WaitForExit(60_000))
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { }
+                return FailOrPass("orphan-tmp-sweep", false, "child probe timed out after 60 s");
+            }
+            proc.WaitForExit();
+            string stdout = outTask.Result.Trim();
+            string stderr = errTask.Result.Trim();
+            bool ok = proc.ExitCode == 0 && stdout.Contains("ORPHAN_SWEEP_OK", StringComparison.Ordinal);
+            string detail = ok
+                ? "cold child process swept both legacy and AtomicFile orphan .tmp files"
+                : $"child exit {proc.ExitCode}; stdout='{stdout}'; stderr='{stderr}'";
+            return FailOrPass("orphan-tmp-sweep", ok, detail);
+        }
+        catch (Exception ex)
+        {
+            return FailOrPass("orphan-tmp-sweep", false, $"{ex.GetType().Name}: {ex.Message}");
+        }
+    }
 
-            // Force engine init in this process via a Speak.
+    private static int Stress6OrphanProbe()
+    {
+        int pid = Environment.ProcessId;
+        string dir = SessionsDir();
+        Directory.CreateDirectory(dir);
+        string legacyOrphan = Path.Combine(dir, $"{pid}.json.tmp");
+        string atomicOrphan = Path.Combine(dir, $".{pid}.json.{pid}.orphan.tmp");
+        try
+        {
+            File.WriteAllText(legacyOrphan, "left over from prior crash");
+            File.WriteAllText(atomicOrphan, "left over from prior AtomicFile crash");
+
+            // First Speak in this brand-new process runs TelemetryWriter.EnsureInitialized.
             using var synth = new SpeechSynthesizer();
             synth.SelectVoice(TargetVoice);
             synth.SetOutputToNull();
             synth.Speak("Trigger init.");
 
-            // The sweep happens during engine's EnsureInitialized; allow the
-            // 1 Hz timer + write path to complete.
             Thread.Sleep(500);
 
-            bool gone = !File.Exists(orphan);
-            return FailOrPass("orphan-tmp-sweep", gone,
-                gone ? "engine deleted the orphan" : $"orphan still present at {orphan}");
+            bool legacyGone = !File.Exists(legacyOrphan);
+            bool atomicGone = !File.Exists(atomicOrphan);
+            if (legacyGone && atomicGone)
+            {
+                Console.WriteLine("ORPHAN_SWEEP_OK");
+                return 0;
+            }
+            Console.WriteLine($"ORPHAN_SWEEP_FAIL legacyGone={legacyGone} atomicGone={atomicGone}");
+            return 1;
         }
         catch (Exception ex)
         {
-            return FailOrPass("orphan-tmp-sweep", false, $"{ex.GetType().Name}: {ex.Message}");
+            Console.WriteLine($"ORPHAN_SWEEP_ERR {ex.GetType().Name}: {ex.Message}");
+            return 1;
+        }
+        finally
+        {
+            try { if (File.Exists(legacyOrphan)) File.Delete(legacyOrphan); } catch { }
+            try { if (File.Exists(atomicOrphan)) File.Delete(atomicOrphan); } catch { }
         }
     }
 

@@ -231,23 +231,13 @@ internal sealed class StatusTab : UserControl
         _repairAll.Enabled = false;
         try
         {
-            foreach (var r in RepairPlanner.Deduplicate(_last))
-            {
-                // Registry writes and model downloads are what this button
-                // promises. Installing a machine-wide runtime is not, so it
-                // is asked for separately rather than swept along with the rest.
-                if (r.NeedsConsent && !ConfirmConsent(r))
-                {
-                    _log.AppendText($"--- Skipped: {r.Title} (not confirmed){Environment.NewLine}");
-                    continue;
-                }
-                _log.AppendText($"--- Repair: {r.Title} ---{Environment.NewLine}");
-                try
-                {
-                    await r.Repair!(progress, CancellationToken.None);
-                }
-                catch (Exception ex) { _log.AppendText($"  exception: {ex.Message}{Environment.NewLine}"); }
-            }
+            await RepairPlanner.ExecuteAllAsync(
+                initialChecks: _last,
+                refreshChecks: () => Checks.RunAll(),
+                confirmConsent: ConfirmConsent,
+                log: msg => _log.AppendText(msg + Environment.NewLine),
+                progress: progress,
+                ct: CancellationToken.None);
             Run(clearLog: false);   // keep the repair transcript above the new hints
         }
         finally { _repairAll.Enabled = true; }
