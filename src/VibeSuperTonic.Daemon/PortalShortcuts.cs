@@ -57,6 +57,7 @@ internal sealed class PortalShortcuts : IDisposable
     private int _portalVersion;
     private ShortcutsBackend _activeBackend = ShortcutsBackend.Desktop;
     private string _statusNote = "not started";
+    private string? _lastSyncError;
     private int _sessionCounter;
     private bool _disposed;
 
@@ -195,6 +196,14 @@ internal sealed class PortalShortcuts : IDisposable
             string desktopLegacy = Path.Combine(homeDir, ".local", "share", "applications", "vibesupertonic-toggle.desktop");
             if (File.Exists(desktopLegacy))
                 return true;
+
+            string desktopCombined = Path.Combine(homeDir, ".local", "share", "applications", "vibesupertonic.desktop");
+            if (File.Exists(desktopCombined))
+            {
+                string content = File.ReadAllText(desktopCombined);
+                if (content.Contains("[Desktop Action Read]", StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -257,6 +266,7 @@ internal sealed class PortalShortcuts : IDisposable
                 ClosePortalSession();
                 lock (_lock)
                 {
+                    _lastSyncError = null;
                     _statusNote = decided switch
                     {
                         ShortcutsBackend.Off => "Global shortcuts in the daemon are off (ShortcutsMode=off).",
@@ -269,11 +279,20 @@ internal sealed class PortalShortcuts : IDisposable
             }
 
             await EnsurePortalSessionAsync(sandboxed).ConfigureAwait(false);
+            lock (_lock) _lastSyncError = null;
         }
         catch (Exception ex) when (!_disposed)
         {
-            _log($"shortcuts: sync failed: {ex.GetType().Name}: {ex.Message}");
-            lock (_lock) _statusNote = $"GlobalShortcuts portal setup failed: {ex.Message}";
+            string errMsg = $"{ex.GetType().Name}: {ex.Message}";
+            bool shouldLog;
+            lock (_lock)
+            {
+                shouldLog = !string.Equals(_lastSyncError, errMsg, StringComparison.Ordinal);
+                _lastSyncError = errMsg;
+                _statusNote = $"GlobalShortcuts portal setup failed: {ex.Message}";
+            }
+            if (shouldLog)
+                _log($"shortcuts: sync failed: {errMsg}");
         }
         finally
         {

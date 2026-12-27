@@ -200,4 +200,43 @@ public sealed class AppImageStoreTests
         Assert.Equal(Beside, withExport.Root);
         Assert.Contains("new", withExport.Reason);
     }
+
+    [Fact]
+    public void RealHome_recovers_passwd_home_under_portable_home_so_desktop_shortcuts_are_seen()
+    {
+        const string passwd = """
+            root:x:0:0:root:/root:/bin/bash
+            # comment
+            me:x:1000:1000:Me:/home/me:/bin/bash
+            other:x:1001:1001:Other:/home/other:/bin/bash
+            """;
+
+        Assert.Equal("/home/me", LinuxDataPaths.ParsePasswdHome(passwd, 1000));
+        Assert.Equal("/root", LinuxDataPaths.ParsePasswdHome(passwd, 0));
+        Assert.Null(LinuxDataPaths.ParsePasswdHome(passwd, 9999));
+
+        string portableHome = AppImage + ".home";
+        Assert.Equal("/home/me", LinuxDataPaths.ResolveRealHome(
+            sandbox: null,
+            portableHome: portableHome,
+            userProfile: portableHome,
+            readPasswdHome: () => LinuxDataPaths.ParsePasswdHome(passwd, 1000),
+            dirExists: d => d == "/home/me"));
+
+        // Without portable home, UserProfile stays unchanged.
+        Assert.Equal("/home/me", LinuxDataPaths.ResolveRealHome(
+            sandbox: null,
+            portableHome: null,
+            userProfile: "/home/me",
+            readPasswdHome: () => "/should/not/be/used",
+            dirExists: _ => true));
+
+        // Missing passwd home falls back safely to UserProfile.
+        Assert.Equal(portableHome, LinuxDataPaths.ResolveRealHome(
+            sandbox: null,
+            portableHome: portableHome,
+            userProfile: portableHome,
+            readPasswdHome: () => null,
+            dirExists: _ => true));
+    }
 }

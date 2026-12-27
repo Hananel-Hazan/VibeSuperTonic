@@ -417,4 +417,45 @@ public sealed class Stage0BUiTests
         Assert.True(Volatile.Read(ref voiceCalls) >= 1);
         Assert.Equal(2, ((IReadOnlyList<string>)voiceCombo.ItemsSource!).Count);
     }
+
+    [Fact]
+    public void DaemonClient_ResolveDaemonCommand_launches_AppImage_daemon_outside_UI_FUSE_mount()
+    {
+        const string img = "/home/me/Apps/VibeSuperTonic.AppImage";
+        const string mountDir = "/tmp/.mount_VibeSu123456/usr/lib/vibesupertonic";
+
+        // Inside an AppImage, must launch `<AppImage> daemon` so closing the UI does
+        // not unmount the squashfs backing the running daemon's shared libraries (SIGBUS).
+        var appImgPlan = DaemonClient.ResolveDaemonCommand(
+            overrideExe: null,
+            appImageEnv: img,
+            baseDir: mountDir,
+            flatpak: null,
+            fileExists: p => p == img || p == Path.Combine(mountDir, "vibesupertonicd"));
+        Assert.Null(appImgPlan.Error);
+        Assert.Equal(img, appImgPlan.FileName);
+        Assert.Equal(["daemon"], appImgPlan.Arguments);
+
+        // Explicit VST_DAEMON override still wins.
+        var overridePlan = DaemonClient.ResolveDaemonCommand(
+            overrideExe: "/custom/vibesupertonicd",
+            appImageEnv: img,
+            baseDir: mountDir,
+            flatpak: null,
+            fileExists: p => p == "/custom/vibesupertonicd");
+        Assert.Null(overridePlan.Error);
+        Assert.Equal("/custom/vibesupertonicd", overridePlan.FileName);
+        Assert.Empty(overridePlan.Arguments);
+
+        // Outside an AppImage, launches the sibling binary as before.
+        var tarballPlan = DaemonClient.ResolveDaemonCommand(
+            overrideExe: null,
+            appImageEnv: null,
+            baseDir: "/opt/vibesupertonic",
+            flatpak: null,
+            fileExists: p => p == "/opt/vibesupertonic/vibesupertonicd");
+        Assert.Null(tarballPlan.Error);
+        Assert.Equal("/opt/vibesupertonic/vibesupertonicd", tarballPlan.FileName);
+        Assert.Empty(tarballPlan.Arguments);
+    }
 }

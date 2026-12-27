@@ -543,6 +543,17 @@ internal sealed class TrayIcon : IDisposable
             return start;
         }
 
+        // Inside an AppImage, launch the window through `<AppImage> ui` so it gets
+        // its own squashfs mount and does not SIGBUS if the daemon exits while the
+        // window is still open.
+        if (LinuxDataPaths.AppImageFile is { } appImage && File.Exists(appImage))
+        {
+            why = null;
+            var start = new ProcessStartInfo(appImage) { UseShellExecute = false };
+            start.ArgumentList.Add("ui");
+            return start;
+        }
+
         return Plain(System.IO.Path.Combine(AppContext.BaseDirectory, "vibesupertonic-ui"), out why);
 
         static ProcessStartInfo? Plain(string exe, out string? why)

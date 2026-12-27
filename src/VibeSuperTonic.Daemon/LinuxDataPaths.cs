@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+
 namespace VibeSuperTonic.Daemon;
 
 /// <summary>
@@ -269,14 +271,81 @@ internal static class LinuxDataPaths
     /// </summary>
     public static string StableBaseDir => Sandbox?.StableBaseDir ?? BaseDir;
 
+    private static string? _realHome;
+
     /// <summary>
     /// The home directory the desktop reads its configuration from, which is
-    /// not <c>$HOME</c> inside a snap. See <see cref="DetectSandbox"/>.
+    /// not <c>$HOME</c> inside a snap or an AppImage portable home
+    /// (<c>&lt;image&gt;.home</c>). See <see cref="DetectSandbox"/> and
+    /// <see cref="PortableHome"/>.
     /// </summary>
-    public static string RealHome =>
-        Sandbox?.RealHome is { Length: > 0 } real
-            ? real
-            : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) ?? "";
+    public static string RealHome => _realHome ??= ResolveRealHome(
+        Sandbox,
+        PortableHome,
+        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+        ReadCurrentUserPasswdHome,
+        Directory.Exists);
+
+    /// <summary>Pure, for unit testing portable-home and sandbox home resolution.</summary>
+    public static string ResolveRealHome(
+        SandboxPick? sandbox,
+        string? portableHome,
+        string? userProfile,
+        Func<string?> readPasswdHome,
+        Func<string, bool> dirExists)
+    {
+        if (sandbox?.RealHome is { Length: > 0 } real)
+            return real;
+
+        if (!string.IsNullOrWhiteSpace(portableHome))
+        {
+            string? passwdHome = readPasswdHome();
+            if (!string.IsNullOrWhiteSpace(passwdHome)
+                && passwdHome.StartsWith('/')
+                && dirExists(passwdHome))
+            {
+                string cleanPasswd = Path.TrimEndingDirectorySeparator(Path.GetFullPath(passwdHome));
+                string cleanPortable = Path.TrimEndingDirectorySeparator(Path.GetFullPath(portableHome));
+                if (!string.Equals(cleanPasswd, cleanPortable, StringComparison.Ordinal))
+                    return cleanPasswd;
+            }
+        }
+
+        return userProfile ?? "";
+    }
+
+    /// <summary>Extract the home directory for <paramref name="uid"/> from <c>/etc/passwd</c> contents.</summary>
+    public static string? ParsePasswdHome(string passwdContents, uint uid)
+    {
+        if (string.IsNullOrEmpty(passwdContents)) return null;
+        foreach (string rawLine in passwdContents.Split('\n'))
+        {
+            string line = rawLine.Trim();
+            if (line.Length == 0 || line[0] == '#') continue;
+            string[] parts = line.Split(':');
+            if (parts.Length < 6) continue;
+            if (!uint.TryParse(parts[2], out uint lineUid) || lineUid != uid) continue;
+            string home = parts[5].Trim();
+            return home.StartsWith('/') ? home : null;
+        }
+        return null;
+    }
+
+    private static string? ReadCurrentUserPasswdHome()
+    {
+        try
+        {
+            if (!File.Exists("/etc/passwd")) return null;
+            return ParsePasswdHome(File.ReadAllText("/etc/passwd"), geteuid());
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    [DllImport("libc")]
+    private static extern uint geteuid();
 
     /// <summary>
     /// The rule, as a pure function so it can be tested without an AppImage, a

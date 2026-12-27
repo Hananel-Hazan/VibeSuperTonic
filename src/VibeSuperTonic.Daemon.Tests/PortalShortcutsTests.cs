@@ -60,6 +60,14 @@ public sealed class PortalShortcutsTests
             Directory.CreateDirectory(appsDir);
             File.WriteAllText(Path.Combine(appsDir, "vibesupertonic-read.desktop"), "[Desktop Entry]\n");
             Assert.True(PortalShortcuts.HasDesktopBindings(home));
+
+            File.Delete(Path.Combine(appsDir, "vibesupertonic-read.desktop"));
+            File.WriteAllText(Path.Combine(appsDir, "vibesupertonic.desktop"), "[Desktop Entry]\nName=VibeSuperTonic\n");
+            Assert.False(PortalShortcuts.HasDesktopBindings(home));
+
+            File.WriteAllText(Path.Combine(appsDir, "vibesupertonic.desktop"),
+                "[Desktop Entry]\nName=VibeSuperTonic\n\n[Desktop Action Read]\nExec=vst-ctl read\n");
+            Assert.True(PortalShortcuts.HasDesktopBindings(home));
         }
         finally
         {

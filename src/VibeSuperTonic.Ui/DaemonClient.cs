@@ -447,25 +447,63 @@ public sealed class DaemonClient : IDisposable
     /// </summary>
     public static string? StartDaemon() => TryStartDaemon(out string error) ? null : error;
 
-    private static bool TryStartDaemon(out string error)
+    /// <summary>
+    /// Resolve the executable and arguments used to launch the daemon.
+    ///
+    /// <para>Inside an AppImage (<c>$APPIMAGE</c> set), the daemon MUST be started
+    /// through <c>&lt;AppImage&gt; daemon</c> rather than the binary inside the UI's
+    /// own <c>/tmp/.mount_*</c> FUSE mount. Otherwise closing the UI window unmounts
+    /// the squashfs backing the daemon's mapped shared libraries (<c>libonnxruntime.so</c>),
+    /// killing the daemon with <c>SIGBUS</c>.</para>
+    /// </summary>
+    internal static (string FileName, IReadOnlyList<string> Arguments, string? Error) ResolveDaemonCommand(
+        string? overrideExe,
+        string? appImageEnv,
+        string baseDir,
+        FlatpakPeer? flatpak,
+        Func<string, bool> fileExists)
     {
-        string? overrideExe = Environment.GetEnvironmentVariable("VST_DAEMON");
-        bool hasOverride = !string.IsNullOrWhiteSpace(overrideExe);
-        string exe = hasOverride
-            ? overrideExe!.Trim()
-            : Path.Combine(AppContext.BaseDirectory, "vibesupertonicd");
-
-        if (!File.Exists(exe))
+        if (!string.IsNullOrWhiteSpace(overrideExe))
         {
-            error = $"{exe} not found (set VST_DAEMON to override)";
-            return false;
+            string exe = overrideExe.Trim();
+            return fileExists(exe)
+                ? (exe, [], null)
+                : ("", [], $"{exe} not found (set VST_DAEMON to override)");
         }
 
-        // Inside a Flatpak a plain child dies with this window's sandbox, so the
-        // daemon has to be started as an instance of its own. See DaemonLaunch.
-        var (fileName, arguments) = hasOverride
-            ? (exe, (IReadOnlyList<string>)[])
-            : DaemonLaunch.Plan(exe, [], FlatpakPeer.Current);
+        if (!string.IsNullOrWhiteSpace(appImageEnv))
+        {
+            try
+            {
+                string img = Path.GetFullPath(appImageEnv.Trim());
+                if (fileExists(img))
+                    return (img, ["daemon"], null);
+            }
+            catch { /* ignore malformed APPIMAGE and fall back to sibling binary */ }
+        }
+
+        string sibling = Path.Combine(baseDir, "vibesupertonicd");
+        if (!fileExists(sibling))
+            return ("", [], $"{sibling} not found (set VST_DAEMON to override)");
+
+        var (fileName, arguments) = DaemonLaunch.Plan(sibling, [], flatpak);
+        return (fileName, arguments, null);
+    }
+
+    private static bool TryStartDaemon(out string error)
+    {
+        var (fileName, arguments, resolveError) = ResolveDaemonCommand(
+            Environment.GetEnvironmentVariable("VST_DAEMON"),
+            Environment.GetEnvironmentVariable("APPIMAGE"),
+            AppContext.BaseDirectory,
+            FlatpakPeer.Current,
+            File.Exists);
+
+        if (resolveError is not null)
+        {
+            error = resolveError;
+            return false;
+        }
 
         try
         {
