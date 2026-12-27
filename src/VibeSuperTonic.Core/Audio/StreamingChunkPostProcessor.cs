@@ -49,7 +49,6 @@ public sealed class StreamingChunkPostProcessor
     private readonly Sonic? _sonic;
     private List<short>? _sonicGripBuf;
     private long _sonicInputTotal;
-    private long _sonicOutputEmitted;
     private short[]? _sonicDrainScratch;
 
     // Stage 4: stateful 4-tap Catmull-Rom resampler
@@ -181,11 +180,13 @@ public sealed class StreamingChunkPostProcessor
         }
 
         // 2. Flush trailing holdback: trim trailing quiet frames down to keepTrailSamples
-        //    if speech was seen; otherwise preserve all-silence unchanged.
+        //    if speech was seen and at least one whole trailing quiet frame sits in _trailBuf;
+        //    otherwise preserve all-silence or a sub-frame (< 10 ms) tail right after loud speech
+        //    unchanged (matching EdgeSilence.FindBounds hi == frames).
         if (_trailBuf is { Count: > 0 })
         {
             var trailSpan = CollectionsMarshal.AsSpan(_trailBuf);
-            if (_sawSpeech)
+            if (_sawSpeech && trailSpan.Length >= _frameSamples)
             {
                 int keep = Math.Min(trailSpan.Length, _keepTrailSamples);
                 if (keep > 0)
@@ -209,11 +210,17 @@ public sealed class StreamingChunkPostProcessor
             }
             else if (_sonicInputTotal > 0)
             {
-                _sonic!.Flush();
-                double rawExpected = _sonicInputTotal / _sonicFactor;
-                long expectedTotal = rawExpected >= long.MaxValue ? long.MaxValue : (long)rawExpected;
-                long remaining = Math.Max(0, expectedTotal - _sonicOutputEmitted);
-                int toRead = (int)Math.Min(_sonic.NumOutputSamples, Math.Min(remaining, int.MaxValue));
+                // Compute flush tail strictly from the real samples currently buffered inside
+                // Sonic (NumInputSamples), NOT cumulative (inputTotal/factor - emitted), so
+                // tiny integer-truncation drift over long utterances can neither truncate the
+                // final syllable on slowdown nor leak silence padding on speedup.
+                int pendingInput = _sonic!.NumInputSamples;
+                int beforeFlushOut = _sonic.NumOutputSamples;
+                _sonic.Flush();
+                int producedByFlush = _sonic.NumOutputSamples - beforeFlushOut;
+                double rawExpectedTail = pendingInput / _sonicFactor;
+                int expectedTail = rawExpectedTail >= int.MaxValue ? int.MaxValue : (int)Math.Round(rawExpectedTail);
+                int toRead = beforeFlushOut + Math.Min(producedByFlush, expectedTail);
                 if (toRead > 0)
                 {
                     DrainSonic(toRead, output);
@@ -395,7 +402,6 @@ public sealed class StreamingChunkPostProcessor
 
         if (written > 0)
         {
-            _sonicOutputEmitted += written;
             PushResample(_sonicDrainScratch.AsSpan(0, written), output);
         }
     }

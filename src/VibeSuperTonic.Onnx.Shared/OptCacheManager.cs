@@ -40,6 +40,9 @@ public static class OptCacheManager
         new(() => OrtEnv.Instance().GetVersionString());
 
     private static readonly TimeSpan AbandonedTempAge = TimeSpan.FromHours(1);
+    private static readonly object BudgetGate = new();
+    private static readonly StringComparison PathComparison =
+        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
     private static readonly string CpuFeatures = string.Concat(
         System.Runtime.Intrinsics.X86.Avx.IsSupported ? "avx," : "",
@@ -86,10 +89,14 @@ public static class OptCacheManager
 
         try
         {
-            // Catch sharded files like model.onnx_data_0 or model.onnx.data_0.
+            // Catch sharded files like model.onnx_data_0, model.onnx.data_0, decoder.data_0, or decoder.data.0.
             foreach (string candidate in Directory.EnumerateFiles(dir, fileName + "_data*"))
                 if (candidate.Length > 0) return true;
             foreach (string candidate in Directory.EnumerateFiles(dir, fileName + ".data*"))
+                if (candidate.Length > 0) return true;
+            foreach (string candidate in Directory.EnumerateFiles(dir, stem + ".data_*"))
+                if (candidate.Length > 0) return true;
+            foreach (string candidate in Directory.EnumerateFiles(dir, stem + ".data.*"))
                 if (candidate.Length > 0) return true;
         }
         catch (IOException) { }
@@ -135,8 +142,8 @@ public static class OptCacheManager
         ArgumentException.ThrowIfNullOrWhiteSpace(stem);
         ArgumentNullException.ThrowIfNull(newOptions);
 
-        // External-data safety: never serialize optimised copies of split models.
-        if (HasExternalData(sourcePath))
+        // Zero/negative cache budget disables disk caching; external-data models bypass disk cache.
+        if (maxCacheBytes <= 0 || HasExternalData(sourcePath))
         {
             cacheHit = false;
             using var directOpts = newOptions();
@@ -196,10 +203,12 @@ public static class OptCacheManager
             return new InferenceSession(sourcePath, plain);
         }
 
-        Publish(temp, final);
-        PruneStem(cacheDir, stem, ownerTag, keep: final);
-        if (maxCacheBytes > 0)
-            EnforceBudget(cacheDir, maxCacheBytes, protectedPath: final);
+        lock (BudgetGate)
+        {
+            Publish(temp, final);
+            PruneStem(cacheDir, stem, ownerTag, keep: final);
+            EnforceBudgetLocked(cacheDir, maxCacheBytes, protectedPath: final);
+        }
         return built;
     }
 
@@ -210,6 +219,12 @@ public static class OptCacheManager
     /// </summary>
     /// <returns>Number of cached files evicted.</returns>
     public static int EnforceBudget(string cacheDir, long maxBytes = DefaultMaxBytes, string? protectedPath = null)
+    {
+        lock (BudgetGate)
+            return EnforceBudgetLocked(cacheDir, maxBytes, protectedPath);
+    }
+
+    private static int EnforceBudgetLocked(string cacheDir, long maxBytes, string? protectedPath)
     {
         if (string.IsNullOrWhiteSpace(cacheDir) || maxBytes < 0 || !Directory.Exists(cacheDir))
             return 0;
@@ -251,7 +266,7 @@ public static class OptCacheManager
         {
             if (total <= maxBytes) break;
             if (fullProtected is not null
-                && string.Equals(entry.Path, fullProtected, StringComparison.OrdinalIgnoreCase))
+                && string.Equals(entry.Path, fullProtected, PathComparison))
             {
                 continue;
             }
@@ -276,21 +291,24 @@ public static class OptCacheManager
         if (string.IsNullOrWhiteSpace(cacheDir) || string.IsNullOrWhiteSpace(ownerTag) || !Directory.Exists(cacheDir))
             return 0;
 
-        string safeOwner = SanitizeTag(ownerTag);
+        string safeOwner = SanitizeOwnerTag(ownerTag);
         if (safeOwner.Length == 0) return 0;
 
-        int deleted = 0;
-        try
+        lock (BudgetGate)
         {
-            foreach (string file in Directory.EnumerateFiles(cacheDir, safeOwner + "__*.optimized-*.onnx"))
-                if (TryDelete(file)) deleted++;
-            foreach (string tmp in Directory.EnumerateFiles(cacheDir, safeOwner + "__*.tmp"))
-                if (TryDelete(tmp)) deleted++;
-        }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
+            int deleted = 0;
+            try
+            {
+                foreach (string file in Directory.EnumerateFiles(cacheDir, safeOwner + "__*.optimized-*.onnx"))
+                    if (TryDelete(file)) deleted++;
+                foreach (string tmp in Directory.EnumerateFiles(cacheDir, safeOwner + "__*.tmp"))
+                    if (TryDelete(tmp)) deleted++;
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
 
-        return deleted;
+            return deleted;
+        }
     }
 
     /// <summary>Delete all cached optimised graphs and temp files in <paramref name="cacheDir"/>.</summary>
@@ -299,18 +317,21 @@ public static class OptCacheManager
         if (string.IsNullOrWhiteSpace(cacheDir) || !Directory.Exists(cacheDir))
             return 0;
 
-        int deleted = 0;
-        try
+        lock (BudgetGate)
         {
-            foreach (string file in Directory.EnumerateFiles(cacheDir, "*.optimized-*.onnx"))
-                if (TryDelete(file)) deleted++;
-            foreach (string tmp in Directory.EnumerateFiles(cacheDir, "*.tmp"))
-                if (TryDelete(tmp)) deleted++;
-        }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
+            int deleted = 0;
+            try
+            {
+                foreach (string file in Directory.EnumerateFiles(cacheDir, "*.optimized-*.onnx"))
+                    if (TryDelete(file)) deleted++;
+                foreach (string tmp in Directory.EnumerateFiles(cacheDir, "*.tmp"))
+                    if (TryDelete(tmp)) deleted++;
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
 
-        return deleted;
+            return deleted;
+        }
     }
 
     /// <summary>Total bytes currently occupied by cached optimised graphs in <paramref name="cacheDir"/>.</summary>
@@ -342,8 +363,28 @@ public static class OptCacheManager
         if (string.IsNullOrWhiteSpace(ownerTag))
             return $"{safeStem}.optimized-{arch}-";
 
-        string safeOwner = SanitizeTag(ownerTag);
+        string safeOwner = SanitizeOwnerTag(ownerTag);
         return $"{safeOwner}__{safeStem}.optimized-{arch}-";
+    }
+
+    /// <summary>
+    /// Sanitize an owner tag so it never contains the <c>__</c> owner/stem separator
+    /// (preventing <see cref="PurgeOwner"/> prefix collisions between e.g. <c>piper</c>
+    /// and <c>piper__alt</c>) while keeping normal owner tags unchanged.
+    /// </summary>
+    internal static string SanitizeOwnerTag(string ownerTag)
+    {
+        string safe = SanitizeTag(ownerTag);
+        if (!safe.Contains("__", StringComparison.Ordinal))
+            return safe;
+
+        string collapsed = safe;
+        while (collapsed.Contains("__", StringComparison.Ordinal))
+            collapsed = collapsed.Replace("__", "_", StringComparison.Ordinal);
+
+        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(ownerTag.Trim()));
+        string suffix = Convert.ToHexString(hash, 0, 4).ToLowerInvariant();
+        return $"{collapsed}-{suffix}";
     }
 
     internal static string SanitizeTag(string tag)
@@ -397,7 +438,7 @@ public static class OptCacheManager
         try
         {
             foreach (string old in Directory.GetFiles(cacheDir, prefix + "*.onnx"))
-                if (!string.Equals(Path.GetFullPath(old), fullKeep, StringComparison.OrdinalIgnoreCase))
+                if (!string.Equals(Path.GetFullPath(old), fullKeep, PathComparison))
                     TryDelete(old);
 
             DateTime cutoff = DateTime.UtcNow - AbandonedTempAge;

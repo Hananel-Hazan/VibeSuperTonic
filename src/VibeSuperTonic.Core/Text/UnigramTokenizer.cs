@@ -86,10 +86,6 @@ public sealed class UnigramTokenizer
                 if (_byteTokenIds[byteVal] < 0) byteTokensFound++;
                 _byteTokenIds[byteVal] = id;
             }
-            else if (piece.Length > 0 && id != unkId)
-            {
-                InsertTrie(piece, id, score);
-            }
         }
 
         _unkScore = double.IsFinite(minScore) ? minScore - UnkScorePenalty : -100.0;
@@ -114,6 +110,17 @@ public sealed class UnigramTokenizer
                 if (_pieceToId.TryGetValue(st, out int sid))
                     _specialIds.Add(sid);
             }
+        }
+
+        // Populate Viterbi prefix trie ONLY with regular vocabulary pieces: never insert
+        // byte-fallback tokens or control/special tokens (<s>, </s>, <pad>, <unk>, etc.)
+        // whose 0.0 score would otherwise match literal text and inject control ids mid-sentence.
+        for (int id = 0; id < _pieces.Length; id++)
+        {
+            string piece = _pieces[id];
+            if (piece.Length == 0 || _specialIds.Contains(id) || TryParseByteToken(piece, out _))
+                continue;
+            InsertTrie(piece, id, _scores[id]);
         }
     }
 
@@ -188,18 +195,29 @@ public sealed class UnigramTokenizer
             : 0;
 
         var specialTokens = new List<string>();
+        var extraAdded = new List<(int Id, string Content)>();
         if (root.TryGetProperty("added_tokens", out var added) && added.ValueKind == JsonValueKind.Array)
         {
             foreach (var item in added.EnumerateArray())
             {
                 if (item.ValueKind != JsonValueKind.Object) continue;
-                if (item.TryGetProperty("content", out var contentEl)
-                    && contentEl.ValueKind == JsonValueKind.String
-                    && item.TryGetProperty("special", out var spEl)
-                    && spEl.ValueKind == JsonValueKind.True)
-                {
-                    specialTokens.Add(contentEl.GetString()!);
-                }
+                if (!item.TryGetProperty("content", out var contentEl) || contentEl.ValueKind != JsonValueKind.String)
+                    continue;
+                string content = contentEl.GetString()!;
+                if (item.TryGetProperty("special", out var spEl) && spEl.ValueKind == JsonValueKind.True)
+                    specialTokens.Add(content);
+                if (item.TryGetProperty("id", out var idEl) && idEl.TryGetInt32(out int addedId) && addedId >= vocab.Count)
+                    extraAdded.Add((addedId, content));
+            }
+        }
+
+        if (extraAdded.Count > 0)
+        {
+            extraAdded.Sort((a, b) => a.Id.CompareTo(b.Id));
+            foreach (var (addedId, content) in extraAdded)
+            {
+                if (addedId == vocab.Count)
+                    vocab.Add((content, 0.0));
             }
         }
 

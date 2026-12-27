@@ -51,6 +51,7 @@ public static class OrtSessionFactory
         string provider = string.IsNullOrWhiteSpace(config.Provider)
             ? ExecutionProviders.Cpu
             : config.Provider;
+        bool isCpu = string.Equals(provider, ExecutionProviders.Cpu, StringComparison.Ordinal);
         bool isGpu = OrtProviders.IsGpu(provider);
 
         int intra = Math.Max(0, config.IntraOpThreads);
@@ -65,8 +66,9 @@ public static class OrtSessionFactory
             InterOpNumThreads = inter,
         };
 
-        if (!isGpu
+        if (isCpu
             && config.EnableOptCache
+            && config.MaxOptCacheBytes > 0
             && !string.IsNullOrWhiteSpace(config.OptCacheDir)
             && !OptCacheManager.HasExternalData(modelPath))
         {
@@ -84,9 +86,7 @@ public static class OrtSessionFactory
         cacheHit = false;
         using var options = NewOptions();
         options.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL;
-        if (isGpu)
-            OrtProviders.Append(options, provider, config.DeviceId);
-        else if (!string.Equals(provider, ExecutionProviders.Cpu, StringComparison.Ordinal))
+        if (!isCpu)
             OrtProviders.Append(options, provider, config.DeviceId);
 
         return new InferenceSession(modelPath, options);

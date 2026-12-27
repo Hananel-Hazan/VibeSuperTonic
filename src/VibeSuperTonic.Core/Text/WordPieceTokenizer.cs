@@ -34,12 +34,15 @@ public sealed class WordPieceTokenizer
     private readonly Dictionary<string, int> _vocab;
     private readonly string[] _idToToken;
     private readonly HashSet<int> _specialIds;
+    private readonly (string Token, int Id)[] _specialTokensLongestFirst;
+    private readonly char[] _specialFirstChars;
 
     public string UnkToken { get; }
     public string ContinuingSubwordPrefix { get; }
     public int MaxInputCharsPerWord { get; }
     public bool Lowercase { get; }
     public bool StripAccents { get; }
+    public bool HandleChineseChars { get; }
 
     public int VocabSize => _vocab.Count;
     public int UnkId { get; }
@@ -54,7 +57,8 @@ public sealed class WordPieceTokenizer
         int maxInputCharsPerWord = 100,
         bool lowercase = false,
         bool stripAccents = false,
-        IEnumerable<string>? specialTokens = null)
+        IEnumerable<string>? specialTokens = null,
+        bool handleChineseChars = true)
     {
         ArgumentNullException.ThrowIfNull(vocab);
         if (vocab.Count == 0)
@@ -87,6 +91,7 @@ public sealed class WordPieceTokenizer
         MaxInputCharsPerWord = maxInputCharsPerWord;
         Lowercase = lowercase;
         StripAccents = stripAccents;
+        HandleChineseChars = handleChineseChars;
 
         ClsId = TryFindFirst("[CLS]", "<s>");
         SepId = TryFindFirst("[SEP]", "</s>");
@@ -106,6 +111,21 @@ public sealed class WordPieceTokenizer
                     _specialIds.Add(sid);
             }
         }
+
+        var specialList = new List<(string Token, int Id)>(_specialIds.Count);
+        var firstChars = new HashSet<char>();
+        foreach (int sid in _specialIds)
+        {
+            string? tok = GetToken(sid);
+            if (!string.IsNullOrEmpty(tok))
+            {
+                specialList.Add((tok, sid));
+                firstChars.Add(tok[0]);
+            }
+        }
+        specialList.Sort((a, b) => b.Token.Length.CompareTo(a.Token.Length));
+        _specialTokensLongestFirst = specialList.ToArray();
+        _specialFirstChars = firstChars.ToArray();
     }
 
     private int? TryFindFirst(params string[] candidates)
@@ -211,15 +231,37 @@ public sealed class WordPieceTokenizer
 
         bool lowercase = false;
         bool stripAccents = false;
+        bool handleChineseChars = true;
         if (root.TryGetProperty("normalizer", out var norm) && norm.ValueKind == JsonValueKind.Object)
         {
+            bool isBertNormalizer = norm.TryGetProperty("type", out var nt)
+                && nt.ValueKind == JsonValueKind.String
+                && string.Equals(nt.GetString(), "BertNormalizer", StringComparison.OrdinalIgnoreCase);
+
             if (norm.TryGetProperty("lowercase", out var lc) && lc.ValueKind == JsonValueKind.True)
                 lowercase = true;
-            if (norm.TryGetProperty("strip_accents", out var sa) && sa.ValueKind == JsonValueKind.True)
-                stripAccents = true;
+
+            if (norm.TryGetProperty("strip_accents", out var sa))
+            {
+                stripAccents = sa.ValueKind switch
+                {
+                    JsonValueKind.True => true,
+                    JsonValueKind.False => false,
+                    // HuggingFace BertNormalizer defaults strip_accents: null to lowercase.
+                    JsonValueKind.Null => lowercase,
+                    _ => false,
+                };
+            }
+            else if (isBertNormalizer)
+            {
+                stripAccents = lowercase;
+            }
+
+            if (norm.TryGetProperty("handle_chinese_chars", out var hc) && hc.ValueKind == JsonValueKind.False)
+                handleChineseChars = false;
         }
 
-        return new WordPieceTokenizer(vocab, unk, prefix, maxChars, lowercase, stripAccents, specialTokens);
+        return new WordPieceTokenizer(vocab, unk, prefix, maxChars, lowercase, stripAccents, specialTokens, handleChineseChars);
     }
 
     public bool TryGetTokenId(string token, out int id) => _vocab.TryGetValue(token, out id);
@@ -260,10 +302,7 @@ public sealed class WordPieceTokenizer
 
         if (!string.IsNullOrEmpty(text))
         {
-            foreach (var (word, wordStart, wordEnd) in BasicTokenize(text))
-            {
-                SplitWordPiece(word, wordStart, wordEnd, output);
-            }
+            EncodeBodyWithSpecialTokens(text, output);
         }
 
         if (addSpecialTokens && SepId is { } sep)
@@ -390,16 +429,69 @@ public sealed class WordPieceTokenizer
         return sb.ToString();
     }
 
-    private static List<(string Word, int Start, int End)> BasicTokenize(string text)
+    private void EncodeBodyWithSpecialTokens(string text, List<WordPieceToken> output)
+    {
+        if (_specialTokensLongestFirst.Length == 0 || text.IndexOfAny(_specialFirstChars) < 0)
+        {
+            EncodePlainSegment(text, 0, text.Length, output);
+            return;
+        }
+
+        int segStart = 0;
+        int pos = 0;
+        while (pos < text.Length)
+        {
+            int matchedId = -1;
+            string? matchedTok = null;
+            for (int k = 0; k < _specialTokensLongestFirst.Length; k++)
+            {
+                var (st, sid) = _specialTokensLongestFirst[k];
+                if (pos + st.Length <= text.Length
+                    && string.CompareOrdinal(text, pos, st, 0, st.Length) == 0)
+                {
+                    matchedTok = st;
+                    matchedId = sid;
+                    break;
+                }
+            }
+
+            if (matchedTok is not null)
+            {
+                if (pos > segStart)
+                    EncodePlainSegment(text, segStart, pos, output);
+
+                output.Add(new WordPieceToken(matchedId, matchedTok, pos, pos + matchedTok.Length, IsContinuation: false));
+                pos += matchedTok.Length;
+                segStart = pos;
+            }
+            else
+            {
+                pos++;
+            }
+        }
+
+        if (segStart < text.Length)
+            EncodePlainSegment(text, segStart, text.Length, output);
+    }
+
+    private void EncodePlainSegment(string text, int segStart, int segEnd, List<WordPieceToken> output)
+    {
+        foreach (var (word, wordStart, wordEnd) in BasicTokenize(text, segStart, segEnd, HandleChineseChars))
+        {
+            SplitWordPiece(word, wordStart, wordEnd, output);
+        }
+    }
+
+    private static List<(string Word, int Start, int End)> BasicTokenize(
+        string text, int segStart, int segEnd, bool handleChineseChars)
     {
         var result = new List<(string, int, int)>();
-        int n = text.Length;
-        int i = 0;
+        int i = segStart;
 
-        while (i < n)
+        while (i < segEnd)
         {
             char c = text[i];
-            int step = char.IsHighSurrogate(c) && i + 1 < n && char.IsLowSurrogate(text[i + 1]) ? 2 : 1;
+            int step = char.IsHighSurrogate(c) && i + 1 < segEnd && char.IsLowSurrogate(text[i + 1]) ? 2 : 1;
             int cp = step == 2 ? char.ConvertToUtf32(c, text[i + 1]) : c;
 
             if (IsWhitespaceOrControl(cp, c))
@@ -408,7 +500,7 @@ public sealed class WordPieceTokenizer
                 continue;
             }
 
-            if (IsPunctuation(cp, c) || IsCjk(cp))
+            if (IsPunctuation(cp, c) || (handleChineseChars && IsCjk(cp)))
             {
                 result.Add((text.Substring(i, step), i, i + step));
                 i += step;
@@ -417,12 +509,12 @@ public sealed class WordPieceTokenizer
 
             int start = i;
             i += step;
-            while (i < n)
+            while (i < segEnd)
             {
                 char nc = text[i];
-                int nstep = char.IsHighSurrogate(nc) && i + 1 < n && char.IsLowSurrogate(text[i + 1]) ? 2 : 1;
+                int nstep = char.IsHighSurrogate(nc) && i + 1 < segEnd && char.IsLowSurrogate(text[i + 1]) ? 2 : 1;
                 int ncp = nstep == 2 ? char.ConvertToUtf32(nc, text[i + 1]) : nc;
-                if (IsWhitespaceOrControl(ncp, nc) || IsPunctuation(ncp, nc) || IsCjk(ncp))
+                if (IsWhitespaceOrControl(ncp, nc) || IsPunctuation(ncp, nc) || (handleChineseChars && IsCjk(ncp)))
                     break;
                 i += nstep;
             }

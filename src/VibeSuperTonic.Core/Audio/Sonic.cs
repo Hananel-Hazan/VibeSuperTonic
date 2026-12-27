@@ -73,6 +73,7 @@ public sealed class Sonic
     }
 
     public int NumOutputSamples => _numOutputSamples;
+    internal int NumInputSamples => _numInputSamples;
 
     public void WriteSamples(short[] samples, int offset, int count)
     {

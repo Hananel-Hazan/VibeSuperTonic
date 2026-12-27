@@ -246,18 +246,33 @@ public static class SpeechNumberNormalizer
         string unitKey = m.Groups[4].Value;
         if (!Units.TryGetValue(unitKey, out var names)) return null;
 
-        bool singular = !neg && fracRaw.Length == 0 && intRaw == "1";
+        bool singular = fracRaw.Length == 0 && intRaw == "1";
         return $"{FormatDecimalCore(neg, intRaw, fracRaw)} {(singular ? names.Singular : names.Plural)}";
     }
 
     private static string? FormatOrdinal(Match m)
     {
         string digits = m.Groups[1].Value;
+        string suffix = m.Groups[2].Value;
         if (!long.TryParse(digits, NumberStyles.None, CultureInfo.InvariantCulture, out long n)
             || n <= 0 || n > 999_999_999_999L)
         {
             return null;
         }
+
+        long mod100 = n % 100;
+        string expectedSuffix = mod100 is >= 11 and <= 13
+            ? "th"
+            : (n % 10) switch
+            {
+                1 => "st",
+                2 => "nd",
+                3 => "rd",
+                _ => "th",
+            };
+        if (!string.Equals(suffix, expectedSuffix, StringComparison.OrdinalIgnoreCase))
+            return null;
+
         return SpeakOrdinal(n);
     }
 
@@ -300,37 +315,49 @@ public static class SpeechNumberNormalizer
         return sb.ToString();
     }
 
-    /// <summary>Convert a non-negative integer up to 999,999,999,999 to English cardinal words.</summary>
+    /// <summary>Convert any signed 64-bit integer to English cardinal words (safe for <see cref="long.MinValue"/>).</summary>
     public static string SpeakCardinal(long n)
     {
-        if (n < 0) return "minus " + SpeakCardinal(-n);
+        if (n < 0)
+        {
+            // Avoid signed overflow on -long.MinValue by converting magnitude in ulong space.
+            ulong mag = unchecked((ulong)(-(n + 1))) + 1UL;
+            return "minus " + SpeakCardinalUnsigned(mag);
+        }
+        return SpeakCardinalUnsigned((ulong)n);
+    }
+
+    private static string SpeakCardinalUnsigned(ulong n)
+    {
         if (n < 20) return Ones[n];
         if (n < 100)
         {
-            long t = n / 10;
-            long r = n % 10;
+            ulong t = n / 10;
+            ulong r = n % 10;
             return r == 0 ? Tens[t] : $"{Tens[t]}-{Ones[r]}";
         }
         if (n < 1000)
         {
-            long h = n / 100;
-            long r = n % 100;
-            return r == 0 ? $"{Ones[h]} hundred" : $"{Ones[h]} hundred {SpeakCardinal(r)}";
+            ulong h = n / 100;
+            ulong r = n % 100;
+            return r == 0 ? $"{Ones[h]} hundred" : $"{Ones[h]} hundred {SpeakCardinalUnsigned(r)}";
         }
 
         var parts = new List<string>();
-        AppendScale(parts, ref n, 1_000_000_000_000L, "trillion");
-        AppendScale(parts, ref n, 1_000_000_000L, "billion");
-        AppendScale(parts, ref n, 1_000_000L, "million");
-        AppendScale(parts, ref n, 1_000L, "thousand");
-        if (n > 0) parts.Add(SpeakCardinal(n));
+        AppendScale(parts, ref n, 1_000_000_000_000_000_000UL, "quintillion");
+        AppendScale(parts, ref n, 1_000_000_000_000_000UL, "quadrillion");
+        AppendScale(parts, ref n, 1_000_000_000_000UL, "trillion");
+        AppendScale(parts, ref n, 1_000_000_000UL, "billion");
+        AppendScale(parts, ref n, 1_000_000UL, "million");
+        AppendScale(parts, ref n, 1_000UL, "thousand");
+        if (n > 0) parts.Add(SpeakCardinalUnsigned(n));
         return string.Join(' ', parts);
 
-        static void AppendScale(List<string> list, ref long value, long unit, string name)
+        static void AppendScale(List<string> list, ref ulong value, ulong unit, string name)
         {
             if (value >= unit)
             {
-                list.Add($"{SpeakCardinal(value / unit)} {name}");
+                list.Add($"{SpeakCardinalUnsigned(value / unit)} {name}");
                 value %= unit;
             }
         }

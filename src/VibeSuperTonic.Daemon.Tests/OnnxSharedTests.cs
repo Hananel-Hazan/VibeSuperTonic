@@ -279,6 +279,120 @@ public sealed class OnnxSharedTests : IDisposable
         Assert.Equal(1, gate.NativeDisposals);
     }
 
+    [Fact]
+    public void OrtSessionFactory_rejects_unknown_provider_even_when_optcache_is_enabled()
+    {
+        string model = Path.Combine(_dir, "m.onnx");
+        File.WriteAllBytes(model, TinyOnnx.Build("Neg", padding: 0));
+        string optCache = OptCacheManager.CacheDirectoryFor(_dir);
+
+        var badCfg = new OrtSessionConfig(
+            Provider: "cudaa",
+            IntraOpThreads: 1,
+            InterOpThreads: 1,
+            EnableOptCache: true,
+            OptCacheDir: optCache,
+            CacheOwnerTag: "test");
+
+        Assert.Throws<ArgumentException>(() => OrtSessionFactory.Create(model, badCfg, out _));
+        Assert.Equal(0, OptCacheManager.GetCacheSizeBytes(optCache));
+    }
+
+    [Fact]
+    public void OptCacheManager_zero_max_bytes_disables_disk_caching()
+    {
+        string model = Path.Combine(_dir, "m.onnx");
+        File.WriteAllBytes(model, TinyOnnx.Build("Neg", padding: 0));
+        string optCache = OptCacheManager.CacheDirectoryFor(_dir);
+
+        var zeroBudgetCfg = new OrtSessionConfig(
+            Provider: ExecutionProviders.Cpu,
+            IntraOpThreads: 1,
+            InterOpThreads: 1,
+            EnableOptCache: true,
+            OptCacheDir: optCache,
+            CacheOwnerTag: "test",
+            MaxOptCacheBytes: 0);
+
+        using (var s = OrtSessionFactory.Create(model, zeroBudgetCfg, out bool hit))
+        {
+            Assert.False(hit);
+            Assert.Equal(-2f, RunOnce(s, 2f));
+        }
+
+        Assert.Equal(0, OptCacheManager.GetCacheSizeBytes(optCache));
+    }
+
+    [Fact]
+    public void OptCacheManager_PurgeOwner_isolates_prefix_collisions_and_HasExternalData_detects_sharded_stem_data()
+    {
+        string optCache = OptCacheManager.CacheDirectoryFor(_dir);
+        string m1 = Path.Combine(_dir, "m1.onnx");
+        string m2 = Path.Combine(_dir, "m2.onnx");
+        File.WriteAllBytes(m1, TinyOnnx.Build("Identity", padding: 0));
+        File.WriteAllBytes(m2, TinyOnnx.Build("Neg", padding: 0));
+
+        // Owner tag containing "__" (or "::" -> "__") must not collide with shorter prefix owner tag on PurgeOwner!
+        var cfgShort = new OrtSessionConfig(IntraOpThreads: 1, InterOpThreads: 1, OptCacheDir: optCache, CacheOwnerTag: "piper");
+        var cfgNested = new OrtSessionConfig(IntraOpThreads: 1, InterOpThreads: 1, OptCacheDir: optCache, CacheOwnerTag: "piper__alt");
+
+        using (OrtSessionFactory.Create(m1, cfgShort, out _)) { }
+        using (OrtSessionFactory.Create(m2, cfgNested, out _)) { }
+        Assert.Equal(2, Directory.GetFiles(optCache, "*.optimized-*.onnx").Length);
+
+        int purged = OptCacheManager.PurgeOwner(optCache, "piper");
+        Assert.Equal(1, purged);
+        Assert.Single(Directory.GetFiles(optCache, "*.optimized-*.onnx"));
+        Assert.True(File.Exists(OptCacheManager.PathFor(m2, optCache, "m2", "piper__alt")));
+
+        // Sharded <stem>.data_0 companion file must also trigger external-data guard.
+        string shardDir = Path.Combine(_dir, "sharded-stem");
+        Directory.CreateDirectory(shardDir);
+        string shardModel = Path.Combine(shardDir, "decoder.onnx");
+        File.WriteAllBytes(shardModel, TinyOnnx.Build("Neg", padding: 0));
+        File.WriteAllBytes(Path.Combine(shardDir, "decoder.data_0"), [1, 2, 3]);
+        Assert.True(OptCacheManager.HasExternalData(shardModel));
+    }
+
+    [Fact]
+    public async Task OptCacheManager_concurrent_publishes_stay_within_budget_without_errors()
+    {
+        string optCache = OptCacheManager.CacheDirectoryFor(_dir);
+        const int count = 6;
+        string[] models = new string[count];
+        for (int i = 0; i < count; i++)
+        {
+            models[i] = Path.Combine(_dir, $"concurrent_{i}.onnx");
+            File.WriteAllBytes(models[i], TinyOnnx.Build(i % 2 == 0 ? "Neg" : "Identity", padding: 512 + i * 16));
+        }
+
+        // Measure one cached file size first to set a tight 2-file budget.
+        using (OrtSessionFactory.Create(models[0], new OrtSessionConfig(
+            IntraOpThreads: 1, InterOpThreads: 1, OptCacheDir: optCache, CacheOwnerTag: "c0"), out _)) { }
+        long oneSize = OptCacheManager.GetCacheSizeBytes(optCache);
+        long tightBudget = oneSize * 2 + 256;
+
+        // Hammer OptCacheManager concurrently across all 6 models under the tight budget.
+        var tasks = Enumerable.Range(0, count).Select(i => Task.Run(() =>
+        {
+            var cfg = new OrtSessionConfig(
+                IntraOpThreads: 1,
+                InterOpThreads: 1,
+                OptCacheDir: optCache,
+                CacheOwnerTag: $"c{i}",
+                MaxOptCacheBytes: tightBudget);
+            using var s = OrtSessionFactory.Create(models[i], cfg, out _);
+            float expected = i % 2 == 0 ? -3f : 3f;
+            Assert.Equal(expected, RunOnce(s, 3f));
+        })).ToArray();
+
+        await Task.WhenAll(tasks);
+
+        long finalSize = OptCacheManager.GetCacheSizeBytes(optCache);
+        Assert.True(finalSize > 0, "Cache should retain at least the protected/recent entries.");
+        Assert.True(finalSize <= tightBudget, $"Concurrent publishes exceeded budget: {finalSize} > {tightBudget}");
+    }
+
     private sealed class NoPhonemes : IPhonemizer
     {
         public IReadOnlyList<IReadOnlyList<string>> Phonemize(string voice, string text) => [];

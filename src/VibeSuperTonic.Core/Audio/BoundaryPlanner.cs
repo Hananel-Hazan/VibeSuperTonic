@@ -50,10 +50,10 @@ public static class BoundaryPlanner
 
     /// <summary>
     /// Context-aware word-character test that additionally treats an intra-word
-    /// ASCII double-quote (<c>"</c>) as part of the word when flanked by word
-    /// characters (e.g. Hebrew acronyms typed as <c>צה"ל</c>, <c>ארה"ב</c>,
-    /// <c>ד"ר</c>), without consuming ordinary opening/closing quotes around
-    /// <c>"hello"</c>.
+    /// ASCII double-quote (<c>"</c>) as part of a Hebrew acronym when flanked by
+    /// Hebrew letters/niqqud (e.g. <c>צה"ל</c>, <c>ארה"ב</c>, <c>בַּ"כ</c>, <c>ד"ר</c>),
+    /// without consuming ordinary opening/closing quotes around <c>"hello"</c> or
+    /// Latin words like <c>foo-"bar"</c> / <c>don't"hi"</c>.
     /// </summary>
     public static bool IsWordCharAt(string text, int index)
     {
@@ -61,12 +61,22 @@ public static class BoundaryPlanner
         char c = text[index];
         if (IsWordChar(c)) return true;
         if (c == '"' && index > 0 && index + 1 < text.Length
-            && IsWordChar(text[index - 1]) && char.IsLetter(text[index + 1]))
+            && IsHebrewLetterOrMark(text[index - 1])
+            && IsHebrewLetter(text[index + 1]))
         {
             return true;
         }
         return false;
     }
+
+    private static bool IsHebrewLetter(char c) =>
+        (c is >= '\u05D0' and <= '\u05EA' or >= '\u05F0' and <= '\u05F2' or >= '\uFB1D' and <= '\uFB4F')
+        && char.IsLetter(c);
+
+    private static bool IsHebrewLetterOrMark(char c) =>
+        IsHebrewLetter(c)
+        || (c is >= '\u0591' and <= '\u05C7'
+            && CharUnicodeInfo.GetUnicodeCategory(c) == UnicodeCategory.NonSpacingMark);
 
     /// <summary>
     /// Move <paramref name="offset"/> back to the first character of the word it
@@ -162,11 +172,17 @@ public static class BoundaryPlanner
         if (wordTimings is { Count: > 0 })
         {
             long prevFrame = streamStartFrame;
+            int emittedWords = 0;
             for (int i = 0; i < wordTimings.Count; i++)
             {
                 var wt = wordTimings[i];
-                int charOffset = Math.Clamp(wt.CharOffset, 0, n);
-                int charLen = Math.Clamp(wt.CharLength, 0, n - charOffset);
+                if (wt.CharLength <= 0) continue;
+
+                long rawStart = wt.CharOffset;
+                long rawEnd = rawStart + wt.CharLength;
+                int charOffset = (int)Math.Clamp(rawStart, 0, n);
+                int charEnd = (int)Math.Clamp(rawEnd, charOffset, n);
+                int charLen = charEnd - charOffset;
                 if (charLen <= 0) continue;
 
                 long frame = streamStartFrame + Math.Clamp(wt.StartFrame, 0, chunkFrames);
@@ -178,8 +194,9 @@ public static class BoundaryPlanner
                     sourceBase + map.ToSource(charOffset),
                     SourceLengthAt(map, charOffset, charLen),
                     BoundaryKind.Word));
+                emittedWords++;
             }
-            return;
+            if (emittedWords > 0) return;
         }
 
         int pos = 0;

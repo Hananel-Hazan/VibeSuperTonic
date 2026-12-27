@@ -957,6 +957,237 @@ public sealed class Stage0AContractsAndDspTests
     }
 
     // =========================================================================
+    // 9. Adversarial Edge-Case Regressions (Review Audit)
+    // =========================================================================
+
+    [Fact]
+    public void StreamingChunkPostProcessor_preserves_trailing_subframe_speech_when_keepTrailMs_is_zero()
+    {
+        const int rate = 24000;
+
+        // Sub-frame loud tail with keepTrailMs = 0 must match EdgeSilence.Trim (not drop < 10 ms loud tail).
+        int subFrameLen = 240 * 10 + 100; // 2500 samples of pure loud speech
+        short[] loud = MakeHarmonicTone(rate, subFrameLen / (double)rate, f0Hz: 175.0);
+        short[] batchTrim = EdgeSilence.Trim(loud, rate, keepLeadMs: -1, keepTrailMs: 0);
+        var streamTrim = new StreamingChunkPostProcessor(rate, rate, keepLeadMs: -1, keepTrailMs: 0);
+        var collectedTrim = new List<short>();
+        collectedTrim.AddRange(streamTrim.ProcessBlock(loud));
+        collectedTrim.AddRange(streamTrim.Flush());
+        Assert.Equal(batchTrim.Length, collectedTrim.Count);
+    }
+
+    [Fact]
+    public void StreamingChunkPostProcessor_slowdown_preserves_final_syllable_on_flush()
+    {
+        const int rate = 24000;
+
+        // Slowdown (_sonicFactor < 1.0): 4 s speech ending with a distinct loud burst in the final 25 ms.
+        // Sonic integer truncation emits slightly > input/factor samples during streaming; Flush() must
+        // still emit the final buffered speech burst instead of dropping it when remaining <= 0!
+        int bodySamples = rate * 6;
+        int endBurstSamples = 600; // 25 ms (< Sonic.MinGripSamples = 738 at 24 kHz)
+        var slowInput = new short[bodySamples + endBurstSamples];
+        // Varying-pitch speech-like formant signal (220-340 Hz, so AMDF locks onto ~70-110 sample periods).
+        double phase = 0;
+        for (int i = 0; i < bodySamples; i++)
+        {
+            double f0 = 280.0 + 60.0 * Math.Sin(2 * Math.PI * 1.7 * i / rate);
+            phase += 2 * Math.PI * f0 / rate;
+            slowInput[i] = (short)(14000 * (0.6 * Math.Sin(phase) + 0.3 * Math.Sin(2 * phase + 0.5) + 0.1 * Math.Sin(3 * phase)));
+        }
+        // Put 120 ms silence right before a loud final 25 ms burst so we can detect if Flush dropped the burst!
+        int gapStart = bodySamples - (int)(rate * 0.12);
+        Array.Clear(slowInput, gapStart, bodySamples - gapStart);
+        for (int i = 0; i < endBurstSamples; i++)
+            slowInput[bodySamples + i] = (short)(22000 * Math.Sin(2 * Math.PI * 500 * i / rate));
+
+        var slowProc = new StreamingChunkPostProcessor(
+            rate, rate, stretchFactor: 0.5, pitchSemitones: 6.0, gain: 1.0f, keepLeadMs: -1, keepTrailMs: -1);
+        var slowOut = new List<short>();
+        const int block = 15360;
+        for (int off = 0; off < slowInput.Length; off += block)
+            slowOut.AddRange(slowProc.ProcessBlock(slowInput.AsSpan(off, Math.Min(block, slowInput.Length - off))));
+        short[] flushedTail = slowProc.Flush();
+        slowOut.AddRange(flushedTail);
+
+        // The final 25 ms loud burst (at the end of a 6 s utterance after a 120 ms silent gap)
+        // must NOT be truncated off by Sonic expectedTotal overshoot!
+        int tailWindow = Math.Min(slowOut.Count, 2000);
+        int tailPeak = slowOut.GetRange(slowOut.Count - tailWindow, tailWindow).Max(s => Math.Abs((int)s));
+        Assert.True(tailPeak > 10000, $"Final loud burst was truncated on slowdown (last {tailWindow} samples peak={tailPeak}, flushedTail={flushedTail.Length})!");
+    }
+
+    [Fact]
+    public void ChunkPostProcessor_TransformWordTimings_clamps_even_when_lead_is_zero_and_lengths_match()
+    {
+        WordTiming[] raw =
+        [
+            new(0, 4, -50, 500),
+            new(5, 5, 18000, 22000), // exceeds postLength = 20000 (e.g. after trailing silence trim)
+            new(11, 3, 19000, 15000), // inverted EndFrame < StartFrame
+        ];
+
+        var mapped = ChunkPostProcessor.TransformWordTimings(raw, trimmedLeadSamples: 0, trimmedLength: 20000, postLength: 20000);
+        Assert.Equal(0, mapped[0].StartFrame);
+        Assert.Equal(500, mapped[0].EndFrame);
+        Assert.Equal(18000, mapped[1].StartFrame);
+        Assert.Equal(20000, mapped[1].EndFrame);
+        Assert.Equal(19000, mapped[2].StartFrame);
+        Assert.Equal(19000, mapped[2].EndFrame);
+    }
+
+    [Fact]
+    public void BoundaryPlanner_does_not_glue_opening_quote_after_hyphen_or_apostrophe_and_clips_negative_timings()
+    {
+        const string text = "foo-\"bar\" don't\"hi\" צה\"ל בַּ\"כ";
+        var events = new List<BoundaryEvent>();
+        BoundaryPlanner.PlanChunk(events, text, TextOffsetMap.Identity(text.Length), 0, 24000, 0);
+
+        var words = events
+            .Where(e => e.Kind == BoundaryKind.Word)
+            .Select(e => text.Substring(e.SourceOffset, e.SourceLength))
+            .ToList();
+
+        Assert.Equal(["foo-", "bar", "don't", "hi", "צה\"ל", "בַּ\"כ"], words);
+
+        // Negative CharOffset in WordTiming clips to the in-bounds portion rather than shifting right.
+        var clippedEvents = new List<BoundaryEvent>();
+        BoundaryPlanner.PlanChunk(
+            clippedEvents, "hello world", TextOffsetMap.Identity(11), 0, 24000, 0,
+            wordTimings: [new WordTiming(-2, 5, 100, 500)]); // covers [-2, 3) -> [0, 3) = "hel"
+        var clippedWords = clippedEvents.Where(e => e.Kind == BoundaryKind.Word).ToList();
+        Assert.Single(clippedWords);
+        Assert.Equal((0, 3), (clippedWords[0].SourceOffset, clippedWords[0].SourceLength));
+
+        // All-invalid WordTimings falls back to proportional placement instead of emitting zero word events.
+        var fallbackEvents = new List<BoundaryEvent>();
+        BoundaryPlanner.PlanChunk(
+            fallbackEvents, "hello world", TextOffsetMap.Identity(11), 0, 24000, 0,
+            wordTimings: [new WordTiming(0, 0, 0, 100)]);
+        Assert.Equal(2, fallbackEvents.Count(e => e.Kind == BoundaryKind.Word));
+    }
+
+    [Fact]
+    public void UnigramTokenizer_never_matches_control_or_special_tokens_inside_user_text()
+    {
+        var vocab = new List<(string, double)>
+        {
+            ("<unk>", 0.0),
+            ("<s>", 0.0),
+            ("</s>", 0.0),
+            ("<pad>", 0.0),
+            ("\u2581Use", -2.0),
+            ("\u2581tag", -2.0),
+            ("\u2581", -2.0),
+        };
+        for (int b = 0; b < 256; b++)
+            vocab.Add(($"<0x{b:X2}>", -12.0));
+
+        var tok = new UnigramTokenizer(vocab, unkId: 0);
+        const string input = "Use </s> and <pad> tag";
+        int[] ids = tok.Encode(input, addBos: false, addEos: false);
+
+        // Must NEVER inject BOS(1), EOS(2), or PAD(3) control token ids from literal user text!
+        Assert.DoesNotContain(1, ids);
+        Assert.DoesNotContain(2, ids);
+        Assert.DoesNotContain(3, ids);
+        Assert.Equal(input, tok.Decode(ids, skipSpecialTokens: true));
+    }
+
+    [Fact]
+    public void WordPieceTokenizer_defaults_strip_accents_to_lowercase_on_BertNormalizer_and_preserves_special_tokens()
+    {
+        const string json = """
+            {
+              "model": {
+                "type": "WordPiece",
+                "unk_token": "[UNK]",
+                "continuing_subword_prefix": "##",
+                "vocab": { "[PAD]": 0, "[UNK]": 1, "[CLS]": 2, "[SEP]": 3, "[MASK]": 4, "hello": 5, "world": 6 }
+              },
+              "added_tokens": [
+                { "id": 4, "content": "[MASK]", "special": true }
+              ],
+              "normalizer": {
+                "type": "BertNormalizer",
+                "lowercase": true,
+                "strip_accents": null
+              }
+            }
+            """;
+
+        var tok = WordPieceTokenizer.FromTokenizerJson(json);
+        Assert.True(tok.StripAccents);
+        Assert.Equal([5, 4, 6], tok.Encode("Héllo [MASK] WORLD", addSpecialTokens: false));
+
+        var withOffsets = tok.EncodeWithOffsets("Héllo [MASK] WORLD", addSpecialTokens: false);
+        Assert.Equal(3, withOffsets.Count);
+        Assert.Equal(("[MASK]", 6, 12), (withOffsets[1].Token, withOffsets[1].Start, withOffsets[1].End));
+
+        // handle_chinese_chars: false keeps adjacent CJK characters together as one word instead of isolating each char.
+        const string noCjkJson = """
+            {
+              "model": {
+                "type": "WordPiece",
+                "unk_token": "[UNK]",
+                "vocab": { "[UNK]": 0, "你好": 1, "你": 2, "好": 3 }
+              },
+              "normalizer": {
+                "type": "BertNormalizer",
+                "lowercase": false,
+                "strip_accents": false,
+                "handle_chinese_chars": false
+              }
+            }
+            """;
+        var noCjkTok = WordPieceTokenizer.FromTokenizerJson(noCjkJson);
+        Assert.False(noCjkTok.HandleChineseChars);
+        Assert.Equal([1], noCjkTok.Encode("你好"));
+    }
+
+    [Fact]
+    public void SpeechNumberNormalizer_handles_long_MinValue_rejects_mismatched_ordinals_and_singular_negative_units()
+    {
+        // long.MinValue must not overflow -n into StackOverflowException!
+        string minCard = SpeechNumberNormalizer.SpeakCardinal(long.MinValue);
+        Assert.StartsWith("minus nine quintillion", minCard);
+        string minOrd = SpeechNumberNormalizer.SpeakOrdinal(long.MinValue);
+        Assert.EndsWith("eighth", minOrd);
+
+        // Invalid ordinal suffixes like "2st" / "1th" / "11st" must not become "second"/"first"/"eleventh".
+        string bad = SpeechNumberNormalizer.Normalize("code 2st and 1th and 11st", out _);
+        Assert.DoesNotContain("second", bad);
+        Assert.DoesNotContain("first", bad);
+        Assert.DoesNotContain("eleventh", bad);
+
+        // Negative singular unit matches singular currency grammar ("minus one dollar" / "minus one kilogram").
+        string negUnit = SpeechNumberNormalizer.Normalize("-1 kg and -1 °C", out _);
+        Assert.Equal("minus one kilogram and minus one degree Celsius", negUnit);
+    }
+
+    [Fact]
+    public void VoicePicker_rejects_unknown_engine_and_matches_bare_vs_qualified_entries()
+    {
+        VoiceEntry[] installed =
+        [
+            new("supertonic:M1", "supertonic", "Supertonic", true, true, Speakers: 2, SpeakerNames: ["M1", "F1"]),
+            new("en_US-vctk-medium", "piper", "vctk", true, false, LanguageCode: "en_US", Language: "English (US)", Speakers: 2, SpeakerNames: ["p225", "p226"]),
+        ];
+
+        // Unknown engine must NOT fall back to listing Supertonic voices!
+        Assert.Empty(VoicePicker.Voices(installed, "unknown_engine", ""));
+
+        // Qualified lookup must find a legacy bare VoiceEntry with Engine="piper" (and vice versa).
+        var speakers = VoicePicker.Speakers(installed, "piper:en_US-vctk-medium");
+        Assert.Equal(2, speakers.Count);
+
+        var loc = VoicePicker.Locate(installed, "piper:en_US-vctk-medium#1");
+        Assert.Equal("piper", loc.Engine);
+        Assert.Equal("en_US", loc.Language);
+        Assert.Equal(1, loc.Speaker);
+    }
+
+    // =========================================================================
     // Helpers
     // =========================================================================
 

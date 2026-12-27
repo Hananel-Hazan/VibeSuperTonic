@@ -139,10 +139,23 @@ public static class ChunkPostProcessor
     {
         ArgumentNullException.ThrowIfNull(timings);
         if (timings.Count == 0) return timings;
-        if (trimmedLeadSamples == 0 && trimmedLength == postLength && postLength > 0)
-            return timings;
 
         int clampedPost = Math.Max(0, postLength);
+        if (trimmedLeadSamples == 0 && trimmedLength == clampedPost && clampedPost > 0)
+        {
+            bool alreadyValid = true;
+            for (int i = 0; i < timings.Count; i++)
+            {
+                var t = timings[i];
+                if (t.StartFrame < 0 || t.EndFrame < t.StartFrame || t.EndFrame > clampedPost)
+                {
+                    alreadyValid = false;
+                    break;
+                }
+            }
+            if (alreadyValid) return timings;
+        }
+
         var mapped = new WordTiming[timings.Count];
 
         if (trimmedLength <= 0 || clampedPost == 0)

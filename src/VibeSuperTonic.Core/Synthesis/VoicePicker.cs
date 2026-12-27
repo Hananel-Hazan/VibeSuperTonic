@@ -98,7 +98,7 @@ public static class VoicePicker
     public static IReadOnlyList<PickerRow> Voices(
         IReadOnlyList<VoiceEntry>? installed, string engine, string language)
     {
-        var desc = EngineCapabilities.For(engine);
+        if (!EngineCapabilities.TryGet(engine, out var desc)) return [];
         var rows = new List<PickerRow>();
 
         foreach (var entry in installed ?? [])
@@ -136,11 +136,12 @@ public static class VoicePicker
     {
         if (string.IsNullOrWhiteSpace(voice)) return [];
 
-        var wanted = VoiceId.Parse(voice).WithSpeaker(null).ToString();
+        var wanted = VoiceId.Parse(voice);
         foreach (var entry in installed ?? [])
         {
-            if (!EngineCapabilities.For(EngineOf(entry)).SupportsSpeakers) continue;
-            if (!string.Equals(VoiceId.Parse(entry.Id).WithSpeaker(null).ToString(), wanted, StringComparison.OrdinalIgnoreCase)) continue;
+            string entryEngine = EngineOf(entry);
+            if (!EngineCapabilities.For(entryEngine).SupportsSpeakers) continue;
+            if (!MatchesVoice(entry, entryEngine, wanted)) continue;
             if (entry.SpeakerNames is not { Count: > 1 } names) return [];
 
             var rows = new List<PickerRow>(names.Count);
@@ -178,9 +179,10 @@ public static class VoicePicker
         string language = "";
         if (desc.HasLanguageLevel)
         {
+            var resolvedId = new VoiceId(resolvedEngine, wanted.Bare);
             foreach (var entry in installed ?? [])
             {
-                if (!string.Equals(VoiceId.Parse(entry.Id).WithSpeaker(null).ToString(), voice, StringComparison.OrdinalIgnoreCase)) continue;
+                if (!MatchesVoice(entry, EngineOf(entry), resolvedId)) continue;
                 language = entry.LanguageCode ?? LanguageFromId(entry.Id);
                 break;
             }
@@ -221,6 +223,16 @@ public static class VoicePicker
         return supportsSpeakers
             ? id.WithSpeaker(speaker).ToString()
             : id.WithSpeaker(null).ToString();
+    }
+
+    private static bool MatchesVoice(VoiceEntry entry, string entryEngine, VoiceId wanted)
+    {
+        if (wanted.Engine != VoiceEngine.Unspecified
+            && !string.Equals(entryEngine, EngineCapabilities.KeyFor(wanted.Engine), StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        return string.Equals(VoiceId.Parse(entry.Id).Bare, wanted.Bare, StringComparison.OrdinalIgnoreCase);
     }
 
     private static string EngineOf(VoiceEntry entry) =>
