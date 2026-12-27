@@ -93,7 +93,8 @@ public sealed record BenchmarkMachine(
     string Language,
     string PowerState,
     double IdleCpuPercent,
-    string Engine = "")
+    string Engine = "",
+    string Precision = "")
 {
     /// <summary>
     /// Keyed 64-bit hex hash of a machine identifier (Linux <c>/etc/machine-id</c>
@@ -145,7 +146,8 @@ public sealed record BenchmarkProfile(
     IReadOnlyList<BenchmarkRow> Table,
     IReadOnlyList<string> NotVaried,
     double SampleSeconds,
-    double TieBand = 0)
+    double TieBand = 0,
+    Dictionary<string, BenchmarkProfile>? Profiles = null)
 {
     /// <summary>
     /// Why this profile does not describe <paramref name="now"/>, or empty when
@@ -178,7 +180,12 @@ public sealed record BenchmarkProfile(
         if (!string.Equals(Machine.ModelSet, now.ModelSet, StringComparison.Ordinal))
             reasons.Add("the model set has changed since it was measured");
 
-        if (Machine.TotalStep != now.TotalStep)
+        // TotalStep only shapes the cost curve for diffusion engines (Supertonic,
+        // BlueTTS) and legacy pre-P4 profiles where Engine is empty (always Supertonic).
+        bool checkSteps = string.IsNullOrEmpty(now.Engine)
+            || (EngineCapabilities.TryParseEngine(now.Engine, out var nowEngine)
+                && EngineCapabilities.For(nowEngine).SupportsDiffusionSteps);
+        if (checkSteps && Machine.TotalStep != now.TotalStep)
             reasons.Add($"measured at TotalStep {Machine.TotalStep}, this daemon runs {now.TotalStep}");
 
         // An absent Engine is a profile written before P4, when there was only
@@ -191,6 +198,13 @@ public sealed record BenchmarkProfile(
             && !string.Equals(Machine.Engine, now.Engine, StringComparison.Ordinal))
         {
             reasons.Add($"measured on {Machine.Engine}, this daemon runs {now.Engine}");
+        }
+
+        if (!string.IsNullOrEmpty(Machine.Precision)
+            && !string.IsNullOrEmpty(now.Precision)
+            && !string.Equals(Machine.Precision, now.Precision, StringComparison.OrdinalIgnoreCase))
+        {
+            reasons.Add($"measured at precision {Machine.Precision}, this daemon runs {now.Precision}");
         }
 
         return reasons;

@@ -79,7 +79,7 @@ Every one of these real codebase hazards is addressed directly in the stage desi
   - Bump `SettingsSchema` (`v9 -> v10`, additive only); replace binary `piper`/`supertonic` branching in `SettingsScope`, `ScopedFields`, `KnobRanges`, `SettingsReset`, and `VoicePicker` with a per-engine capability descriptor (handling Phonon's DSP-only speed scaling, Kokoro native speed, BlueTTS steps/CFG, and precision overrides). Fix `SettingsScope.KeyFor` so only `Supertonic` stays bare.
   - Extract `OrtDrainGate`, `OrtProviders`, `OrtSessionFactory`, and bounded 512 MB LRU `models/.optcache/` manager into `src/VibeSuperTonic.Onnx.Shared/` (compile-included by both Linux `Onnx.Ort` and Windows `Engine`).
 
-### Stage 0B — Multi-Engine `EngineRegistry`, Streaming `SpeechSession` & Full Feature Wiring
+### Stage 0B — Multi-Engine `EngineRegistry`, Streaming `SpeechSession` & Full Feature Wiring — **DONE** (2026-12-25)
 *Target: Full multi-engine plumbing across Daemon, UI, SpeechD, MPRIS2, Export, and Benchmarks with zero regression on Supertonic 3 and Piper.*
 - **`Daemon/EngineRegistry.cs` (replaces hardcoded 2-engine `EngineRoutingSynthesizer`):**
   - Pluggable `IEngineProvider` registry keyed by `VoiceEngine`, preserving exact `EngineLease` pin/retire/dispose-off-gate semantics.

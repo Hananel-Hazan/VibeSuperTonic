@@ -247,3 +247,187 @@ public static class BoundaryPlanner
         return start < map.SourceLength ? 1 : 0;
     }
 }
+
+/// <summary>
+/// Progressive, strictly-monotonic boundary planner for streaming chunks whose
+/// total audio length is not known until the final block arrives.
+///
+/// <para>Emits the chunk's <see cref="BoundaryKind.Sentence"/> event on the first
+/// audio block and advances <see cref="BoundaryKind.Word"/> events incrementally as
+/// blocks arrive, so <see cref="Session.SpeechSession.LastBoundary"/> tracks the
+/// active word during playback (allowing mid-sentence hotkey/MPRIS2 rate changes
+/// and seeks to resume at the current word rather than the start of the sentence).</para>
+/// </summary>
+public sealed class StreamingBoundaryPlanner
+{
+    private readonly string _chunkText;
+    private readonly TextOffsetMap _map;
+    private readonly int _sourceBase;
+    private readonly long _chunkStartFrame;
+    private readonly long _initialEstimatedFrames;
+    private readonly List<(int Start, int Length)> _words = [];
+
+    private bool _sentenceEmitted;
+    private bool _emittedAnyAudio;
+    private bool _usedModelTimings;
+    private int _nextWordIndex;
+    private long _lastFrame;
+
+    public StreamingBoundaryPlanner(
+        string chunkText,
+        TextOffsetMap map,
+        int sourceBase,
+        long chunkStartFrame,
+        int sampleRate,
+        double effectiveSpeed = 1.0)
+    {
+        ArgumentNullException.ThrowIfNull(chunkText);
+        ArgumentNullException.ThrowIfNull(map);
+        if (sourceBase < 0) throw new ArgumentOutOfRangeException(nameof(sourceBase));
+        if (chunkStartFrame < 0) throw new ArgumentOutOfRangeException(nameof(chunkStartFrame));
+        if (sampleRate <= 0) throw new ArgumentOutOfRangeException(nameof(sampleRate));
+
+        _chunkText = chunkText;
+        _map = map;
+        _sourceBase = sourceBase;
+        _chunkStartFrame = chunkStartFrame;
+        _lastFrame = chunkStartFrame;
+
+        double speed = double.IsFinite(effectiveSpeed) && effectiveSpeed > 0.1 ? effectiveSpeed : 1.0;
+        _initialEstimatedFrames = Math.Max(
+            sampleRate / 4,
+            (long)Math.Round(chunkText.Length * sampleRate / (15.0 * speed)));
+
+        int pos = 0;
+        int n = chunkText.Length;
+        while (pos < n)
+        {
+            while (pos < n && !BoundaryPlanner.IsWordCharAt(chunkText, pos)) pos++;
+            if (pos >= n) break;
+
+            int start = pos;
+            while (pos < n && BoundaryPlanner.IsWordCharAt(chunkText, pos)) pos++;
+            if (pos > start) _words.Add((start, pos - start));
+        }
+    }
+
+    /// <summary>
+    /// Plan boundary events for one post-processed streaming block occupying
+    /// <c>[blockStartFrame, blockStartFrame + blockFrames)</c>. All emitted events
+    /// are guaranteed to have non-decreasing frame numbers.
+    /// </summary>
+    public void PlanBlock(
+        ICollection<BoundaryEvent> into,
+        long blockStartFrame,
+        int blockFrames,
+        bool isFinal,
+        IReadOnlyList<WordTiming>? wordTimings = null)
+    {
+        ArgumentNullException.ThrowIfNull(into);
+        if (blockStartFrame < 0) throw new ArgumentOutOfRangeException(nameof(blockStartFrame));
+        if (blockFrames < 0) throw new ArgumentOutOfRangeException(nameof(blockFrames));
+
+        int n = _chunkText.Length;
+        if (n == 0) return;
+
+        if (blockFrames > 0) _emittedAnyAudio = true;
+        if (!_emittedAnyAudio) return;
+
+        long blockEndFrame = blockStartFrame + blockFrames;
+        long floorFrame = Math.Max(_lastFrame, blockStartFrame);
+
+        if (!_sentenceEmitted)
+        {
+            _sentenceEmitted = true;
+            _lastFrame = floorFrame;
+            into.Add(new BoundaryEvent(
+                floorFrame,
+                _sourceBase + _map.ToSource(0),
+                BoundaryPlanner.SourceLengthAt(_map, 0, n),
+                BoundaryKind.Sentence));
+        }
+
+        if (wordTimings is { Count: > 0 })
+        {
+            int emitted = 0;
+            for (int i = 0; i < wordTimings.Count; i++)
+            {
+                var wt = wordTimings[i];
+                if (wt.CharLength <= 0) continue;
+
+                long rawStart = wt.CharOffset;
+                long rawEnd = rawStart + wt.CharLength;
+                int charOffset = (int)Math.Clamp(rawStart, 0, n);
+                int charEnd = (int)Math.Clamp(rawEnd, charOffset, n);
+                int charLen = charEnd - charOffset;
+                if (charLen <= 0) continue;
+
+                long frame = Math.Clamp(blockStartFrame + wt.StartFrame, floorFrame, blockEndFrame);
+                if (frame < _lastFrame) frame = _lastFrame;
+                _lastFrame = frame;
+
+                into.Add(new BoundaryEvent(
+                    frame,
+                    _sourceBase + _map.ToSource(charOffset),
+                    BoundaryPlanner.SourceLengthAt(_map, charOffset, charLen),
+                    BoundaryKind.Word));
+                emitted++;
+
+                while (_nextWordIndex < _words.Count && _words[_nextWordIndex].Start < charEnd)
+                    _nextWordIndex++;
+            }
+
+            if (emitted > 0)
+            {
+                _usedModelTimings = true;
+                return;
+            }
+        }
+
+        if (_usedModelTimings || _nextWordIndex >= _words.Count) return;
+
+        long elapsedChunkFrames = Math.Max(1, blockEndFrame - _chunkStartFrame);
+
+        if (isFinal)
+        {
+            while (_nextWordIndex < _words.Count)
+            {
+                var (start, length) = _words[_nextWordIndex++];
+                long prop = _chunkStartFrame + elapsedChunkFrames * start / n;
+                long frame = Math.Clamp(prop, Math.Max(_lastFrame, blockStartFrame), blockEndFrame);
+                _lastFrame = frame;
+
+                into.Add(new BoundaryEvent(
+                    frame,
+                    _sourceBase + _map.ToSource(start),
+                    BoundaryPlanner.SourceLengthAt(_map, start, length),
+                    BoundaryKind.Word));
+            }
+            return;
+        }
+
+        if (blockFrames == 0) return;
+
+        // Expand total estimate smoothly when audio runs longer than initial prose guess
+        // so remaining words stay monotonically spaced across future blocks.
+        long estTotal = Math.Max(_initialEstimatedFrames, elapsedChunkFrames + Math.Max(1, elapsedChunkFrames / 6));
+        long maxFrameInBlock = Math.Max(floorFrame, blockEndFrame - 1);
+
+        while (_nextWordIndex < _words.Count)
+        {
+            var (start, length) = _words[_nextWordIndex];
+            long targetFrame = _chunkStartFrame + estTotal * start / n;
+            if (targetFrame >= blockEndFrame) break;
+
+            long frame = Math.Clamp(targetFrame, Math.Max(_lastFrame, blockStartFrame), maxFrameInBlock);
+            _lastFrame = frame;
+            _nextWordIndex++;
+
+            into.Add(new BoundaryEvent(
+                frame,
+                _sourceBase + _map.ToSource(start),
+                BoundaryPlanner.SourceLengthAt(_map, start, length),
+                BoundaryKind.Word));
+        }
+    }
+}

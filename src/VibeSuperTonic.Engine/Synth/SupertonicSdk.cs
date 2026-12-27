@@ -940,7 +940,16 @@ namespace Supertonic
         /// is the one outcome that makes the GPU question look answered when it
         /// was never asked.</para>
         /// </param>
-        public static TextToSpeech LoadTextToSpeech(string onnxDir, out bool gpuActive, bool useGpu = false, int intraOpThreads = 0, int interOpThreads = 1, int directMLDevice = 0, Action<SessionOptions, int>? appendGpuProvider = null)
+        public static TextToSpeech LoadTextToSpeech(
+            string onnxDir,
+            out bool gpuActive,
+            bool useGpu = false,
+            int intraOpThreads = 0,
+            int interOpThreads = 1,
+            int directMLDevice = 0,
+            Action<SessionOptions, int>? appendGpuProvider = null,
+            string? optCacheDir = null,
+            Func<string, string, string, Func<SessionOptions>, InferenceSession>? loadCpuSession = null)
         {
             gpuActive = false;
             // When useGpu is true, append the DirectML execution provider for the device.
@@ -956,12 +965,13 @@ namespace Supertonic
             // time). IntraOp / InterOp 0 = ORT auto-pick.
             //
             // First-run cost: graph optimization adds ~1-3s per model. We persist the optimized
-            // graph alongside the original (in models\onnx-optimized\) so subsequent process
-            // starts skip optimization entirely — load straight from the optimized .onnx.
-            // Each saved graph is named for the exact model and runtime it came from
-            // (OptimizedGraphCache), so a repaired or updated model is re-optimised
-            // rather than served from the old graph.
-            string optimizedDir = Path.GetFullPath(Path.Combine(onnxDir, "..", "onnx-optimized"));
+            // graph into models/.optcache/ (via OptCacheManager when supplied by OrtSynthesizer,
+            // or OptimizedGraphCache standalone) so subsequent starts skip optimization and all
+            // engines share one cache root.
+            string optimizedDir = !string.IsNullOrWhiteSpace(optCacheDir)
+                ? optCacheDir
+                : Path.GetFullPath(Path.Combine(onnxDir, "..", ".optcache"));
+            string legacyOptimizedDir = Path.GetFullPath(Path.Combine(onnxDir, "..", "onnx-optimized"));
 
             SessionOptions NewOptions() => new SessionOptions
             {
@@ -1008,14 +1018,19 @@ namespace Supertonic
 
                 if (!useGpu)
                 {
-                    try { Directory.CreateDirectory(optimizedDir); } catch { /* best-effort; Load copes */ }
+                    if (loadCpuSession is null)
+                    {
+                        try { Directory.CreateDirectory(optimizedDir); } catch { /* best-effort; Load copes */ }
+                    }
 
                     InferenceSession LoadCached(string name)
                     {
-                        var session = OptimizedGraphCache.Load(
-                            Path.Combine(onnxDir, name + ".onnx"), optimizedDir, name, NewOptions, out _);
-                        // The unkeyed graph earlier releases wrote under the plain name.
-                        try { File.Delete(Path.Combine(optimizedDir, name + ".onnx")); }
+                        string srcPath = Path.Combine(onnxDir, name + ".onnx");
+                        var session = loadCpuSession is not null
+                            ? loadCpuSession(srcPath, optimizedDir, name, NewOptions)
+                            : OptimizedGraphCache.Load(srcPath, optimizedDir, name, NewOptions, out _);
+                        // Clean up unkeyed legacy graphs from earlier releases when present.
+                        try { File.Delete(Path.Combine(legacyOptimizedDir, name + ".onnx")); }
                         catch (IOException) { }
                         catch (UnauthorizedAccessException) { }
                         return session;

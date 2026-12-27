@@ -592,7 +592,11 @@ public sealed record StatusPayload(
     string? Tray = null,
     string? Inference = null,
     string? Engine = null,
-    int? RateSteps = null);
+    int? RateSteps = null,
+    string? Precision = null,
+    int? ResidentModelMb = null,
+    int? MaxResidentModelMb = null,
+    IReadOnlyList<string>? LoadedEngines = null);
 
 /// <summary>
 /// Where this instance reads its configuration, and what it made of it.
@@ -763,7 +767,8 @@ public sealed record VoiceEntry(
     string? LicenceUrl = null,
     int? Speakers = null,
     IReadOnlyList<string>? SpeakerNames = null,
-    bool? Calibrated = null);
+    bool? Calibrated = null,
+    int? EstimatedRamMb = null);
 
 /// <summary>
 /// The answer to <see cref="RequestVerb.Voices"/>: what is here, and what could be.
@@ -1037,6 +1042,7 @@ public static class Protocol
 [JsonSerializable(typeof(BenchmarkProgress))]
 [JsonSerializable(typeof(BenchmarkSummary))]
 [JsonSerializable(typeof(BenchmarkProfile))]
+[JsonSerializable(typeof(Dictionary<string, BenchmarkProfile>))]
 [JsonSerializable(typeof(BenchmarkMachine))]
 [JsonSerializable(typeof(BenchmarkRow))]
 // P4. VoicesPayload nests two lists of VoiceEntry, and VoiceEntry nests a list

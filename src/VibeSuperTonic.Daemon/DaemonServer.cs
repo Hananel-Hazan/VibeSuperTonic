@@ -79,7 +79,7 @@ public sealed partial class DaemonServer : IDisposable
     /// tests that drive one synthesizer directly. When it is null every voice is
     /// Supertonic's, which is exactly what those tests mean.
     /// </summary>
-    private readonly EngineRoutingSynthesizer? _engines;
+    private readonly EngineRegistry? _engines;
 
     /// <summary>
     /// What the startup check concluded about this install, computed once in
@@ -166,7 +166,7 @@ public sealed partial class DaemonServer : IDisposable
         SpeechSession session, ISelectionSource? selection = null, LazyAudioSink? sink = null,
         Func<int, string, ISynthesizer>? synthesizerFor = null,
         ProviderSwitchingSynthesizer? providerSwitch = null,
-        EngineRoutingSynthesizer? engines = null,
+        EngineRegistry? engines = null,
         VibeSuperTonic.Core.Install.InstallCheck? installCheck = null,
         DiagnosticsTracker? diagnostics = null)
     {
@@ -256,7 +256,7 @@ public sealed partial class DaemonServer : IDisposable
                 {
                     string startupVoice;
                     lock (_configGate)
-                        startupVoice = EngineRoutingSynthesizer.StartupVoice(NonBlank(_options.VoiceOverride), _config);
+                        startupVoice = EngineRegistry.StartupVoice(NonBlank(_options.VoiceOverride), _config);
                     if (engines.SelectAtStartup(startupVoice) is { Error: { } engineError })
                         Log($"engine: {engineError}");
                 }
@@ -1214,7 +1214,7 @@ public sealed partial class DaemonServer : IDisposable
         int maxChunkChars;
         int minChunkChars;
         int interChunkSilenceMs;
-        bool isPiperUtterance;
+        string activeEngine;
         string benchmarkVoice;
         int benchmarkTotalStep;
 
@@ -1230,8 +1230,9 @@ public sealed partial class DaemonServer : IDisposable
             maxChunkChars = _config.Settings.MaxChunkChars;
             minChunkChars = _config.Settings.MinChunkChars;
             interChunkSilenceMs = _config.Settings.InterChunkSilenceMs;
-            isPiperUtterance = _engines is not null
-                && string.Equals(_config.Utterance(NonBlank(_options.VoiceOverride), NonBlank(_options.LanguageOverride)).Engine, "piper", StringComparison.Ordinal);
+            activeEngine = _engines is not null
+                ? _config.Utterance(NonBlank(_options.VoiceOverride), NonBlank(_options.LanguageOverride)).Engine
+                : EngineCapabilities.Supertonic.Key;
             benchmarkVoice = _config.BenchmarkVoiceFor(effectiveVoice);
             benchmarkTotalStep = _config.TotalStepFor(benchmarkVoice);
         }
@@ -1269,16 +1270,18 @@ public sealed partial class DaemonServer : IDisposable
         // Supertonic pipeline; a count that is right for one is an extrapolation
         // for the other. Saying so beats a number that looks measured and is not.
         var exec = Execution;
-        var storedProfile = BenchmarkStore.Load(LinuxDataPaths.BenchmarkFile(_config.DataDir));
+        var machineNow = MachineFacts.Current(
+            _config.ModelsRoot, benchmarkTotalStep, benchmarkVoice, effectiveLanguage);
+        var storedProfile = BenchmarkStore.LoadFor(LinuxDataPaths.BenchmarkFile(_config.DataDir), machineNow);
 
-        if (isPiperUtterance
+        if (!string.Equals(activeEngine, EngineCapabilities.Supertonic.Key, StringComparison.Ordinal)
             && storedProfile is { } measured
-            && measured.Machine.Engine is not "piper")
+            && !string.Equals(measured.Machine.Engine, activeEngine, StringComparison.Ordinal))
         {
             notes = notes.Append(
                 $"the stored benchmark was measured on {(measured.Machine.Engine is { Length: > 0 } e ? e : "supertonic")} " +
-                "and this daemon is speaking through piper. It still applies to the Supertonic " +
-                "session; the Piper session inherits its thread count, which was measured against " +
+                $"and this daemon is speaking through {activeEngine}. It still applies to the Supertonic " +
+                $"session; the {EngineCapabilities.For(activeEngine).DisplayName} session inherits its thread count, which was measured against " +
                 "a different cost curve.")
                 .ToList();
         }
@@ -1391,11 +1394,20 @@ public sealed partial class DaemonServer : IDisposable
         {
             RefreshConfig(force: false);
 
-            if (!Directory.Exists(Path.Combine(_config.ModelsRoot, "onnx")))
+            bool hasSupertonicOnnx = Directory.Exists(Path.Combine(_config.ModelsRoot, "onnx"));
+            if (!hasSupertonicOnnx && !_config.HasAnyInstalledEngine())
             {
                 await WriteAsync(writer, Response.Fail(
-                    $"no onnx/ under {_config.ModelsRoot} — nothing to measure. " +
-                    "Download the models first."));
+                    $"no models under {_config.ModelsRoot} — nothing to measure. " +
+                    "Download a voice or model set first."));
+                return;
+            }
+
+            if (!hasSupertonicOnnx)
+            {
+                await WriteAsync(writer, Response.Fail(
+                    $"no Supertonic onnx/ under {_config.ModelsRoot} — CPU thread sweep currently measures Supertonic. " +
+                    "Installed Piper/other engines run with your configured CPU thread settings."));
                 return;
             }
 
@@ -1445,7 +1457,9 @@ public sealed partial class DaemonServer : IDisposable
             }
             var machine = MachineFacts.Current(
                 _config.ModelsRoot, totalStep,
-                benchmarkVoice, effectiveLanguage, Math.Max(load, 0));
+                benchmarkVoice, effectiveLanguage, Math.Max(load, 0),
+                engine: EngineCapabilities.Supertonic.Key,
+                precision: EngineCapabilities.Supertonic.DefaultPrecision);
             var writeLock = new object();
 
             Log($"benchmark: sweeping {BenchmarkSweep.Candidates(machine.LogicalProcessors).Count} " +
@@ -1476,7 +1490,7 @@ public sealed partial class DaemonServer : IDisposable
                 notes.Add($"{failed.Label} threads could not be measured: {failed.Error}");
 
             string path = LinuxDataPaths.BenchmarkFile(_config.DataDir);
-            bool saved = BenchmarkStore.TrySave(path, profile, out string? saveError);
+            bool saved = BenchmarkStore.TrySaveFor(path, profile, out string? saveError);
             if (!saved)
                 notes.Add($"could not save the profile to {path}: {saveError}. " +
                           "The measurement above is still correct; it just will not survive a restart.");
@@ -1566,6 +1580,7 @@ public sealed partial class DaemonServer : IDisposable
         var decision = Execution;
 
         string voiceId;
+        string precision;
         HostConfig.UtterancePlan plan;
         lock (_configGate)
         {
@@ -1573,12 +1588,20 @@ public sealed partial class DaemonServer : IDisposable
             // The settings the NEXT utterance will speak with, resolved through the
             // voice's own scope so a per-voice step count is what is reported.
             plan = _config.Utterance(NonBlank(_options.VoiceOverride), NonBlank(_options.LanguageOverride));
+            precision = _config.PrecisionFor(voiceId);
         }
 
         snap.SchemaVersion = 1;
         snap.Pid = Environment.ProcessId;
         snap.ProcessName = "vibesupertonicd";
         snap.VoiceId = voiceId;
+        snap.Engine = plan.Engine;
+        snap.Precision = precision;
+        snap.ResidentModelMb = _engines?.ResidentModelMb ?? 0;
+        snap.MaxResidentModelMb = _engines?.MaxResidentModelMb ?? 0;
+        snap.LoadedEngines = _engines is { LoadedEnginesSnapshot: { Count: > 0 } loaded }
+            ? string.Join(", ", loaded)
+            : "";
         snap.UnderrunCount = _session.UnderrunCount;
         snap.UptimeSec = Math.Round((DateTime.UtcNow - _startedUtc).TotalSeconds, 1);
         snap.Provider = _switch is null ? "" : decision.Provider;
@@ -1586,10 +1609,19 @@ public sealed partial class DaemonServer : IDisposable
         snap.OnnxInterOpThreads = _switch?.InterOpThreads ?? 0;
         snap.ProfileApplied = decision.FromProfile;
 
-        if (plan.Synthesis is SupertonicOptions st)
+        switch (plan.Synthesis)
         {
-            snap.TotalStep = st.TotalStep;
-            snap.EngineSpeed = st.Speed;
+            case SupertonicOptions st:
+                snap.TotalStep = st.TotalStep;
+                snap.EngineSpeed = st.Speed;
+                break;
+            case BlueTtsOptions bt:
+                snap.TotalStep = bt.TotalStep;
+                snap.EngineSpeed = bt.Speed;
+                break;
+            case KokoroOptions kk:
+                snap.EngineSpeed = kk.Speed;
+                break;
         }
         snap.DspRate = (float)plan.StretchFactor;
 
@@ -1627,6 +1659,7 @@ public sealed partial class DaemonServer : IDisposable
         string voice;
         string language;
         string? engine;
+        string? precision = null;
         lock (_configGate)
         {
             voice = EffectiveVoice;
@@ -1635,10 +1668,17 @@ public sealed partial class DaemonServer : IDisposable
             // rather than of the router, so it answers for the voice that would
             // speak next rather than for the one that spoke last — those differ
             // exactly when someone has edited settings.json since.
-            engine = _engines is null
-                ? null
-                : _config.Utterance(NonBlank(_options.VoiceOverride), NonBlank(_options.LanguageOverride)).Engine;
+            if (_engines is not null)
+            {
+                engine = _config.Utterance(NonBlank(_options.VoiceOverride), NonBlank(_options.LanguageOverride)).Engine;
+                precision = _config.PrecisionFor(voice);
+            }
+            else
+            {
+                engine = null;
+            }
         }
+        var loadedEngines = _engines?.LoadedEnginesSnapshot;
         return new StatusPayload(
             _session.State, _session.IsPaused, _modelLoaded,
             voice, language, _options.Version,
@@ -1649,7 +1689,11 @@ public sealed partial class DaemonServer : IDisposable
             // the whole point of the battery rule.
             _switch is null ? null : Execution.Describe(),
             engine,
-            RateStepsNow() is var steps && steps != 0 ? steps : null);
+            RateStepsNow() is var steps && steps != 0 ? steps : null,
+            Precision: precision,
+            ResidentModelMb: _engines?.ResidentModelMb,
+            MaxResidentModelMb: _engines?.MaxResidentModelMb,
+            LoadedEngines: loadedEngines is { Count: > 0 } ? loadedEngines : null);
     }
 
     private int RateStepsNow()
@@ -2069,8 +2113,8 @@ public sealed partial class DaemonServer : IDisposable
 
     /// <summary>
     /// Caller holds <c>_utteranceGate</c>. Checks that the models needed for
-    /// <paramref name="requestedVoice"/> exist on disk: a Piper-only install
-    /// with an installed Piper voice can speak without Supertonic's <c>onnx/</c>.
+    /// <paramref name="requestedVoice"/> exist on disk: any non-Supertonic install
+    /// (Piper, Kokoro, Phonon, BlueTTS) can speak without Supertonic's <c>onnx/</c>.
     /// </summary>
     private Response? CheckModelsReadyLocked(string? requestedVoice, out bool configReloaded)
     {
@@ -2079,20 +2123,24 @@ public sealed partial class DaemonServer : IDisposable
         if (Directory.Exists(Path.Combine(_config.ModelsRoot, "onnx")))
             return null;
 
-        // Allow Piper-only installs when the target voice is an installed Piper voice.
+        // Allow non-Supertonic installs when the target voice (or any non-Supertonic
+        // engine routed to by the request) is installed on disk.
         string effective;
+        VoiceEngine resolvedEngine;
+        bool installed;
         lock (_configGate)
-            effective = NonBlank(requestedVoice) ?? EffectiveVoice;
-        if (VoiceId.TryParse(effective, out var vid)
-            && vid.MayBePiper
-            && _config.PiperVoices.ModelPath(vid.Bare) is not null)
         {
-            return null;
+            effective = NonBlank(requestedVoice) ?? EffectiveVoice;
+            resolvedEngine = _config.ResolveEngine(effective);
+            installed = resolvedEngine != VoiceEngine.Supertonic && _config.IsVoiceInstalled(effective);
         }
+
+        if (installed)
+            return null;
 
         return Refuse(
             $"no models under {_config.ModelsRoot}. Open VibeSuperTonic and " +
-            "accept the model licence to download them.");
+            "install a voice or download the model set.");
     }
 
     private Response? CheckSinkReady()

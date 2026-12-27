@@ -13,6 +13,7 @@ namespace VibeSuperTonic.Core.Synthesis;
     AllowTrailingCommas = true,
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 [JsonSerializable(typeof(BenchmarkProfile))]
+[JsonSerializable(typeof(Dictionary<string, BenchmarkProfile>))]
 public partial class BenchmarkJsonContext : JsonSerializerContext { }
 
 /// <summary>
@@ -103,5 +104,111 @@ public static class BenchmarkStore
             error = $"{ex.GetType().Name}: {ex.Message}";
             return false;
         }
+    }
+
+    /// <summary>
+    /// Composite key for multi-engine benchmark storage:
+    /// <c>(MachineId, VoiceEngine, Precision, ModelFingerprint)</c>.
+    /// </summary>
+    public static string KeyFor(string machineId, VoiceEngine engine, string? precision, string modelFingerprint)
+    {
+        var desc = EngineCapabilities.For(engine);
+        string resolvedPrecision = desc.ResolvePrecision(precision);
+        string mid = string.IsNullOrWhiteSpace(machineId) ? "unknown-machine" : machineId.Trim();
+        string fp = string.IsNullOrWhiteSpace(modelFingerprint) ? "none" : modelFingerprint.Trim();
+        return $"{mid}|{desc.Key}|{resolvedPrecision}|{fp}";
+    }
+
+    /// <summary>Composite key derived from a <see cref="BenchmarkMachine"/> snapshot.</summary>
+    public static string KeyFor(BenchmarkMachine machine)
+    {
+        ArgumentNullException.ThrowIfNull(machine);
+        VoiceEngine engine = EngineCapabilities.TryParseEngine(machine.Engine, out var parsed)
+            ? parsed
+            : VoiceEngine.Supertonic;
+        return KeyFor(machine.MachineId, engine, machine.Precision, machine.ModelSet);
+    }
+
+    /// <summary>
+    /// Load the stored profile matching <paramref name="current"/> by
+    /// <c>(MachineId, VoiceEngine, Precision, ModelFingerprint)</c>, falling back
+    /// to the top-level profile when <c>benchmark.json</c> holds a legacy single-engine
+    /// measurement for the same engine.
+    /// </summary>
+    public static BenchmarkProfile? LoadFor(string path, BenchmarkMachine current)
+    {
+        ArgumentNullException.ThrowIfNull(current);
+        var root = Load(path);
+        if (root is null) return null;
+
+        string key = KeyFor(current);
+        if (root.Profiles is not null && root.Profiles.TryGetValue(key, out var keyed)
+            && keyed is { Machine: not null, Table: not null })
+        {
+            return keyed;
+        }
+
+        // Fall back to a profile for the same engine in the map (so StalenessAgainst
+        // can explain why a precision/model change made it stale) or the top-level root.
+        string targetEngine = EngineCapabilities.TryParseEngine(current.Engine, out var e)
+            ? EngineCapabilities.KeyFor(e)
+            : EngineCapabilities.Supertonic.Key;
+
+        if (root.Profiles is not null)
+        {
+            foreach (var candidate in root.Profiles.Values)
+            {
+                if (candidate is not { Machine: not null, Table: not null }) continue;
+                string candEngine = string.IsNullOrEmpty(candidate.Machine.Engine)
+                    ? EngineCapabilities.Supertonic.Key
+                    : candidate.Machine.Engine;
+                if (string.Equals(candEngine, targetEngine, StringComparison.OrdinalIgnoreCase))
+                    return candidate;
+            }
+        }
+
+        string rootEngine = string.IsNullOrEmpty(root.Machine.Engine)
+            ? EngineCapabilities.Supertonic.Key
+            : root.Machine.Engine;
+        return string.Equals(rootEngine, targetEngine, StringComparison.OrdinalIgnoreCase)
+            ? root
+            : null;
+    }
+
+    /// <summary>
+    /// Save <paramref name="profile"/> into <c>benchmark.json</c> under its
+    /// <c>(MachineId, VoiceEngine, Precision, ModelFingerprint)</c> key while
+    /// preserving profiles previously measured for other engines or precisions.
+    /// </summary>
+    public static bool TrySaveFor(string path, BenchmarkProfile profile, out string? error)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        ArgumentNullException.ThrowIfNull(profile);
+
+        var merged = new Dictionary<string, BenchmarkProfile>(StringComparer.Ordinal);
+        var existing = Load(path);
+        if (existing is not null)
+        {
+            if (existing.Profiles is not null)
+            {
+                foreach (var (k, v) in existing.Profiles)
+                {
+                    if (v is { Machine: not null, Table: not null })
+                        merged[k] = v with { Profiles = null };
+                }
+            }
+
+            if (existing.Machine is not null)
+            {
+                string existingKey = KeyFor(existing.Machine);
+                merged.TryAdd(existingKey, existing with { Profiles = null });
+            }
+        }
+
+        var leaf = profile with { Profiles = null };
+        if (leaf.Machine is not null)
+            merged[KeyFor(leaf.Machine)] = leaf;
+
+        return TrySave(path, leaf with { Profiles = merged }, out error);
     }
 }

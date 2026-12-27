@@ -3,6 +3,7 @@ using VibeSuperTonic.Core.Ipc;
 using VibeSuperTonic.Core.Models;
 using VibeSuperTonic.Core.Session;
 using VibeSuperTonic.Core.Synthesis;
+using VibeSuperTonic.Onnx.Shared;
 
 namespace VibeSuperTonic.Daemon;
 
@@ -87,40 +88,26 @@ public sealed partial class DaemonServer
         }
 
         var def = VoiceId.Parse(effectiveVoice);
+        VoiceEngine defEngine;
+        bool defaultInstalled;
+        lock (_configGate)
+        {
+            defEngine = _config.ResolveEngine(effectiveVoice);
+            defaultInstalled = _config.IsVoiceInstalled(effectiveVoice);
+        }
 
-        // The prefix wins over the store. `supertonic:M1` means Supertonic even
-        // on a machine where a Piper voice happens to be installed under the
-        // name M1 — which is the entire reason the qualified form exists, and
-        // asking IsPiperVoice(def.Bare) on its own would throw it away here.
-        bool defaultIsPiper = def.MayBePiper && IsPiperVoice(def.Bare);
+        bool defaultIsPiper = defEngine == VoiceEngine.Piper && IsPiperVoice(def.Bare);
 
         var installed = new List<VoiceEntry>();
 
         var styles = SupertonicVoiceStore.InstalledStyles(_config.ModelsRoot);
 
-        // Is the configured default a Supertonic style that actually exists?
-        // Asked separately from "is it a Piper voice" because the third answer —
-        // NEITHER — is a real state and used to be invisible. Removing the voice
-        // named as the default left the setting pointing at nothing, and the row
-        // was built from def.Bare regardless, so the list cheerfully reported
-        // `supertonic:ca_ES-upc_ona-x_low` as the default: a style that does not
-        // exist, marked as the one the next press would use. The next press would
-        // in fact have failed.
-        bool defaultIsStyle = !defaultIsPiper
+        bool defaultIsStyle = defEngine == VoiceEngine.Supertonic
             && styles.Contains(def.Bare, StringComparer.OrdinalIgnoreCase);
 
-        // Supertonic as ONE row. It is a handful of styles over a shared 383 MB
-        // model set rather than a handful of downloads, so listing it as one row
-        // per style with a size each would state something false about both the
-        // disk and the choice.
         if (styles.Count > 0)
         {
             installed.Add(new VoiceEntry(
-                // The style in force, or the one REMEMBERED while a Piper voice
-                // holds the default. DefaultVoice keeps the last Supertonic style
-                // for exactly this reason — SetVoice writes it only for a
-                // Supertonic voice — so pressing Use on this row takes the user
-                // back to their own style rather than to whichever sorts first.
                 Id: VoiceId.ForSupertonic(
                         defaultIsStyle ? def.Bare
                         : styles.FirstOrDefault(
@@ -135,14 +122,15 @@ public sealed partial class DaemonServer
                 Licence: "OpenRAIL-M",
                 LicenceClass: "openrail-m",
                 Speakers: styles.Count,
-                SpeakerNames: styles));
+                SpeakerNames: styles,
+                EstimatedRamMb: EngineCapabilities.Supertonic.EstimatedRamMb()));
         }
         else
         {
             notes.Add($"no voice_styles/ under {_config.ModelsRoot} — Supertonic is not installed here.");
         }
 
-        if (!defaultIsPiper && !defaultIsStyle)
+        if (!defaultInstalled && !defaultIsStyle)
         {
             notes.Add($"the configured default voice '{effectiveVoice}' is not installed — " +
                       "the next press will refuse until another is chosen.");
@@ -173,8 +161,14 @@ public sealed partial class DaemonServer
                 LicenceUrl: entry?.Licence.Url,
                 Speakers: entry?.Speakers ?? _config.PiperVoices.Config(id)?.NumSpeakers,
                 SpeakerNames: entry?.SpeakerNames,
-                Calibrated: _config.PiperVoices.Calibration(id) is not null));
+                Calibrated: _config.PiperVoices.Calibration(id) is not null,
+                EstimatedRamMb: EngineCapabilities.Piper.EstimatedRamMb()));
         }
+
+        // Discover any installed Kokoro, Phonon, and BlueTTS voices under models/<engine>/voices/.
+        AppendInstalledEngineVoices(installed, VoiceEngine.Kokoro, "kokoro", "*.bin", "Apache-2.0", "apache-2.0", def, defEngine);
+        AppendInstalledEngineVoices(installed, VoiceEngine.Phonon, "phonon", "*.bin", "MIT", "mit", def, defEngine);
+        AppendInstalledEngineVoices(installed, VoiceEngine.BlueTts, "bluetts", "*.json", "MIT", "mit", def, defEngine);
 
         var available = new List<VoiceEntry>();
         if (catalog is null)
@@ -202,7 +196,8 @@ public sealed partial class DaemonServer
                     LicenceClass: v.Licence.Class,
                     LicenceUrl: v.Licence.Url,
                     Speakers: v.Speakers,
-                    SpeakerNames: v.SpeakerNames));
+                    SpeakerNames: v.SpeakerNames,
+                    EstimatedRamMb: EngineCapabilities.Piper.EstimatedRamMb()));
             }
         }
 
@@ -217,6 +212,64 @@ public sealed partial class DaemonServer
     }
 
     private bool IsPiperVoice(string bareId) => _config.PiperVoices.ModelPath(bareId) is not null;
+
+    private void AppendInstalledEngineVoices(
+        List<VoiceEntry> installed,
+        VoiceEngine engine,
+        string folder,
+        string voicePattern,
+        string licenceName,
+        string licenceClass,
+        VoiceId def,
+        VoiceEngine defEngine)
+    {
+        try
+        {
+            string engineDir = Path.Combine(_config.ModelsRoot, folder);
+            string voicesDir = Path.Combine(engineDir, "voices");
+            if (!Directory.Exists(engineDir) || !Directory.Exists(voicesDir)) return;
+            if (!Directory.EnumerateFiles(engineDir, "*.onnx", SearchOption.TopDirectoryOnly).Any()) return;
+
+            var desc = EngineCapabilities.For(engine);
+            foreach (string file in Directory.EnumerateFiles(voicesDir, voicePattern, SearchOption.TopDirectoryOnly)
+                         .OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
+            {
+                string bare = Path.GetFileNameWithoutExtension(file);
+                if (string.IsNullOrWhiteSpace(bare)) continue;
+                var vid = new VoiceId(engine, bare);
+                string langCode = engine switch
+                {
+                    VoiceEngine.Kokoro => HostConfig.KokoroLanguageForVoice(bare),
+                    VoiceEngine.Phonon => "en_US",
+                    VoiceEngine.BlueTts => "he_IL",
+                    _ => "en_US",
+                };
+                string langDisplay = engine switch
+                {
+                    VoiceEngine.BlueTts => "Hebrew / English",
+                    VoiceEngine.Phonon => "English",
+                    _ => langCode,
+                };
+                bool isDefault = defEngine == engine
+                    && string.Equals(def.Bare, bare, StringComparison.OrdinalIgnoreCase);
+
+                installed.Add(new VoiceEntry(
+                    Id: vid.ToString(),
+                    Engine: desc.Key,
+                    Name: bare,
+                    Installed: true,
+                    IsDefault: isDefault,
+                    LanguageCode: langCode,
+                    Language: langDisplay,
+                    SampleRate: desc.DefaultSampleRate,
+                    Bytes: new FileInfo(file).Length,
+                    Licence: licenceName,
+                    LicenceClass: licenceClass,
+                    EstimatedRamMb: desc.EstimatedRamMb(_config.PrecisionFor(vid.ToString()))));
+            }
+        }
+        catch { /* unreadable engine directory is non-fatal */ }
+    }
 
     // ----------------------------------------------------------------- install
 
@@ -360,7 +413,7 @@ public sealed partial class DaemonServer
             // Invalidate both stores BEFORE reading Config(voice.Id) so the
             // reply's "calibrating" claim is made against a store that can
             // already see the newly installed voice.
-            _engines?.Voices.Invalidate();
+            _engines?.InvalidateStores();
             _config.PiperVoices.Invalidate();
             _config.PiperVoices.Config(voice.Id);
 
@@ -421,7 +474,7 @@ public sealed partial class DaemonServer
                 }
 
                 if (_engines?.IsRendering(wanted.Bare) == true
-                    || _engines?.PiperVoice is { } speaking
+                    || _engines?.ActiveVoice is { } speaking
                     && string.Equals(speaking, wanted.Bare, StringComparison.OrdinalIgnoreCase)
                     && _session.State != SpeechState.Idle)
                 {
@@ -432,12 +485,15 @@ public sealed partial class DaemonServer
                 // BEFORE deleting files on disk so calibration cannot write into
                 // a vanishing directory or keep files open during removal.
                 _engines?.ForgetCalibration(wanted.Bare);
-                _engines?.UnloadPiperVoice(wanted.Bare);
+                _engines?.UnloadVoice(wanted.ToString());
 
                 var result = installer.Remove(wanted.Bare);
                 if (result.Ok)
                 {
-                    _engines?.Voices.Invalidate();
+                    OptCacheManager.PurgeOwner(
+                        OptCacheManager.CacheDirectoryFor(_config.ModelsRoot),
+                        "piper-" + wanted.Bare);
+                    _engines?.InvalidateStores();
                     _config.PiperVoices.Invalidate();
                     Log($"voice remove: {result.Message}");
                 }

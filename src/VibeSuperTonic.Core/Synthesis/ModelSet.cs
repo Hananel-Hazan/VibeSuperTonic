@@ -38,16 +38,56 @@ public static class ModelSet
     /// thrash between "stale" and "fresh" — it simply never matches a profile
     /// measured against real weights.</para>
     /// </summary>
-    public static string Fingerprint(string modelsRoot)
+    public static string Fingerprint(string modelsRoot) =>
+        FingerprintDirectory(Path.Combine(modelsRoot, "onnx"));
+
+    /// <summary>
+    /// Engine-aware model fingerprint for multi-engine benchmark profiles.
+    /// Supertonic hashes <c>models/onnx/*.onnx</c>; Piper hashes either one voice
+    /// folder (<c>models/piper/&lt;name&gt;/</c>) or all installed Piper voices;
+    /// Kokoro, Phonon, and BlueTTS hash their respective engine folders under
+    /// <paramref name="modelsRoot"/>.
+    /// </summary>
+    public static string FingerprintFor(string modelsRoot, VoiceEngine engine, string? voiceId = null)
+    {
+        if (string.IsNullOrWhiteSpace(modelsRoot)) return "none";
+
+        string targetDir = engine switch
+        {
+            VoiceEngine.Piper => ResolvePiperDir(modelsRoot, voiceId),
+            VoiceEngine.Kokoro => Path.Combine(modelsRoot, "kokoro"),
+            VoiceEngine.Phonon => Path.Combine(modelsRoot, "phonon"),
+            VoiceEngine.BlueTts => Path.Combine(modelsRoot, "bluetts"),
+            _ => Path.Combine(modelsRoot, "onnx"),
+        };
+
+        return FingerprintDirectory(targetDir);
+    }
+
+    private static string ResolvePiperDir(string modelsRoot, string? voiceId)
+    {
+        string piperRoot = Path.Combine(modelsRoot, "piper");
+        if (string.IsNullOrWhiteSpace(voiceId)) return piperRoot;
+        string name = VoiceId.Parse(voiceId).Bare;
+        if (string.IsNullOrWhiteSpace(name)) return piperRoot;
+        string voiceDir = Path.Combine(piperRoot, name);
+        return Directory.Exists(voiceDir) ? voiceDir : piperRoot;
+    }
+
+    private static string FingerprintDirectory(string dir)
     {
         try
         {
-            string onnx = Path.Combine(modelsRoot, "onnx");
-            if (!Directory.Exists(onnx)) return "none";
+            if (!Directory.Exists(dir)) return "none";
 
             var entries = new List<string>();
-            foreach (string file in Directory.EnumerateFiles(onnx, "*.onnx", SearchOption.AllDirectories))
-                entries.Add($"{Path.GetFileName(file)}:{new FileInfo(file).Length}");
+            foreach (string file in Directory.EnumerateFiles(dir, "*.onnx", SearchOption.AllDirectories))
+            {
+                // Skip cached ORT-optimized copies if a caller placed them alongside models.
+                string name = Path.GetFileName(file);
+                if (name.Contains(".optimized-", StringComparison.OrdinalIgnoreCase)) continue;
+                entries.Add($"{name}:{new FileInfo(file).Length}");
+            }
 
             if (entries.Count == 0) return "none";
 

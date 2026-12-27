@@ -42,6 +42,7 @@ public sealed class DiagnosticsTracker
     private int _windowCount;
     private int _windowNext;
     private double _lastRtf;
+    private double _lastFirstBlockMs;
 
     private long _utteranceStartMs = -1;
     private double _firstAudioMs;
@@ -84,6 +85,16 @@ public sealed class DiagnosticsTracker
             _windowNext = (_windowNext + 1) % RollingWindow;
             if (_windowCount < RollingWindow) _windowCount++;
         }
+    }
+
+    /// <summary>
+    /// Record time-to-first-block (TTFB) in milliseconds for a streaming synthesis chunk.
+    /// Non-finite or non-positive measurements are ignored.
+    /// </summary>
+    public void RecordFirstBlock(double firstBlockMs)
+    {
+        if (!double.IsFinite(firstBlockMs) || firstBlockMs <= 0) return;
+        lock (_gate) _lastFirstBlockMs = firstBlockMs;
     }
 
     /// <summary>
@@ -180,6 +191,7 @@ public sealed class DiagnosticsTracker
                 FirstByteLatencyMs = _firstAudioSeen ? _firstAudioMs : 0,
                 LastRtf = _lastRtf,
                 RollingRtf = rolling,
+                LastFirstBlockMs = _lastFirstBlockMs,
                 UtteranceCount = _utterances,
                 SampleTimeUtc = _utcNow(),
             };

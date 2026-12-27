@@ -100,11 +100,16 @@ public sealed class StatusTab : UserControl
         // 2026-08-17)" and "cpu, 4 threads (20% of 20 logical processors, never
         // benchmarked)" are the same field answered two different ways, and only
         // one of them is a measurement.
+        string residentLine = s.ResidentModelMb is > 0 && s.MaxResidentModelMb is > 0
+            ? $"\nmodels ram  ~{s.ResidentModelMb} / {s.MaxResidentModelMb} MB budget"
+              + (s.LoadedEngines is { Count: > 0 } loaded ? $" ({string.Join(", ", loaded)})" : "")
+            : "";
+
         _body.Text = $"""
             daemon      {s.Version}, {s.State}{(s.Paused ? " (paused)" : "")}
             model       {(s.ModelLoaded ? "loaded" : "not loaded yet")}
             voice       {s.Voice}{EngineSuffix(s)}
-            output      {Rate(voices, s)}
+            output      {Rate(voices, s)}{residentLine}
 
             inference   {c.Provider}, {StatusFormat.FormatThreads(c.IntraOpThreads)} ({c.ThreadsReason})
             benchmark   {benchmark}
@@ -131,10 +136,17 @@ public sealed class StatusTab : UserControl
     /// voice cannot be asked to honour — see the Tune tab, which greys the field
     /// for the same reason.</para>
     /// </summary>
-    private static string EngineSuffix(StatusPayload s) =>
-        s.Engine == "piper"
-            ? "   (piper)"
-            : $" / {s.Language}   ({s.Engine ?? "supertonic"})";
+    private static string EngineSuffix(StatusPayload s)
+    {
+        var desc = EngineCapabilities.For(s.Engine);
+        string prec = !string.IsNullOrWhiteSpace(s.Precision) && desc.SupportsPrecisionOverride
+            ? $", {s.Precision}"
+            : "";
+        string engLabel = s.Engine ?? desc.Key;
+        return desc.SupportsPerUtteranceLanguage
+            ? $" / {s.Language}   ({engLabel}{prec})"
+            : $"   ({engLabel}{prec})";
+    }
 
     /// <summary>
     /// The rate the sink is tuned to, which since P3 is the VOICE's own rate

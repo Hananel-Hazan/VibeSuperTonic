@@ -11,6 +11,7 @@ using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Media.TextFormatting;
 using Avalonia.Platform.Storage;
+using VibeSuperTonic.Core.Audio;
 using VibeSuperTonic.Core.Ipc;
 using VibeSuperTonic.Core.Session;
 using VibeSuperTonic.Core.Text;
@@ -95,6 +96,7 @@ public sealed class ReaderTab : UserControl
     private List<int> _wordStarts = [];
     private SpeechState _currentState = SpeechState.Idle;
     private bool _paused;
+    private bool _isRtl;
     private int _sliceStart;
     private int _sliceLength;
     private string? _lastMeasuredSlice;
@@ -320,6 +322,9 @@ public sealed class ReaderTab : UserControl
     private void SetDocument(string text, string? notice, bool remember)
     {
         _document = text;
+        _isRtl = ReaderNavigation.IsRtlDocument(text);
+        _text.FlowDirection = _isRtl ? FlowDirection.RightToLeft : FlowDirection.LeftToRight;
+        _text.TextAlignment = _isRtl ? TextAlignment.Right : TextAlignment.Left;
         _sentenceStarts = ComputeSentenceStarts(text);
         _wordStarts = ComputeWordStarts(text);
         ShowNotice(notice);
@@ -517,12 +522,11 @@ public sealed class ReaderTab : UserControl
         bool inWord = false;
         for (int i = 0; i < text.Length; i++)
         {
-            char c = text[i];
-            if (char.IsLetterOrDigit(c))
+            if (BoundaryPlanner.IsWordCharAt(text, i))
             {
                 if (!inWord) { starts.Add(i); inWord = true; }
             }
-            else if (char.IsWhiteSpace(c))
+            else
             {
                 inWord = false;
             }
@@ -539,15 +543,16 @@ public sealed class ReaderTab : UserControl
 
     private static int CountWords(ReadOnlySpan<char> span)
     {
+        string text = span.ToString();
         int count = 0;
         bool inWord = false;
-        foreach (char c in span)
+        for (int i = 0; i < text.Length; i++)
         {
-            if (char.IsLetterOrDigit(c))
+            if (BoundaryPlanner.IsWordCharAt(text, i))
             {
                 if (!inWord) { count++; inWord = true; }
             }
-            else if (char.IsWhiteSpace(c))
+            else
             {
                 inWord = false;
             }
@@ -704,7 +709,7 @@ public sealed class ReaderTab : UserControl
             if (TryVisualLineMove(key, out int visualWhole))
                 return visualWhole;
         }
-        return ReaderNavigation.NextOffset(_document, _caretActive, key, modifiers);
+        return ReaderNavigation.NextOffset(_document, _caretActive, key, modifiers, _isRtl);
     }
 
     private static int VisualLineMaxIndex(IReadOnlyList<TextLine> lines, int lineIndex, string sliceText)

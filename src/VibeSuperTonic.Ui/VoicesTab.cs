@@ -47,6 +47,12 @@ public sealed class VoicesTab : UserControl
     private readonly TextBlock _notes = Ui.Body();
     private readonly TextBox _search = new() { Width = 200, Watermark = "search" };
 
+    private readonly ComboBox _engineFilter = new()
+    {
+        Width = 140,
+        ItemsSource = new[] { "all engines" },
+        SelectedIndex = 0,
+    };
     private readonly ComboBox _language = new() { Width = 200, MinWidth = 160 };
     private readonly ComboBox _quality = new()
     {
@@ -86,6 +92,7 @@ public sealed class VoicesTab : UserControl
     {
         _client = client;
         AutomationProperties.SetName(_search, "Search voices");
+        AutomationProperties.SetName(_engineFilter, "Filter by engine");
         AutomationProperties.SetName(_language, "Filter by language");
         AutomationProperties.SetName(_quality, "Filter by quality");
         AutomationProperties.SetName(_autoDetectLanguage, "Automatically switch voice by script");
@@ -122,6 +129,7 @@ public sealed class VoicesTab : UserControl
         refresh.Click += async (_, _) => await RefreshAsync(null, force: true);
 
         _search.TextChanged += (_, _) => RenderAvailable();
+        _engineFilter.SelectionChanged += (_, _) => { if (!_loading) Render(); };
         _language.SelectionChanged += (_, _) => { if (!_loading) RenderAvailable(); };
         _quality.SelectionChanged += (_, _) => RenderAvailable();
 
@@ -181,6 +189,7 @@ public sealed class VoicesTab : UserControl
                     {
                         Heading("AVAILABLE"),
                         _search,
+                        _engineFilter,
                         _language,
                         _quality,
                     },
@@ -250,9 +259,22 @@ public sealed class VoicesTab : UserControl
                 .ToList();
             languages.Insert(0, "all languages");
 
+            var engines = payload.Installed.Concat(payload.Available)
+                .Select(v => v.Engine)
+                .Where(e => !string.IsNullOrWhiteSpace(e))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(EngineOrder)
+                .ThenBy(e => e, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            engines.Insert(0, "all engines");
+
             _loading = true;
             try
             {
+                string? chosenEngine = _engineFilter.SelectedItem as string;
+                _engineFilter.ItemsSource = engines;
+                _engineFilter.SelectedItem = chosenEngine is not null && engines.Contains(chosenEngine) ? chosenEngine : engines[0];
+
                 string? chosen = _language.SelectedItem as string;
                 _language.ItemsSource = languages;
                 _language.SelectedItem = chosen is not null && languages.Contains(chosen) ? chosen : languages[0];
@@ -284,6 +306,26 @@ public sealed class VoicesTab : UserControl
         RenderAvailable();
     }
 
+    private static int EngineOrder(string engineKey)
+    {
+        for (int i = 0; i < EngineCapabilities.All.Count; i++)
+            if (string.Equals(EngineCapabilities.All[i].Key, engineKey, StringComparison.OrdinalIgnoreCase))
+                return i;
+        return EngineCapabilities.All.Count;
+    }
+
+    private static TextBlock EngineGroupHeader(string engineKey, int count)
+    {
+        var desc = EngineCapabilities.For(engineKey);
+        return new TextBlock
+        {
+            Text = $"{desc.DisplayName} ({count})",
+            FontWeight = FontWeight.SemiBold,
+            Opacity = 0.8,
+            Margin = new Thickness(0, 6, 0, 2),
+        };
+    }
+
     private void RenderInstalled()
     {
         _installed.Children.Clear();
@@ -293,7 +335,25 @@ public sealed class VoicesTab : UserControl
             return;
         }
 
-        foreach (var v in payload.Installed) _installed.Children.Add(InstalledRow(v));
+        string selectedEngine = _engineFilter.SelectedItem as string ?? "all engines";
+        var filtered = payload.Installed
+            .Where(v => selectedEngine == "all engines"
+                        || string.Equals(v.Engine, selectedEngine, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        var groups = filtered
+            .GroupBy(v => v.Engine ?? "supertonic", StringComparer.OrdinalIgnoreCase)
+            .OrderBy(g => EngineOrder(g.Key))
+            .ThenBy(g => g.Key, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        foreach (var group in groups)
+        {
+            if (groups.Count > 1)
+                _installed.Children.Add(EngineGroupHeader(group.Key, group.Count()));
+            foreach (var v in group)
+                _installed.Children.Add(InstalledRow(v));
+        }
 
         _notes.Text = string.Join("\n", (payload.Notes ?? Array.Empty<string>())
             .Prepend($"store: {payload.StoreRoot}"));
@@ -307,17 +367,32 @@ public sealed class VoicesTab : UserControl
         if (_payload is not { } payload) return;
 
         string search = _search.Text?.Trim() ?? "";
+        string engineFilter = _engineFilter.SelectedItem as string ?? "all engines";
         string language = _language.SelectedItem as string ?? "all languages";
         string quality = _quality.SelectedItem as string ?? "any tier";
 
         var shown = payload.Available.Where(v =>
+            (engineFilter == "all engines" || string.Equals(v.Engine, engineFilter, StringComparison.OrdinalIgnoreCase)) &&
             (language == "all languages" || v.Language == language) &&
             (quality == "any tier" || v.Quality == quality) &&
             (search.Length == 0
              || v.Id.Contains(search, StringComparison.OrdinalIgnoreCase)
-             || (v.Language ?? "").Contains(search, StringComparison.OrdinalIgnoreCase)));
+             || (v.Language ?? "").Contains(search, StringComparison.OrdinalIgnoreCase)
+             || (v.Engine ?? "").Contains(search, StringComparison.OrdinalIgnoreCase))).ToList();
 
-        foreach (var v in shown) _available.Children.Add(AvailableRow(v));
+        var groups = shown
+            .GroupBy(v => v.Engine ?? "piper", StringComparer.OrdinalIgnoreCase)
+            .OrderBy(g => EngineOrder(g.Key))
+            .ThenBy(g => g.Key, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        foreach (var group in groups)
+        {
+            if (groups.Count > 1)
+                _available.Children.Add(EngineGroupHeader(group.Key, group.Count()));
+            foreach (var v in group)
+                _available.Children.Add(AvailableRow(v));
+        }
 
         if (_available.Children.Count == 0 && payload.Available.Count > 0)
             _available.Children.Add(Ui.Label("nothing matches that filter."));
@@ -327,18 +402,21 @@ public sealed class VoicesTab : UserControl
 
     private Control InstalledRow(VoiceEntry v)
     {
-        var bits = new List<string> { v.Engine };
+        var desc = EngineCapabilities.For(v.Engine);
+        var bits = new List<string> { desc.DisplayName };
         if (v.Quality is { } q) bits.Add(q);
         if (v.Language is { } lang) bits.Add(lang);
         if (v.SampleRate is { } rate) bits.Add($"{rate / 1000} kHz");
         if (v.Bytes is > 0) bits.Add($"{v.Bytes / (1024 * 1024)} MB");
+        int ramMb = v.EstimatedRamMb ?? desc.EstimatedRamMb();
+        if (ramMb > 0) bits.Add($"~{ramMb} MB RAM");
         if (v.Licence is { } lic) bits.Add(lic);
 
         // "styles" and "speakers" are not the same thing and the row should not
         // pretend they are: a style is a separate voice file, a speaker is a sid
         // inside one graph.
         if (v.Speakers is > 1)
-            bits.Add($"{v.Speakers} {(v.Engine == "supertonic" ? "styles" : "speakers")}");
+            bits.Add($"{v.Speakers} {(desc.ExpandsStylesAsVoices ? "styles" : "speakers")}");
 
         // Worth its own mark rather than a footnote: until the curve is measured
         // a requested rate is served by the reciprocal and can be 20% out, which
@@ -372,7 +450,7 @@ public sealed class VoicesTab : UserControl
         // offered here: each is its own voice file, and the Voices tab lists the
         // family as one row.
         ComboBox? speakers = null;
-        if (v.Engine == "piper" && v.Speakers is > 1)
+        if (desc.SupportsSpeakers && v.Speakers is > 1)
         {
             var names = v.SpeakerNames is { Count: > 0 } given
                 ? given.Select((n, i) => $"{i}: {n}").ToList()
@@ -430,7 +508,7 @@ public sealed class VoicesTab : UserControl
         // Supertonic has no Remove: it is the product's default engine and one
         // shared model set, and a button that deleted 383 MB of it from a voice
         // list would be a different feature wearing this one's clothes.
-        if (v.Engine == "piper")
+        if (!string.Equals(v.Engine, EngineCapabilities.Supertonic.Key, StringComparison.OrdinalIgnoreCase))
         {
             var remove = new Button { Content = "Remove" };
             AutomationProperties.SetName(remove, $"Remove {v.Id}");
@@ -481,9 +559,12 @@ public sealed class VoicesTab : UserControl
         // store screenshot showed (2026-09-26). The id and the details are
         // trimmed to their column, with the whole text on hover.
         var detailBits = new List<string>();
+        var availDesc = EngineCapabilities.For(v.Engine);
         if (!string.IsNullOrWhiteSpace(v.Quality)) detailBits.Add(v.Quality);
         if (v.SampleRate is > 0) detailBits.Add($"{v.SampleRate.Value / 1000} kHz");
         if (v.Bytes is > 0) detailBits.Add($"{v.Bytes.Value / (1024 * 1024)} MB");
+        int availRam = v.EstimatedRamMb ?? availDesc.EstimatedRamMb();
+        if (availRam > 0) detailBits.Add($"~{availRam} MB RAM");
         var details = string.Join(" · ", detailBits);
         return new StackPanel
         {
@@ -524,14 +605,25 @@ public sealed class VoicesTab : UserControl
     }
 
     /// <summary>
-    /// What Sample says. A Piper voice is one language and cannot be asked for
-    /// another, so an English sentence out of a Ukrainian voice would demonstrate
-    /// espeak-ng's fallback rather than the voice.
+    /// Language-appropriate sample sentence so Hebrew, Japanese, Ukrainian, etc.
+    /// voices are auditioned in their own language rather than English.
     /// </summary>
-    private static string SampleText(VoiceEntry v) =>
-        v.Engine == "supertonic"
-            ? "This is the Supertonic voice."
-            : $"This is {v.Name}.";
+    private static string SampleText(VoiceEntry v)
+    {
+        string? lang = v.LanguageCode;
+        if (string.IsNullOrWhiteSpace(lang))
+        {
+            if (string.Equals(v.Engine, EngineCapabilities.BlueTts.Key, StringComparison.OrdinalIgnoreCase))
+                lang = "he";
+            else if (string.Equals(v.Engine, EngineCapabilities.Piper.Key, StringComparison.OrdinalIgnoreCase))
+            {
+                string bare = VoiceId.Parse(v.Id).Bare;
+                int dash = bare.IndexOf('-');
+                if (dash > 0) lang = bare[..dash];
+            }
+        }
+        return VoiceSampleText.ForLanguage(lang, tuneTest: false);
+    }
 
     private static readonly PickerRow[] CyrlScriptOptions =
     [
@@ -555,7 +647,7 @@ public sealed class VoicesTab : UserControl
         {
             foreach (var entry in payload.Installed)
             {
-                if (string.Equals(entry.Engine, "supertonic", StringComparison.OrdinalIgnoreCase)
+                if (EngineCapabilities.For(entry.Engine).ExpandsStylesAsVoices
                     && entry.SpeakerNames is { Count: > 0 } styles)
                 {
                     foreach (string style in styles)
@@ -912,6 +1004,8 @@ public sealed class VoicesTab : UserControl
         if (!string.IsNullOrWhiteSpace(v.Language)) summaryBits.Add(v.Language);
         if (!string.IsNullOrWhiteSpace(v.Quality)) summaryBits.Add(v.Quality);
         if (v.Bytes is > 0) summaryBits.Add($"{v.Bytes.Value / (1024 * 1024)} MB");
+        int confirmRam = v.EstimatedRamMb ?? EngineCapabilities.For(v.Engine).EstimatedRamMb();
+        if (confirmRam > 0) summaryBits.Add($"~{confirmRam} MB RAM");
         if (v.SampleRate is > 0) summaryBits.Add($"at {v.SampleRate.Value / 1000} kHz");
         string headerSummary = summaryBits.Count > 0 ? $"{v.Id} — {string.Join(", ", summaryBits)}" : v.Id;
 

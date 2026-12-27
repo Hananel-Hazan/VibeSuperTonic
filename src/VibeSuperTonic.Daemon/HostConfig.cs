@@ -242,6 +242,13 @@ public sealed class LinuxSettings
     public bool EarconsEnabled { get; set; }
     public TextCleanupOptions? TextCleanup { get; set; }
 
+    // --- Schema v10 multi-engine memory, cache & precision settings ---
+    public int MaxResidentModelMb { get; set; } = EngineRegistry.DefaultMaxResidentModelMb;
+    public int IdleUnloadSeconds { get; set; } = EngineRegistry.DefaultIdleUnloadSeconds;
+    public int MaxOptCacheMb { get; set; } = 512;
+    public string Precision { get; set; } = EngineCapabilities.PrecisionAuto;
+    public float CfgScale { get; set; } = 1.5f;
+
     /// <summary>
     /// Every key this type does not declare, carried through unchanged.
     ///
@@ -482,6 +489,50 @@ public sealed class HostConfig
     /// a voice belongs to exactly one engine, so a setting that could disagree
     /// with the voice is a setting that eventually will.</para>
     /// </summary>
+    /// <summary>Resolve which <see cref="VoiceEngine"/> owns <paramref name="voice"/>.</summary>
+    public VoiceEngine ResolveEngine(string? voice) => ResolveEngine(_state, voice);
+
+    private VoiceEngine ResolveEngine(ConfigState state, string? voice)
+    {
+        string configured = ConfiguredVoiceOf(state.Settings);
+        var id = VoiceId.Parse(string.IsNullOrWhiteSpace(voice) ? configured : voice);
+        if (id.Engine != VoiceEngine.Unspecified)
+            return id.Engine;
+        return PiperVoices.ModelPath(id.Bare) is not null
+            ? VoiceEngine.Piper
+            : VoiceEngine.Supertonic;
+    }
+
+    /// <summary>Effective concrete precision (<c>fp32</c> or <c>int8</c>) for <paramref name="voice"/>.</summary>
+    public string PrecisionFor(string? voice)
+    {
+        var state = _state;
+        var engine = ResolveEngine(state, voice);
+        var scoped = SettingsFor(state, voice);
+        return EngineCapabilities.For(engine).ResolvePrecision(scoped.Precision);
+    }
+
+    /// <summary>True when any engine has model weights installed under <see cref="ModelsRoot"/>.</summary>
+    public bool HasAnyInstalledEngine()
+    {
+        if (Directory.Exists(Path.Combine(ModelsRoot, "onnx")))
+            return true;
+        if (PiperVoices.Voices.Count > 0)
+            return true;
+        return HasEngineOnnx("kokoro") || HasEngineOnnx("phonon") || HasEngineOnnx("bluetts");
+    }
+
+    private bool HasEngineOnnx(string folder)
+    {
+        try
+        {
+            string dir = Path.Combine(ModelsRoot, folder);
+            if (!Directory.Exists(dir)) return false;
+            return Directory.EnumerateFiles(dir, "*.onnx", SearchOption.TopDirectoryOnly).Any();
+        }
+        catch { return false; }
+    }
+
     public int TotalStepFor(string? voice) => SettingsFor(voice).TotalStep;
 
     public LinuxSettings SettingsFor(string? voice) => SettingsFor(_state, voice);
@@ -491,9 +542,9 @@ public sealed class HostConfig
         if (state.RawSettings is null) return state.Settings;
 
         string configured = ConfiguredVoiceOf(state.Settings);
-        var id = VoiceId.Parse(voice ?? configured);
-        string engine = id.MayBePiper && PiperVoices.Config(id.Bare) is not null ? "piper"
-            : id.Engine == VoiceEngine.Piper ? "piper" : "supertonic";
+        var id = VoiceId.Parse(string.IsNullOrWhiteSpace(voice) ? configured : voice);
+        var resolvedEngine = ResolveEngine(state, voice);
+        string engine = EngineCapabilities.KeyFor(resolvedEngine);
         string key = SettingsScope.KeyFor(id);
 
         if (!SettingsScope.Has(state.RawSettings, SettingsScopeKind.Engine, engine, key)
@@ -538,11 +589,15 @@ public sealed class HostConfig
     {
         var state = _state;
         var s = SettingsFor(state, voice);
+        var engine = ResolveEngine(state, voice);
         string activeLang = LanguageForVoice(state, voice, s);
-        if (ReferenceEquals(s, state.Settings) && string.Equals(activeLang, state.SessionOptions.Language, StringComparison.Ordinal))
+        if (ReferenceEquals(s, state.Settings)
+            && engine == VoiceEngine.Supertonic
+            && string.Equals(activeLang, state.SessionOptions.Language, StringComparison.Ordinal))
             return state.SessionOptions;
 
-        var (_, stretch) = SpeechRate.Compute(s.EngineSpeed, s.DspRate, s.RateClampCeiling);
+        var (_, stretch) = EngineCapabilities.For(engine).ComputeRate(
+            s.EngineSpeed, s.DspRate, s.RateClampCeiling);
         return state.SessionOptions with
         {
             MaxChunkChars = s.MaxChunkChars,
@@ -663,11 +718,54 @@ public sealed class HostConfig
                 KnownSampleRate: SampleRateHint(chosenVoice)));
         }
 
+        // Coalesce adjacent Hebrew + Latin runs routed to the same inline-code-switching
+        // voice (BlueTTS handles mixed Hebrew+English natively in a single pass).
+        if (resolved.Count > 1)
+        {
+            var coalesced = new List<ResolvedScriptRun>(resolved.Count) { resolved[0] };
+            for (int i = 1; i < resolved.Count; i++)
+            {
+                var prev = coalesced[^1];
+                var cur = resolved[i];
+                var prevEngine = ResolveEngine(state, prev.Voice);
+                if (EngineCapabilities.For(prevEngine).SupportsInlineCodeSwitch
+                    && string.Equals(prev.Voice, cur.Voice, StringComparison.OrdinalIgnoreCase)
+                    && prev.Start + prev.Length == cur.Start
+                    && IsInlineCodeSwitchScript(prev.Script)
+                    && IsInlineCodeSwitchScript(cur.Script))
+                {
+                    string mergedLang = string.Equals(prev.Script, ScriptDetector.Hebr, StringComparison.Ordinal)
+                                        || string.Equals(cur.Script, ScriptDetector.Hebr, StringComparison.Ordinal)
+                        ? "he"
+                        : prev.Language;
+                    var mergedPlan = Utterance(state, prev.Voice, mergedLang, rateScale);
+                    if (mergedPlan.Synthesis is BlueTtsOptions bto)
+                        mergedPlan = mergedPlan with { Synthesis = bto with { AllowInlineCodeSwitch = true } };
+                    coalesced[^1] = prev with
+                    {
+                        Length = (cur.Start + cur.Length) - prev.Start,
+                        Script = mergedLang == "he" ? ScriptDetector.Hebr : prev.Script,
+                        Language = mergedLang,
+                        Plan = mergedPlan,
+                    };
+                    continue;
+                }
+
+                coalesced.Add(cur);
+            }
+            resolved = coalesced;
+        }
+
         if (notices.Count > 0)
             fallbackNotice = string.Join(" ", notices);
 
         return resolved;
     }
+
+    private static bool IsInlineCodeSwitchScript(string script) =>
+        string.Equals(script, ScriptDetector.Hebr, StringComparison.Ordinal)
+        || string.Equals(script, ScriptDetector.Latn, StringComparison.Ordinal)
+        || string.Equals(script, ScriptDetector.Common, StringComparison.Ordinal);
 
     /// <summary>Language code associated with <paramref name="voice"/> for pronunciation filtering and script defaults.</summary>
     public string LanguageForVoice(string? voice)
@@ -680,26 +778,55 @@ public sealed class HostConfig
     {
         string effective = string.IsNullOrWhiteSpace(voice) ? ConfiguredVoiceOf(state.Settings) : voice.Trim();
         var parsed = VoiceId.Parse(effective);
-        if (parsed.MayBePiper && PiperVoices.Config(parsed.Bare) is { } pv)
+        var engine = ResolveEngine(state, effective);
+
+        switch (engine)
         {
-            int dash = parsed.Bare.IndexOf('-');
-            if (dash > 0) return parsed.Bare[..dash];
-            if (!string.IsNullOrWhiteSpace(pv.EspeakVoice)) return pv.EspeakVoice;
+            case VoiceEngine.Piper:
+            {
+                int dash = parsed.Bare.IndexOf('-');
+                if (dash > 0) return parsed.Bare[..dash];
+                if (PiperVoices.Config(parsed.Bare) is { } pv && !string.IsNullOrWhiteSpace(pv.EspeakVoice))
+                    return pv.EspeakVoice;
+                return "en";
+            }
+            case VoiceEngine.Kokoro:
+                return KokoroLanguageForVoice(parsed.Bare);
+            case VoiceEngine.Phonon:
+                return "en";
+            case VoiceEngine.BlueTts:
+                return string.IsNullOrWhiteSpace(scoped.Language) ? "he" : scoped.Language.Trim();
+            default:
+                return SupertonicLanguages.Normalize(scoped.Language);
         }
-        if (parsed.Engine == VoiceEngine.Piper)
-        {
-            int dash = parsed.Bare.IndexOf('-');
-            if (dash > 0) return parsed.Bare[..dash];
-        }
-        return SupertonicLanguages.Normalize(scoped.Language);
     }
 
-    private int SampleRateHint(string voice)
+    internal static string KokoroLanguageForVoice(string bareVoice)
+    {
+        if (string.IsNullOrWhiteSpace(bareVoice)) return "en-US";
+        return char.ToLowerInvariant(bareVoice[0]) switch
+        {
+            'a' => "en-US",
+            'b' => "en-GB",
+            'e' => "es",
+            'f' => "fr",
+            'h' => "hi",
+            'i' => "it",
+            'j' => "ja",
+            'p' => "pt",
+            'z' => "zh",
+            _ => "en-US",
+        };
+    }
+
+    /// <summary>Known native sample rate in Hz for <paramref name="voice"/> without loading weights.</summary>
+    public int SampleRateHint(string voice)
     {
         var parsed = VoiceId.Parse(voice);
-        if (parsed.MayBePiper && PiperVoices.Config(parsed.Bare) is { } pv)
+        var engine = ResolveEngine(voice);
+        if (engine == VoiceEngine.Piper && PiperVoices.Config(parsed.Bare) is { } pv)
             return pv.SampleRate;
-        return 44100;
+        return EngineCapabilities.For(engine).DefaultSampleRate;
     }
 
     private static readonly HashSet<string> StandardSupertonicStyles = new(StringComparer.OrdinalIgnoreCase)
@@ -707,23 +834,40 @@ public sealed class HostConfig
         "M1", "M2", "M3", "M4", "M5", "F1", "F2", "F3", "F4", "F5",
     };
 
-    private bool IsVoiceInstalled(string voice)
+    /// <summary>True when <paramref name="voice"/> has its required model/voice files on disk.</summary>
+    public bool IsVoiceInstalled(string voice)
     {
         if (!VoiceId.TryParse(voice, out var parsed)) return false;
 
-        if (parsed.Engine == VoiceEngine.Piper)
-            return PiperVoices.ModelPath(parsed.Bare) is not null;
+        switch (parsed.Engine)
+        {
+            case VoiceEngine.Piper:
+                return PiperVoices.ModelPath(parsed.Bare) is not null;
+            case VoiceEngine.Kokoro:
+                return HasEngineOnnx("kokoro")
+                       && (File.Exists(Path.Combine(ModelsRoot, "kokoro", "voices", parsed.Bare + ".bin"))
+                           || File.Exists(Path.Combine(ModelsRoot, "kokoro", "voices.bin")));
+            case VoiceEngine.Phonon:
+                return HasEngineOnnx("phonon")
+                       && (File.Exists(Path.Combine(ModelsRoot, "phonon", "voices", parsed.Bare + ".bin"))
+                           || File.Exists(Path.Combine(ModelsRoot, "phonon", "voices", parsed.Bare + ".json")));
+            case VoiceEngine.BlueTts:
+                return HasEngineOnnx("bluetts")
+                       && (File.Exists(Path.Combine(ModelsRoot, "bluetts", "voices", parsed.Bare + ".json"))
+                           || File.Exists(Path.Combine(ModelsRoot, "bluetts", "voices", parsed.Bare + ".bin")));
+            case VoiceEngine.Unspecified when PiperVoices.ModelPath(parsed.Bare) is not null:
+                return true;
+            default:
+            {
+                string stylesDir = Path.Combine(ModelsRoot, "voice_styles");
+                if (Directory.Exists(stylesDir))
+                    return File.Exists(Path.Combine(stylesDir, parsed.Bare + ".json"));
 
-        if (parsed.Engine == VoiceEngine.Unspecified && PiperVoices.ModelPath(parsed.Bare) is not null)
-            return true;
-
-        string stylesDir = Path.Combine(ModelsRoot, "voice_styles");
-        if (Directory.Exists(stylesDir))
-            return File.Exists(Path.Combine(stylesDir, parsed.Bare + ".json"));
-
-        // Synthetic test environments without a voice_styles/ directory still have
-        // standard M1..M5 / F1..F5 Supertonic styles wired to fake synthesizers.
-        return StandardSupertonicStyles.Contains(parsed.Bare);
+                // Synthetic test environments without a voice_styles/ directory still have
+                // standard M1..M5 / F1..F5 Supertonic styles wired to fake synthesizers.
+                return StandardSupertonicStyles.Contains(parsed.Bare);
+            }
+        }
     }
 
     private string? FindInstalledPiperForLanguage(string langCode)
@@ -764,8 +908,8 @@ public sealed class HostConfig
         HashSet<string> seenNoticeKeys,
         List<string> notices)
     {
-        bool baseIsPiper = IsPiper(baseVoice);
-        if (!baseIsPiper)
+        var baseEngine = ResolveEngine(state, baseVoice);
+        if (baseEngine == VoiceEngine.Supertonic)
         {
             // Base voice is Supertonic, which speaks 31 languages natively.
             if (SupertonicLanguages.FromTag(detectedLang) is not null)
@@ -779,10 +923,17 @@ public sealed class HostConfig
             return baseVoice;
         }
 
-        // Base voice is Piper (single-language). Keep it when it speaks detectedLang;
-        // otherwise prefer an installed Piper voice for detectedLang, then Supertonic.
-        string basePiperLang = LanguageForVoice(state, baseVoice, state.Settings);
-        if (PronunciationRule.MatchesLanguage(detectedLang, basePiperLang))
+        if (baseEngine == VoiceEngine.BlueTts)
+        {
+            // BlueTTS speaks Hebrew and inline English natively.
+            if (PronunciationRule.MatchesLanguage(detectedLang, "he")
+                || PronunciationRule.MatchesLanguage(detectedLang, "en"))
+                return baseVoice;
+        }
+
+        // Base voice is single-language (Piper, Kokoro, Phonon) or another non-Supertonic engine.
+        string baseLang = LanguageForVoice(state, baseVoice, state.Settings);
+        if (PronunciationRule.MatchesLanguage(detectedLang, baseLang))
             return baseVoice;
 
         if (FindInstalledPiperForLanguage(detectedLang) is { } otherPiper)
@@ -791,7 +942,8 @@ public sealed class HostConfig
         if (SupertonicLanguages.FromTag(detectedLang) is not null)
         {
             string style = string.IsNullOrWhiteSpace(state.Settings.DefaultVoice) ? "M1" : state.Settings.DefaultVoice.Trim();
-            string supertonicFallback = VoiceId.ForSupertonic(IsPiper(style) ? "M1" : VoiceId.Parse(style).Bare).ToString();
+            string supertonicFallback = VoiceId.ForSupertonic(
+                ResolveEngine(state, style) == VoiceEngine.Supertonic ? VoiceId.Parse(style).Bare : "M1").ToString();
             if (IsVoiceInstalled(supertonicFallback))
                 return supertonicFallback;
         }
@@ -839,7 +991,10 @@ public sealed class HostConfig
             : (scoped.EngineSpeed > 0 ? scoped.EngineSpeed : SpeechRate.DefaultEngineSpeed)
               * (scoped.DspRate > 0 ? scoped.DspRate : 1.0f)) * rateScale;
 
-        if (requested.MayBePiper && PiperVoices.Config(voiceId) is { } piperVoice)
+        var resolvedEngine = ResolveEngine(state, voice);
+        float scopedDsp = (float)((scoped.DspRate > 0 ? scoped.DspRate : 1.0f) * rateScale);
+
+        if (resolvedEngine == VoiceEngine.Piper && PiperVoices.Config(voiceId) is { } piperVoice)
         {
             var calibration = PiperVoices.Calibration(voiceId);
             var plan = calibration?.Plan(rate)
@@ -863,6 +1018,49 @@ public sealed class HostConfig
                     : null);
         }
 
+        if (resolvedEngine == VoiceEngine.Kokoro)
+        {
+            var desc = EngineCapabilities.Kokoro;
+            var (kokoroSpeed, kokoroStretch) = desc.ComputeRate(scoped.EngineSpeed, scopedDsp, scoped.RateClampCeiling);
+            string kokoroLang = !string.IsNullOrWhiteSpace(language)
+                ? language.Trim()
+                : KokoroLanguageForVoice(voiceId);
+            var options = new KokoroOptions(
+                voiceId,
+                Language: kokoroLang,
+                Speed: kokoroSpeed,
+                SilenceSeconds: scoped.SynthesisSilenceSec);
+            return new UtterancePlan(options, kokoroStretch, desc.Key, null);
+        }
+
+        if (resolvedEngine == VoiceEngine.Phonon)
+        {
+            var desc = EngineCapabilities.Phonon;
+            var (_, phononStretch) = desc.ComputeRate(scoped.EngineSpeed, scopedDsp, scoped.RateClampCeiling);
+            var options = new PhononOptions(
+                voiceId,
+                SilenceSeconds: scoped.SynthesisSilenceSec);
+            return new UtterancePlan(options, phononStretch, desc.Key, null);
+        }
+
+        if (resolvedEngine == VoiceEngine.BlueTts)
+        {
+            var desc = EngineCapabilities.BlueTts;
+            var (blueSpeed, blueStretch) = desc.ComputeRate(scoped.EngineSpeed, scopedDsp, scoped.RateClampCeiling);
+            string blueLang = !string.IsNullOrWhiteSpace(language)
+                ? language.Trim()
+                : (string.IsNullOrWhiteSpace(scoped.Language) ? "he" : scoped.Language.Trim());
+            var options = new BlueTtsOptions(
+                voiceId,
+                Language: blueLang,
+                TotalStep: Math.Clamp(scoped.TotalStep, 1, 64),
+                Speed: blueSpeed,
+                CfgScale: Math.Clamp(scoped.CfgScale, 0.5f, 3.0f),
+                AllowInlineCodeSwitch: false,
+                SilenceSeconds: scoped.SynthesisSilenceSec);
+            return new UtterancePlan(options, blueStretch, desc.Key, null);
+        }
+
         if (ReferenceEquals(scoped, state.Settings) && rateScale == 1.0)
             return new UtterancePlan(Synthesis(state, voiceId, language), state.SupertonicStretch, "supertonic", null);
 
@@ -874,7 +1072,7 @@ public sealed class HostConfig
         // range are served as far as the DSP can honestly go and no further.
         var (synthSpeed, stretch) = SpeechRate.Compute(
             scoped.EngineSpeed,
-            (float)((scoped.DspRate > 0 ? scoped.DspRate : 1.0f) * rateScale),
+            scopedDsp,
             scoped.RateClampCeiling);
 
         return new UtterancePlan(
@@ -935,30 +1133,18 @@ public sealed class HostConfig
     {
         var state = _state;
         string effective = string.IsNullOrWhiteSpace(voice) ? ConfiguredVoiceOf(state.Settings) : voice.Trim();
-        if (!IsPiper(effective)) return effective;
+        if (ResolveEngine(state, effective) == VoiceEngine.Supertonic) return effective;
 
         string style = string.IsNullOrWhiteSpace(state.Settings.DefaultVoice)
             ? "M1"
             : state.Settings.DefaultVoice.Trim();
 
         return new VoiceId(VoiceEngine.Supertonic,
-            IsPiper(style) ? "M1" : VoiceId.Parse(style).Bare).ToString();
+            ResolveEngine(state, style) == VoiceEngine.Supertonic ? VoiceId.Parse(style).Bare : "M1").ToString();
     }
 
     /// <summary>The configured voice's answer. See <see cref="BenchmarkVoiceFor"/>.</summary>
     public string BenchmarkVoice => BenchmarkVoiceFor(null);
-
-    /// <summary>
-    /// Whether an id names a Piper voice — by its qualifier, or by an unqualified
-    /// name that matches an installed Piper voice, which is the same test
-    /// <see cref="SettingsFor"/> makes.
-    /// </summary>
-    private bool IsPiper(string id)
-    {
-        var parsed = VoiceId.Parse(id);
-        return parsed.Engine == VoiceEngine.Piper
-               || (parsed.MayBePiper && PiperVoices.Config(parsed.Bare) is not null);
-    }
 
     /// <summary>
     /// The Supertonic half of <see cref="Utterance"/>, kept separate because the

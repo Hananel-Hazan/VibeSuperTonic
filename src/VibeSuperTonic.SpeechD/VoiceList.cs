@@ -140,7 +140,17 @@ internal static class VoiceList
     internal static IReadOnlyList<SpeechdVoice> Build(
         IReadOnlyList<string> supertonicStyles,
         IReadOnlyList<string> piperVoiceIds,
-        IReadOnlyList<string> supertonicLanguages)
+        IReadOnlyList<string> supertonicLanguages) =>
+        Build(supertonicStyles, piperVoiceIds, supertonicLanguages,
+            kokoroVoiceIds: null, phononVoiceIds: null, blueTtsVoiceIds: null);
+
+    internal static IReadOnlyList<SpeechdVoice> Build(
+        IReadOnlyList<string> supertonicStyles,
+        IReadOnlyList<string> piperVoiceIds,
+        IReadOnlyList<string> supertonicLanguages,
+        IReadOnlyList<string>? kokoroVoiceIds,
+        IReadOnlyList<string>? phononVoiceIds,
+        IReadOnlyList<string>? blueTtsVoiceIds)
     {
         var rows = new List<SpeechdVoice>();
 
@@ -196,8 +206,94 @@ internal static class VoiceList
                 Rank: seen));
         }
 
+        if (kokoroVoiceIds is { Count: > 0 })
+        {
+            var kokoroRanks = new Dictionary<(string Lang, VoiceGender Gender), int>();
+            foreach (string id in kokoroVoiceIds)
+            {
+                string lang = KokoroLanguage(id);
+                var gender = KokoroGender(id);
+                var key = (lang, gender);
+                kokoroRanks.TryGetValue(key, out int seen);
+                kokoroRanks[key] = ++seen;
+
+                rows.Add(new SpeechdVoice(
+                    Name: "kokoro-" + id,
+                    Language: lang,
+                    Variant: "kokoro",
+                    RenderVoice: VoiceId.ForKokoro(id).ToString(),
+                    RenderLanguage: null,
+                    Gender: gender,
+                    Rank: seen));
+            }
+        }
+
+        if (phononVoiceIds is { Count: > 0 })
+        {
+            int rank = 0;
+            foreach (string id in phononVoiceIds)
+            {
+                rows.Add(new SpeechdVoice(
+                    Name: "phonon-" + id,
+                    Language: "en-us",
+                    Variant: "phonon",
+                    RenderVoice: VoiceId.ForPhonon(id).ToString(),
+                    RenderLanguage: null,
+                    Gender: VoiceGender.Unknown,
+                    Rank: ++rank));
+            }
+        }
+
+        if (blueTtsVoiceIds is { Count: > 0 })
+        {
+            string[] blueLangs = ["he", "en"];
+            foreach (string lang in blueLangs)
+            {
+                int rank = 0;
+                foreach (string id in blueTtsVoiceIds)
+                {
+                    rows.Add(new SpeechdVoice(
+                        Name: "bluetts-" + id + "-" + lang,
+                        Language: lang,
+                        Variant: "bluetts",
+                        RenderVoice: VoiceId.ForBlueTts(id).ToString(),
+                        RenderLanguage: lang,
+                        Gender: VoiceGender.Unknown,
+                        Rank: ++rank));
+                }
+            }
+        }
+
         return rows;
     }
+
+    private static string KokoroLanguage(string id)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return "en-us";
+        return char.ToLowerInvariant(id[0]) switch
+        {
+            'a' => "en-us",
+            'b' => "en-gb",
+            'e' => "es",
+            'f' => "fr",
+            'h' => "hi",
+            'i' => "it",
+            'j' => "ja",
+            'p' => "pt",
+            'z' => "zh",
+            _ => "en-us",
+        };
+    }
+
+    private static VoiceGender KokoroGender(string id) =>
+        id.Length >= 2
+            ? char.ToLowerInvariant(id[1]) switch
+            {
+                'f' => VoiceGender.Female,
+                'm' => VoiceGender.Male,
+                _ => VoiceGender.Unknown,
+            }
+            : VoiceGender.Unknown;
 
     /// <summary>
     /// <c>M1</c>..<c>M5</c> and <c>F1</c>..<c>F5</c> — Supertonic's own names for

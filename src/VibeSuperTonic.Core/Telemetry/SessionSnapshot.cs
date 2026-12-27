@@ -110,6 +110,24 @@ public sealed class SessionSnapshot
     /// <summary>Seconds since the process started.</summary>
     public double UptimeSec { get; set; }
 
+    /// <summary>Active engine key (e.g. <c>supertonic</c>, <c>piper</c>, <c>kokoro</c>, <c>phonon</c>, <c>bluetts</c>).</summary>
+    public string Engine { get; set; } = "";
+
+    /// <summary>Active inference precision (<c>fp32</c> or <c>int8</c>) when reported.</summary>
+    public string Precision { get; set; } = "";
+
+    /// <summary>Estimated resident model memory in MiB tracked by the engine registry.</summary>
+    public int ResidentModelMb { get; set; }
+
+    /// <summary>Configured resident model RAM budget in MiB.</summary>
+    public int MaxResidentModelMb { get; set; }
+
+    /// <summary>Comma-separated summary of currently loaded engine slots, or empty when none/unreported.</summary>
+    public string LoadedEngines { get; set; } = "";
+
+    /// <summary>Time to first audio block in milliseconds for streaming engines (0 when batch or unmeasured).</summary>
+    public double LastFirstBlockMs { get; set; }
+
     /// <summary>
     /// When the reader observed this file, taken from its mtime — the heartbeat
     /// that says the writing process is still alive. A snapshot older than the

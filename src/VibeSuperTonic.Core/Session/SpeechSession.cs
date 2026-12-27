@@ -558,10 +558,10 @@ public sealed class SpeechSession : IDisposable
             try { _sink.Flush(); } catch { /* not open yet, or going away; either way there is nothing held */ }
         }
 
-        // Bounded at one so the renderer stays exactly one chunk ahead. Deeper
-        // buys nothing — the device is the bottleneck, and every extra rendered
-        // chunk is work to throw away on stop.
-        var rendered = new BlockingCollection<(int Index, short[] Pcm)>(1);
+        // Created once chunks are planned: bounded at 1 for batch engines (the
+        // device is the bottleneck and extra chunks are wasted on stop), or 3 for
+        // streaming engines so ~640 ms incremental blocks stay ahead of playback.
+        BlockingCollection<RenderedItem>? rendered = null;
         Task? renderTask = null;
 
         try
@@ -638,6 +638,11 @@ public sealed class SpeechSession : IDisposable
                 return;
             }
 
+            var streamingSynth = _synth as IStreamingSynthesizer;
+            bool hasStreamingChunk = streamingSynth is not null
+                && chunks.Any(c => streamingSynth.CanStream(c.Run.Synthesis));
+            rendered = new BlockingCollection<RenderedItem>(hasStreamingChunk ? 3 : 1);
+
             // The renderer's failure has to reach the consumer, which is on
             // another thread and blocked waiting for audio that will never
             // arrive. Stashing it and rethrowing below is the only path: an
@@ -655,8 +660,6 @@ public sealed class SpeechSession : IDisposable
                     {
                         token.ThrowIfCancellationRequested();
                         var current = chunks[i];
-                        short[] pcm = _synth.Synthesize(current.Text, current.Run.Synthesis, token);
-                        int synthRate = current.Run.SampleRate > 0 ? current.Run.SampleRate : _synth.SampleRate;
 
                         // DSP here, in the renderer, and NOT on the write path.
                         // Stretching, pitch-shifting and edge-trimming before the
@@ -670,17 +673,80 @@ public sealed class SpeechSession : IDisposable
                         int keepTrail = i + 1 == chunks.Count
                             ? -1
                             : (current.Run.TrimChunkEdges ? (midAfter ? EdgeSilence.ClauseKeepMs : EdgeSilence.SentenceKeepMs) : -1);
-                        pcm = ChunkPostProcessor.Process(
-                            pcm,
-                            sourceRate: synthRate,
-                            targetRate: sinkRate,
-                            stretchFactor: current.Run.StretchFactor,
-                            pitchSemitones: current.Run.PitchSemitones,
-                            gain: current.Run.VolumeScale,
-                            keepLeadMs: keepLead,
-                            keepTrailMs: keepTrail);
 
-                        rendered.Add((i, pcm), token);
+                        if (streamingSynth is not null && streamingSynth.CanStream(current.Run.Synthesis))
+                        {
+                            StreamingChunkPostProcessor? streamDsp = null;
+                            int activeRate = current.Run.SampleRate > 0 ? current.Run.SampleRate : _synth.SampleRate;
+                            var enumerator = streamingSynth
+                                .SynthesizeStreamAsync(current.Text, current.Run.Synthesis, token)
+                                .GetAsyncEnumerator(token);
+                            try
+                            {
+                                while (enumerator.MoveNextAsync().AsTask().GetAwaiter().GetResult())
+                                {
+                                    token.ThrowIfCancellationRequested();
+                                    var block = enumerator.Current;
+                                    if (block.SampleRate > 0) activeRate = block.SampleRate;
+                                    streamDsp ??= new StreamingChunkPostProcessor(
+                                        sourceRate: activeRate,
+                                        targetRate: sinkRate,
+                                        stretchFactor: current.Run.StretchFactor,
+                                        pitchSemitones: current.Run.PitchSemitones,
+                                        gain: current.Run.VolumeScale,
+                                        keepLeadMs: keepLead,
+                                        keepTrailMs: keepTrail);
+
+                                    if (block.Pcm.Length > 0)
+                                    {
+                                        short[] outPcm = streamDsp.ProcessBlock(block.Pcm);
+                                        IReadOnlyList<WordTiming>? mapped = block.WordTimings is { Count: > 0 }
+                                            ? ChunkPostProcessor.TransformWordTimings(
+                                                block.WordTimings, 0, block.Pcm.Length, outPcm.Length)
+                                            : null;
+
+                                        if (outPcm.Length > 0 || mapped is { Count: > 0 })
+                                        {
+                                            rendered.Add(new RenderedItem(
+                                                i, outPcm, mapped, IsStreaming: true, IsChunkFinal: false), token);
+                                        }
+                                    }
+
+                                    if (block.IsFinal) break;
+                                }
+                            }
+                            finally
+                            {
+                                try { enumerator.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
+                                catch (OperationCanceledException) { }
+                            }
+
+                            token.ThrowIfCancellationRequested();
+                            short[] tail = streamDsp is not null ? streamDsp.Flush() : [];
+                            rendered.Add(new RenderedItem(
+                                i, tail, WordTimings: null, IsStreaming: true, IsChunkFinal: true), token);
+                        }
+                        else
+                        {
+                            var synthResult = _synth.SynthesizeDetailed(current.Text, current.Run.Synthesis, token);
+                            int synthRate = synthResult.SampleRate > 0
+                                ? synthResult.SampleRate
+                                : (current.Run.SampleRate > 0 ? current.Run.SampleRate : _synth.SampleRate);
+
+                            var processed = ChunkPostProcessor.Process(
+                                synthResult.Pcm,
+                                sourceRate: synthRate,
+                                targetRate: sinkRate,
+                                stretchFactor: current.Run.StretchFactor,
+                                pitchSemitones: current.Run.PitchSemitones,
+                                gain: current.Run.VolumeScale,
+                                keepLeadMs: keepLead,
+                                keepTrailMs: keepTrail,
+                                wordTimings: synthResult.WordTimings);
+
+                            rendered.Add(new RenderedItem(
+                                i, processed.Pcm, processed.WordTimings, IsStreaming: false, IsChunkFinal: true), token);
+                        }
                     }
                 }
                 catch (OperationCanceledException) { /* stop */ }
@@ -740,6 +806,8 @@ public sealed class SpeechSession : IDisposable
             }
 
             int taken = 0;
+            StreamingBoundaryPlanner? streamPlanner = null;
+            int streamChunkIndex = -1;
             while (true)
             {
                 double bufferedMs = taken > 0 ? _sink.LatencyUsec / 1000.0 : 0;
@@ -749,26 +817,76 @@ public sealed class SpeechSession : IDisposable
                         System.Diagnostics.Stopwatch.GetElapsedTime(waitStart).TotalMilliseconds, bufferedMs))
                     Interlocked.Increment(ref _underruns);
 
-                var (index, pcm) = item;
-                var current = chunks[index];
+                var current = chunks[item.Index];
                 planned.Clear();
-                BoundaryPlanner.PlanChunk(
-                    planned, current.Text,
-                    current.ComposedMap,
-                    sourceBase: current.SourceBase, chunkFrames: pcm.Length, streamStartFrame: streamFrame);
-                scheduler.AddRange(planned);
-                streamFrame += pcm.Length;
 
-                WriteFrames(pcm);
-
-                long gapFrames = current.Run.InterChunkSilenceMs > 0
-                    ? Math.Max(1, (long)sinkRate * current.Run.InterChunkSilenceMs / 1000)
-                    : 0;
-                if (gapFrames > 0 && index + 1 < chunks.Count
-                    && !(current.Run.TrimChunkEdges && !SentenceChunker.EndsSentence(current.Text)))
+                if (item.IsStreaming)
                 {
-                    streamFrame += gapFrames;
-                    WriteSilence(gapFrames);
+                    if (streamChunkIndex != item.Index)
+                    {
+                        streamChunkIndex = item.Index;
+                        double modelSpeed = current.Run.Synthesis switch
+                        {
+                            SupertonicOptions st => st.Speed,
+                            KokoroOptions kk => kk.Speed,
+                            BlueTtsOptions bt => bt.Speed,
+                            _ => 1.0,
+                        };
+                        double effSpeed = current.Run.StretchFactor * Math.Max(0.25, modelSpeed);
+                        streamPlanner = new StreamingBoundaryPlanner(
+                            current.Text,
+                            current.ComposedMap,
+                            current.SourceBase,
+                            streamFrame,
+                            sinkRate,
+                            effSpeed);
+                    }
+
+                    streamPlanner!.PlanBlock(
+                        planned,
+                        blockStartFrame: streamFrame,
+                        blockFrames: item.Pcm.Length,
+                        isFinal: item.IsChunkFinal,
+                        wordTimings: item.WordTimings);
+                    scheduler.AddRange(planned);
+                    streamFrame += item.Pcm.Length;
+
+                    if (item.Pcm.Length > 0)
+                        WriteFrames(item.Pcm);
+
+                    if (item.IsChunkFinal)
+                    {
+                        streamPlanner = null;
+                        streamChunkIndex = -1;
+                    }
+                }
+                else
+                {
+                    BoundaryPlanner.PlanChunk(
+                        planned,
+                        current.Text,
+                        current.ComposedMap,
+                        sourceBase: current.SourceBase,
+                        chunkFrames: item.Pcm.Length,
+                        streamStartFrame: streamFrame,
+                        wordTimings: item.WordTimings);
+                    scheduler.AddRange(planned);
+                    streamFrame += item.Pcm.Length;
+
+                    WriteFrames(item.Pcm);
+                }
+
+                if (item.IsChunkFinal)
+                {
+                    long gapFrames = current.Run.InterChunkSilenceMs > 0
+                        ? Math.Max(1, (long)sinkRate * current.Run.InterChunkSilenceMs / 1000)
+                        : 0;
+                    if (gapFrames > 0 && item.Index + 1 < chunks.Count
+                        && !(current.Run.TrimChunkEdges && !SentenceChunker.EndsSentence(current.Text)))
+                    {
+                        streamFrame += gapFrames;
+                        WriteSilence(gapFrames);
+                    }
                 }
             }
 
@@ -812,7 +930,7 @@ public sealed class SpeechSession : IDisposable
             // the renderer used to go on synthesising the next chunk, which made
             // the bounded wait below a matter of luck. On Finished it has already
             // returned, and this is a no-op.
-            rendered.CompleteAdding();
+            rendered?.CompleteAdding();
             try { cts.Cancel(); } catch (ObjectDisposedException) { /* cannot happen: disposed below */ }
 
             bool rendererReturned = true;
@@ -822,7 +940,8 @@ public sealed class SpeechSession : IDisposable
                 catch { /* faulted or cancelled: either way it has returned */ }
             }
 
-            while (rendered.TryTake(out _)) { }   // the third part of stop: discard queued PCM
+            if (rendered is not null)
+                while (rendered.TryTake(out _)) { }   // the third part of stop: discard queued PCM
 
             lock (_gate)
             {
@@ -831,7 +950,7 @@ public sealed class SpeechSession : IDisposable
 
             if (rendererReturned)
             {
-                rendered.Dispose();
+                rendered?.Dispose();
                 cts.Dispose();
             }
             else
@@ -949,6 +1068,13 @@ public sealed class SpeechSession : IDisposable
             try { sub(e); } catch { /* swallow */ }
         }
     }
+
+    private readonly record struct RenderedItem(
+        int Index,
+        short[] Pcm,
+        IReadOnlyList<WordTiming>? WordTimings,
+        bool IsStreaming,
+        bool IsChunkFinal);
 
     public void Dispose()
     {

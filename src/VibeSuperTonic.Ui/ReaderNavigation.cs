@@ -25,13 +25,52 @@ internal static class ReaderNavigation
         return pos;
     }
 
-    public static int NextOffset(string text, int current, Key key, KeyModifiers modifiers)
+    /// <summary>
+    /// Determine whether <paramref name="text"/> is primarily right-to-left using
+    /// the UAX #9 first-strong-character rule (Hebrew, Arabic, Syriac, Thaana, NKo).
+    /// </summary>
+    public static bool IsRtlDocument(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return false;
+        foreach (char c in text)
+        {
+            if (IsStrongRtl(c)) return true;
+            if (IsStrongLtr(c)) return false;
+        }
+        return false;
+    }
+
+    private static bool IsStrongRtl(char c) =>
+        c is (>= '\u0590' and <= '\u05FF')      // Hebrew
+          or (>= '\u0600' and <= '\u06FF')      // Arabic
+          or (>= '\u0700' and <= '\u074F')      // Syriac
+          or (>= '\u0750' and <= '\u077F')      // Arabic Supplement
+          or (>= '\u0780' and <= '\u07BF')      // Thaana
+          or (>= '\u07C0' and <= '\u07FF')      // NKo
+          or (>= '\u08A0' and <= '\u08FF')      // Arabic Extended-A
+          or (>= '\uFB1D' and <= '\uFB4F')      // Hebrew Presentation Forms
+          or (>= '\uFB50' and <= '\uFDFF')      // Arabic Presentation Forms-A
+          or (>= '\uFE70' and <= '\uFEFF');     // Arabic Presentation Forms-B
+
+    private static bool IsStrongLtr(char c) =>
+        char.IsLetter(c) && !IsStrongRtl(c);
+
+    public static int NextOffset(string text, int current, Key key, KeyModifiers modifiers, bool rtl = false)
     {
         if (text.Length == 0) return 0;
         current = Math.Clamp(current, 0, text.Length);
         bool ctrl = modifiers.HasFlag(KeyModifiers.Control);
 
-        return key switch
+        Key logicalKey = rtl
+            ? key switch
+            {
+                Key.Left => Key.Right,
+                Key.Right => Key.Left,
+                _ => key,
+            }
+            : key;
+
+        return logicalKey switch
         {
             Key.Left => ctrl ? PreviousWordStart(text, current) : StepLeft(text, current),
             Key.Right => ctrl ? NextWordStart(text, current) : StepRight(text, current),
@@ -64,16 +103,16 @@ internal static class ReaderNavigation
     public static int PreviousWordStart(string text, int pos)
     {
         pos = Math.Clamp(pos, 0, text.Length);
-        while (pos > 0 && !BoundaryPlanner.IsWordChar(text[pos - 1])) pos--;
-        while (pos > 0 && BoundaryPlanner.IsWordChar(text[pos - 1])) pos--;
+        while (pos > 0 && !BoundaryPlanner.IsWordCharAt(text, pos - 1)) pos--;
+        while (pos > 0 && BoundaryPlanner.IsWordCharAt(text, pos - 1)) pos--;
         return pos;
     }
 
     public static int NextWordStart(string text, int pos)
     {
         pos = Math.Clamp(pos, 0, text.Length);
-        while (pos < text.Length && BoundaryPlanner.IsWordChar(text[pos])) pos++;
-        while (pos < text.Length && !BoundaryPlanner.IsWordChar(text[pos])) pos++;
+        while (pos < text.Length && BoundaryPlanner.IsWordCharAt(text, pos)) pos++;
+        while (pos < text.Length && !BoundaryPlanner.IsWordCharAt(text, pos)) pos++;
         return pos;
     }
 

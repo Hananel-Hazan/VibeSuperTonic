@@ -11,6 +11,7 @@ using VibeSuperTonic.Core.Telemetry;
 using VibeSuperTonic.Daemon;
 using VibeSuperTonic.Linux.Audio;
 using VibeSuperTonic.Onnx.Ort;
+using VibeSuperTonic.Onnx.Shared;
 using VibeSuperTonic.Piper;
 
 // vibesupertonicd — holds the warm model for the life of the login session.
@@ -202,11 +203,11 @@ DaemonLog.Write($"data {dataDir}{(config.Writable ? "" : " (read-only)")}");
 foreach (string note in config.Notes)
     DaemonLog.Write(note);
 
-if (!Directory.Exists(Path.Combine(modelsRoot, "onnx")))
+if (!config.HasAnyInstalledEngine())
 {
     DaemonLog.Write(
-        $"no onnx/ under {modelsRoot} — starting anyway; " +
-        "speech will fail until the models are downloaded. " +
+        $"no models under {modelsRoot} — starting anyway; " +
+        "speech will fail until a voice or model set is installed. " +
         "Pass --models <dir> or set VST_MODELS if they are elsewhere.");
 }
 
@@ -255,16 +256,12 @@ if (gpuPack is null && gpuUnavailable is not null
     DaemonLog.Write($"gpu: {gpuHint}");
 }
 
-var storedProfile = BenchmarkStore.Load(LinuxDataPaths.BenchmarkFile(dataDir));
-// The Supertonic voice the sweep measures, and the steps IT runs at — see
-// HostConfig.BenchmarkVoice and TotalStepFor. These facts are compared against a
-// stored profile, and a profile is always a Supertonic measurement, so asking
-// the voice in force is only right while that voice is Supertonic: with a Piper
-// voice selected it put up "measured at TotalStep 12, this daemon runs 6" about
-// a step count no Piper voice has ever had.
 var startupVoice = config.BenchmarkVoiceFor(voice);
 var machineNow = MachineFacts.Current(modelsRoot, config.TotalStepFor(startupVoice),
-    startupVoice, language ?? config.Settings.Language);
+    startupVoice, language ?? config.Settings.Language,
+    engine: EngineCapabilities.Supertonic.Key,
+    precision: EngineCapabilities.Supertonic.DefaultPrecision);
+var storedProfile = BenchmarkStore.LoadFor(LinuxDataPaths.BenchmarkFile(dataDir), machineNow);
 var startupDecision = ExecutionDecision.Decide(
     storedProfile,
     machineNow,
@@ -292,6 +289,9 @@ foreach (var change in installCheck.Changes) DaemonLog.Write($"install: {change.
 foreach (string program in installCheck.BrokenLaunchers)
     DaemonLog.Write($"install: a desktop shortcut runs {program}, which is not there");
 
+string optCacheDir = OptCacheManager.CacheDirectoryFor(modelsRoot);
+long MaxOptCacheBytes() => Math.Clamp(config.Settings.MaxOptCacheMb, 0, 8192) * 1024L * 1024L;
+
 // The factory the benchmark verb sweeps with, and the one the provider switch
 // rebuilds through — the same constructor the daemon's own session uses, so a
 // row measures what the daemon would actually get.
@@ -301,7 +301,9 @@ Func<int, string, ISynthesizer> synthesizerFor =
         // Read from the config as it is NOW, not captured: ProviderSwitchingSynthesizer
         // rebuilds between utterances when this changes, and a captured value
         // would rebuild into the same number forever.
-        interOpThreads: CpuBudget.InterOpThreads(config.Settings.OnnxInterOpThreads));
+        interOpThreads: CpuBudget.InterOpThreads(config.Settings.OnnxInterOpThreads),
+        optCacheDir: optCacheDir,
+        maxOptCacheBytes: MaxOptCacheBytes());
 
 // The session speaks through the switch, not through a fixed backend: the
 // battery rule, an edited Provider setting and a freshly written benchmark all
@@ -352,16 +354,23 @@ var phonemizer = new Lazy<EspeakPhonemizer>(
 // 72 -> 61 ms for 350 MB of resident set, so the provider is worth choosing per
 // tier — but choosing it is a decision with its own machinery (8b's) and
 // belongs beside the benchmark rather than hard-coded here.
-using var engines = new EngineRoutingSynthesizer(
+using var engines = new EngineRegistry(
     synth,
     config.PiperVoices,
     modelPath => new PiperSynthesizer(
         modelPath, phonemizer.Value,
         ExecutionProviders.Cpu,
         intraOpThreads: switcher.Decision.Threads,
-        interOpThreads: CpuBudget.InterOpThreads(config.Settings.OnnxInterOpThreads)),
+        interOpThreads: CpuBudget.InterOpThreads(config.Settings.OnnxInterOpThreads),
+        optCacheDir: optCacheDir,
+        cacheOwnerTag: "piper-" + Path.GetFileNameWithoutExtension(modelPath),
+        maxOptCacheBytes: MaxOptCacheBytes()),
     () => sessionState?.Invoke() ?? SpeechStateProbe.Idle,
-    DaemonLog.Write);
+    DaemonLog.Write,
+    maxResidentModelMb: () => config.Settings.MaxResidentModelMb,
+    idleUnloadSeconds: () => config.Settings.IdleUnloadSeconds,
+    precisionForVoice: v => config.PrecisionFor(v),
+    supertonicSwitcher: switcher);
 
 // Opened on the first request that needs to play, not here. Opening here meant a
 // machine whose audio server was unreachable got an unhandled exception and a

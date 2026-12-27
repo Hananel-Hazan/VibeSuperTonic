@@ -1,4 +1,5 @@
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Media;
@@ -30,10 +31,14 @@ public sealed class FirstRunView : UserControl
     private readonly TextBlock _log = Ui.Body();
     private readonly ScrollViewer _logScroller;
     private readonly Button _download;
+    private readonly Button _skipToVoices;
     private readonly CheckBox _accept;
 
     /// <summary>Raised once the models are on disk, so the window can become the Reader.</summary>
     public event Action? Completed;
+
+    /// <summary>Raised when the user skips Supertonic's OpenRAIL-M download to install MIT / Apache-2.0 voices instead.</summary>
+    public event Action? SkipToVoicesRequested;
 
     /// <param name="programRoot">
     /// Where <c>models-manifest.json</c> ships — beside the binaries, which for
@@ -59,8 +64,16 @@ public sealed class FirstRunView : UserControl
             HorizontalAlignment = HorizontalAlignment.Left,
         };
 
+        _skipToVoices = new Button
+        {
+            Content = "Skip Supertonic & choose open-licence voices (MIT / Apache 2.0)…",
+            HorizontalAlignment = HorizontalAlignment.Left,
+        };
+        AutomationProperties.SetName(_skipToVoices, "Skip Supertonic download and open the Voices tab");
+
         _accept.IsCheckedChanged += (_, _) => _download.IsEnabled = _accept.IsChecked == true;
         _download.Click += async (_, _) => await DownloadAsync(programRoot, storeRoot);
+        _skipToVoices.Click += (_, _) => SkipToVoicesRequested?.Invoke();
 
         _logScroller = new ScrollViewer { Content = _log, Height = 180 };
 
@@ -111,7 +124,12 @@ public sealed class FirstRunView : UserControl
                     """),
 
                 _accept,
-                _download,
+                new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    Spacing = 10,
+                    Children = { _download, _skipToVoices },
+                },
                 _logScroller),
         };
     }

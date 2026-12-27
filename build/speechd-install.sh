@@ -131,14 +131,30 @@ resolve_store() {
 }
 
 # What counts as an installed voice, and it is deliberately the same rule the
-# module's own LIST VOICES uses: a style is a .json under voice_styles, a Piper
-# voice is a directory holding BOTH the .onnx and its .onnx.json.
+# module's own LIST VOICES uses: a Supertonic style (.json under voice_styles),
+# a Piper voice (.onnx + .onnx.json under piper/<id>/), or an installed Kokoro,
+# Phonon, or BlueTTS engine (.onnx plus voice files under <engine>/voices/).
 count_voices() {
-    local models="$1/models" n=0 f
+    local models="$1/models" n=0 f has_onnx
     for f in "$models"/voice_styles/*.json; do [[ -f "$f" ]] && n=$((n + 1)); done
     for f in "$models"/piper/*/*.onnx; do
         [[ -f "$f" && -f "$f.json" ]] && n=$((n + 1))
     done
+    has_onnx=0
+    for f in "$models"/kokoro/*.onnx; do [[ -f "$f" ]] && has_onnx=1; done
+    if (( has_onnx )); then
+        for f in "$models"/kokoro/voices/*.bin; do [[ -f "$f" ]] && n=$((n + 1)); done
+    fi
+    has_onnx=0
+    for f in "$models"/phonon/*.onnx; do [[ -f "$f" ]] && has_onnx=1; done
+    if (( has_onnx )); then
+        for f in "$models"/phonon/voices/*.bin "$models"/phonon/voices/*.json; do [[ -f "$f" ]] && n=$((n + 1)); done
+    fi
+    has_onnx=0
+    for f in "$models"/bluetts/*.onnx; do [[ -f "$f" ]] && has_onnx=1; done
+    if (( has_onnx )); then
+        for f in "$models"/bluetts/voices/*.json "$models"/bluetts/voices/*.bin; do [[ -f "$f" ]] && n=$((n + 1)); done
+    fi
     printf '%s\n' "$n"
 }
 

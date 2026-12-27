@@ -36,18 +36,28 @@ internal static class MachineFacts
     /// </param>
     public static BenchmarkMachine Current(
         string modelsRoot, int totalStep, string voice, string language,
-        double idleCpuPercent = 0, string engine = "supertonic") =>
-        new(
+        double idleCpuPercent = 0, string engine = "supertonic", string precision = "")
+    {
+        VoiceEngine parsedEngine = EngineCapabilities.TryParseEngine(engine, out var e)
+            ? e
+            : VoiceEngine.Supertonic;
+        string modelFingerprint = parsedEngine == VoiceEngine.Supertonic
+            ? ModelSet.Fingerprint(modelsRoot)
+            : ModelSet.FingerprintFor(modelsRoot, parsedEngine, voice);
+
+        return new(
             MachineId: MachineId(),
             Cpu: CpuName(),
             LogicalProcessors: Environment.ProcessorCount,
-            ModelSet: ModelSet.Fingerprint(modelsRoot),
+            ModelSet: modelFingerprint,
             TotalStep: totalStep,
             Voice: voice,
             Language: language,
             PowerState: PowerState(),
             IdleCpuPercent: idleCpuPercent,
-            Engine: engine);
+            Engine: engine,
+            Precision: precision);
+    }
 
     /// <summary>
     /// A stable per-machine identifier that is not <c>/etc/machine-id</c> itself.

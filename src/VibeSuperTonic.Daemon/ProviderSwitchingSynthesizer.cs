@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using VibeSuperTonic.Core.Synthesis;
 
 namespace VibeSuperTonic.Daemon;
@@ -34,7 +35,7 @@ namespace VibeSuperTonic.Daemon;
 /// <c>benchmark.json</c> has changed, which is what lets <c>vst-ctl benchmark</c>
 /// apply on the next utterance instead of the next daemon start.</para>
 /// </summary>
-public sealed class ProviderSwitchingSynthesizer : ISynthesizer
+public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
 {
     private readonly HostConfig _config;
     private readonly Func<int, string, ISynthesizer> _build;
@@ -46,6 +47,7 @@ public sealed class ProviderSwitchingSynthesizer : ISynthesizer
     private readonly object _gate = new();
     private ISynthesizer _current;
     private ExecutionDecision _decision;
+    private bool _hasLoadedSession;
 
     /// <summary>
     /// The inter-op thread count the CURRENT session was built with. Held so a
@@ -136,6 +138,55 @@ public sealed class ProviderSwitchingSynthesizer : ISynthesizer
     public int InterOpThreads
     {
         get { lock (_gate) return _builtInterOp; }
+    }
+
+    /// <summary>True once the underlying session has been loaded/rendered and not yet idle-unloaded.</summary>
+    public bool IsSessionLoaded
+    {
+        get { lock (_gate) return _hasLoadedSession; }
+    }
+
+    /// <summary>
+    /// Release the loaded underlying ONNX session while idle by swapping in a fresh
+    /// unloaded lazy instance and disposing the previous one off-gate. Returns false
+    /// when already unloaded or busy.
+    /// </summary>
+    public bool TryUnloadWhenIdle()
+    {
+        if (_sessionIdle() != SpeechStateProbe.Idle) return false;
+
+        ISynthesizer? old = null;
+        lock (_gate)
+        {
+            if (!_hasLoadedSession) return false;
+            ISynthesizer fresh;
+            try
+            {
+                fresh = _build(_decision.Threads, _decision.Provider);
+            }
+            catch (Exception ex)
+            {
+                _log($"inference: could not prepare unloaded session ({ex.GetType().Name}: {ex.Message.Split('\n')[0].Trim()}); keeping resident session");
+                return false;
+            }
+
+            old = _current;
+            _current = fresh;
+            _hasLoadedSession = false;
+        }
+
+        if (old is not null)
+        {
+            Task.Run(() =>
+            {
+                try { old.Dispose(); }
+                catch (Exception ex) { _log($"inference: releasing idle session failed: {ex.Message}"); }
+            });
+            _log("inference: unloaded idle Supertonic session");
+            return true;
+        }
+
+        return false;
     }
 
     /// <summary>What settings.json asks for now, as ORT should be given it.</summary>
@@ -234,6 +285,7 @@ public sealed class ProviderSwitchingSynthesizer : ISynthesizer
             _current = built;
             _decision = next;
             _builtInterOp = interOp;
+            _hasLoadedSession = false;
 
             // After the swap: the old session has no callers left — the session is
             // idle and every render goes through _current — and disposing it is
@@ -323,7 +375,9 @@ public sealed class ProviderSwitchingSynthesizer : ISynthesizer
             // are strings, and a directory simply reads back as no profile —
             // so the GPU, the battery rule and every benchmark stopped applying
             // after the first utterance, with a green build behind it.
-            _profile = BenchmarkStore.Load(path);
+            _profile = BenchmarkStore.LoadFor(path, MachineFacts.Current(
+                _config.ModelsRoot, _config.TotalStepFor(_config.BenchmarkVoiceFor(_voiceOverride)),
+                _config.BenchmarkVoiceFor(_voiceOverride), _languageOverride ?? _config.Settings.Language));
             return _profile;
         }
         catch
@@ -352,24 +406,24 @@ public sealed class ProviderSwitchingSynthesizer : ISynthesizer
     /// </summary>
     public int SampleRate => WithGpuFallback(static s => s.SampleRate);
 
-    public short[] Synthesize(string text, SynthesisOptions options, CancellationToken cancellationToken = default)
+    public short[] Synthesize(string text, SynthesisOptions options, CancellationToken cancellationToken = default) =>
+        SynthesizeDetailed(text, options, cancellationToken).Pcm;
+
+    public SynthesisResult SynthesizeDetailed(
+        string text,
+        SynthesisOptions options,
+        CancellationToken cancellationToken = default)
     {
         long started = Stopwatch.GetTimestamp();
         bool fellBack = false;
-        int sampleRate = 0;
 
-        short[] pcm = WithGpuFallback(
+        SynthesisResult result = WithGpuFallback(
             s =>
             {
-                short[] rendered = s.Synthesize(text, options, cancellationToken);
-
-                // Asked of the synthesizer that just rendered, not of this class:
-                // going through the property would re-enter WithGpuFallback, and
-                // asking the FALLEN-BACK-TO session for a rate to attribute to
-                // the one that failed is how a sample ends up on the wrong
-                // provider. The model is loaded by now, so this is a field read.
-                sampleRate = s.SampleRate;
-                return rendered;
+                var detailed = s.SynthesizeDetailed(text, options, cancellationToken);
+                int rate = detailed.SampleRate > 0 ? detailed.SampleRate : s.SampleRate;
+                lock (_gate) _hasLoadedSession = true;
+                return detailed.SampleRate == rate ? detailed : detailed with { SampleRate = rate };
             },
             cancellationToken,
             onFallback: () => fellBack = true);
@@ -378,10 +432,49 @@ public sealed class ProviderSwitchingSynthesizer : ISynthesizer
         // rebuild, not the provider: seconds of session construction attributed
         // to the CPU would make the CPU look catastrophically slow in exactly the
         // window where the routing script is trying to judge it. Dropped.
-        if (!fellBack && sampleRate > 0 && pcm.Length > 0)
-            Record(Stopwatch.GetElapsedTime(started), pcm.Length, sampleRate);
+        if (!fellBack && result.SampleRate > 0 && result.Pcm.Length > 0)
+            Record(Stopwatch.GetElapsedTime(started), result.Pcm.Length, result.SampleRate);
 
-        return pcm;
+        return result;
+    }
+
+    public bool CanStream(SynthesisOptions options)
+    {
+        ISynthesizer current;
+        lock (_gate) current = _current;
+        return current is IStreamingSynthesizer streaming && streaming.CanStream(options);
+    }
+
+    public async IAsyncEnumerable<StreamingAudioBlock> SynthesizeStreamAsync(
+        string text,
+        SynthesisOptions options,
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        ISynthesizer current;
+        lock (_gate) current = _current;
+
+        if (current is not IStreamingSynthesizer streaming || !streaming.CanStream(options))
+        {
+            var result = SynthesizeDetailed(text, options, cancellationToken);
+            yield return new StreamingAudioBlock(result.Pcm, result.SampleRate, IsFinal: true, result.WordTimings);
+            yield break;
+        }
+
+        long started = Stopwatch.GetTimestamp();
+        long totalSamples = 0;
+        int rate = 0;
+
+        await foreach (var block in streaming.SynthesizeStreamAsync(text, options, cancellationToken)
+                           .WithCancellation(cancellationToken))
+        {
+            lock (_gate) _hasLoadedSession = true;
+            if (block.SampleRate > 0) rate = block.SampleRate;
+            totalSamples += block.Pcm.Length;
+            yield return block;
+        }
+
+        if (!cancellationToken.IsCancellationRequested && totalSamples > 0 && rate > 0)
+            Record(Stopwatch.GetElapsedTime(started), (int)Math.Min(totalSamples, int.MaxValue), rate);
     }
 
     /// <summary>
@@ -690,6 +783,7 @@ public sealed class ProviderSwitchingSynthesizer : ISynthesizer
         try
         {
             await current.PreloadAsync(cancellationToken).ConfigureAwait(false);
+            lock (_gate) _hasLoadedSession = true;
         }
         catch (Exception ex) when (
             provider != ExecutionProviders.Cpu &&
@@ -702,6 +796,7 @@ public sealed class ProviderSwitchingSynthesizer : ISynthesizer
             try
             {
                 await cpu.PreloadAsync(cancellationToken).ConfigureAwait(false);
+                lock (_gate) _hasLoadedSession = true;
             }
             catch (Exception again) when (again.GetType() == ex.GetType())
             {

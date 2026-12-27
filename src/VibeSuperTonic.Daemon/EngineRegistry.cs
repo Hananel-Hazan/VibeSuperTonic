@@ -1,0 +1,1540 @@
+using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
+using VibeSuperTonic.Core.Synthesis;
+using VibeSuperTonic.Core.Synthesis.Piper;
+
+namespace VibeSuperTonic.Daemon;
+
+/// <summary>
+/// Pluggable backend factory registered with <see cref="EngineRegistry"/> for one
+/// <see cref="VoiceEngine"/>.
+///
+/// <para>Adding Kokoro, Phonon, BlueTTS, or a future engine implements this
+/// interface and registers it with <see cref="EngineRegistry.RegisterProvider"/>
+/// without touching routing, pinning, LRU eviction, or idle-unload logic.</para>
+/// </summary>
+public interface IEngineProvider
+{
+    VoiceEngine Engine { get; }
+    string Key { get; }
+
+    /// <summary>True when <paramref name="voice"/> is installed and served by this provider.</summary>
+    bool OwnsVoice(VoiceId voice);
+
+    /// <summary>
+    /// Canonical resident-slot key for <paramref name="voice"/> at <paramref name="precision"/>
+    /// (e.g. <c>"piper:en_US-lessac-medium"</c>, <c>"kokoro:fp32"</c>, <c>"phonon:int8"</c>).
+    /// </summary>
+    string SlotKey(VoiceId voice, string? precision);
+
+    /// <summary>Estimated resident RAM in MiB for the slot, used by LRU eviction.</summary>
+    int EstimatedRamMb(VoiceId voice, string? precision);
+
+    /// <summary>Known native sample rate in Hz without loading the ONNX model, or 0 if unknown.</summary>
+    int KnownSampleRate(VoiceId voice);
+
+    /// <summary>Whether instances built by this provider can stream blocks incrementally.</summary>
+    bool SupportsStreaming => EngineCapabilities.For(Engine).SupportsStreaming;
+
+    /// <summary>
+    /// Whether <see cref="EngineRegistry"/> owns and should dispose instances built by
+    /// <see cref="Create"/>. False for caller-owned singletons such as Supertonic's
+    /// <see cref="ProviderSwitchingSynthesizer"/>.
+    /// </summary>
+    bool OwnsInstances => true;
+
+    /// <summary>
+    /// Build a synthesizer for <paramref name="voice"/>. Invoked <b>outside</b>
+    /// <see cref="EngineRegistry"/>'s state lock (serialized per slot key via a
+    /// <see cref="SemaphoreSlim"/>), so multi-second ONNX session loads never block
+    /// other engines or IPC status queries.
+    /// </summary>
+    ISynthesizer Create(VoiceId voice, string? precision);
+
+    /// <summary>Release an externally owned singleton when idle (e.g. Supertonic).</summary>
+    bool TryUnloadExternal() => false;
+
+    /// <summary>True when an externally owned singleton currently holds resident weights.</summary>
+    bool IsExternalResident() => false;
+
+    /// <summary>Invalidate any cached on-disk voice discovery for this provider.</summary>
+    void InvalidateStore() { }
+}
+
+/// <summary>Provider adapter for the caller-owned Supertonic synthesizer.</summary>
+public sealed class SupertonicEngineProvider : IEngineProvider
+{
+    private readonly ISynthesizer _supertonic;
+    private readonly ProviderSwitchingSynthesizer? _switcher;
+
+    public SupertonicEngineProvider(ISynthesizer supertonic, ProviderSwitchingSynthesizer? switcher = null)
+    {
+        _supertonic = supertonic ?? throw new ArgumentNullException(nameof(supertonic));
+        _switcher = switcher ?? supertonic as ProviderSwitchingSynthesizer;
+    }
+
+    public VoiceEngine Engine => VoiceEngine.Supertonic;
+    public string Key => EngineCapabilities.Supertonic.Key;
+    public bool OwnsInstances => false;
+
+    public bool OwnsVoice(VoiceId voice) => voice.Engine is VoiceEngine.Supertonic or VoiceEngine.Unspecified;
+    public string SlotKey(VoiceId voice, string? precision) => Key;
+    public int EstimatedRamMb(VoiceId voice, string? precision) => EngineCapabilities.Supertonic.EstimatedRamMb(precision);
+    public int KnownSampleRate(VoiceId voice) => 0;
+    public ISynthesizer Create(VoiceId voice, string? precision) => _supertonic;
+    public bool TryUnloadExternal() => _switcher?.TryUnloadWhenIdle() ?? false;
+    public bool IsExternalResident() => _switcher?.IsSessionLoaded ?? false;
+}
+
+/// <summary>Provider adapter for installed Piper (espeak-ng or Phonikud) voices.</summary>
+public sealed class PiperEngineProvider : IEngineProvider
+{
+    private readonly PiperVoiceStore _store;
+    private readonly Func<string, ISynthesizer> _buildPiper;
+
+    public PiperEngineProvider(PiperVoiceStore store, Func<string, ISynthesizer> buildPiper)
+    {
+        _store = store ?? throw new ArgumentNullException(nameof(store));
+        _buildPiper = buildPiper ?? throw new ArgumentNullException(nameof(buildPiper));
+    }
+
+    public PiperVoiceStore Store => _store;
+    public VoiceEngine Engine => VoiceEngine.Piper;
+    public string Key => EngineCapabilities.Piper.Key;
+
+    public bool OwnsVoice(VoiceId voice) =>
+        voice.MayBePiper && _store.ModelPath(voice.Bare) is not null;
+
+    public string SlotKey(VoiceId voice, string? precision) =>
+        $"piper:{voice.Bare.ToLowerInvariant()}";
+
+    public int EstimatedRamMb(VoiceId voice, string? precision) =>
+        EngineCapabilities.Piper.EstimatedRamMb(precision);
+
+    public int KnownSampleRate(VoiceId voice) =>
+        _store.Config(voice.Bare)?.SampleRate ?? 0;
+
+    public ISynthesizer Create(VoiceId voice, string? precision)
+    {
+        string? modelPath = _store.ModelPath(voice.Bare);
+        if (modelPath is null)
+            throw new InvalidOperationException($"Piper voice '{voice.Bare}' is not installed.");
+        return _buildPiper(modelPath);
+    }
+
+    public void InvalidateStore() => _store.Invalidate();
+}
+
+/// <summary>
+/// Pluggable multi-engine synthesizer registry with:
+/// <list type="bullet">
+///   <item><b>Lock-free ONNX session loading</b> outside <c>_gate</c> with per-slot
+///   <see cref="SemaphoreSlim"/> deduplication so slow cold loads never block IPC or
+///   other engines.</item>
+///   <item><b>RAM-budgeted LRU eviction</b> (<c>MaxResidentModelMb</c>: default 1500 MB
+///   on 64-bit, 750 MB on 32-bit) that never evicts pinned or active sessions.</item>
+///   <item><b>Context-aware idle unload</b> (<c>IdleUnloadSeconds</c>: default 300 s,
+///   automatically suppressed for 10 minutes after any Speech Dispatcher render so
+///   Orca never pays a cold reload).</item>
+///   <item><b>Exact <see cref="EngineLease"/> pin/retire/off-gate disposal</b> semantics
+///   and full <see cref="IStreamingSynthesizer"/> + <see cref="ISynthesizer.SynthesizeDetailed"/>
+///   forwarding.</item>
+/// </list>
+/// </summary>
+public class EngineRegistry : IStreamingSynthesizer
+{
+    public const int DefaultMaxResidentModelMb64 = 1500;
+    public const int DefaultMaxResidentModelMb32 = 750;
+    public const int DefaultIdleUnloadSeconds = 300;
+    public static readonly TimeSpan SpeechdSuppressionWindow = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan IdleSweepInterval = TimeSpan.FromSeconds(30);
+
+    public static int DefaultMaxResidentModelMb =>
+        Environment.Is64BitProcess ? DefaultMaxResidentModelMb64 : DefaultMaxResidentModelMb32;
+
+    private sealed class LoadedSlot
+    {
+        public required string SlotKey { get; init; }
+        public required VoiceEngine Engine { get; init; }
+        public required string? BareVoice { get; init; }
+        public required ISynthesizer Synth { get; init; }
+        public required int SampleRate { get; init; }
+        public required int EstimatedRamMb { get; init; }
+        public required bool OwnedByRegistry { get; init; }
+        public required string Precision { get; init; }
+        public long LastUsedMs;
+    }
+
+    private readonly ISynthesizer _supertonic;
+    private readonly PiperVoiceStore _piperStore;
+    private readonly Func<string, ISynthesizer> _buildPiper;
+    private readonly Func<SpeechStateProbe> _sessionIdle;
+    private readonly Action<string> _log;
+    private readonly Func<long> _nowMs;
+    private readonly Func<int> _maxResidentModelMb;
+    private readonly Func<int> _idleUnloadSeconds;
+    private readonly Func<string, string?> _precisionForVoice;
+    private readonly bool _evictPreviousPiperOnSelect;
+
+    private readonly object _gate = new();
+    private readonly Dictionary<VoiceEngine, IEngineProvider> _providers = new();
+    private readonly Dictionary<string, LoadedSlot> _slots = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _slotLoadGates = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Engines currently held by an active render or calibration, and their refcount.</summary>
+    private readonly Dictionary<ISynthesizer, int> _pins = new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>Swapped/evicted while pinned: disposed off-gate when the last pin releases.</summary>
+    private readonly HashSet<ISynthesizer> _retired = new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>Voices a render is currently speaking through, for <see cref="IsRendering"/>.</summary>
+    private readonly Dictionary<string, int> _pinnedVoices = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Voices whose Piper calibration has been attempted, so failures do not retry per press.</summary>
+    private readonly HashSet<string> _calibrationAttempted = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, CancellationTokenSource> _calibrationTokens = new(StringComparer.OrdinalIgnoreCase);
+
+    private ISynthesizer _current;
+    private VoiceEngine _currentEngine = VoiceEngine.Supertonic;
+    private string? _currentVoiceBare;
+    private string? _currentSlotKey;
+    private long _lastActivityMs;
+    private long _lastSpeechdActivityMs = long.MinValue;
+    private readonly Timer? _idleTimer;
+    private bool _disposed;
+
+    /// <summary>Installed Piper voices store, exposed for install/remove invalidation.</summary>
+    public PiperVoiceStore Voices => _piperStore;
+
+    public EngineRegistry(
+        ISynthesizer supertonic,
+        PiperVoiceStore piperStore,
+        Func<string, ISynthesizer> buildPiper,
+        Func<SpeechStateProbe> sessionIdle,
+        Action<string> log,
+        Func<int>? maxResidentModelMb = null,
+        Func<int>? idleUnloadSeconds = null,
+        Func<string, string?>? precisionForVoice = null,
+        Func<long>? nowMs = null,
+        bool evictPreviousPiperOnSelect = false,
+        bool startIdleTimer = true,
+        ProviderSwitchingSynthesizer? supertonicSwitcher = null)
+    {
+        _supertonic = supertonic ?? throw new ArgumentNullException(nameof(supertonic));
+        _piperStore = piperStore ?? throw new ArgumentNullException(nameof(piperStore));
+        _buildPiper = buildPiper ?? throw new ArgumentNullException(nameof(buildPiper));
+        _sessionIdle = sessionIdle ?? throw new ArgumentNullException(nameof(sessionIdle));
+        _log = log ?? throw new ArgumentNullException(nameof(log));
+        _nowMs = nowMs ?? (() => Environment.TickCount64);
+        _maxResidentModelMb = maxResidentModelMb ?? (() => DefaultMaxResidentModelMb);
+        _idleUnloadSeconds = idleUnloadSeconds ?? (() => DefaultIdleUnloadSeconds);
+        _precisionForVoice = precisionForVoice ?? (_ => null);
+        _evictPreviousPiperOnSelect = evictPreviousPiperOnSelect;
+        _current = supertonic;
+        _lastActivityMs = _nowMs();
+
+        RegisterProvider(new SupertonicEngineProvider(supertonic, supertonicSwitcher));
+        RegisterProvider(new PiperEngineProvider(piperStore, buildPiper));
+
+        if (startIdleTimer)
+        {
+            _idleTimer = new Timer(_ =>
+            {
+                try { SweepIdleNow(); }
+                catch { /* background sweep must never throw unobserved */ }
+            }, null, IdleSweepInterval, IdleSweepInterval);
+        }
+    }
+
+    /// <summary>Register or replace an <see cref="IEngineProvider"/> for its <see cref="VoiceEngine"/>.</summary>
+    public void RegisterProvider(IEngineProvider provider)
+    {
+        ArgumentNullException.ThrowIfNull(provider);
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _providers[provider.Engine] = provider;
+        }
+    }
+
+    /// <summary>Try to fetch a registered provider for <paramref name="engine"/>.</summary>
+    public bool TryGetProvider(VoiceEngine engine, out IEngineProvider provider)
+    {
+        lock (_gate) return _providers.TryGetValue(engine, out provider!);
+    }
+
+    /// <summary>Invalidate cached filesystem voice discovery across all registered providers.</summary>
+    public void InvalidateStores()
+    {
+        IEngineProvider[] providers;
+        lock (_gate) providers = _providers.Values.ToArray();
+        foreach (var p in providers) p.InvalidateStore();
+    }
+
+    /// <summary>Which engine is currently active, as its canonical lowercase key.</summary>
+    public string Engine
+    {
+        get { lock (_gate) return EngineCapabilities.KeyFor(_currentEngine); }
+    }
+
+    /// <summary>Currently active <see cref="VoiceEngine"/>.</summary>
+    public VoiceEngine ActiveEngine
+    {
+        get { lock (_gate) return _currentEngine; }
+    }
+
+    /// <summary>Active non-Supertonic bare voice id, or null while Supertonic is active.</summary>
+    public string? ActiveVoice
+    {
+        get { lock (_gate) return _currentEngine == VoiceEngine.Supertonic ? null : _currentVoiceBare; }
+    }
+
+    /// <summary>Active Piper bare voice id, or null while any other engine is active.</summary>
+    public string? PiperVoice
+    {
+        get { lock (_gate) return _currentEngine == VoiceEngine.Piper ? _currentVoiceBare : null; }
+    }
+
+    /// <summary>Configured resident model memory budget in MiB.</summary>
+    public int MaxResidentModelMb => Math.Max(0, _maxResidentModelMb());
+
+    /// <summary>Estimated resident RAM in MiB across all loaded slots and external engines.</summary>
+    public int ResidentModelMb
+    {
+        get
+        {
+            lock (_gate) return ComputeResidentModelMbLocked();
+        }
+    }
+
+    /// <summary>Snapshot of currently resident loaded engine slots for status/diagnostics.</summary>
+    public IReadOnlyList<string> LoadedEnginesSnapshot
+    {
+        get
+        {
+            lock (_gate)
+            {
+                var list = new List<string>(_slots.Count + 1);
+                if (_providers.TryGetValue(VoiceEngine.Supertonic, out var st) && st.IsExternalResident())
+                    list.Add(st.Key);
+                foreach (var slot in _slots.Values.OrderBy(s => s.SlotKey, StringComparer.OrdinalIgnoreCase))
+                    list.Add(slot.SlotKey);
+                return list;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Record Speech Dispatcher render activity, suppressing automatic idle unload
+    /// for <see cref="SpeechdSuppressionWindow"/> (10 minutes) so screen-reader
+    /// utterances never pay cold-reload latency.
+    /// </summary>
+    public void NotifySpeechdActivity()
+    {
+        long now = _nowMs();
+        Volatile.Write(ref _lastSpeechdActivityMs, now);
+        Volatile.Write(ref _lastActivityMs, now);
+    }
+
+    /// <summary>What <see cref="Select"/> decided.</summary>
+    public readonly record struct Selection(
+        bool Changed, int SampleRate, string? Error, bool NeedsIdle = false);
+
+    /// <summary>The voice the daemon points itself at on startup.</summary>
+    public static string StartupVoice(string? voiceOverride, HostConfig config) =>
+        string.IsNullOrWhiteSpace(voiceOverride) ? config.ConfiguredVoice : voiceOverride.Trim();
+
+    /// <summary>Point the registry at <paramref name="requestedId"/>'s engine.</summary>
+    public Selection Select(string? requestedId) => SelectCore(requestedId, pin: false, out _);
+
+    /// <summary>
+    /// <see cref="Select"/>, and hold a pinned <see cref="EngineLease"/> on the chosen
+    /// engine until disposed. For <c>render</c>.
+    /// </summary>
+    public Selection Select(string? requestedId, out EngineLease? lease) =>
+        SelectCore(requestedId, pin: true, out lease);
+
+    /// <summary>
+    /// Startup selection: points at <paramref name="voiceId"/> without eagerly loading
+    /// Supertonic's weights. Non-Supertonic voices installed on disk are loaded now.
+    /// </summary>
+    public Selection SelectAtStartup(string? voiceId)
+    {
+        VoiceId? requested = VoiceId.TryParse(voiceId, out var parsed) ? parsed : null;
+        if (requested is null)
+        {
+            lock (_gate)
+            {
+                if (_currentEngine == VoiceEngine.Supertonic)
+                {
+                    _log($"engine: supertonic for '{voiceId ?? "(default)"}', loaded on first use");
+                    return new Selection(false, 0, null);
+                }
+            }
+            return Select(voiceId);
+        }
+
+        var (provider, _) = ResolveProvider(requested.Value);
+        if (provider is null || provider.Engine == VoiceEngine.Supertonic)
+        {
+            lock (_gate)
+            {
+                if (_currentEngine == VoiceEngine.Supertonic)
+                {
+                    _log(requested.Value.Engine != VoiceEngine.Supertonic && requested.Value.Engine != VoiceEngine.Unspecified
+                        ? $"engine: '{voiceId}' is not installed; supertonic instead, loaded on first use"
+                        : $"engine: supertonic for '{voiceId ?? "(default)"}', loaded on first use");
+                    return new Selection(false, 0, null);
+                }
+            }
+        }
+
+        return Select(voiceId);
+    }
+
+    /// <summary>
+    /// Pin an auxiliary engine for <paramref name="requestedId"/> (e.g. a secondary
+    /// voice in a multi-run mixed-language render) without changing <c>_current</c>.
+    /// Returns null if the voice cannot be resolved or loaded.
+    /// </summary>
+    public EngineLease? PinVoice(string requestedId)
+    {
+        if (!VoiceId.TryParse(requestedId, out var parsed)) return null;
+        var (provider, error) = ResolveProvider(parsed);
+        if (provider is null || error is not null) return null;
+
+        try
+        {
+            string? precision = _precisionForVoice(requestedId);
+            if (provider.Engine == VoiceEngine.Supertonic)
+            {
+                int rate = _supertonic.SampleRate;
+                lock (_gate)
+                {
+                    ObjectDisposedException.ThrowIf(_disposed, this);
+                    Volatile.Write(ref _lastActivityMs, _nowMs());
+                    return PinSpecificLocked(_supertonic, VoiceEngine.Supertonic, null, rate);
+                }
+            }
+
+            return GetOrLoadSlotAndPin(provider, parsed, precision, startCalibration: true, pinVoice: true);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private (IEngineProvider? Provider, string? Error) ResolveProvider(VoiceId voice)
+    {
+        lock (_gate)
+        {
+            if (voice.Engine != VoiceEngine.Unspecified)
+            {
+                if (!_providers.TryGetValue(voice.Engine, out var explicitProvider))
+                    return (null, $"{EngineCapabilities.For(voice.Engine).DisplayName} engine is not available.");
+
+                if (voice.Engine != VoiceEngine.Supertonic && !explicitProvider.OwnsVoice(voice))
+                    return (null, $"{EngineCapabilities.For(voice.Engine).DisplayName} voice '{voice.Bare}' is not installed.");
+
+                return (explicitProvider, null);
+            }
+
+            // Unqualified id: check Piper first (legacy bare Piper voice compatibility),
+            // then any other non-Supertonic provider claiming ownership, else Supertonic.
+            if (_providers.TryGetValue(VoiceEngine.Piper, out var piper) && piper.OwnsVoice(voice))
+                return (piper, null);
+
+            foreach (var p in _providers.Values)
+            {
+                if (p.Engine is VoiceEngine.Supertonic or VoiceEngine.Piper) continue;
+                if (p.OwnsVoice(voice)) return (p, null);
+            }
+
+            return _providers.TryGetValue(VoiceEngine.Supertonic, out var st)
+                ? (st, null)
+                : (null, "Supertonic engine is not registered.");
+        }
+    }
+
+    private Selection SelectCore(string? requestedId, bool pin, out EngineLease? lease)
+    {
+        lease = null;
+        VoiceId? requested = VoiceId.TryParse(requestedId, out var parsed) ? parsed : null;
+
+        IEngineProvider? provider;
+        string? resolveError;
+        if (requested is null)
+        {
+            lock (_gate)
+                _providers.TryGetValue(VoiceEngine.Supertonic, out provider);
+            resolveError = provider is null ? "Supertonic engine is not registered." : null;
+        }
+        else
+        {
+            (provider, resolveError) = ResolveProvider(requested.Value);
+        }
+
+        if (resolveError is not null || provider is null)
+        {
+            string msg = resolveError ?? $"voice '{requestedId ?? "(default)"}' is not installed.";
+            _log($"engine: {msg}");
+            return new Selection(false, 0, msg);
+        }
+
+        VoiceId effectiveId = requested ?? new VoiceId(VoiceEngine.Supertonic, "");
+        string? precision = requestedId is null ? null : _precisionForVoice(requestedId);
+        string targetSlotKey = provider.SlotKey(effectiveId, precision);
+
+        // Step 1: fast-path check under _gate.
+        // Because every LoadedSlot caches its SampleRate at creation time, warm
+        // hits (same slot OR switching to an already-resident slot) commit and
+        // pin atomically inside this single critical section with zero lock gap.
+        bool targetIsSupertonic = provider.Engine == VoiceEngine.Supertonic;
+        if (targetIsSupertonic)
+        {
+            return SelectSupertonic(requestedId, pin, out lease);
+        }
+
+        lock (_gate)
+        {
+            if (_disposed)
+                return new Selection(false, 0, "the engine registry has been shut down");
+
+            if (_slots.TryGetValue(targetSlotKey, out var warm))
+                return ActivateSlotLocked(warm, provider, effectiveId, pin, out lease);
+
+            if (_sessionIdle() != SpeechStateProbe.Idle)
+            {
+                int curRate;
+                try { curRate = _current.SampleRate; }
+                catch (Exception ex) { return SelectError(requestedId, ex); }
+                return new Selection(false, curRate, null, NeedsIdle: true);
+            }
+        }
+
+        // Step 2: cold load OUTSIDE _gate (per-slot SemaphoreSlim deduplicated),
+        // then single atomic commit + pin inside _gate.
+        var loadGate = _slotLoadGates.GetOrAdd(targetSlotKey, static _ => new SemaphoreSlim(1, 1));
+        loadGate.Wait();
+        try
+        {
+            lock (_gate)
+            {
+                if (_disposed)
+                    return new Selection(false, 0, "the engine registry has been shut down");
+
+                if (_slots.TryGetValue(targetSlotKey, out var raced))
+                    return ActivateSlotLocked(raced, provider, effectiveId, pin, out lease);
+
+                if (_sessionIdle() != SpeechStateProbe.Idle)
+                {
+                    int curRate;
+                    try { curRate = _current.SampleRate; }
+                    catch (Exception ex) { return SelectError(requestedId, ex); }
+                    return new Selection(false, curRate, null, NeedsIdle: true);
+                }
+            }
+
+            ISynthesizer built;
+            try
+            {
+                built = provider.Create(effectiveId, precision);
+            }
+            catch (Exception ex)
+            {
+                string why = $"{ex.GetType().Name}: {ex.Message.Split('\n')[0].Trim()}";
+                string label = EngineCapabilities.For(provider.Engine).DisplayName;
+                _log($"engine: could not load the {label} voice '{effectiveId.Bare}' ({why})");
+                return new Selection(false, 0,
+                    $"the voice '{effectiveId.Bare}' could not be loaded — {why}");
+            }
+
+            int builtRate;
+            try
+            {
+                builtRate = built.SampleRate;
+            }
+            catch (Exception ex)
+            {
+                if (provider.OwnsInstances)
+                    try { built.Dispose(); } catch { }
+                return SelectError(requestedId, ex);
+            }
+
+            var desc = EngineCapabilities.For(provider.Engine);
+            var slot = new LoadedSlot
+            {
+                SlotKey = targetSlotKey,
+                Engine = provider.Engine,
+                BareVoice = effectiveId.Bare,
+                Synth = built,
+                SampleRate = builtRate,
+                EstimatedRamMb = provider.EstimatedRamMb(effectiveId, precision),
+                OwnedByRegistry = provider.OwnsInstances,
+                Precision = desc.ResolvePrecision(precision),
+                LastUsedMs = _nowMs(),
+            };
+
+            lock (_gate)
+            {
+                if (_disposed)
+                {
+                    if (slot.OwnedByRegistry)
+                        try { built.Dispose(); } catch { }
+                    return new Selection(false, 0, "the engine registry has been shut down");
+                }
+
+                if (_sessionIdle() != SpeechStateProbe.Idle)
+                {
+                    if (slot.OwnedByRegistry)
+                        DisposeOffGate(built, $"unused {slot.SlotKey}");
+                    int curRate;
+                    try { curRate = _current.SampleRate; }
+                    catch (Exception ex) { return SelectError(requestedId, ex); }
+                    return new Selection(false, curRate, null, NeedsIdle: true);
+                }
+
+                _slots[targetSlotKey] = slot;
+                return ActivateSlotLocked(slot, provider, effectiveId, pin, out lease);
+            }
+        }
+        finally
+        {
+            loadGate.Release();
+        }
+    }
+
+    private Selection SelectSupertonic(string? requestedId, bool pin, out EngineLease? lease)
+    {
+        lease = null;
+        lock (_gate)
+        {
+            if (_disposed)
+                return new Selection(false, 0, "the engine registry has been shut down");
+            if (_currentEngine != VoiceEngine.Supertonic && _sessionIdle() != SpeechStateProbe.Idle)
+            {
+                int curRate;
+                try { curRate = _current.SampleRate; }
+                catch (Exception ex) { return SelectError(requestedId, ex); }
+                return new Selection(false, curRate, null, NeedsIdle: true);
+            }
+        }
+
+        int supertonicRate;
+        try { supertonicRate = _supertonic.SampleRate; }
+        catch (Exception ex) { return SelectError(requestedId, ex); }
+
+        lock (_gate)
+        {
+            if (_disposed)
+                return new Selection(false, 0, "the engine registry has been shut down");
+
+            if (_currentEngine == VoiceEngine.Supertonic)
+            {
+                Volatile.Write(ref _lastActivityMs, _nowMs());
+                if (pin) lease = PinSpecificLocked(_supertonic, VoiceEngine.Supertonic, null, supertonicRate);
+                return new Selection(false, supertonicRate, null);
+            }
+
+            if (_sessionIdle() != SpeechStateProbe.Idle)
+            {
+                int curRate;
+                try { curRate = _current.SampleRate; }
+                catch (Exception ex) { return SelectError(requestedId, ex); }
+                return new Selection(false, curRate, null, NeedsIdle: true);
+            }
+
+            string prevEngineKey = EngineCapabilities.KeyFor(_currentEngine);
+            string? prevSlotKey = _currentSlotKey;
+
+            _current = _supertonic;
+            _currentEngine = VoiceEngine.Supertonic;
+            _currentVoiceBare = null;
+            _currentSlotKey = null;
+            Volatile.Write(ref _lastActivityMs, _nowMs());
+
+            if (_evictPreviousPiperOnSelect && prevSlotKey is not null
+                && _slots.Remove(prevSlotKey, out var prevSlot))
+            {
+                DisposeOffGate(prevSlot.Synth, "the previous Piper voice");
+            }
+            else
+            {
+                EnforceRamBudgetLocked(protectedSlotKey: null);
+            }
+
+            if (pin) lease = PinSpecificLocked(_supertonic, VoiceEngine.Supertonic, null, supertonicRate);
+            _log($"engine: {prevEngineKey} -> supertonic, {supertonicRate} Hz");
+            return new Selection(true, supertonicRate, null);
+        }
+    }
+
+    /// <summary>Caller holds <c>_gate</c>.</summary>
+    private Selection ActivateSlotLocked(
+        LoadedSlot slot, IEngineProvider provider, VoiceId effectiveId, bool pin, out EngineLease? lease)
+    {
+        lease = null;
+        bool alreadyCurrent = string.Equals(_currentSlotKey, slot.SlotKey, StringComparison.OrdinalIgnoreCase)
+                              && ReferenceEquals(_current, slot.Synth);
+        if (alreadyCurrent)
+        {
+            long now = _nowMs();
+            slot.LastUsedMs = now;
+            Volatile.Write(ref _lastActivityMs, now);
+            if (pin) lease = PinSpecificLocked(slot.Synth, slot.Engine, slot.BareVoice, slot.SampleRate);
+            return new Selection(false, slot.SampleRate, null);
+        }
+
+        if (_sessionIdle() != SpeechStateProbe.Idle)
+            return new Selection(false, _current.SampleRate, null, NeedsIdle: true);
+
+        string prevEngineKey = EngineCapabilities.KeyFor(_currentEngine);
+        string? prevSlotKey = _currentSlotKey;
+
+        _current = slot.Synth;
+        _currentEngine = slot.Engine;
+        _currentVoiceBare = slot.BareVoice;
+        _currentSlotKey = slot.SlotKey;
+        slot.LastUsedMs = _nowMs();
+        Volatile.Write(ref _lastActivityMs, slot.LastUsedMs);
+
+        if (_evictPreviousPiperOnSelect && prevSlotKey is not null
+            && !string.Equals(prevSlotKey, slot.SlotKey, StringComparison.OrdinalIgnoreCase)
+            && _slots.Remove(prevSlotKey, out var evicted))
+        {
+            DisposeOffGate(evicted.Synth, "the previous Piper voice");
+        }
+        else
+        {
+            EnforceRamBudgetLocked(protectedSlotKey: slot.SlotKey);
+        }
+
+        if (pin)
+            lease = PinSpecificLocked(slot.Synth, slot.Engine, slot.BareVoice, slot.SampleRate);
+
+        _log($"engine: {prevEngineKey} -> {provider.Key} '{effectiveId.Bare}', {slot.SampleRate} Hz");
+
+        if (slot.Engine == VoiceEngine.Piper && slot.BareVoice is not null)
+            StartCalibrationIfNeededLocked(slot.BareVoice, slot.Synth);
+
+        return new Selection(true, slot.SampleRate, null);
+    }
+
+    private Selection SelectError(string? requestedId, Exception ex)
+    {
+        string why = $"{ex.GetType().Name}: {ex.Message.Split('\n')[0].Trim()}";
+        _log($"engine: could not select '{requestedId ?? "(default)"}' ({why})");
+        return new Selection(false, 0, $"the voice '{requestedId ?? "(default)"}' is not ready — {why}");
+    }
+
+    /// <summary>
+    /// Fetch or lazily build the slot for <paramref name="voice"/> OUTSIDE <c>_gate</c>
+    /// and return a pinned <see cref="EngineLease"/> atomically inside a single
+    /// <c>_gate</c> acquisition so no concurrent eviction or unload can race with it.
+    /// </summary>
+    private EngineLease GetOrLoadSlotAndPin(
+        IEngineProvider provider, VoiceId voice, string? precision, bool startCalibration, bool pinVoice)
+    {
+        string slotKey = provider.SlotKey(voice, precision);
+
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_slots.TryGetValue(slotKey, out var existing))
+            {
+                existing.LastUsedMs = _nowMs();
+                Volatile.Write(ref _lastActivityMs, existing.LastUsedMs);
+                return PinSpecificLocked(existing.Synth, existing.Engine, pinVoice ? existing.BareVoice : null, existing.SampleRate);
+            }
+        }
+
+        var loadGate = _slotLoadGates.GetOrAdd(slotKey, static _ => new SemaphoreSlim(1, 1));
+        loadGate.Wait();
+        try
+        {
+            lock (_gate)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                if (_slots.TryGetValue(slotKey, out var raced))
+                {
+                    raced.LastUsedMs = _nowMs();
+                    Volatile.Write(ref _lastActivityMs, raced.LastUsedMs);
+                    return PinSpecificLocked(raced.Synth, raced.Engine, pinVoice ? raced.BareVoice : null, raced.SampleRate);
+                }
+            }
+
+            ISynthesizer built = provider.Create(voice, precision);
+            int builtRate;
+            try
+            {
+                builtRate = built.SampleRate;
+            }
+            catch
+            {
+                if (provider.OwnsInstances)
+                    try { built.Dispose(); } catch { }
+                throw;
+            }
+
+            var desc = EngineCapabilities.For(provider.Engine);
+            var slot = new LoadedSlot
+            {
+                SlotKey = slotKey,
+                Engine = provider.Engine,
+                BareVoice = voice.Bare,
+                Synth = built,
+                SampleRate = builtRate,
+                EstimatedRamMb = provider.EstimatedRamMb(voice, precision),
+                OwnedByRegistry = provider.OwnsInstances,
+                Precision = desc.ResolvePrecision(precision),
+                LastUsedMs = _nowMs(),
+            };
+
+            lock (_gate)
+            {
+                if (_disposed)
+                {
+                    if (slot.OwnedByRegistry)
+                        try { built.Dispose(); } catch { }
+                    throw new ObjectDisposedException(nameof(EngineRegistry));
+                }
+
+                _slots[slotKey] = slot;
+                Volatile.Write(ref _lastActivityMs, slot.LastUsedMs);
+                var lease = PinSpecificLocked(slot.Synth, slot.Engine, pinVoice ? slot.BareVoice : null, slot.SampleRate);
+                EnforceRamBudgetLocked(protectedSlotKey: slotKey);
+                if (startCalibration && slot.Engine == VoiceEngine.Piper && slot.BareVoice is not null)
+                    StartCalibrationIfNeededLocked(slot.BareVoice, slot.Synth);
+                return lease;
+            }
+        }
+        finally
+        {
+            loadGate.Release();
+        }
+    }
+
+    // ------------------------------------------------- RAM budget & idle unload
+
+    /// <summary>Under <c>_gate</c>.</summary>
+    private int ComputeResidentModelMbLocked()
+    {
+        int total = 0;
+        if (_providers.TryGetValue(VoiceEngine.Supertonic, out var st) && st.IsExternalResident())
+            total += st.EstimatedRamMb(new VoiceId(VoiceEngine.Supertonic, ""), null);
+        foreach (var slot in _slots.Values)
+            total += Math.Max(0, slot.EstimatedRamMb);
+        return total;
+    }
+
+    /// <summary>Under <c>_gate</c>.</summary>
+    private void EnforceRamBudgetLocked(string? protectedSlotKey)
+    {
+        int budget = Math.Max(0, _maxResidentModelMb());
+        if (budget <= 0) return;
+
+        int total = ComputeResidentModelMbLocked();
+        if (total <= budget) return;
+
+        bool busy = _sessionIdle() != SpeechStateProbe.Idle;
+        while (total > budget)
+        {
+            LoadedSlot? victim = null;
+            foreach (var slot in _slots.Values)
+            {
+                if (!slot.OwnedByRegistry) continue;
+                if (protectedSlotKey is not null
+                    && string.Equals(slot.SlotKey, protectedSlotKey, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (busy && string.Equals(slot.SlotKey, _currentSlotKey, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (_pins.ContainsKey(slot.Synth))
+                    continue;
+
+                if (victim is null || slot.LastUsedMs < victim.LastUsedMs)
+                    victim = slot;
+            }
+
+            if (victim is not null)
+            {
+                _slots.Remove(victim.SlotKey);
+                if (string.Equals(_currentSlotKey, victim.SlotKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    _current = _supertonic;
+                    _currentEngine = VoiceEngine.Supertonic;
+                    _currentVoiceBare = null;
+                    _currentSlotKey = null;
+                }
+                DisposeOffGate(victim.Synth, $"LRU-evicted {victim.SlotKey}");
+                total -= Math.Max(0, victim.EstimatedRamMb);
+                _log($"engine: evicted '{victim.SlotKey}' (~{victim.EstimatedRamMb} MB) to stay within {budget} MB budget");
+                continue;
+            }
+
+            // No evictable owned slot remains: try unloading an idle external engine (Supertonic).
+            if (!busy && _currentEngine != VoiceEngine.Supertonic
+                && !_pins.ContainsKey(_supertonic)
+                && _providers.TryGetValue(VoiceEngine.Supertonic, out var st)
+                && st.IsExternalResident()
+                && st.TryUnloadExternal())
+            {
+                total -= Math.Max(0, st.EstimatedRamMb(new VoiceId(VoiceEngine.Supertonic, ""), null));
+                continue;
+            }
+
+            break;
+        }
+    }
+
+    /// <summary>
+    /// Unload idle models once <c>IdleUnloadSeconds</c> has elapsed since the last
+    /// synthesis/selection activity, suppressed for <see cref="SpeechdSuppressionWindow"/>
+    /// (10 minutes) after any Speech Dispatcher render.
+    /// </summary>
+    /// <returns>Number of engine slots unloaded.</returns>
+    public int SweepIdleNow()
+    {
+        int idleSec = _idleUnloadSeconds();
+        if (idleSec <= 0) return 0;
+
+        long now = _nowMs();
+        long lastSpeechd = Volatile.Read(ref _lastSpeechdActivityMs);
+        if (lastSpeechd != long.MinValue && now - lastSpeechd < (long)SpeechdSuppressionWindow.TotalMilliseconds)
+            return 0;
+
+        long idleMs = (long)idleSec * 1000L;
+        if (now - Volatile.Read(ref _lastActivityMs) < idleMs)
+            return 0;
+
+        if (_sessionIdle() != SpeechStateProbe.Idle)
+            return 0;
+
+        int unloaded = 0;
+        IEngineProvider? supertonicProvider = null;
+        bool tryUnloadSupertonic = false;
+
+        lock (_gate)
+        {
+            if (_disposed) return 0;
+            if (_sessionIdle() != SpeechStateProbe.Idle) return 0;
+
+            var victims = new List<LoadedSlot>();
+            foreach (var slot in _slots.Values)
+            {
+                if (!slot.OwnedByRegistry) continue;
+                if (_pins.ContainsKey(slot.Synth)) continue;
+                if (now - slot.LastUsedMs < idleMs) continue;
+                victims.Add(slot);
+            }
+
+            foreach (var victim in victims)
+            {
+                _slots.Remove(victim.SlotKey);
+                if (string.Equals(_currentSlotKey, victim.SlotKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    _current = _supertonic;
+                    _currentEngine = VoiceEngine.Supertonic;
+                    _currentVoiceBare = null;
+                    _currentSlotKey = null;
+                }
+                DisposeOffGate(victim.Synth, $"idle {victim.SlotKey}");
+                _log($"engine: unloaded idle '{victim.SlotKey}' after {idleSec} s");
+                unloaded++;
+            }
+
+            if (!_pins.ContainsKey(_supertonic)
+                && _providers.TryGetValue(VoiceEngine.Supertonic, out supertonicProvider)
+                && supertonicProvider.IsExternalResident())
+            {
+                tryUnloadSupertonic = true;
+            }
+        }
+
+        if (tryUnloadSupertonic && supertonicProvider is not null && supertonicProvider.TryUnloadExternal())
+            unloaded++;
+
+        return unloaded;
+    }
+
+    // ------------------------------------------------------------- calibration
+
+    public bool StartCalibration(string voiceId, Action<string>? progress = null)
+    {
+        if (string.IsNullOrWhiteSpace(voiceId)) return false;
+        if (_piperStore.ModelPath(voiceId) is not { } modelPath) return false;
+        if (_piperStore.Calibration(voiceId) is not null) return false;
+
+        CancellationTokenSource cts;
+        lock (_gate)
+        {
+            if (_disposed) return false;
+            if (!_calibrationAttempted.Add(voiceId)) return false;
+            if (_calibrationTokens.Remove(voiceId, out var prev))
+                try { prev.Cancel(); } catch { }
+            cts = new CancellationTokenSource();
+            _calibrationTokens[voiceId] = cts;
+        }
+
+        string path = _piperStore.CalibrationPath(voiceId);
+
+        _ = Task.Run(() =>
+        {
+            ISynthesizer? built = null;
+            try
+            {
+                cts.Token.ThrowIfCancellationRequested();
+                progress?.Invoke($"calibrating {voiceId} — measuring its rate curve");
+                built = _buildPiper(modelPath);
+                var voice = (built as Onnx.Ort.PiperSynthesizer)?.Voice ?? _piperStore.Config(voiceId);
+                if (voice is null)
+                {
+                    _log($"calibrate: '{voiceId}' has no readable voice config");
+                    return;
+                }
+
+                var curve = PiperCalibrator.Measure(
+                    scale => AverageSeconds(built, voiceId, voice, scale, cts.Token),
+                    DateTimeOffset.UtcNow,
+                    voice.LengthScale);
+
+                if (!MaySaveCalibration(voiceId, modelPath, path, cts))
+                {
+                    _log($"calibrate: '{voiceId}' cancelled before save — voice was removed");
+                    return;
+                }
+
+                if (curve.TrySave(path, out string? error))
+                {
+                    _log($"calibrate: '{voiceId}' delivers up to {curve.MaxRate:F2}x, " +
+                         $"{curve.Points.Count} points, saved to {path}");
+                    progress?.Invoke($"calibrated {voiceId} — up to {curve.MaxRate:F2}x");
+                }
+                else
+                {
+                    _log($"calibrate: measured '{voiceId}' but could not save it to {path}: {error}");
+                    progress?.Invoke($"measured {voiceId} but could not save the curve: {error}");
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                _log($"calibrate: '{voiceId}' cancelled");
+            }
+            catch (Exception ex)
+            {
+                _log($"calibrate: could not measure '{voiceId}': {ex.GetType().Name}: " +
+                     $"{ex.Message.Split('\n')[0].Trim()}");
+            }
+            finally
+            {
+                (built as IDisposable)?.Dispose();
+                ReleaseCalibrationToken(voiceId, cts);
+            }
+        });
+
+        return true;
+    }
+
+    public void ForgetCalibration(string voiceId)
+    {
+        if (string.IsNullOrWhiteSpace(voiceId)) return;
+        CancellationTokenSource? cts;
+        lock (_gate)
+        {
+            _calibrationAttempted.Remove(voiceId);
+            _calibrationTokens.Remove(voiceId, out cts);
+        }
+        if (cts is not null)
+            try { cts.Cancel(); } catch { }
+    }
+
+    /// <summary>
+    /// Unload a Piper voice session if currently resident, switching back to Supertonic
+    /// when it was active. Rejects explicit non-Piper ids (such as <c>supertonic:...</c>).
+    /// </summary>
+    public bool UnloadPiperVoice(string voiceId)
+    {
+        if (!VoiceId.TryParse(voiceId, out var parsed) || !parsed.MayBePiper)
+            return false;
+        return UnloadVoiceCore(VoiceEngine.Piper, parsed.Bare);
+    }
+
+    /// <summary>Unload any resident slot matching <paramref name="voiceId"/> for non-Supertonic engines.</summary>
+    public bool UnloadVoice(string voiceId)
+    {
+        if (!VoiceId.TryParse(voiceId, out var parsed)) return false;
+        if (parsed.Engine == VoiceEngine.Supertonic) return false;
+        return UnloadVoiceCore(parsed.Engine == VoiceEngine.Unspecified ? VoiceEngine.Piper : parsed.Engine, parsed.Bare);
+    }
+
+    private bool UnloadVoiceCore(VoiceEngine engine, string bare)
+    {
+        lock (_gate)
+        {
+            bool unloaded = false;
+            var matching = _slots.Values
+                .Where(s => s.OwnedByRegistry
+                            && s.Engine == engine
+                            && (string.Equals(s.BareVoice, bare, StringComparison.OrdinalIgnoreCase)
+                                || s.Engine is VoiceEngine.Kokoro or VoiceEngine.Phonon or VoiceEngine.BlueTts))
+                .ToList();
+
+            foreach (var slot in matching)
+            {
+                bool isCurrent = string.Equals(_currentSlotKey, slot.SlotKey, StringComparison.OrdinalIgnoreCase);
+                if (isCurrent && _sessionIdle() != SpeechStateProbe.Idle)
+                    continue;
+
+                _slots.Remove(slot.SlotKey);
+                if (isCurrent)
+                {
+                    _current = _supertonic;
+                    _currentEngine = VoiceEngine.Supertonic;
+                    _currentVoiceBare = null;
+                    _currentSlotKey = null;
+                }
+
+                DisposeOffGate(slot.Synth, $"removed {EngineCapabilities.For(engine).DisplayName} voice '{bare}'");
+                _log($"engine: unloaded {EngineCapabilities.For(engine).DisplayName} voice '{bare}' -> supertonic");
+                unloaded = true;
+            }
+
+            return unloaded;
+        }
+    }
+
+    private void StartCalibrationIfNeededLocked(string voiceId, ISynthesizer synth)
+    {
+        if (_disposed) return;
+        if (!_calibrationAttempted.Add(voiceId)) return;
+        if (_piperStore.Calibration(voiceId) is not null) return;
+        if (_piperStore.ModelPath(voiceId) is not { } modelPath) return;
+        var voice = (synth as Onnx.Ort.PiperSynthesizer)?.Voice ?? _piperStore.Config(voiceId);
+        if (voice is null) return;
+
+        if (_calibrationTokens.Remove(voiceId, out var prev))
+            try { prev.Cancel(); } catch { }
+        var cts = new CancellationTokenSource();
+        _calibrationTokens[voiceId] = cts;
+
+        string path = _piperStore.CalibrationPath(voiceId);
+        _pins[synth] = _pins.GetValueOrDefault(synth) + 1;
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                cts.Token.ThrowIfCancellationRequested();
+                _log($"calibrate: measuring '{voiceId}' — until it finishes, a requested rate " +
+                     "is served by the uncalibrated reciprocal and can be up to 20% out");
+
+                var curve = PiperCalibrator.Measure(
+                    scale => AverageSeconds(synth, voiceId, voice, scale, cts.Token),
+                    DateTimeOffset.UtcNow,
+                    voice.LengthScale);
+
+                if (!MaySaveCalibration(voiceId, modelPath, path, cts))
+                {
+                    _log($"calibrate: '{voiceId}' cancelled before save — voice was removed");
+                    return;
+                }
+
+                if (curve.TrySave(path, out string? error))
+                    _log($"calibrate: '{voiceId}' delivers up to {curve.MaxRate:F2}x, " +
+                         $"{curve.Points.Count} points, saved to {path}");
+                else
+                    _log($"calibrate: measured '{voiceId}' but could not save it to {path}: {error}. " +
+                         "It will be measured again on the next daemon start.");
+            }
+            catch (OperationCanceledException)
+            {
+                _log($"calibrate: '{voiceId}' cancelled");
+            }
+            catch (ObjectDisposedException)
+            {
+                _log($"calibrate: '{voiceId}' abandoned — the voice is no longer loaded");
+            }
+            catch (Exception ex)
+            {
+                _log($"calibrate: could not measure '{voiceId}': {ex.GetType().Name}: " +
+                     $"{ex.Message.Split('\n')[0].Trim()}");
+            }
+            finally
+            {
+                Release(synth, voice: null);
+                ReleaseCalibrationToken(voiceId, cts);
+            }
+        });
+    }
+
+    private bool MaySaveCalibration(string voiceId, string modelPath, string calibrationPath, CancellationTokenSource cts)
+    {
+        string? dir = Path.GetDirectoryName(calibrationPath);
+        if (cts.IsCancellationRequested || !File.Exists(modelPath)
+            || (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)))
+            return false;
+        lock (_gate)
+        {
+            return !_disposed
+                   && _calibrationTokens.TryGetValue(voiceId, out var active)
+                   && ReferenceEquals(active, cts)
+                   && File.Exists(modelPath)
+                   && (string.IsNullOrEmpty(dir) || Directory.Exists(dir));
+        }
+    }
+
+    private void ReleaseCalibrationToken(string voiceId, CancellationTokenSource cts)
+    {
+        lock (_gate)
+        {
+            if (_calibrationTokens.TryGetValue(voiceId, out var active) && ReferenceEquals(active, cts))
+                _calibrationTokens.Remove(voiceId);
+        }
+        try { cts.Dispose(); } catch { }
+    }
+
+    private static double AverageSeconds(
+        ISynthesizer piper, string voiceId, PiperVoiceConfig voice, float lengthScale,
+        CancellationToken cancellationToken)
+    {
+        double total = 0;
+        for (int i = 0; i < PiperCalibrator.Repeats; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var options = new PiperOptions(voiceId,
+                LengthScale: lengthScale,
+                NoiseScale: voice.NoiseScale,
+                NoiseW: voice.NoiseW,
+                SilenceSeconds: 0f);
+            total += piper.Synthesize(PiperCalibrator.ProbeText, options, cancellationToken).Length / (double)piper.SampleRate;
+        }
+        return total / PiperCalibrator.Repeats;
+    }
+
+    // -------------------------------------------------------- pinning & dispose
+
+    private EngineLease PinSpecificLocked(ISynthesizer engine, VoiceEngine kind, string? voice, int sampleRate)
+    {
+        _pins[engine] = _pins.GetValueOrDefault(engine) + 1;
+        if (voice is not null) _pinnedVoices[voice] = _pinnedVoices.GetValueOrDefault(voice) + 1;
+        return new EngineLease(this, engine, kind, voice, sampleRate);
+    }
+
+    private void Release(ISynthesizer engine, string? voice)
+    {
+        lock (_gate)
+        {
+            if (voice is not null && _pinnedVoices.TryGetValue(voice, out int v))
+            {
+                if (v <= 1) _pinnedVoices.Remove(voice);
+                else _pinnedVoices[voice] = v - 1;
+            }
+
+            if (!_pins.TryGetValue(engine, out int n)) return;
+            if (n > 1) { _pins[engine] = n - 1; return; }
+
+            _pins.Remove(engine);
+            if (_retired.Remove(engine))
+                DisposeOffGate(engine, "a voice a render was still using");
+        }
+    }
+
+    /// <summary>Whether any active render holds a lease on <paramref name="voiceId"/>.</summary>
+    public bool IsRendering(string voiceId)
+    {
+        if (string.IsNullOrWhiteSpace(voiceId)) return false;
+        string bare = VoiceId.TryParse(voiceId, out var parsed) ? parsed.Bare : voiceId.Trim();
+        lock (_gate) return _pinnedVoices.ContainsKey(bare);
+    }
+
+    /// <summary>Under <c>_gate</c>.</summary>
+    private void DisposeOffGate(ISynthesizer? synth, string what)
+    {
+        if (synth is null || ReferenceEquals(synth, _supertonic)) return;
+
+        if (_pins.ContainsKey(synth))
+        {
+            _retired.Add(synth);
+            return;
+        }
+
+        Task.Run(() =>
+        {
+            try { synth.Dispose(); }
+            catch (Exception ex) { _log($"engine: releasing {what} failed: {ex.Message}"); }
+        });
+    }
+
+    // ----------------------------------------- IStreamingSynthesizer, delegated
+
+    public int SampleRate
+    {
+        get { lock (_gate) return _current.SampleRate; }
+    }
+
+    public short[] Synthesize(string text, SynthesisOptions options, CancellationToken cancellationToken = default) =>
+        SynthesizeDetailed(text, options, cancellationToken).Pcm;
+
+    public SynthesisResult SynthesizeDetailed(
+        string text,
+        SynthesisOptions options,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        Volatile.Write(ref _lastActivityMs, _nowMs());
+
+        using var lease = AcquireLeaseForOptions(options);
+        return lease.SynthesizeDetailed(text, options, cancellationToken);
+    }
+
+    internal short[] SynthesizeWithRate(
+        string text,
+        SynthesisOptions options,
+        out int sampleRate,
+        CancellationToken cancellationToken = default)
+    {
+        var result = SynthesizeDetailed(text, options, cancellationToken);
+        sampleRate = result.SampleRate;
+        return result.Pcm;
+    }
+
+    public bool CanStream(SynthesisOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        VoiceEngine target = EngineForOptions(options);
+
+        lock (_gate)
+        {
+            if (target == VoiceEngine.Supertonic)
+                return _supertonic is IStreamingSynthesizer s && s.CanStream(options);
+
+            if (_providers.TryGetValue(target, out var provider))
+            {
+                var vid = VoiceIdForOptions(options, target);
+                string slotKey = provider.SlotKey(vid, _precisionForVoice(vid.ToString()));
+                if (_slots.TryGetValue(slotKey, out var slot))
+                    return slot.Synth is IStreamingSynthesizer s && s.CanStream(options);
+                return provider.SupportsStreaming;
+            }
+        }
+        return false;
+    }
+
+    public async IAsyncEnumerable<StreamingAudioBlock> SynthesizeStreamAsync(
+        string text,
+        SynthesisOptions options,
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        Volatile.Write(ref _lastActivityMs, _nowMs());
+
+        using var lease = AcquireLeaseForOptions(options);
+        await foreach (var block in lease.SynthesizeStreamAsync(text, options, cancellationToken)
+                           .WithCancellation(cancellationToken))
+        {
+            yield return block;
+        }
+    }
+
+    private EngineLease AcquireLeaseForOptions(SynthesisOptions options)
+    {
+        VoiceEngine engine = EngineForOptions(options);
+        if (engine == VoiceEngine.Supertonic)
+        {
+            int rate = _supertonic.SampleRate;
+            lock (_gate)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                return PinSpecificLocked(_supertonic, VoiceEngine.Supertonic, null, rate);
+            }
+        }
+
+        IEngineProvider? provider;
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _providers.TryGetValue(engine, out provider);
+        }
+
+        if (provider is null)
+        {
+            ISynthesizer current;
+            VoiceEngine curEng;
+            string? curVoice;
+            lock (_gate)
+            {
+                current = _current;
+                curEng = _currentEngine;
+                curVoice = _currentVoiceBare;
+                return PinSpecificLocked(current, curEng, curVoice, current.SampleRate);
+            }
+        }
+
+        var voiceId = VoiceIdForOptions(options, engine);
+        string? precision = _precisionForVoice(voiceId.ToString());
+        return GetOrLoadSlotAndPin(provider, voiceId, precision, startCalibration: true, pinVoice: true);
+    }
+
+    private static VoiceEngine EngineForOptions(SynthesisOptions options) => options switch
+    {
+        SupertonicOptions => VoiceEngine.Supertonic,
+        PiperOptions => VoiceEngine.Piper,
+        KokoroOptions => VoiceEngine.Kokoro,
+        PhononOptions => VoiceEngine.Phonon,
+        BlueTtsOptions => VoiceEngine.BlueTts,
+        _ => VoiceEngine.Supertonic,
+    };
+
+    private static VoiceId VoiceIdForOptions(SynthesisOptions options, VoiceEngine engine) =>
+        new(engine, VoiceId.Parse(options.VoiceId).Bare);
+
+    public Task PreloadAsync(CancellationToken cancellationToken = default)
+    {
+        ISynthesizer current;
+        lock (_gate) current = _current;
+        return current.PreloadAsync(cancellationToken);
+    }
+
+    public void Dispose()
+    {
+        try { _idleTimer?.Dispose(); } catch { }
+
+        List<ISynthesizer> release = [];
+        CancellationTokenSource[] calibrations;
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            calibrations = _calibrationTokens.Values.ToArray();
+            _calibrationTokens.Clear();
+
+            foreach (var slot in _slots.Values)
+                if (slot.OwnedByRegistry) release.Add(slot.Synth);
+            _slots.Clear();
+
+            release.AddRange(_retired);
+            _retired.Clear();
+            _pins.Clear();
+            _pinnedVoices.Clear();
+            _current = _supertonic;
+            _currentEngine = VoiceEngine.Supertonic;
+            _currentVoiceBare = null;
+            _currentSlotKey = null;
+        }
+
+        foreach (var cts in calibrations)
+        {
+            try { cts.Cancel(); } catch { }
+        }
+
+        foreach (var synth in release)
+        {
+            try { synth.Dispose(); } catch { /* going away either way */ }
+        }
+    }
+
+    /// <summary>
+    /// One render's pinned hold on a specific engine instance. Every chunk of the
+    /// render goes through this lease so a concurrent swap, LRU eviction, or idle
+    /// unload cannot dispose the native session underneath it.
+    /// </summary>
+    public sealed class EngineLease : IDisposable
+    {
+        private readonly EngineRegistry _owner;
+        private readonly VoiceEngine _engineKind;
+        private readonly string? _voice;
+        private ISynthesizer? _engine;
+
+        internal EngineLease(
+            EngineRegistry owner, ISynthesizer engine, VoiceEngine engineKind, string? voice, int sampleRate)
+        {
+            _owner = owner;
+            _engine = engine;
+            _engineKind = engineKind;
+            _voice = voice;
+            SampleRate = sampleRate;
+        }
+
+        public int SampleRate { get; }
+
+        public short[] Synthesize(string text, SynthesisOptions options, CancellationToken cancellationToken = default) =>
+            Synthesize(text, options, out _, cancellationToken);
+
+        public short[] Synthesize(string text, SynthesisOptions options, out int sampleRate, CancellationToken cancellationToken = default)
+        {
+            var result = SynthesizeDetailed(text, options, cancellationToken);
+            sampleRate = result.SampleRate;
+            return result.Pcm;
+        }
+
+        public SynthesisResult SynthesizeDetailed(
+            string text,
+            SynthesisOptions options,
+            CancellationToken cancellationToken = default)
+        {
+            var engine = Volatile.Read(ref _engine) ?? throw new ObjectDisposedException(nameof(EngineLease));
+            if (MatchesPinned(options))
+            {
+                var detailed = engine.SynthesizeDetailed(text, options, cancellationToken);
+                return detailed.SampleRate > 0 ? detailed : detailed with { SampleRate = SampleRate };
+            }
+
+            return _owner.SynthesizeDetailed(text, options, cancellationToken);
+        }
+
+        public bool CanStream(SynthesisOptions options)
+        {
+            var engine = Volatile.Read(ref _engine);
+            if (engine is null) return false;
+            if (MatchesPinned(options))
+                return engine is IStreamingSynthesizer s && s.CanStream(options);
+            return _owner.CanStream(options);
+        }
+
+        public async IAsyncEnumerable<StreamingAudioBlock> SynthesizeStreamAsync(
+            string text,
+            SynthesisOptions options,
+            [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            var engine = Volatile.Read(ref _engine) ?? throw new ObjectDisposedException(nameof(EngineLease));
+            if (MatchesPinned(options))
+            {
+                if (engine is IStreamingSynthesizer streaming && streaming.CanStream(options))
+                {
+                    await foreach (var block in streaming.SynthesizeStreamAsync(text, options, cancellationToken)
+                                       .WithCancellation(cancellationToken))
+                    {
+                        yield return block.SampleRate > 0 ? block : block with { SampleRate = SampleRate };
+                    }
+                    yield break;
+                }
+
+                var detailed = engine.SynthesizeDetailed(text, options, cancellationToken);
+                int rate = detailed.SampleRate > 0 ? detailed.SampleRate : SampleRate;
+                yield return new StreamingAudioBlock(detailed.Pcm, rate, IsFinal: true, detailed.WordTimings);
+                yield break;
+            }
+
+            await foreach (var block in _owner.SynthesizeStreamAsync(text, options, cancellationToken)
+                               .WithCancellation(cancellationToken))
+            {
+                yield return block;
+            }
+        }
+
+        private bool MatchesPinned(SynthesisOptions options)
+        {
+            VoiceEngine requested = EngineForOptions(options);
+            if (requested != _engineKind) return false;
+            if (_engineKind == VoiceEngine.Piper)
+                return _voice is not null && string.Equals(VoiceId.Parse(options.VoiceId).Bare, _voice, StringComparison.OrdinalIgnoreCase);
+            return true;
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _engine, null) is { } engine)
+                _owner.Release(engine, _voice);
+        }
+    }
+}

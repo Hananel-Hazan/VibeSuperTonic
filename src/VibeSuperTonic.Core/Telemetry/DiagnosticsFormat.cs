@@ -33,6 +33,14 @@ public static class DiagnosticsFormat
 
         if (!string.IsNullOrEmpty(s.VoiceId)) rows.Add(new("Voice", s.VoiceId));
 
+        if (!string.IsNullOrEmpty(s.Engine))
+        {
+            string eng = string.IsNullOrEmpty(s.Precision)
+                ? s.Engine
+                : $"{s.Engine} ({s.Precision})";
+            rows.Add(new("Engine", eng));
+        }
+
         rows.Add(new("Inference", Inference(s)));
 
         rows.Add(new("Last render", s.LastRtf > 0
@@ -42,6 +50,7 @@ public static class DiagnosticsFormat
 
         rows.Add(new("Pipeline latency", s.FirstByteLatencyMs > 0
             ? $"{s.FirstByteLatencyMs.ToString("0", inv)} ms from the request to the first audio"
+              + (s.LastFirstBlockMs > 0 ? $" (stream first block {s.LastFirstBlockMs.ToString("0", inv)} ms)" : "")
             : "not measured yet"));
 
         rows.Add(new("Underruns", s.UnderrunCount == 0
@@ -51,7 +60,13 @@ public static class DiagnosticsFormat
         rows.Add(new("Memory", s.EngineRssMb > 0
             ? $"{s.EngineRssMb.ToString("0", inv)} MB resident"
               + (s.EngineCpuPct > 0 ? $", {s.EngineCpuPct.ToString("0.0", inv)}% of one core since the last look" : "")
+              + (s.ResidentModelMb > 0 && s.MaxResidentModelMb > 0
+                  ? $" (models ~{s.ResidentModelMb.ToString(inv)} / {s.MaxResidentModelMb.ToString(inv)} MB budget)"
+                  : "")
             : "unavailable"));
+
+        if (!string.IsNullOrEmpty(s.LoadedEngines))
+            rows.Add(new("Loaded models", s.LoadedEngines));
 
         string text = s.TextLength > 0
             ? $"{s.TextLength.ToString("N0", inv)} characters ({(s.IsActive ? "being read" : "last read")})"

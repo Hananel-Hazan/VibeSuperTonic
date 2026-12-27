@@ -51,7 +51,13 @@ public sealed class TuneTab : UserControl
     /// asynchronous and lands after a person has already typed a rate. Revert is
     /// the button that discards on purpose, and it says so.</para>
     /// </summary>
-    private readonly ScopedFields _state = new(["Language", "TrimChunkEdges", "TrimLeadingSilence", .. Numbers.Select(n => n.Key)]);
+    private readonly ScopedFields _state = new(["Language", "Precision", "TrimChunkEdges", "TrimLeadingSilence", .. Numbers.Select(n => n.Key)]);
+    private readonly ComboBox _precision = new()
+    {
+        Width = 120,
+        ItemsSource = EngineCapabilities.ValidPrecisions,
+        SelectedIndex = 0,
+    };
     private readonly Slider _pitchSlider = new()
     {
         Width = 180,
@@ -181,14 +187,15 @@ public sealed class TuneTab : UserControl
     /// </summary>
     private static readonly (string Key, string Label, string Hint)[] Numbers =
     [
-        ("TotalStep", "Model steps", "8 by default. Fewer is faster and rougher."),
+        ("TotalStep", "Model steps", "8 by default (10 for BlueTTS). Fewer is faster and rougher."),
+        ("CfgScale", "CFG scale", "1.5 by default, 0.5 to 3.0. Classifier-free guidance strength (BlueTTS only)."),
         ("EngineSpeed", "Engine speed", "1.05 by default. The model's own rate."),
         ("DspRate", "Playback rate", "1.0 by default. Time-stretch after synthesis, up to 2.0."),
         ("PitchSemitones", "Pitch (semitones)", "0 by default, -6 to +6. Shifts pitch without changing speaking speed."),
         ("RateClampCeiling", "Rate clamp ceiling",
             "1.05 by default, 1.05 to 1.50. The fastest the Supertonic model itself is asked to speak; "
             + "the rest of a fast rate is done by time-stretch instead. Above about 1.1 the model loses the "
-            + "first and last words of very short sentences. Piper voices do not use it."),
+            + "first and last words of very short sentences. Other engines do not use it."),
         ("VolumeTrimDb", "Volume trim (dB)", "0 by default."),
         ("MaxChunkChars", "Chunk maximum (characters)", "200 by default."),
         ("MinChunkChars", "Chunk minimum (characters)", "100 by default."),
@@ -201,8 +208,14 @@ public sealed class TuneTab : UserControl
             "1 by default, 1 to 16, for this machine whichever scope is showing. Threads ORT uses across "
             + "operators; one model runs at a time, so 1 is right for almost everyone and raising it only "
             + "adds scheduler overhead. Not the CPU share above, which sizes the threads inside an operator. "
-            + "Supertonic rebuilds its session (about a second) before the next utterance; a Piper voice "
-            + "that is already loaded keeps its own until the daemon restarts."),
+            + "Supertonic rebuilds its session (about a second) before the next utterance; other loaded "
+            + "engines pick up changes when next loaded."),
+        ("MaxResidentModelMb", "Model RAM budget (MB)",
+            "1500 by default (750 on 32-bit), 256 to 65536. Least-recently-used idle engine unloads when exceeded."),
+        ("IdleUnloadSeconds", "Idle unload timeout (s)",
+            "300 by default (0 disables). Automatically suppressed for 10 min after Speech Dispatcher activity."),
+        ("MaxOptCacheMb", "Graph cache budget (MB)",
+            "512 by default (0 disables), up to 16384. Disk LRU cap for CPU-optimised graphs in models/.optcache/."),
     ];
 
     public TuneTab(DaemonClient client)
@@ -210,6 +223,7 @@ public sealed class TuneTab : UserControl
         _client = client;
 
         AutomationProperties.SetName(_provider, "Execution provider");
+        AutomationProperties.SetName(_precision, "Model precision");
         AutomationProperties.SetName(_voice, "Voice");
         AutomationProperties.SetName(_engine, "Engine");
         AutomationProperties.SetName(_voiceLanguage, "Voice language");
@@ -295,6 +309,11 @@ public sealed class TuneTab : UserControl
         };
         _gpuOnBattery.IsCheckedChanged += (_, _) => { if (!_loading) _togglesTouched = true; };
         _provider.SelectionChanged += (_, _) => { if (!_loading) _togglesTouched = true; };
+        _precision.SelectionChanged += (_, _) =>
+        {
+            if (!_loading && _precision.SelectedItem is string p && p != _state["Precision"])
+                _state.Typed("Precision", p);
+        };
         _trimChunkEdges.IsCheckedChanged += (_, _) =>
         {
             if (!_loading)
@@ -405,6 +424,8 @@ public sealed class TuneTab : UserControl
 
         grid.Children.Add(_trimChunkEdges);
         grid.Children.Add(_trimLeadingSilence);
+        grid.Children.Add(Row("Model precision", _precision,
+            "auto picks fp32 or int8 for this engine and CPU bitness. Applies to Kokoro, Phonon and BlueTTS."));
 
         grid.Children.Add(Row("Execution provider", _provider,
             "auto follows the benchmark. gpu means whichever optional GPU pack is installed — "
@@ -428,7 +449,7 @@ public sealed class TuneTab : UserControl
             var (engine, voiceKey) = ScopeNames();
             _resetQuestion.Text = SettingsReset.Describe(
                 ScopeKind(),
-                engine == "piper" ? "Piper" : "Supertonic",
+                EngineCapabilities.For(engine).DisplayName,
                 ShortVoiceName(voiceKey));
             _resetConfirm.IsVisible = true;
         };
@@ -793,8 +814,12 @@ public sealed class TuneTab : UserControl
             // LinuxSettings holds. Blank still means "not set in the file".
             _fields["PitchSemitones"].Watermark = "0";
             _fields["RateClampCeiling"].Watermark = "1.05";
+            _fields["CfgScale"].Watermark = "1.5";
             _fields["SynthesisSilenceSec"].Watermark = "0.3";
             _fields["OnnxInterOpThreads"].Watermark = "1";
+            _fields["MaxResidentModelMb"].Watermark = Environment.Is64BitProcess ? "1500" : "750";
+            _fields["IdleUnloadSeconds"].Watermark = "300";
+            _fields["MaxOptCacheMb"].Watermark = "512";
 
             if (force || statusSeq == _statusSeq)
             {
@@ -958,7 +983,7 @@ public sealed class TuneTab : UserControl
     private void RebuildScopes()
     {
         var (engine, voiceKey) = ScopeNames();
-        string engineLabel = engine == "piper" ? "Piper" : "Supertonic";
+        string engineLabel = EngineCapabilities.For(engine).DisplayName;
 
         // The NAME the voice picker is showing, not the settings file's key for
         // it. "Only piper:en_GB-cori-high" is what the file needs to say and not
@@ -1111,6 +1136,10 @@ public sealed class TuneTab : UserControl
                 "true" => true,
                 _ => false,
             };
+            string prec = _state["Precision"];
+            _precision.SelectedItem = EngineCapabilities.IsValidPrecision(prec)
+                ? prec.Trim().ToLowerInvariant()
+                : EngineCapabilities.PrecisionAuto;
         }
         finally
         {
@@ -1264,28 +1293,75 @@ public sealed class TuneTab : UserControl
     private void ApplyEngineRules()
     {
         string? selected = Selected(_voice);
-        bool piper = selected is not null
-                     && VibeSuperTonic.Core.Synthesis.VoiceId.Parse(selected).Engine
-                        == VibeSuperTonic.Core.Synthesis.VoiceEngine.Piper;
+        string engineKey = Selected(_engine)
+            ?? (selected is not null ? EngineCapabilities.KeyFor(VoiceId.Parse(selected).Engine) : _at.Engine);
+        var desc = EngineCapabilities.For(engineKey);
 
-        _fields["Language"].IsEnabled = !piper;
-        _fields["TotalStep"].IsEnabled = !piper;
-        _fields["RateClampCeiling"].IsEnabled = !piper;
+        _fields["Language"].IsEnabled = desc.SupportsPerUtteranceLanguage;
+        _fields["TotalStep"].IsEnabled = desc.SupportsDiffusionSteps;
+        _fields["RateClampCeiling"].IsEnabled = desc.SupportsRateClampCeiling;
+        _fields["CfgScale"].IsEnabled = desc.SupportsCfgScale;
+        _precision.IsEnabled = desc.SupportsPrecisionOverride;
 
         var entry = _installedVoices.FirstOrDefault(v =>
             selected is not null
-            && VibeSuperTonic.Core.Synthesis.VoiceId.Parse(v.Id).WithSpeaker(null).ToString()
-               == VibeSuperTonic.Core.Synthesis.VoiceId.Parse(selected).WithSpeaker(null).ToString());
+            && VoiceId.Parse(v.Id).WithSpeaker(null).ToString()
+               == VoiceId.Parse(selected).WithSpeaker(null).ToString());
 
-        _engineNote.Text = piper
-            ? "Language, Model steps and Rate clamp ceiling do not apply to a Piper voice: it is "
-              + "trained for one language, which is baked into its own config, it has no diffusion "
-              + "steps, and it takes its whole rate through length_scale rather than a clamped model speed."
-              + (entry?.Calibrated == false
-                  ? "  This voice has not been calibrated yet, so a requested rate is approximate "
-                    + "until the daemon finishes measuring it."
-                  : "")
-            : "";
+        if (desc.Engine == VoiceEngine.Piper)
+        {
+            _engineNote.Text =
+                "Language, Model steps and Rate clamp ceiling do not apply to a Piper voice: it is "
+                + "trained for one language, which is baked into its own config, it has no diffusion "
+                + "steps, and it takes its whole rate through length_scale rather than a clamped model speed."
+                + (entry?.Calibrated == false
+                    ? "  This voice has not been calibrated yet, so a requested rate is approximate "
+                      + "until the daemon finishes measuring it."
+                    : "");
+            return;
+        }
+
+        var notes = new List<string>();
+        if (!desc.SupportsPerUtteranceLanguage)
+            notes.Add($"Language is fixed by the {desc.DisplayName} voice.");
+        if (!desc.SupportsDiffusionSteps)
+            notes.Add($"{desc.DisplayName} has no diffusion steps.");
+        if (desc.SpeedMode == EngineSpeedMode.DspOnly)
+            notes.Add($"{desc.DisplayName} adjusts speaking speed via pitch-preserving DSP time-stretch.");
+        if (desc.SupportsStreaming)
+            notes.Add($"{desc.DisplayName} streams audio blocks incrementally for low latency.");
+        if (desc.SupportsInlineCodeSwitch)
+            notes.Add($"{desc.DisplayName} natively handles inline Hebrew + English code-switching.");
+        _engineNote.Text = string.Join("  ", notes);
+    }
+
+    private string ResolveTestLanguage(string? chosenVoice)
+    {
+        if (!string.IsNullOrWhiteSpace(chosenVoice))
+        {
+            var entry = _installedVoices.FirstOrDefault(v =>
+                string.Equals(v.Id, chosenVoice, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(
+                    VoiceId.Parse(v.Id).WithSpeaker(null).ToString(),
+                    VoiceId.Parse(chosenVoice).WithSpeaker(null).ToString(),
+                    StringComparison.OrdinalIgnoreCase));
+            if (entry?.LanguageCode is { Length: > 0 } code) return code;
+
+            var parsed = VoiceId.Parse(chosenVoice);
+            if (parsed.Engine == VoiceEngine.Piper)
+            {
+                int dash = parsed.Bare.IndexOf('-');
+                if (dash > 0) return parsed.Bare[..dash];
+            }
+            if (parsed.Engine == VoiceEngine.BlueTts)
+            {
+                string typedLang = _fields["Language"].Text?.Trim() ?? "";
+                return typedLang.Length > 0 ? typedLang : "he";
+            }
+        }
+
+        string fieldLang = _fields["Language"].Text?.Trim() ?? "";
+        return fieldLang.Length > 0 ? fieldLang : (_fields["Language"].Watermark ?? "en");
     }
 
     private async Task SaveAndTestAsync()
@@ -1295,13 +1371,14 @@ public sealed class TuneTab : UserControl
         {
             if (!await SaveAsync()) return;
             int statusSeq = _statusSeq;
+            string? chosenVoice = ChosenVoice() is { Length: > 0 } v ? v : null;
+            string sampleText = VoiceSampleText.ForLanguage(ResolveTestLanguage(chosenVoice), tuneTest: true);
             var reply = await _client.SendAsync(new Request
             {
                 Verb = RequestVerb.Seek,
                 Offset = 0,
-                Voice = ChosenVoice() is { Length: > 0 } v ? v : null,
-                Text = "The quick brown fox jumps over the lazy dog. "
-                     + "This is how the current settings sound.",
+                Voice = chosenVoice,
+                Text = sampleText,
             });
             if (statusSeq != _statusSeq) return;
             if (reply is null) { _statusSeq++; _status.Text = "no daemon is running."; }
@@ -1366,6 +1443,13 @@ public sealed class TuneTab : UserControl
         }
 
         Offer("Language", Text(_fields["Language"]));
+        if (_precision.IsEnabled)
+        {
+            string precVal = _state["Precision"];
+            scoped["Precision"] = string.IsNullOrWhiteSpace(precVal)
+                ? null
+                : JsonValue.Create(precVal.Trim().ToLowerInvariant());
+        }
         scoped["TrimChunkEdges"] = _state["TrimChunkEdges"] switch
         {
             "true" => JsonValue.Create(true),

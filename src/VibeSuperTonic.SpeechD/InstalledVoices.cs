@@ -50,7 +50,7 @@ internal sealed class InstalledVoices
     {
         try
         {
-            var (stamp, styles, piperVoices) = SnapshotStore();
+            var (stamp, styles, piperVoices, kokoroVoices, phononVoices, blueTtsVoices) = SnapshotStore();
             lock (_gate)
             {
                 if (_cached is not null && _cachedStamp is not null
@@ -60,7 +60,9 @@ internal sealed class InstalledVoices
                 }
 
                 RebuildCount++;
-                var built = VoiceList.Build(styles, piperVoices, AllSupertonicLanguageCodes);
+                var built = VoiceList.Build(
+                    styles, piperVoices, AllSupertonicLanguageCodes,
+                    kokoroVoices, phononVoices, blueTtsVoices);
                 _cachedStamp = stamp;
                 _cached = built;
                 return built;
@@ -72,12 +74,20 @@ internal sealed class InstalledVoices
         }
     }
 
-    private ((string Path, long Ticks, long Length)[] Stamp, IReadOnlyList<string> Styles, IReadOnlyList<string> PiperVoices)
+    private ((string Path, long Ticks, long Length)[] Stamp,
+        IReadOnlyList<string> Styles,
+        IReadOnlyList<string> PiperVoices,
+        IReadOnlyList<string> KokoroVoices,
+        IReadOnlyList<string> PhononVoices,
+        IReadOnlyList<string> BlueTtsVoices)
         SnapshotStore()
     {
         var entries = new List<(string Path, long Ticks, long Length)>();
         var styles = new List<string>();
         var piper = new List<string>();
+        var kokoro = new List<string>();
+        var phonon = new List<string>();
+        var blueTts = new List<string>();
 
         try
         {
@@ -128,6 +138,57 @@ internal sealed class InstalledVoices
         }
         catch { /* unreadable piper directory */ }
 
-        return (entries.ToArray(), styles, piper);
+        ScanEngineVoices("kokoro", ["*.bin"], entries, kokoro);
+        ScanEngineVoices("phonon", ["*.bin", "*.json"], entries, phonon);
+        ScanEngineVoices("bluetts", ["*.json", "*.bin"], entries, blueTts);
+
+        return (entries.ToArray(), styles, piper, kokoro, phonon, blueTts);
+    }
+
+    private void ScanEngineVoices(
+        string folder,
+        string[] voicePatterns,
+        List<(string Path, long Ticks, long Length)> entries,
+        List<string> target)
+    {
+        try
+        {
+            var engineDir = new DirectoryInfo(Path.Combine(_modelsRoot, folder));
+            if (!engineDir.Exists) return;
+
+            entries.Add((folder + ":", engineDir.LastWriteTimeUtc.Ticks, 0));
+            bool hasOnnx = false;
+            foreach (var f in engineDir.EnumerateFiles("*.onnx").OrderBy(x => x.Name, StringComparer.Ordinal))
+            {
+                try
+                {
+                    hasOnnx = true;
+                    entries.Add((folder + ":onnx:" + f.Name, f.LastWriteTimeUtc.Ticks, f.Length));
+                }
+                catch { /* vanished mid-scan */ }
+            }
+
+            var voicesDir = new DirectoryInfo(Path.Combine(engineDir.FullName, "voices"));
+            if (!voicesDir.Exists) return;
+
+            entries.Add((folder + ":voices:", voicesDir.LastWriteTimeUtc.Ticks, 0));
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string pattern in voicePatterns)
+            {
+                foreach (var vf in voicesDir.EnumerateFiles(pattern).OrderBy(x => x.Name, StringComparer.Ordinal))
+                {
+                    try
+                    {
+                        entries.Add((folder + ":v:" + vf.Name, vf.LastWriteTimeUtc.Ticks, vf.Length));
+                        if (!hasOnnx) continue;
+                        string stem = Path.GetFileNameWithoutExtension(vf.Name);
+                        if (!string.IsNullOrEmpty(stem) && StorePath.IsSafeVoiceId(stem) && seen.Add(stem))
+                            target.Add(stem);
+                    }
+                    catch { /* vanished mid-scan */ }
+                }
+            }
+        }
+        catch { /* unreadable engine directory */ }
     }
 }

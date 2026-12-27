@@ -101,12 +101,18 @@ public sealed partial class DaemonServer
         SpeechSessionOptions renderOptions;
         List<RenderStep> steps;
         int chunkCount;
-        EngineRoutingSynthesizer.EngineLease? lease = null;
+        EngineRegistry.EngineLease? lease = null;
+        List<EngineRegistry.EngineLease>? extraLeases = null;
         string? refusal = null;
         string? fallbackNotice = null;
         bool noEngines = false;
         bool configReloaded = false;
         int fallbackRate = TimeStretch.SupertonicSampleRate;
+        bool isSpeechdClient = string.Equals(
+            request.ClientKind, Request.ClientKindSpeechd, StringComparison.OrdinalIgnoreCase);
+
+        if (isSpeechdClient)
+            _engines?.NotifySpeechdActivity();
 
         lock (_utteranceGate)
         {
@@ -125,12 +131,7 @@ public sealed partial class DaemonServer
                     request with { Voice = requestedVoice, Language = requestedLanguage },
                     out fallbackNotice);
                 renderVoice = FirstStepVoice(steps) ?? requestedVoice ?? _config.ConfiguredVoice;
-                if (VibeSuperTonic.Core.Synthesis.VoiceId.TryParse(renderVoice, out var parsedVoice)
-                    && parsedVoice.MayBePiper
-                    && _config.PiperVoices.Config(parsedVoice.Bare) is { } pv)
-                {
-                    fallbackRate = pv.SampleRate;
-                }
+                fallbackRate = _config.SampleRateHint(renderVoice);
             }
 
             chunkCount = steps.Count(x => x.Text is not null);
@@ -146,10 +147,28 @@ public sealed partial class DaemonServer
                     _switch?.ReevaluateWhenIdle();
                     var selection = engines.Select(renderVoice, out lease);
                     refusal = RenderAdmission.Refuse(_session.State, selection.NeedsIdle, selection.Error);
+
+                    // Pin every additional distinct voice used in multi-run renders
+                    // so LRU eviction or idle unload cannot dispose a secondary engine mid-render.
+                    if (refusal is null && lease is not null)
+                    {
+                        var seenVoices = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { renderVoice };
+                        foreach (var s in steps)
+                        {
+                            if (s.Text is null || string.IsNullOrWhiteSpace(s.Voice)) continue;
+                            if (!seenVoices.Add(s.Voice)) continue;
+                            if (engines.PinVoice(s.Voice) is { } auxLease)
+                            {
+                                extraLeases ??= [];
+                                extraLeases.Add(auxLease);
+                            }
+                        }
+                    }
                 }
             }
         }
         using var engine = lease;
+        using var _auxDisposer = extraLeases is not null ? new LeaseGroupDisposer(extraLeases) : null;
         if (configReloaded) ConfigReloaded?.Invoke();
         if (fallbackNotice is { Length: > 0 })
             Log($"render: {fallbackNotice}");
@@ -207,8 +226,6 @@ public sealed partial class DaemonServer
         double speechdPitchSemitones = request.Pitch is { } speechdPitch
             ? SpeechRate.SpeechdPitchSemitones(speechdPitch)
             : 0.0;
-        bool isSpeechdClient = string.Equals(
-            request.ClientKind, Request.ClientKindSpeechd, StringComparison.OrdinalIgnoreCase);
 
         var pendingMarks = new List<RenderMark>();
         long emitted = 0;                              // samples written so far, silence included
@@ -270,10 +287,6 @@ public sealed partial class DaemonServer
                 // this connection is one of a handful the daemon serves.
                 string chunk = step.Text!;
                 var plan = step.Plan;
-                int stepRate = rate;
-                short[] pcm = await Task.Run(
-                    () => engine!.Synthesize(chunk, plan.Synthesis, out stepRate, token), token);
-
                 var scoped = step.ScopedSettings;
                 bool trimEdges = scoped?.TrimChunkEdges ?? renderOptions.TrimChunkEdges;
                 bool trimLead = scoped?.TrimLeadingSilence
@@ -298,17 +311,58 @@ public sealed partial class DaemonServer
                     ? SpeechRate.VolumeScale(scoped.VolumeTrimDb)
                     : renderOptions.VolumeScale;
 
-                pcm = ChunkPostProcessor.Process(
-                    pcm,
-                    sourceRate: stepRate,
-                    targetRate: rate,
-                    stretchFactor: plan.StretchFactor,
-                    pitchSemitones: pitchSemitones,
-                    gain: baseGain * speechdGain,
-                    keepLeadMs: keepLead,
-                    keepTrailMs: keepTrail);
+                if (engine!.CanStream(plan.Synthesis))
+                {
+                    StreamingChunkPostProcessor? streamDsp = null;
+                    int activeRate = rate;
+                    await foreach (var block in engine.SynthesizeStreamAsync(chunk, plan.Synthesis, token)
+                                       .WithCancellation(token))
+                    {
+                        if (block.SampleRate > 0) activeRate = block.SampleRate;
+                        streamDsp ??= new StreamingChunkPostProcessor(
+                            sourceRate: activeRate,
+                            targetRate: rate,
+                            stretchFactor: plan.StretchFactor,
+                            pitchSemitones: pitchSemitones,
+                            gain: baseGain * speechdGain,
+                            keepLeadMs: keepLead,
+                            keepTrailMs: keepTrail);
 
-                await WriteSamplesAsync(pcm);
+                        if (block.Pcm.Length > 0)
+                        {
+                            short[] outPcm = streamDsp.ProcessBlock(block.Pcm);
+                            if (outPcm.Length > 0)
+                                await WriteSamplesAsync(outPcm);
+                        }
+                        if (block.IsFinal) break;
+                    }
+
+                    if (streamDsp is not null)
+                    {
+                        short[] tail = streamDsp.Flush();
+                        if (tail.Length > 0)
+                            await WriteSamplesAsync(tail);
+                    }
+                }
+                else
+                {
+                    int stepRate = rate;
+                    short[] pcm = await Task.Run(
+                        () => engine.Synthesize(chunk, plan.Synthesis, out stepRate, token), token);
+
+                    pcm = ChunkPostProcessor.Process(
+                        pcm,
+                        sourceRate: stepRate,
+                        targetRate: rate,
+                        stretchFactor: plan.StretchFactor,
+                        pitchSemitones: pitchSemitones,
+                        gain: baseGain * speechdGain,
+                        keepLeadMs: keepLead,
+                        keepTrailMs: keepTrail);
+
+                    await WriteSamplesAsync(pcm);
+                }
+
                 renderedChunks++;
             }
         }
@@ -479,5 +533,14 @@ public sealed partial class DaemonServer
 
         fallbackNotice = notices.Count > 0 ? string.Join(" ", notices) : null;
         return steps;
+    }
+
+    private sealed class LeaseGroupDisposer(List<EngineRegistry.EngineLease> leases) : IDisposable
+    {
+        public void Dispose()
+        {
+            foreach (var l in leases)
+                try { l.Dispose(); } catch { }
+        }
     }
 }

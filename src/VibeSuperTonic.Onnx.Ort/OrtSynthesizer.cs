@@ -35,6 +35,8 @@ public sealed class OrtSynthesizer : ISynthesizer
     private readonly string _provider;
     private readonly int _intraOpThreads;
     private readonly int _interOpThreads;
+    private readonly string _optCacheDir;
+    private readonly long _maxOptCacheBytes;
 
     private readonly OrtDrainGate _lifecycle = new();
     private readonly Dictionary<string, Style> _styles = new(StringComparer.OrdinalIgnoreCase);
@@ -68,7 +70,9 @@ public sealed class OrtSynthesizer : ISynthesizer
         string modelsRoot,
         string provider = ExecutionProviders.Cpu,
         int intraOpThreads = 0,
-        int interOpThreads = 1)
+        int interOpThreads = 1,
+        string? optCacheDir = null,
+        long maxOptCacheBytes = OptCacheManager.DefaultMaxBytes)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(modelsRoot);
         ArgumentException.ThrowIfNullOrWhiteSpace(provider);
@@ -82,6 +86,10 @@ public sealed class OrtSynthesizer : ISynthesizer
         _provider = provider;
         _intraOpThreads = Math.Max(0, intraOpThreads);
         _interOpThreads = Math.Max(0, interOpThreads);
+        _optCacheDir = string.IsNullOrWhiteSpace(optCacheDir)
+            ? OptCacheManager.CacheDirectoryFor(modelsRoot)
+            : optCacheDir;
+        _maxOptCacheBytes = maxOptCacheBytes;
     }
 
     /// <summary>Which provider this instance renders on.</summary>
@@ -215,7 +223,10 @@ public sealed class OrtSynthesizer : ISynthesizer
         _tts = Helper.LoadTextToSpeech(
             _onnxDir, out _, useGpu: ExecutionProviders.IsGpu(_provider),
             intraOpThreads: _intraOpThreads, interOpThreads: _interOpThreads,
-            appendGpuProvider: (options, device) => OrtProviders.Append(options, _provider, device));
+            appendGpuProvider: (options, device) => OrtProviders.Append(options, _provider, device),
+            optCacheDir: _optCacheDir,
+            loadCpuSession: (src, dir, stem, newOpts) =>
+                OptCacheManager.Load(src, dir, stem, newOpts, out _, ownerTag: "supertonic", maxCacheBytes: _maxOptCacheBytes));
         Volatile.Write(ref _sampleRate, _tts.SampleRate);
         return _tts;
     }

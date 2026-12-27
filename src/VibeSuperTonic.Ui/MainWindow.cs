@@ -356,7 +356,7 @@ public sealed class MainWindow : Window
         // reconnect afterwards must not bring it back over a working window.
         if (_firstRunDecided) return;
         _firstRunDecided = true;
-        if (Directory.Exists(Path.Combine(c.ModelsRoot, "onnx"))) return;
+        if (HasAnyInstalledEngine(c.ModelsRoot)) return;
 
         // BaseDir for the manifest, StoreRoot for the bytes. Identical on every
         // install that is not an AppImage; an older daemon sends no StoreRoot at
@@ -366,7 +366,50 @@ public sealed class MainWindow : Window
             string.IsNullOrWhiteSpace(c.StoreRoot) ? c.BaseDir : c.StoreRoot,
             c.ModelsRoot);
         first.Completed += () => _screen.Content = _shell;
+        first.SkipToVoicesRequested += () =>
+        {
+            _screen.Content = _shell;
+            _tabs.SelectedIndex = 1; // Voices tab
+        };
         _screen.Content = first;
+    }
+
+    internal static bool HasAnyInstalledEngine(string modelsRoot)
+    {
+        if (string.IsNullOrWhiteSpace(modelsRoot)) return false;
+        if (Directory.Exists(Path.Combine(modelsRoot, "onnx"))) return true;
+
+        try
+        {
+            string piperDir = Path.Combine(modelsRoot, "piper");
+            if (Directory.Exists(piperDir))
+            {
+                foreach (string sub in Directory.EnumerateDirectories(piperDir))
+                {
+                    string name = Path.GetFileName(sub);
+                    string onnx = Path.Combine(sub, name + ".onnx");
+                    if (File.Exists(onnx) && File.Exists(onnx + ".json"))
+                        return true;
+                }
+            }
+        }
+        catch { }
+
+        foreach (string engineDir in new[] { "kokoro", "phonon", "bluetts" })
+        {
+            try
+            {
+                string dir = Path.Combine(modelsRoot, engineDir);
+                if (Directory.Exists(dir)
+                    && Directory.EnumerateFiles(dir, "*.onnx", SearchOption.TopDirectoryOnly).Any())
+                {
+                    return true;
+                }
+            }
+            catch { }
+        }
+
+        return false;
     }
 
     /// <summary>

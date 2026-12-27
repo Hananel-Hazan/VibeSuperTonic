@@ -7,6 +7,7 @@ using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using VibeSuperTonic.Core.Export;
 using VibeSuperTonic.Core.Ipc;
+using VibeSuperTonic.Core.Synthesis;
 
 namespace VibeSuperTonic.Ui;
 
@@ -51,6 +52,12 @@ public sealed class ExportTab : UserControl
         MinHeight = 160,
         Watermark = "Type or paste text, or load a text file…",
     };
+    private readonly ComboBox _engineFilter = new()
+    {
+        Width = 140,
+        ItemsSource = new[] { "all engines" },
+        SelectedIndex = 0,
+    };
     private readonly ComboBox _voice = new() { Width = 320 };
     private readonly ComboBox _format = new() { Width = 260 };
     private readonly ComboBox _bitrate = new() { Width = 110 };
@@ -80,6 +87,7 @@ public sealed class ExportTab : UserControl
     private readonly ExportBusyGate _busy = new();
 
     private bool _exporting;
+    private bool _updatingVoices;
     private int _loadSeq;
     private int _refreshSeq;
     private int _statusSeq;
@@ -108,7 +116,12 @@ public sealed class ExportTab : UserControl
         UpdateFormatNote();
 
         AutomationProperties.SetName(_text, "Text to export");
+        AutomationProperties.SetName(_engineFilter, "Filter voices by engine");
         AutomationProperties.SetName(_voice, "Voice");
+
+        _engineFilter.SelectionChanged += (_, _) => { if (!_updatingVoices) PopulateVoiceItems(); };
+        _voice.ItemTemplate = new Avalonia.Controls.Templates.FuncDataTemplate<string>(
+            (id, _) => new TextBlock { Text = FormatVoiceLabel(id) });
         AutomationProperties.SetName(_format, "Output format");
         AutomationProperties.SetName(_bitrate, "Bitrate");
         AutomationProperties.SetName(_status, "Export status");
@@ -158,7 +171,7 @@ public sealed class ExportTab : UserControl
                 {
                     Orientation = Orientation.Horizontal,
                     Spacing = 8,
-                    Children = { Ui.Label("Voice"), _voice, Ui.Label("Format"), _format, _bitrateLabel, _bitrate },
+                    Children = { Ui.Label("Engine"), _engineFilter, Ui.Label("Voice"), _voice, Ui.Label("Format"), _format, _bitrateLabel, _bitrate },
                 },
                 _formatNote,
                 _splitChapters,
@@ -208,11 +221,66 @@ public sealed class ExportTab : UserControl
         if (seq != _refreshSeq || _exporting) return;
 
         _voices = reply?.Voices?.Installed.ToList() ?? [];
+        var engines = _voices
+            .Select(v => v.Engine)
+            .Where(e => !string.IsNullOrWhiteSpace(e))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(EngineOrder)
+            .ThenBy(e => e, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        engines.Insert(0, "all engines");
+
+        _updatingVoices = true;
+        try
+        {
+            string? prevFilter = _engineFilter.SelectedItem as string;
+            _engineFilter.ItemsSource = engines;
+            _engineFilter.SelectedItem = prevFilter is not null && engines.Contains(prevFilter) ? prevFilter : engines[0];
+        }
+        finally
+        {
+            _updatingVoices = false;
+        }
+
+        PopulateVoiceItems();
+    }
+
+    private static int EngineOrder(string engineKey)
+    {
+        for (int i = 0; i < EngineCapabilities.All.Count; i++)
+            if (string.Equals(EngineCapabilities.All[i].Key, engineKey, StringComparison.OrdinalIgnoreCase))
+                return i;
+        return EngineCapabilities.All.Count;
+    }
+
+    private void PopulateVoiceItems()
+    {
+        string filter = _engineFilter.SelectedItem as string ?? "all engines";
+        var orderedIds = _voices
+            .Where(v => filter == "all engines"
+                        || string.Equals(v.Engine, filter, StringComparison.OrdinalIgnoreCase))
+            .OrderBy(v => EngineOrder(v.Engine))
+            .ThenBy(v => v.Id, StringComparer.OrdinalIgnoreCase)
+            .Select(v => v.Id)
+            .ToList();
+
         string? chosen = _voice.SelectedItem as string;
-        _voice.ItemsSource = new[] { DefaultVoiceLabel }.Concat(_voices.Select(v => v.Id)).ToList();
-        _voice.SelectedItem = chosen is not null && (chosen == DefaultVoiceLabel || _voices.Any(v => v.Id == chosen))
+        var items = new[] { DefaultVoiceLabel }.Concat(orderedIds).ToList();
+        _voice.ItemsSource = items;
+        _voice.SelectedItem = chosen is not null && items.Contains(chosen)
             ? chosen
             : DefaultVoiceLabel;
+    }
+
+    private string FormatVoiceLabel(string? id)
+    {
+        if (string.IsNullOrEmpty(id) || id == DefaultVoiceLabel)
+            return DefaultVoiceLabel;
+        var entry = _voices.FirstOrDefault(v => string.Equals(v.Id, id, StringComparison.OrdinalIgnoreCase));
+        if (entry is null) return id;
+        string eng = EngineCapabilities.For(entry.Engine).DisplayName;
+        string rate = entry.SampleRate is > 0 ? $" ({entry.SampleRate.Value / 1000} kHz)" : "";
+        return $"[{eng}] {entry.Id}{rate}";
     }
 
     private ExportFormat ChosenFormat => _format.SelectedItem is ExportFormat f ? f : ExportFormat.Wav;
@@ -527,8 +595,9 @@ public sealed class ExportTab : UserControl
             busySet = true;
             int renderStatusSeq = ++_statusSeq;
             var ffmpeg = _ffmpeg;
-            int fallbackRate = (_voices.FirstOrDefault(v => v.Id == voice) ?? _voices.FirstOrDefault(v => v.IsDefault))
-                ?.SampleRate ?? 22050;
+            var targetEntry = _voices.FirstOrDefault(v => v.Id == voice) ?? _voices.FirstOrDefault(v => v.IsDefault);
+            int fallbackRate = targetEntry?.SampleRate
+                ?? EngineCapabilities.For(voice is not null ? VoiceId.Parse(voice).Engine : VoiceEngine.Supertonic).DefaultSampleRate;
 
             ExportOutcome outcome = new(ExportStatus.Done, "");
             var writtenPaths = new List<string>(chapters.Count);
@@ -650,6 +719,7 @@ public sealed class ExportTab : UserControl
         _load.IsEnabled = !busy;
         _useReader.IsEnabled = !busy;
         _read.IsEnabled = !busy;
+        _engineFilter.IsEnabled = !busy;
         _voice.IsEnabled = !busy;
         _format.IsEnabled = !busy;
         _bitrate.IsEnabled = !busy;
