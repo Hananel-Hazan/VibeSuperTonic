@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Stage 2 parity spike — diffs our KokoroEspeakPhonemizer, KokoroCjkDictPhonemizer,
+    KokoroTextNormalizer, KokoroVocab, and KokoroSynthesizer against upstream Python
+    Kokoro / misaki across 150 sentences spanning all 9 Kokoro language variants
+    (en-us, en-gb, es, fr-fr, hi, it, pt-br, zh, ja), with 5 deliberate sabotages
+    (negative-control) that must all be caught before a pass is reported.
+
+    References shipped VibeSuperTonic.Core, VibeSuperTonic.Piper, and
+    VibeSuperTonic.Onnx.Ort so the spike verifies exact production code.
+  -->
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>vst-kokoro-parity</AssemblyName>
+    <RootNamespace>VibeSuperTonic.Spike.KokoroParity</RootNamespace>
+    <RuntimeIdentifiers>linux-x64</RuntimeIdentifiers>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\VibeSuperTonic.Core\VibeSuperTonic.Core.csproj" />
+    <ProjectReference Include="..\..\src\VibeSuperTonic.Piper\VibeSuperTonic.Piper.csproj" />
+    <ProjectReference Include="..\..\src\VibeSuperTonic.Onnx.Ort\VibeSuperTonic.Onnx.Ort.csproj" />
+  </ItemGroup>
+
+</Project>

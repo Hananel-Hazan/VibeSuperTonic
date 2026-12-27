@@ -1,0 +1,1808 @@
+{
+  "version": "1",
+  "source": {
+    "repo": "onnx-community/Kokoro-82M-v1.0-ONNX-timestamped",
+    "revision": "dd4401a9add81ac692d20e240d22ec9dda82cc29",
+    "mirrorRepo": "onnx-community/Kokoro-82M-v1.0-ONNX",
+    "mirrorRevision": "1939ad2a8e416c0acfeecc08a694d14ef25f2231",
+    "generated": "2026-12-26",
+    "licence": "Apache-2.0"
+  },
+  "models": {
+    "fp32": {
+      "id": "fp32",
+      "name": "Kokoro 82M Timestamped (FP32)",
+      "fileName": "model.onnx",
+      "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/onnx/model.onnx",
+      "mirrors": [],
+      "sha256": "651ea8291843a92276a4a003581a215cb07d15e47dde6fcfb1b768f9a1682054",
+      "bytes": 325532171,
+      "estimatedRamMb": 710,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0 Timestamped ONNX)",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped"
+      }
+    },
+    "int8": {
+      "id": "int8",
+      "name": "Kokoro 82M Timestamped (INT8)",
+      "fileName": "model_quantized.onnx",
+      "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/onnx/model_quantized.onnx",
+      "mirrors": [],
+      "sha256": "c0c02b3299fd97c34ea92a98e6d41eaa1a739c8f77bf685aac34bd7b34c1132c",
+      "bytes": 92361055,
+      "estimatedRamMb": 220,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0 Timestamped ONNX)",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped"
+      }
+    }
+  },
+  "lexicons": {
+    "en-us": {
+      "id": "en-us",
+      "name": "Kokoro US English dictionary (Misaki Gold)",
+      "language": "en-us",
+      "required": false,
+      "licence": {
+        "name": "Apache-2.0 (hexgrad/misaki)",
+        "class": "apache",
+        "url": "https://github.com/hexgrad/misaki"
+      },
+      "files": [
+        {
+          "name": "us_gold.json",
+          "url": "https://raw.githubusercontent.com/hexgrad/misaki/fba1236595f2d2bf21d414ba6e57d25256afada3/misaki/data/us_gold.json",
+          "mirrors": [],
+          "sha256": "dc414872a49a28ae6c141463d502fd945f3b2fde040484fdc47d00cc4612686f",
+          "bytes": 3000469
+        }
+      ]
+    },
+    "en-gb": {
+      "id": "en-gb",
+      "name": "Kokoro UK English dictionary (Misaki Gold)",
+      "language": "en-gb",
+      "required": false,
+      "licence": {
+        "name": "Apache-2.0 (hexgrad/misaki)",
+        "class": "apache",
+        "url": "https://github.com/hexgrad/misaki"
+      },
+      "files": [
+        {
+          "name": "gb_gold.json",
+          "url": "https://raw.githubusercontent.com/hexgrad/misaki/fba1236595f2d2bf21d414ba6e57d25256afada3/misaki/data/gb_gold.json",
+          "mirrors": [],
+          "sha256": "29e62f4b60261c88f7f3c2c7811ca3825978948090b72d2b27d565b729282f71",
+          "bytes": 2838552
+        }
+      ]
+    },
+    "zh": {
+      "id": "zh",
+      "name": "Kokoro Mandarin Chinese pinyin lexicon (pinyin-data + phrase-pinyin-data)",
+      "language": "zh",
+      "required": true,
+      "licence": {
+        "name": "MIT (mozillazg/pinyin-data & phrase-pinyin-data)",
+        "class": "public",
+        "url": "https://github.com/mozillazg/pinyin-data"
+      },
+      "files": [
+        {
+          "name": "zh_pinyin.txt",
+          "url": "https://raw.githubusercontent.com/mozillazg/pinyin-data/5294a278fbb187bd8fe966b7e83151e0416f22b3/pinyin.txt",
+          "mirrors": [],
+          "sha256": "5242bb4fb1efe352a9eeda8276c00cb6a503560f2c4a579382e9e2691e9846dc",
+          "bytes": 985564
+        },
+        {
+          "name": "zh_phrases.txt",
+          "url": "https://raw.githubusercontent.com/mozillazg/phrase-pinyin-data/99b9fa87503f6598c94dd7c083c170b71675410b/pinyin.txt",
+          "mirrors": [],
+          "sha256": "8dc18f4d07772759d8a96ca3a0882d5aa8b5db012fe654c71ed5e48a6a457aa8",
+          "bytes": 1257452
+        }
+      ]
+    },
+    "ja": {
+      "id": "ja",
+      "name": "Kokoro Japanese kanji reading lexicon (Jouyou Kanji)",
+      "language": "ja",
+      "required": true,
+      "licence": {
+        "name": "MIT (davidluzgouveia/kanji-data)",
+        "class": "public",
+        "url": "https://github.com/davidluzgouveia/kanji-data"
+      },
+      "files": [
+        {
+          "name": "ja_kanji.json",
+          "url": "https://raw.githubusercontent.com/davidluzgouveia/kanji-data/00fd7079c3890f430759536f91aa5e854ec0ca4f/kanji-jouyou.json",
+          "mirrors": [],
+          "sha256": "af98d524ab5abad0233e78451fae4780c573756952e59f3a4104d03c000661d7",
+          "bytes": 984796
+        }
+      ]
+    }
+  },
+  "voices": [
+    {
+      "id": "af_alloy",
+      "name": "Alloy",
+      "gender": "female",
+      "language": {
+        "code": "en_US",
+        "kokoro": "en-us",
+        "english": "English",
+        "native": "English",
+        "country": "United States"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "en-us",
+      "lexicon": "en-us",
+      "grade": "C",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "af_alloy.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/af_alloy.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/af_alloy.bin"
+        ],
+        "sha256": "c4a6b876047fd7fb472edf4ebd63cfac7c3b958a7cae7c106e8f038ca6308c45",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "af_aoede",
+      "name": "Aoede",
+      "gender": "female",
+      "language": {
+        "code": "en_US",
+        "kokoro": "en-us",
+        "english": "English",
+        "native": "English",
+        "country": "United States"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "en-us",
+      "lexicon": "en-us",
+      "grade": "C+",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "af_aoede.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/af_aoede.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/af_aoede.bin"
+        ],
+        "sha256": "4a004c33430762e2461eedb2013fad808ef4ab3121f5300f554476caf58d8361",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "af_bella",
+      "name": "Bella",
+      "gender": "female",
+      "language": {
+        "code": "en_US",
+        "kokoro": "en-us",
+        "english": "English",
+        "native": "English",
+        "country": "United States"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "en-us",
+      "lexicon": "en-us",
+      "grade": "A-",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "af_bella.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/af_bella.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/af_bella.bin"
+        ],
+        "sha256": "f69d836209b78eb8c66e75e3cda491e26ea838a3674257e9d4e5703cbaf55c8b",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "af_heart",
+      "name": "Heart",
+      "gender": "female",
+      "language": {
+        "code": "en_US",
+        "kokoro": "en-us",
+        "english": "English",
+        "native": "English",
+        "country": "United States"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "en-us",
+      "lexicon": "en-us",
+      "grade": "A",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "af_heart.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/af_heart.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/af_heart.bin"
+        ],
+        "sha256": "d583ccff3cdca2f7fae535cb998ac07e9fcb90f09737b9a41fa2734ec44a8f0b",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "af_jessica",
+      "name": "Jessica",
+      "gender": "female",
+      "language": {
+        "code": "en_US",
+        "kokoro": "en-us",
+        "english": "English",
+        "native": "English",
+        "country": "United States"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "en-us",
+      "lexicon": "en-us",
+      "grade": "D",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "af_jessica.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/af_jessica.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/af_jessica.bin"
+        ],
+        "sha256": "a240a5e3c15b43563d6e923bdca8ef5613a23471d9b77653694012435df23bd8",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "af_kore",
+      "name": "Kore",
+      "gender": "female",
+      "language": {
+        "code": "en_US",
+        "kokoro": "en-us",
+        "english": "English",
+        "native": "English",
+        "country": "United States"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "en-us",
+      "lexicon": "en-us",
+      "grade": "C+",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "af_kore.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/af_kore.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/af_kore.bin"
+        ],
+        "sha256": "9be5221b6a941c04b561959b8ff0b06e809444dcc4ab7e75a7b23606f691819e",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "af_nicole",
+      "name": "Nicole",
+      "gender": "female",
+      "language": {
+        "code": "en_US",
+        "kokoro": "en-us",
+        "english": "English",
+        "native": "English",
+        "country": "United States"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "en-us",
+      "lexicon": "en-us",
+      "grade": "B-",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "af_nicole.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/af_nicole.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/af_nicole.bin"
+        ],
+        "sha256": "cd2191ab31b914ed7b318416b0e4440fdf392ddad9106a060819aa600a64f59a",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "af_nova",
+      "name": "Nova",
+      "gender": "female",
+      "language": {
+        "code": "en_US",
+        "kokoro": "en-us",
+        "english": "English",
+        "native": "English",
+        "country": "United States"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "en-us",
+      "lexicon": "en-us",
+      "grade": "C",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "af_nova.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/af_nova.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/af_nova.bin"
+        ],
+        "sha256": "18778272caa0d0eebaea251c35fd635f038434f9eee5e691d02a174bd328414f",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "af_river",
+      "name": "River",
+      "gender": "female",
+      "language": {
+        "code": "en_US",
+        "kokoro": "en-us",
+        "english": "English",
+        "native": "English",
+        "country": "United States"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "en-us",
+      "lexicon": "en-us",
+      "grade": "D",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "af_river.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/af_river.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/af_river.bin"
+        ],
+        "sha256": "00a2bcf82b1d86e8f19902ede58c65ccf6c0e43b44b7d74fad54e5d8933c9c30",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "af_sarah",
+      "name": "Sarah",
+      "gender": "female",
+      "language": {
+        "code": "en_US",
+        "kokoro": "en-us",
+        "english": "English",
+        "native": "English",
+        "country": "United States"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "en-us",
+      "lexicon": "en-us",
+      "grade": "C+",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "af_sarah.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/af_sarah.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/af_sarah.bin"
+        ],
+        "sha256": "4409fbc125afabacc615d94db5398d847006a737b0247d6892b7a9a0007a2f0a",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "af_sky",
+      "name": "Sky",
+      "gender": "female",
+      "language": {
+        "code": "en_US",
+        "kokoro": "en-us",
+        "english": "English",
+        "native": "English",
+        "country": "United States"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "en-us",
+      "lexicon": "en-us",
+      "grade": "C-",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "af_sky.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/af_sky.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/af_sky.bin"
+        ],
+        "sha256": "4435255c9744f3f31659e0d714ab7689bf65d9e77ec1cce060f083912614f0b9",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "am_adam",
+      "name": "Adam",
+      "gender": "male",
+      "language": {
+        "code": "en_US",
+        "kokoro": "en-us",
+        "english": "English",
+        "native": "English",
+        "country": "United States"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "en-us",
+      "lexicon": "en-us",
+      "grade": "F+",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "am_adam.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/am_adam.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/am_adam.bin"
+        ],
+        "sha256": "162b035ed91cfc48b6046982184c645f72edcdd1b82843347f605d7bf7b15716",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "am_echo",
+      "name": "Echo",
+      "gender": "male",
+      "language": {
+        "code": "en_US",
+        "kokoro": "en-us",
+        "english": "English",
+        "native": "English",
+        "country": "United States"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "en-us",
+      "lexicon": "en-us",
+      "grade": "D",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "am_echo.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/am_echo.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/am_echo.bin"
+        ],
+        "sha256": "3968b92c3c4cd1c4416dbded36c13eaa388a90d5788d02a13e4d781f5f8cf3c3",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "am_eric",
+      "name": "Eric",
+      "gender": "male",
+      "language": {
+        "code": "en_US",
+        "kokoro": "en-us",
+        "english": "English",
+        "native": "English",
+        "country": "United States"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "en-us",
+      "lexicon": "en-us",
+      "grade": "D",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "am_eric.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/am_eric.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/am_eric.bin"
+        ],
+        "sha256": "e8b5be17edd1e3636901ce7598baafe2dc8dd8ff707a0c23bf9e461add7e2832",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "am_fenrir",
+      "name": "Fenrir",
+      "gender": "male",
+      "language": {
+        "code": "en_US",
+        "kokoro": "en-us",
+        "english": "English",
+        "native": "English",
+        "country": "United States"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "en-us",
+      "lexicon": "en-us",
+      "grade": "C+",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "am_fenrir.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/am_fenrir.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/am_fenrir.bin"
+        ],
+        "sha256": "c27989f741f7ee34d273a39d8a595cc0837d35f5ced9a29b7cc162614616df43",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "am_liam",
+      "name": "Liam",
+      "gender": "male",
+      "language": {
+        "code": "en_US",
+        "kokoro": "en-us",
+        "english": "English",
+        "native": "English",
+        "country": "United States"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "en-us",
+      "lexicon": "en-us",
+      "grade": "D",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "am_liam.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/am_liam.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/am_liam.bin"
+        ],
+        "sha256": "52403be32fd047c6a44517cb0bcd6b134f2a18baa73e70ef41651e0eab921ade",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "am_michael",
+      "name": "Michael",
+      "gender": "male",
+      "language": {
+        "code": "en_US",
+        "kokoro": "en-us",
+        "english": "English",
+        "native": "English",
+        "country": "United States"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "en-us",
+      "lexicon": "en-us",
+      "grade": "C+",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "am_michael.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/am_michael.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/am_michael.bin"
+        ],
+        "sha256": "1d1f21dd8da39c30705cd4c75d039d265e9bc4a2a93ed09bc9e1b1225eb95ba1",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "am_onyx",
+      "name": "Onyx",
+      "gender": "male",
+      "language": {
+        "code": "en_US",
+        "kokoro": "en-us",
+        "english": "English",
+        "native": "English",
+        "country": "United States"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "en-us",
+      "lexicon": "en-us",
+      "grade": "D",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "am_onyx.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/am_onyx.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/am_onyx.bin"
+        ],
+        "sha256": "da5d135b424164916d75a68ffb4c2abce3d7d5ccc82dd1ee6cf447ce286145e6",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "am_puck",
+      "name": "Puck",
+      "gender": "male",
+      "language": {
+        "code": "en_US",
+        "kokoro": "en-us",
+        "english": "English",
+        "native": "English",
+        "country": "United States"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "en-us",
+      "lexicon": "en-us",
+      "grade": "C+",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "am_puck.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/am_puck.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/am_puck.bin"
+        ],
+        "sha256": "fcf73c989033e9233e0b98713eca600c8c74dcc1614b37009d5450ff4a2274a0",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "am_santa",
+      "name": "Santa",
+      "gender": "male",
+      "language": {
+        "code": "en_US",
+        "kokoro": "en-us",
+        "english": "English",
+        "native": "English",
+        "country": "United States"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "en-us",
+      "lexicon": "en-us",
+      "grade": "D-",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "am_santa.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/am_santa.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/am_santa.bin"
+        ],
+        "sha256": "61150cf726ab6c5ed7a99f90a304f91f5a72c00c592e89ec94e5df11c319227a",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "bf_alice",
+      "name": "Alice",
+      "gender": "female",
+      "language": {
+        "code": "en_GB",
+        "kokoro": "en-gb",
+        "english": "English",
+        "native": "English",
+        "country": "United Kingdom"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "en",
+      "lexicon": "en-gb",
+      "grade": "D",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "bf_alice.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/bf_alice.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/bf_alice.bin"
+        ],
+        "sha256": "08afa6ba24da61ea5e8efa139e5aadc938d83f0a6da5a900adaf763ac1da5573",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "bf_emma",
+      "name": "Emma",
+      "gender": "female",
+      "language": {
+        "code": "en_GB",
+        "kokoro": "en-gb",
+        "english": "English",
+        "native": "English",
+        "country": "United Kingdom"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "en",
+      "lexicon": "en-gb",
+      "grade": "B-",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "bf_emma.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/bf_emma.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/bf_emma.bin"
+        ],
+        "sha256": "669fe0647f9dd04fcab92f1439a40eeb4c8b4ab1f82e4996fe3d918ce4a63b73",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "bf_isabella",
+      "name": "Isabella",
+      "gender": "female",
+      "language": {
+        "code": "en_GB",
+        "kokoro": "en-gb",
+        "english": "English",
+        "native": "English",
+        "country": "United Kingdom"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "en",
+      "lexicon": "en-gb",
+      "grade": "C",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "bf_isabella.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/bf_isabella.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/bf_isabella.bin"
+        ],
+        "sha256": "3754352c4aaa46d17f27654ab7518d65b62ad6163a0f55a5f4330c2da2c4e94f",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "bf_lily",
+      "name": "Lily",
+      "gender": "female",
+      "language": {
+        "code": "en_GB",
+        "kokoro": "en-gb",
+        "english": "English",
+        "native": "English",
+        "country": "United Kingdom"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "en",
+      "lexicon": "en-gb",
+      "grade": "D",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "bf_lily.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/bf_lily.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/bf_lily.bin"
+        ],
+        "sha256": "5e0ee32ebe64a467124976b14e69590746f1c4ce41a12b587a50c862edfea335",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "bm_daniel",
+      "name": "Daniel",
+      "gender": "male",
+      "language": {
+        "code": "en_GB",
+        "kokoro": "en-gb",
+        "english": "English",
+        "native": "English",
+        "country": "United Kingdom"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "en",
+      "lexicon": "en-gb",
+      "grade": "D",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "bm_daniel.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/bm_daniel.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/bm_daniel.bin"
+        ],
+        "sha256": "6b3194bbceffb746733cbc22c8f593dd44e401a71d53895a2dca891bc595a1e8",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "bm_fable",
+      "name": "Fable",
+      "gender": "male",
+      "language": {
+        "code": "en_GB",
+        "kokoro": "en-gb",
+        "english": "English",
+        "native": "English",
+        "country": "United Kingdom"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "en",
+      "lexicon": "en-gb",
+      "grade": "C",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "bm_fable.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/bm_fable.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/bm_fable.bin"
+        ],
+        "sha256": "f889083196807b4adb15e9204252165f503b8d33d3982e681c52443c49d798f1",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "bm_george",
+      "name": "George",
+      "gender": "male",
+      "language": {
+        "code": "en_GB",
+        "kokoro": "en-gb",
+        "english": "English",
+        "native": "English",
+        "country": "United Kingdom"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "en",
+      "lexicon": "en-gb",
+      "grade": "C",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "bm_george.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/bm_george.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/bm_george.bin"
+        ],
+        "sha256": "c4b235a4c1f2cd3b939fed08b899ce9385638b763f7b73a59616c4fc9bd6c9bc",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "bm_lewis",
+      "name": "Lewis",
+      "gender": "male",
+      "language": {
+        "code": "en_GB",
+        "kokoro": "en-gb",
+        "english": "English",
+        "native": "English",
+        "country": "United Kingdom"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "en",
+      "lexicon": "en-gb",
+      "grade": "D+",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "bm_lewis.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/bm_lewis.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/bm_lewis.bin"
+        ],
+        "sha256": "b8f671cef828c30e66fdf0b0756a76bba58f6bb3398cbbf27058642acbcedb97",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "ef_dora",
+      "name": "Dora",
+      "gender": "female",
+      "language": {
+        "code": "es_ES",
+        "kokoro": "es",
+        "english": "Spanish",
+        "native": "Español",
+        "country": "Spain"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "es",
+      "lexicon": "",
+      "grade": "D",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "ef_dora.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/ef_dora.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/ef_dora.bin"
+        ],
+        "sha256": "f66ec66bd295acb18372e37008533a9a3228483ccd294e7538d5d9294ac9a532",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "em_alex",
+      "name": "Alex",
+      "gender": "male",
+      "language": {
+        "code": "es_ES",
+        "kokoro": "es",
+        "english": "Spanish",
+        "native": "Español",
+        "country": "Spain"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "es",
+      "lexicon": "",
+      "grade": "D",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "em_alex.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/em_alex.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/em_alex.bin"
+        ],
+        "sha256": "27809e9eafdcbcfff90a3016c697568676531de2a2c39cee29c96c7bd6b83e95",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "em_santa",
+      "name": "Santa",
+      "gender": "male",
+      "language": {
+        "code": "es_ES",
+        "kokoro": "es",
+        "english": "Spanish",
+        "native": "Español",
+        "country": "Spain"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "es",
+      "lexicon": "",
+      "grade": "D",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "em_santa.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/em_santa.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/em_santa.bin"
+        ],
+        "sha256": "ad43b774e1ca24d05c6161297d8aeb770ac3d29bb95daf516727af5f7d543683",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "ff_siwis",
+      "name": "Siwis",
+      "gender": "female",
+      "language": {
+        "code": "fr_FR",
+        "kokoro": "fr-fr",
+        "english": "French",
+        "native": "Français",
+        "country": "France"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "fr",
+      "lexicon": "",
+      "grade": "B-",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "ff_siwis.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/ff_siwis.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/ff_siwis.bin"
+        ],
+        "sha256": "a35f5675ad08948e326ae75fd0ea16ba5d0042e4f76b5f3d1df77d0a48c54861",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "hf_alpha",
+      "name": "Alpha",
+      "gender": "female",
+      "language": {
+        "code": "hi_IN",
+        "kokoro": "hi",
+        "english": "Hindi",
+        "native": "हिन्दी",
+        "country": "India"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "hi",
+      "lexicon": "",
+      "grade": "C",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "hf_alpha.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/hf_alpha.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/hf_alpha.bin"
+        ],
+        "sha256": "040be6a4425411cc01fda5fd06693c76bfa78572632852bc8cda9c99232ffb56",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "hf_beta",
+      "name": "Beta",
+      "gender": "female",
+      "language": {
+        "code": "hi_IN",
+        "kokoro": "hi",
+        "english": "Hindi",
+        "native": "हिन्दी",
+        "country": "India"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "hi",
+      "lexicon": "",
+      "grade": "C",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "hf_beta.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/hf_beta.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/hf_beta.bin"
+        ],
+        "sha256": "cd83ae0bb9b2e4e4fb92b4973bd8d1822ca0036d3c498bf4fc89aa8e33917cc7",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "hm_omega",
+      "name": "Omega",
+      "gender": "male",
+      "language": {
+        "code": "hi_IN",
+        "kokoro": "hi",
+        "english": "Hindi",
+        "native": "हिन्दी",
+        "country": "India"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "hi",
+      "lexicon": "",
+      "grade": "C",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "hm_omega.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/hm_omega.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/hm_omega.bin"
+        ],
+        "sha256": "b02d9222d9ed00ce26b302173a862c2c93f96cc40b5c422b8d14910b9ff34137",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "hm_psi",
+      "name": "Psi",
+      "gender": "male",
+      "language": {
+        "code": "hi_IN",
+        "kokoro": "hi",
+        "english": "Hindi",
+        "native": "हिन्दी",
+        "country": "India"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "hi",
+      "lexicon": "",
+      "grade": "C",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "hm_psi.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/hm_psi.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/hm_psi.bin"
+        ],
+        "sha256": "644daf88ba8aeb7bd08950bbdcd4453bb280864e49dc4df93fabc6be32e03f37",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "if_sara",
+      "name": "Sara",
+      "gender": "female",
+      "language": {
+        "code": "it_IT",
+        "kokoro": "it",
+        "english": "Italian",
+        "native": "Italiano",
+        "country": "Italy"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "it",
+      "lexicon": "",
+      "grade": "C",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "if_sara.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/if_sara.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/if_sara.bin"
+        ],
+        "sha256": "409b69248798fcdc2542330c76953d230710f19b057e59cb82fdc3c4cf71265c",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "im_nicola",
+      "name": "Nicola",
+      "gender": "male",
+      "language": {
+        "code": "it_IT",
+        "kokoro": "it",
+        "english": "Italian",
+        "native": "Italiano",
+        "country": "Italy"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "it",
+      "lexicon": "",
+      "grade": "C",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "im_nicola.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/im_nicola.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/im_nicola.bin"
+        ],
+        "sha256": "bc578e510d52a96d6940d46f12e96d7b3df00905dbea075113226d100e6e1ab0",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "jf_alpha",
+      "name": "Alpha",
+      "gender": "female",
+      "language": {
+        "code": "ja_JP",
+        "kokoro": "ja",
+        "english": "Japanese",
+        "native": "日本語",
+        "country": "Japan"
+      },
+      "phonemizer": "cjk-dict",
+      "espeakVoice": "",
+      "lexicon": "ja",
+      "grade": "C+",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "jf_alpha.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/jf_alpha.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/jf_alpha.bin"
+        ],
+        "sha256": "56b479360aad9f367aeb8cef908f9201cf48b4555e488c5f4590c9dfcd978bb6",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "jf_gongitsune",
+      "name": "Gongitsune",
+      "gender": "female",
+      "language": {
+        "code": "ja_JP",
+        "kokoro": "ja",
+        "english": "Japanese",
+        "native": "日本語",
+        "country": "Japan"
+      },
+      "phonemizer": "cjk-dict",
+      "espeakVoice": "",
+      "lexicon": "ja",
+      "grade": "C",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "jf_gongitsune.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/jf_gongitsune.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/jf_gongitsune.bin"
+        ],
+        "sha256": "0f1181f3772d27b7c12aaf4bcd71e31b186c4146e330d074a3dc64ee392af396",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "jf_nezumi",
+      "name": "Nezumi",
+      "gender": "female",
+      "language": {
+        "code": "ja_JP",
+        "kokoro": "ja",
+        "english": "Japanese",
+        "native": "日本語",
+        "country": "Japan"
+      },
+      "phonemizer": "cjk-dict",
+      "espeakVoice": "",
+      "lexicon": "ja",
+      "grade": "C-",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "jf_nezumi.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/jf_nezumi.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/jf_nezumi.bin"
+        ],
+        "sha256": "13cb71eebb0b48739d444558322aa35a8c9a489b80e1e631f14d2e6aea93026b",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "jf_tebukuro",
+      "name": "Tebukuro",
+      "gender": "female",
+      "language": {
+        "code": "ja_JP",
+        "kokoro": "ja",
+        "english": "Japanese",
+        "native": "日本語",
+        "country": "Japan"
+      },
+      "phonemizer": "cjk-dict",
+      "espeakVoice": "",
+      "lexicon": "ja",
+      "grade": "C",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "jf_tebukuro.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/jf_tebukuro.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/jf_tebukuro.bin"
+        ],
+        "sha256": "29c6c0561b4288d59639677bebe7533c919743d5ea68d0d2ae992644beea6696",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "jm_kumo",
+      "name": "Kumo",
+      "gender": "male",
+      "language": {
+        "code": "ja_JP",
+        "kokoro": "ja",
+        "english": "Japanese",
+        "native": "日本語",
+        "country": "Japan"
+      },
+      "phonemizer": "cjk-dict",
+      "espeakVoice": "",
+      "lexicon": "ja",
+      "grade": "C-",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "jm_kumo.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/jm_kumo.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/jm_kumo.bin"
+        ],
+        "sha256": "09e959d239724c734d65661f06f14cdabcddfd476bfaaad905a937099ae9e64f",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "pf_dora",
+      "name": "Dora",
+      "gender": "female",
+      "language": {
+        "code": "pt_BR",
+        "kokoro": "pt-br",
+        "english": "Portuguese",
+        "native": "Português",
+        "country": "Brazil"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "pt-br",
+      "lexicon": "",
+      "grade": "D",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "pf_dora.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/pf_dora.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/pf_dora.bin"
+        ],
+        "sha256": "3da7b5b2d91847ebf5646f57631af6ececae3c29a89cd300f06edf9aa6cfe9ee",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "pm_alex",
+      "name": "Alex",
+      "gender": "male",
+      "language": {
+        "code": "pt_BR",
+        "kokoro": "pt-br",
+        "english": "Portuguese",
+        "native": "Português",
+        "country": "Brazil"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "pt-br",
+      "lexicon": "",
+      "grade": "D",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "pm_alex.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/pm_alex.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/pm_alex.bin"
+        ],
+        "sha256": "0175c753f59c54e7fd5a995bedef0c5ff2fb67e0043dd3dcb2ae74ec2acbeb2a",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "pm_santa",
+      "name": "Santa",
+      "gender": "male",
+      "language": {
+        "code": "pt_BR",
+        "kokoro": "pt-br",
+        "english": "Portuguese",
+        "native": "Português",
+        "country": "Brazil"
+      },
+      "phonemizer": "espeak",
+      "espeakVoice": "pt-br",
+      "lexicon": "",
+      "grade": "D",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "pm_santa.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/pm_santa.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/pm_santa.bin"
+        ],
+        "sha256": "8b012db3185778afe2e45a62cbad69db73021774fe68dda634bcc748a982eede",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "zf_xiaobei",
+      "name": "Xiaobei",
+      "gender": "female",
+      "language": {
+        "code": "zh_CN",
+        "kokoro": "zh",
+        "english": "Chinese",
+        "native": "中文",
+        "country": "China"
+      },
+      "phonemizer": "cjk-dict",
+      "espeakVoice": "",
+      "lexicon": "zh",
+      "grade": "D",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "zf_xiaobei.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/zf_xiaobei.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/zf_xiaobei.bin"
+        ],
+        "sha256": "5dde6e1c9c4f12c8b327bc29c0cee361a23b52b952c04636858ba637ec66e640",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "zf_xiaoni",
+      "name": "Xiaoni",
+      "gender": "female",
+      "language": {
+        "code": "zh_CN",
+        "kokoro": "zh",
+        "english": "Chinese",
+        "native": "中文",
+        "country": "China"
+      },
+      "phonemizer": "cjk-dict",
+      "espeakVoice": "",
+      "lexicon": "zh",
+      "grade": "D",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "zf_xiaoni.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/zf_xiaoni.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/zf_xiaoni.bin"
+        ],
+        "sha256": "08892b62a39af0a615cd0581238db7e19e44c578e8fa0bfd0e586e93327d9cba",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "zf_xiaoxiao",
+      "name": "Xiaoxiao",
+      "gender": "female",
+      "language": {
+        "code": "zh_CN",
+        "kokoro": "zh",
+        "english": "Chinese",
+        "native": "中文",
+        "country": "China"
+      },
+      "phonemizer": "cjk-dict",
+      "espeakVoice": "",
+      "lexicon": "zh",
+      "grade": "D",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "zf_xiaoxiao.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/zf_xiaoxiao.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/zf_xiaoxiao.bin"
+        ],
+        "sha256": "03adb5d5e3ddd88b047954e974e651cb0a4b524c985057e5d872e962c7be1169",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "zf_xiaoyi",
+      "name": "Xiaoyi",
+      "gender": "female",
+      "language": {
+        "code": "zh_CN",
+        "kokoro": "zh",
+        "english": "Chinese",
+        "native": "中文",
+        "country": "China"
+      },
+      "phonemizer": "cjk-dict",
+      "espeakVoice": "",
+      "lexicon": "zh",
+      "grade": "D",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "zf_xiaoyi.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/zf_xiaoyi.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/zf_xiaoyi.bin"
+        ],
+        "sha256": "bc1555c5c486099196ac254bae5e0bb543c121952a3092f50b7d8724f1bc36b3",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "zm_yunjian",
+      "name": "Yunjian",
+      "gender": "male",
+      "language": {
+        "code": "zh_CN",
+        "kokoro": "zh",
+        "english": "Chinese",
+        "native": "中文",
+        "country": "China"
+      },
+      "phonemizer": "cjk-dict",
+      "espeakVoice": "",
+      "lexicon": "zh",
+      "grade": "D",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "zm_yunjian.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/zm_yunjian.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/zm_yunjian.bin"
+        ],
+        "sha256": "de48a00bdbf3649f07162269a2b6e0513604389bfac8a2e6c75cb34b323ad6fa",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "zm_yunxi",
+      "name": "Yunxi",
+      "gender": "male",
+      "language": {
+        "code": "zh_CN",
+        "kokoro": "zh",
+        "english": "Chinese",
+        "native": "中文",
+        "country": "China"
+      },
+      "phonemizer": "cjk-dict",
+      "espeakVoice": "",
+      "lexicon": "zh",
+      "grade": "D",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "zm_yunxi.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/zm_yunxi.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/zm_yunxi.bin"
+        ],
+        "sha256": "7243892fb4e560d47014090ddf010f8b8b790f3c6b029ff82b2ac06aa4e27c8b",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "zm_yunxia",
+      "name": "Yunxia",
+      "gender": "male",
+      "language": {
+        "code": "zh_CN",
+        "kokoro": "zh",
+        "english": "Chinese",
+        "native": "中文",
+        "country": "China"
+      },
+      "phonemizer": "cjk-dict",
+      "espeakVoice": "",
+      "lexicon": "zh",
+      "grade": "D",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "zm_yunxia.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/zm_yunxia.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/zm_yunxia.bin"
+        ],
+        "sha256": "6b2b8fc15b3df19a368daebe5c581c7fabf433ee5b8a17ffd6b3d723cff8936d",
+        "bytes": 522240
+      }
+    },
+    {
+      "id": "zm_yunyang",
+      "name": "Yunyang",
+      "gender": "male",
+      "language": {
+        "code": "zh_CN",
+        "kokoro": "zh",
+        "english": "Chinese",
+        "native": "中文",
+        "country": "China"
+      },
+      "phonemizer": "cjk-dict",
+      "espeakVoice": "",
+      "lexicon": "zh",
+      "grade": "D",
+      "sampleRate": 24000,
+      "licence": {
+        "name": "Apache-2.0 (Kokoro 82M v1.0)",
+        "class": "apache",
+        "url": "https://huggingface.co/hexgrad/Kokoro-82M"
+      },
+      "file": {
+        "name": "zm_yunyang.bin",
+        "url": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX-timestamped/resolve/dd4401a9add81ac692d20e240d22ec9dda82cc29/voices/zm_yunyang.bin",
+        "mirrors": [
+          "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/zm_yunyang.bin"
+        ],
+        "sha256": "261e2c89470534dbbcb8fd98b8fdc495ec94063d9bb6c8277f7be43cccba3f42",
+        "bytes": 522240
+      }
+    }
+  ]
+}
