@@ -112,6 +112,7 @@ internal sealed class AboutTab : UserControl
                  + "Phonikud Hebrew (MIT + per-voice dataset licence), and Supertonic 3 (OpenRAIL-M).\r\n"
                  + "See LICENSE-MODELS.txt and LICENSE-POLYG2P.txt beside the program.",
             AutoSize = true,
+            UseMnemonic = false,
             Margin = new Padding(0, 4, 0, 4),
         });
 

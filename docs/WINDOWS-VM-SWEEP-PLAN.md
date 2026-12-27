@@ -1,6 +1,6 @@
 # Windows 10 VM One-Sweep Verification Plan
 
-**Status:** First full Windows 10 VM sweep **COMPLETED** on 2026-12-27 (`TinyiWind10`, Windows 10 Enterprise LTSC 64-bit, 8 GB RAM, 4 vCPU, base commit `3e2c20c`, `VibeSuperTonic-0.4.0-win.zip` SHA-256 `2d65fd406fdf6343cb75a348c35f13b727ca6892a3118c87c6faae84367b12cf`). Every failure/polish finding from the sweep + the BlueTTS long-chunk tail-click bug has been fixed in `Dev`; a quick post-fix Windows re-pack & re-verify pass is pending once the VM is free.
+**Status:** Full Windows 10 VM sweep + post-fix re-pack & verification pass **COMPLETED** on 2026-12-27 (`TinyiWind10`, Windows 10 Enterprise LTSC 64-bit, 8 GB RAM, 4 vCPU). Verified post-fix `VibeSuperTonic-0.4.0-win.zip` (79.3 MB, 0 stray `data/` entries, SHA-256 `f24630e5f6c5b61f2f1c746526f1b533b822883a3083c398d61c471dbff52bb4`): `Launcher.Tests` 79/79, `x64` `--stress` 13/13 ALL PASSED, `x86` `--stress` 13/13 ALL PASSED (peak 511 MB), BlueTTS long-sentence click check 0/5, idle-unload reclaimed 385 MB (537.6 -> 152.6 MB), and all 6 Control Panel tabs verified visually. Only physical-GPU DirectML remains hardware-gated (VM has no physical GPU).
 
 **Purpose:** Single self-contained plan for an agent running inside a clean Windows 10 22H2 (64-bit) VM to verify **every** Windows-only build, packaging, SAPI 5 (`x64` + `x86`), DirectML fallback, memory ceiling, privacy, and multi-user check from Stages 0A through 5 in one sweep.
 
@@ -134,7 +134,8 @@
 
 ---
 
-## 8. Remaining Optional / Post-Fix Windows VM Checks
+## 8. Post-Fix Windows VM Verification & Remaining Hardware-Gated Checks
 
-- [ ] **8.1 Post-fix re-pack & quick verification:** Re-run `Launcher.Tests` (including new `RepairPlannerTests`), `pack-zip.ps1` (confirm 0 `data\logs\launcher.log` in ZIP + sabotage check for stray `data\` file), `TestHarness --stress` (`Stress 6` cold-child orphan sweep PASS on x64 & x86), and one-click `Repair all` after x86 runtime install.
-- [ ] **8.2 Untouched Control Panel tabs & long-running idle-unload soak:** Visual/functional spot-check on **Pronunciations**, **Monitor**, **Benchmark**, and **About** tabs; verify 5-minute idle engine unload drops working set back to cold baseline (`WindowsEngineManager.EvictIdleIfExpired`) inside a live SAPI host; optional real-GPU DirectML check on a physical GPU machine (VM has no hardware GPU).
+- [x] **8.1 Post-fix re-pack & verification (2026-12-27):** `Launcher.Tests` **79/79** (incl. both `RepairPlannerTests`); fresh `pack-zip.ps1` **79.3 MB** (`f24630e5f6c5b61f2f1c746526f1b533b822883a3083c398d61c471dbff52bb4`, **0** `data/` entries, stray `data\logs\launcher.log` sabotage caught); 64-bit `--stress` **13/13 ALL PASSED** (incl. cold-child `Stress 6` orphan sweep); 32-bit `win-x86` `--stress` **13/13 ALL PASSED** (incl. `Stress 6`, `Stress 13` peak **511 MB** `< 900 MB`, Phonon **223 MB** `< 350 MB`); Windows SAPI BlueTTS long-sentence click check **0/5 clicks** (`postfix-bluetts-long.wav`).
+- [x] **8.2 Control Panel tabs & idle-unload soak (2026-12-27):** Visually & programmatically verified **Tune** (`Clear all engine & voice overrides` `&` intact, CFG default `4.0`), **Export** (`DSP rate:` unclipped), **Pronunciations**, **Benchmark**, **Monitor**, and **About** (`0.4.0` across all 4 components; noticed & fixed `UseMnemonic = false` on `AboutTab` licence label); live SAPI idle-unload soak (`IdleUnloadSeconds = 15`) dropped working set from **537.6 MB -> 152.6 MB** (**385 MB / 81.8%** reclaimed automatically at `t=30 s`).
+- [ ] **8.3 Physical-GPU DirectML check:** Optional spot-check on a Windows machine with a hardware GPU (this VM has no physical GPU; CPU fallback caching is already verified).
