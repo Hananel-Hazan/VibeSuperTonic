@@ -7,6 +7,7 @@ using System.Text.RegularExpressions;
 using VibeSuperTonic.Core.Audio;
 using VibeSuperTonic.Core.Models;
 using VibeSuperTonic.Core.Session;
+using VibeSuperTonic.Core.Synthesis.BlueTts;
 using VibeSuperTonic.Core.Synthesis.Phonon;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Synthesis.Piper;
@@ -249,7 +250,7 @@ public sealed class LinuxSettings
     public int IdleUnloadSeconds { get; set; } = EngineRegistry.DefaultIdleUnloadSeconds;
     public int MaxOptCacheMb { get; set; } = 512;
     public string Precision { get; set; } = EngineCapabilities.PrecisionAuto;
-    public float CfgScale { get; set; } = 1.5f;
+    public float CfgScale { get; set; } = BlueTtsAssets.DefaultCfgScale;
 
     /// <summary>
     /// Every key this type does not declare, carried through unchanged.
@@ -338,6 +339,7 @@ public sealed class HostConfig
         PiperVoices = new PiperVoiceStore(modelsRoot);
         KokoroVoices = new KokoroVoiceStore(modelsRoot);
         PhononVoices = new PhononVoiceStore(modelsRoot);
+        BlueTtsVoices = new BlueTtsVoiceStore(modelsRoot);
         _state = new ConfigState(
             Settings: new LinuxSettings(),
             RawSettings: null,
@@ -367,6 +369,9 @@ public sealed class HostConfig
 
     /// <summary>O(1) mtime-cached Phonon 31M model and voice store under <c>models/phonon/</c>.</summary>
     public PhononVoiceStore PhononVoices { get; }
+
+    /// <summary>O(1) stamp-cached BlueTTS V3 model, voice, Hebrew pack, and cloner store under <c>models/bluetts/</c>.</summary>
+    public BlueTtsVoiceStore BlueTtsVoices { get; }
     public string SettingsPath => LinuxDataPaths.SettingsFile(DataDir);
     public string PronunciationsPath => LinuxDataPaths.PronunciationsFile(DataDir);
 
@@ -514,6 +519,8 @@ public sealed class HostConfig
             return VoiceEngine.Kokoro;
         if (PhononVoices.HasVoice(id.Bare))
             return VoiceEngine.Phonon;
+        if (BlueTtsVoices.HasVoice(id.Bare))
+            return VoiceEngine.BlueTts;
         return VoiceEngine.Supertonic;
     }
 
@@ -537,7 +544,8 @@ public sealed class HostConfig
             return true;
         if (PhononVoices.Voices.Count > 0 || (HasLegacySyntheticPhononOnnx() && EnumerateEngineVoiceIds("phonon", ["*.bin", "*.json"]).Any()))
             return true;
-        return HasEngineOnnx("bluetts") && EnumerateEngineVoiceIds("bluetts", ["*.json", "*.bin"]).Any();
+        return BlueTtsVoices.Voices.Count > 0
+               || (HasLegacySyntheticBlueTtsOnnx() && EnumerateEngineVoiceIds("bluetts", ["*.json", "*.bin"]).Any());
     }
 
     private bool HasLegacyEngineWithVoices(string folder, string[] patterns) =>
@@ -559,6 +567,27 @@ public sealed class HostConfig
             return File.Exists(PhononAssets.Int8ModelPathFor(ModelsRoot))
                    || File.Exists(PhononAssets.Fp32ModelPathFor(ModelsRoot))
                    || File.Exists(PhononAssets.MimiDecoderPathFor(ModelsRoot));
+        }
+        catch { return false; }
+    }
+
+    private bool HasLegacySyntheticBlueTtsOnnx()
+    {
+        if (HasRealBlueTtsAssetMarker())
+            return false;
+        return HasEngineOnnx("bluetts");
+    }
+
+    private bool HasRealBlueTtsAssetMarker()
+    {
+        try
+        {
+            string dir = BlueTtsAssets.DirectoryFor(ModelsRoot);
+            return File.Exists(Path.Combine(dir, BlueTtsAssets.TextEncoderFileName))
+                   || File.Exists(Path.Combine(dir, BlueTtsAssets.DurationPredictorFileName))
+                   || File.Exists(Path.Combine(dir, BlueTtsAssets.VectorEstimatorInt8FileName))
+                   || File.Exists(Path.Combine(dir, BlueTtsAssets.VectorEstimatorFp32FileName))
+                   || File.Exists(Path.Combine(dir, BlueTtsAssets.VocoderFileName));
         }
         catch { return false; }
     }
@@ -933,6 +962,8 @@ public sealed class HostConfig
             }
             case VoiceEngine.BlueTts:
             {
+                if (BlueTtsVoices.HasVoice(parsed.Bare)) return true;
+                if (HasRealBlueTtsAssetMarker()) return false;
                 if (!HasEngineOnnx("bluetts")) return false;
                 string voicesDir = Path.Combine(ModelsRoot, "bluetts", "voices");
                 string? jsonPath = StorePath.Under(voicesDir, parsed.Bare + ".json");
@@ -942,7 +973,8 @@ public sealed class HostConfig
             }
             case VoiceEngine.Unspecified when PiperVoices.ModelPath(parsed.Bare) is not null
                                               || KokoroVoices.VoicePath(parsed.Bare) is not null
-                                              || PhononVoices.HasVoice(parsed.Bare):
+                                              || PhononVoices.HasVoice(parsed.Bare)
+                                              || BlueTtsVoices.HasVoice(parsed.Bare):
                 return true;
             default:
             {
@@ -1020,11 +1052,21 @@ public sealed class HostConfig
             }
         }
 
-        if (BlueTtsSpeaksLanguage(langCode) && HasEngineOnnx("bluetts"))
+        if (BlueTtsSpeaksLanguage(langCode))
         {
-            string? firstBlue = EnumerateEngineVoiceIds("bluetts", ["*.json", "*.bin"]).FirstOrDefault();
-            if (firstBlue is not null)
-                return VoiceId.ForBlueTts(firstBlue).ToString();
+            if (BlueTtsVoices.Voices.Count > 0)
+            {
+                bool needsHebrew = PronunciationRule.MatchesLanguage(langCode, "he")
+                                   || PronunciationRule.MatchesLanguage(langCode, "yi");
+                if (!needsHebrew || BlueTtsVoices.HasHebrewPack)
+                    return VoiceId.ForBlueTts(BlueTtsVoices.Voices[0]).ToString();
+            }
+            else if (HasLegacySyntheticBlueTtsOnnx())
+            {
+                string? firstBlue = EnumerateEngineVoiceIds("bluetts", ["*.json", "*.bin"]).FirstOrDefault();
+                if (firstBlue is not null)
+                    return VoiceId.ForBlueTts(firstBlue).ToString();
+            }
         }
 
         return null;
@@ -1099,13 +1141,23 @@ public sealed class HostConfig
             return baseVoice;
         }
 
-        if (baseEngine == VoiceEngine.BlueTts && BlueTtsSpeaksLanguage(detectedLang))
-            return baseVoice;
-
-        // Base voice is single-language (Piper, Kokoro, Phonon) or another non-Supertonic engine.
-        string baseLang = LanguageForVoice(state, baseVoice, state.Settings);
-        if (PronunciationRule.MatchesLanguage(detectedLang, baseLang))
-            return baseVoice;
+        if (baseEngine == VoiceEngine.BlueTts)
+        {
+            if (BlueTtsSpeaksLanguage(detectedLang))
+            {
+                bool needsHebrew = PronunciationRule.MatchesLanguage(detectedLang, "he")
+                                   || PronunciationRule.MatchesLanguage(detectedLang, "yi");
+                if (!needsHebrew || BlueTtsVoices.HasHebrewPack || HasLegacySyntheticBlueTtsOnnx())
+                    return baseVoice;
+            }
+        }
+        else
+        {
+            // Base voice is single-language (Piper, Kokoro, Phonon) or another non-Supertonic engine.
+            string baseLang = LanguageForVoice(state, baseVoice, state.Settings);
+            if (PronunciationRule.MatchesLanguage(detectedLang, baseLang))
+                return baseVoice;
+        }
 
         if (FindInstalledVoiceForLanguage(detectedLang) is { } otherVoice)
             return otherVoice;
@@ -1227,8 +1279,8 @@ public sealed class HostConfig
                 Language: blueLang,
                 TotalStep: Math.Clamp(scoped.TotalStep, 1, 64),
                 Speed: blueSpeed,
-                CfgScale: Math.Clamp(scoped.CfgScale, 0.5f, 3.0f),
-                AllowInlineCodeSwitch: false,
+                CfgScale: Math.Clamp(scoped.CfgScale, (float)KnobRanges.CfgScaleMin, (float)KnobRanges.CfgScaleMax),
+                AllowInlineCodeSwitch: string.Equals(BlueTtsAssets.NormalizeModelLanguage(blueLang), "he", StringComparison.OrdinalIgnoreCase),
                 SilenceSeconds: scoped.SynthesisSilenceSec);
             return new UtterancePlan(options, blueStretch, desc.Key, null);
         }

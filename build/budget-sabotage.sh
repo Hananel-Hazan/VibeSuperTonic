@@ -84,6 +84,17 @@ run_case "the phonemiser payload is missing entirely" \
     'rm -rf espeak' "" \
     "not optional"
 
+# BlueTTS polyg2p payload grew past 4 MiB (e.g. unstripped library or bundled
+# polyg2p_data_nolex/ lexicons).
+run_case "polyg2p payload exceeds 4 MiB budget" \
+    'head -c 4194304 /dev/urandom > polyg2p/leaked.g2p' "" \
+    "polyg2p/ is .* over the"
+
+# The composition forgot polyg2p/ entirely.
+run_case "the polyg2p payload is missing entirely" \
+    'rm -rf polyg2p' "" \
+    "polyg2p/.*not optional"
+
 run_case "vst-speechd is not in the tree" \
     'rm -f vst-speechd' "" \
     "missing from"

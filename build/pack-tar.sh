@@ -208,6 +208,10 @@ cp "$root/kokoro-voices.json" "$staging/kokoro-voices.json"
        Generate it with: python3 build/gen-phonon-catalog.py"
 cp "$root/phonon-voices.json" "$staging/phonon-voices.json"
 
+[[ -f "$root/bluetts-voices.json" ]] || die "bluetts-voices.json missing from $root.
+       Generate it with: python3 build/gen-bluetts-catalog.py"
+cp "$root/bluetts-voices.json" "$staging/bluetts-voices.json"
+
 # The installer, and the keybinding logic it sources. Phase 5 wrote how to bind;
 # the installer knows where things landed — the absolute path is only knowable at
 # install time, which is why the split exists.
@@ -295,6 +299,20 @@ espeak_payload="${VST_ESPEAK_PAYLOAD:-$root/build/espeak-out/espeak}"
            bash build/build-espeak.sh
        (about two minutes; it clones espeak-ng at the commit piper pins)"
 cp -a "$espeak_payload" "$staging/espeak"
+
+# --- the Apache-2.0 BlueTTS G2P library (Stage 4) ----------------------------
+#
+# polyg2p, compiled to a stripped C-ABI shared library by build/build-polyg2p.sh
+# from a pinned upstream commit + Cargo.lock (Apache-2.0, zero GPL/eSpeak).
+# Carries NO CC-BY-SA lexicons (permissive polyg2p_data_nolex/ downloads on
+# demand with BlueTTS weights under models/bluetts/polyg2p_data/).
+polyg2p_payload="${VST_POLYG2P_PAYLOAD:-$root/build/polyg2p-out/polyg2p}"
+[[ -d "$polyg2p_payload" ]] || die "no polyg2p payload at $polyg2p_payload.
+       BlueTTS non-Hebrew phonemisation needs libpolyg2p.so. Build it first:
+           bash build/build-polyg2p.sh"
+cp -a "$polyg2p_payload" "$staging/polyg2p"
+[[ -f "$polyg2p_payload/LICENSE-POLYG2P.txt" ]] || die "LICENSE-POLYG2P.txt missing from $polyg2p_payload"
+cp "$polyg2p_payload/LICENSE-POLYG2P.txt" "$staging/LICENSE-POLYG2P.txt"
 
 [[ -f "$root/README.md" ]] && cp "$root/README.md" "$staging/README.md"
 [[ -f "$root/LICENSE" ]]   && cp "$root/LICENSE"   "$staging/LICENSE.txt"
@@ -398,7 +416,8 @@ _assert_catalog() {
     for pair in \
         "piper-voices.json:check-piper-catalog.py" \
         "kokoro-voices.json:check-kokoro-catalog.py" \
-        "phonon-voices.json:check-phonon-catalog.py"; do
+        "phonon-voices.json:check-phonon-catalog.py" \
+        "bluetts-voices.json:check-bluetts-catalog.py"; do
         name="${pair%%:*}"
         script="${pair#*:}"
         file="$staging/$name"
@@ -681,6 +700,72 @@ print("\n".join(sorted(v)))
 }
 _assert_espeak
 
+# --- 3c-2. the BlueTTS polyg2p C-ABI library is pinned, minimal, and works ---
+_assert_polyg2p() {
+    local dir="$staging/polyg2p"
+    local info="$dir/BUILD-INFO"
+    local lib="$dir/libpolyg2p.so"
+    [[ -f "$info" ]] || die "polyg2p/BUILD-INFO is missing — the payload was not composed by build/build-polyg2p.sh"
+    [[ -f "$lib" ]] || die "polyg2p/libpolyg2p.so is missing from $staging"
+    [[ -f "$staging/LICENSE-POLYG2P.txt" ]] || die "LICENSE-POLYG2P.txt is missing from $staging"
+
+    local pin_script pin_payload
+    pin_script="$(awk -F= '/^PIN=/ { print $2; exit }' "$root/build/build-polyg2p.sh" | awk '{print $1}')"
+    pin_payload="$(awk '/^pin / { print $2; exit }' "$info")"
+    [[ -n "$pin_script" ]] || die "could not read PIN from build/build-polyg2p.sh"
+    [[ "$pin_script" == "$pin_payload" ]] || die "the polyg2p payload was built at $pin_payload but build-polyg2p.sh pins $pin_script.
+       Rebuild it: bash build/build-polyg2p.sh --clean"
+
+    local sym
+    for sym in polyg2p_create polyg2p_phonemize polyg2p_free_string polyg2p_destroy; do
+        (( $(nm -D "$lib" 2>/dev/null | grep -c " ${sym}\$") > 0 )) \
+            || die "shipped libpolyg2p.so does not export $sym"
+    done
+
+    local needed dep
+    needed="$(objdump -p "$lib" | awk '/NEEDED/ {print $2}' | sort)"
+    while IFS= read -r dep; do
+        [[ -z "$dep" ]] && continue
+        case "$dep" in
+            libc.so.*|libm.so.*|libgcc_s.so.*|ld-linux-*.so.*) ;;
+            *) die "shipped libpolyg2p.so links unexpected library: $dep" ;;
+        esac
+    done <<<"$needed"
+
+    env -i PATH="$PATH" python3 - "$lib" <<'PY' \
+        || die "shipped libpolyg2p.so failed its bare-environment C-ABI probe"
+import ctypes, sys
+lib = ctypes.CDLL(sys.argv[1])
+lib.polyg2p_create.argtypes = [ctypes.c_char_p]
+lib.polyg2p_create.restype = ctypes.c_void_p
+lib.polyg2p_phonemize.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+lib.polyg2p_phonemize.restype = ctypes.c_void_p
+lib.polyg2p_free_string.argtypes = [ctypes.c_void_p]
+lib.polyg2p_destroy.argtypes = [ctypes.c_void_p]
+
+h = lib.polyg2p_create(None)
+assert h, "polyg2p_create returned null"
+try:
+    for lang, text in [
+        (b"en", b"Hello world."),
+        (b"es", b"Hola mundo."),
+        (b"es-419", b"Hola mundo."),
+        (b"it", b"Ciao mondo."),
+        (b"de", b"Hallo Welt."),
+        (b"ru", "Привет мир.".encode("utf-8")),
+    ]:
+        ptr = lib.polyg2p_phonemize(h, text, lang)
+        assert ptr, f"polyg2p_phonemize returned null for {lang!r}"
+        s = ctypes.c_char_p(ptr).value.decode("utf-8")
+        lib.polyg2p_free_string(ptr)
+        assert s.strip(), f"empty IPA for {lang!r}"
+finally:
+    lib.polyg2p_destroy(h)
+PY
+    info "polyg2p ${pin_payload:0:12} ($(numfmt --to=iec "$(stat -c%s "$lib")")), 4 C-ABI exports, 6 languages verified"
+}
+_assert_polyg2p
+
 # --- 3e. the Speech Dispatcher module, and the installer that registers it ----
 #
 # Delegated to build/check-speechd-payload.sh, which holds the reasoning and can
@@ -852,8 +937,9 @@ step "Writing INSTALL.txt and LICENSE-MODELS.txt…"
 cat > "$staging/LICENSE-MODELS.txt" <<'EOF'
 The VibeSuperTonic code is MIT licensed. This file is about the NEURAL VOICE
 MODELS, which are NOT included in this archive — see also LICENSE-PHONEMIZER.txt
-for espeak-ng (GPL-3.0-or-later, bundled in espeak/) and the Voices tab for
-individual voice licences.
+for espeak-ng (GPL-3.0-or-later, bundled in espeak/), LICENSE-POLYG2P.txt for
+polyg2p (Apache-2.0, bundled in polyg2p/), and the Voices tab for individual
+voice licences.
 
 1. Supertonic (OpenRAIL-M)
    Downloaded on first run directly from Hugging Face, distributed by
@@ -879,6 +965,18 @@ individual voice licences.
 4. Phonon 31M Streaming English (Apache-2.0)
    Downloaded on demand via phonon-voices.json (onnx-community/phonon-31m-en-ONNX
    and gradium/phonon-voices, Apache-2.0).
+
+5. BlueTTS V3 Multilingual & Voice Cloning (MIT + OpenRAIL-M vocoder + CC BY 4.0 voices)
+   Downloaded on demand via bluetts-voices.json (notmax123/BlueV3-onnx):
+     - Acoustic ONNX graphs (text_encoder, duration_predictor_style, vector_estimator)
+       and optional voice-cloning encoder (reference_encoder.onnx): MIT
+     - Vocoder (vocoder.onnx, fine-tuned from Supertonic-3): BigScience OpenRAIL-M
+     - 15 built-in voice style files: CC BY 4.0 (LibriTTS-R)
+     - Permissive G2P data (polyg2p_data_nolex/): Apache-2.0 / BSD-2-Clause / MIT
+       (CC-BY-SA German/Italian lexicons are strictly excluded)
+     - Optional Hebrew G2P model (notmax123/RenikudPlus model_int8.onnx, downloaded
+       on demand only when Hebrew BlueTTS is installed): Apache-2.0 weights with
+       CC BY 4.0 G2P attribution.
 
 VibeSuperTonic does not redistribute any model weights. Every download is
 verified against pinned SHA-256 hashes before use.
@@ -982,18 +1080,23 @@ No runtime to install. All four binaries carry what they need.
                       ./speechd-install.sh; not run directly by hand.
   espeak/             the phonemiser the Piper voices need. Not something you
                       install — it is here, and nothing needs configuring.
+  polyg2p/            the Apache-2.0 G2P library BlueTTS uses for English,
+                      Spanish, Italian, German, and Russian (LICENSE-POLYG2P.txt).
 
 
 LICENSING, IN ONE PARAGRAPH
 ---------------------------
-VibeSuperTonic's own code is MIT (with CC BY 4.0 attribution for the C# port
-of thewh1teagle/phonikud Hebrew G2P — see LICENSE.txt and LICENSE-PHONEMIZER.txt).
-This archive also contains espeak-ng, which is GPL-3.0-or-later, so the archive
-AS A WHOLE is under those terms — see LICENSE-PHONEMIZER.txt, which also says
-where to get its source. No voice models are in here at all: the Supertonic voices download on first run
-under Supertone's OpenRAIL-M terms (LICENSE-MODELS.txt), Piper voices each carry
-their own licence, and Kokoro 82M and Phonon 31M download on demand under the
-Apache-2.0 licence — all shown in the Voices tab before anything is downloaded.
+VibeSuperTonic's own code is MIT (with CC BY 4.0 attribution for the C# ports
+of thewh1teagle/phonikud and RenikudPlus Hebrew G2P — see LICENSE.txt and
+LICENSE-PHONEMIZER.txt). This archive also contains espeak-ng (GPL-3.0-or-later,
+see LICENSE-PHONEMIZER.txt) and polyg2p (Apache-2.0, see LICENSE-POLYG2P.txt),
+so the archive AS A WHOLE is under GPL-3.0-or-later. No voice models are in here
+at all: Supertonic downloads on first run under Supertone's OpenRAIL-M terms
+(LICENSE-MODELS.txt), Piper voices each carry their own licence, Kokoro 82M and
+Phonon 31M download on demand under Apache-2.0, and BlueTTS V3 downloads on
+demand (MIT acoustic graphs, OpenRAIL-M vocoder, CC BY 4.0 voices, optional
+Apache-2.0 RenikudPlus Hebrew G2P) — all shown in the Voices tab before anything
+is downloaded.
 
 
 UPGRADING? STOP THE DAEMON FIRST
@@ -1092,9 +1195,12 @@ Supertonic, VibeSuperTonic offers on-demand downloads for:
   - @PIPER_VOICES@ Piper voices across @PIPER_LANGS@ languages/locales (60 to 115 MB each)
   - @KOKORO_VOICES@ Kokoro 82M timestamped voices across 8 languages (Apache-2.0, 24 kHz)
   - @PHONON_VOICES@ Phonon 31M streaming English voices (Apache-2.0, 24 kHz, low latency)
+  - @BLUETTS_VOICES@ BlueTTS V3 voices (44.1 kHz, EN/HE/ES/IT/DE/RU + inline HE/EN code-switching + offline voice cloning)
 
     ./vst-ctl voices                                 what is installed, and what is offered
-    ./vst-ctl voice install <id> --accept-licence    download one (e.g. kokoro:af_heart, phonon:<id>)
+    ./vst-ctl voice install <id> --accept-licence    download one (e.g. kokoro:af_heart, phonon:ada, bluetts:adam)
+    ./vst-ctl voice install bluetts:hebrew --accept-licence   optional RenikudPlus Hebrew G2P (297 MB)
+    ./vst-ctl voice clone <name> <ref.wav> --accept-licence   clone a local 8-10 s WAV clip into a BlueTTS voice
     ./vst-ctl voice remove <id>                      delete one
 
 Or use the Voices tab in the window, which is those same verbs with the licence
@@ -1279,10 +1385,11 @@ v = json.load(open(sys.argv[1]))["voices"]
 nc = sum(1 for e in v if e.get("licence", {}).get("class") == "nc")
 kv = len(json.load(open(sys.argv[2]))["voices"])
 pv = len(json.load(open(sys.argv[3]))["voices"])
-print(len(v), len({e["language"]["code"] for e in v}), nc, kv, pv)
-' "$staging/piper-voices.json" "$staging/kokoro-voices.json" "$staging/phonon-voices.json")"
-read -r piper_n piper_langs piper_nc kokoro_n phonon_n <<<"$piper_counts"
-[[ "$piper_n" =~ ^[0-9]+$ && "$piper_langs" =~ ^[0-9]+$ && "$piper_nc" =~ ^[0-9]+$ && "$kokoro_n" =~ ^[0-9]+$ && "$phonon_n" =~ ^[0-9]+$ ]] \
+bv = len(json.load(open(sys.argv[4]))["voices"])
+print(len(v), len({e["language"]["code"] for e in v}), nc, kv, pv, bv)
+' "$staging/piper-voices.json" "$staging/kokoro-voices.json" "$staging/phonon-voices.json" "$staging/bluetts-voices.json")"
+read -r piper_n piper_langs piper_nc kokoro_n phonon_n bluetts_n <<<"$piper_counts"
+[[ "$piper_n" =~ ^[0-9]+$ && "$piper_langs" =~ ^[0-9]+$ && "$piper_nc" =~ ^[0-9]+$ && "$kokoro_n" =~ ^[0-9]+$ && "$phonon_n" =~ ^[0-9]+$ && "$bluetts_n" =~ ^[0-9]+$ ]] \
     || die "could not count the catalogs' voices for INSTALL.txt (got: $piper_counts)"
 sed -i \
     -e "s/@PIPER_VOICES@/$piper_n/" \
@@ -1290,8 +1397,9 @@ sed -i \
     -e "s/@PIPER_NC_VOICES@/$piper_nc/" \
     -e "s/@KOKORO_VOICES@/$kokoro_n/" \
     -e "s/@PHONON_VOICES@/$phonon_n/" \
+    -e "s/@BLUETTS_VOICES@/$bluetts_n/" \
     "$staging/INSTALL.txt"
-[[ "$(grep -c -E '@(PIPER|KOKORO|PHONON)_' "$staging/INSTALL.txt" || true)" == 0 ]] \
+[[ "$(grep -c -E '@(PIPER|KOKORO|PHONON|BLUETTS)_' "$staging/INSTALL.txt" || true)" == 0 ]] \
     || die "INSTALL.txt still has an unreplaced catalog placeholder"
 
 # ------------------------------------------------------------------ install.sh

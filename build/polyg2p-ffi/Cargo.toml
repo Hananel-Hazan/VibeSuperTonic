@@ -1,0 +1,21 @@
+[package]
+name = "polyg2p-ffi"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Thin C-ABI wrapper around maxmelichov/polyg2p for VibeSuperTonic BlueTTS V3"
+
+[lib]
+name = "polyg2p"
+crate-type = ["cdylib"]
+
+[dependencies]
+polyg2p = { git = "https://github.com/maxmelichov/polyg2p.git", rev = "cbb613499adcda2d3039861c7d347c902e60fbd0" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "unwind"
+strip = true

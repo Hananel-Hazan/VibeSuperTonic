@@ -42,5 +42,6 @@
     <Project Path="spike/phonikud-parity/PhonikudParity.csproj" />
     <Project Path="spike/kokoro-parity/KokoroParity.csproj" />
     <Project Path="spike/phonon-parity/PhononParity.csproj" />
+    <Project Path="spike/bluetts-parity/BlueTtsParity.csproj" />
   </Folder>
 </Solution>

@@ -138,7 +138,7 @@ public enum RequestVerb
     VoiceInstall,
 
     /// <summary>
-    /// Delete an installed Piper voice and its directory, calibration included.
+    /// Delete an installed Piper, Kokoro, Phonon, or BlueTTS voice.
     ///
     /// <para>Refuses to remove the voice currently configured as the default —
     /// removing the voice the next press will ask for leaves the daemon with a
@@ -146,6 +146,14 @@ public enum RequestVerb
     /// than in the log.</para>
     /// </summary>
     VoiceRemove,
+
+    /// <summary>
+    /// Stage 4B offline BlueTTS voice cloning: extract a reusable local style JSON
+    /// (<c>models/bluetts/voices/&lt;name&gt;.json</c>) from a local WAV clip (8–10 s
+    /// recommended). Streams progress when downloading <c>reference_encoder.onnx</c>
+    /// (MIT, 129 MB) on demand behind <see cref="Request.AcceptLicence"/>.
+    /// </summary>
+    VoiceClone,
 
     /// <summary>
     /// Synthesise text and hand the audio back instead of playing it.
@@ -787,7 +795,9 @@ public sealed record VoicesPayload(
     IReadOnlyList<VoiceEntry> Available,
     string StoreRoot,
     string? CatalogRevision = null,
-    IReadOnlyList<string>? Notes = null);
+    IReadOnlyList<string>? Notes = null,
+    bool? BlueTtsHebrewInstalled = null,
+    bool? BlueTtsClonerInstalled = null);
 
 /// <summary>
 /// How far an install has got — one file at a time, since a voice is two.

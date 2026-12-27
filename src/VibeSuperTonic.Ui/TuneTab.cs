@@ -187,8 +187,8 @@ public sealed class TuneTab : UserControl
     /// </summary>
     private static readonly (string Key, string Label, string Hint)[] Numbers =
     [
-        ("TotalStep", "Model steps", "8 by default (10 for BlueTTS). Fewer is faster and rougher."),
-        ("CfgScale", "CFG scale", "1.5 by default, 0.5 to 3.0. Classifier-free guidance strength (BlueTTS only)."),
+        ("TotalStep", "Model steps", "8 by default (Supertonic & BlueTTS). Fewer is faster and rougher."),
+        ("CfgScale", "CFG scale", "4.0 by default, 0.5 to 8.0. Classifier-free guidance strength (BlueTTS only)."),
         ("EngineSpeed", "Engine speed", "1.05 by default. The model's own rate."),
         ("DspRate", "Playback rate", "1.0 by default. Time-stretch after synthesis, up to 2.0."),
         ("PitchSemitones", "Pitch (semitones)", "0 by default, -6 to +6. Shifts pitch without changing speaking speed."),
@@ -355,17 +355,17 @@ public sealed class TuneTab : UserControl
             Children = { _clearScope, _scopeNote },
         });
         grid.Children.Add(Row("Engine", _engine,
-            "Supertonic is one model set with ten styles. Piper, Kokoro, and Phonon voices "
+            "Supertonic is one model set with ten styles. Piper, Kokoro, Phonon, and BlueTTS voices "
             + "download on demand; add and remove them in the Voices tab."));
         grid.Children.Add(Row("Voice language", _voiceLanguage,
-            "Piper, Kokoro, and Phonon voices have a fixed language. Supertonic takes the "
-            + "language per utterance from the Language field below."));
+            "Piper, Kokoro, and Phonon voices have a fixed language. Supertonic and BlueTTS take "
+            + "the language per utterance from the Language field below."));
         grid.Children.Add(Row("Voice", _voice,
             "Each row shows its licence: a NonCommercial voice says so here, before you use it."));
         grid.Children.Add(Row("Speaker", _speaker,
             "Only for voices that carry several. LibriTTS has 904; most voices have one and "
             + "this row is hidden."));
-        grid.Children.Add(Row("Language", language, "en — a Supertonic code, not en-US."));
+        grid.Children.Add(Row("Language", language, "en — a Supertonic or BlueTTS language code (e.g. en, he, es, it, de, ru), not en-US."));
         grid.Children.Add(_engineNote);
 
         // HEAR IT. Every number on this tab is a claim about how a voice sounds,
@@ -814,7 +814,7 @@ public sealed class TuneTab : UserControl
             // LinuxSettings holds. Blank still means "not set in the file".
             _fields["PitchSemitones"].Watermark = "0";
             _fields["RateClampCeiling"].Watermark = "1.05";
-            _fields["CfgScale"].Watermark = "1.5";
+            _fields["CfgScale"].Watermark = "4.0";
             _fields["SynthesisSilenceSec"].Watermark = "0.3";
             _fields["OnnxInterOpThreads"].Watermark = "1";
             _fields["MaxResidentModelMb"].Watermark = Environment.Is64BitProcess ? "1500" : "750";

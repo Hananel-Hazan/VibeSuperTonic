@@ -5,10 +5,13 @@ using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using VibeSuperTonic.Core.Ipc;
+using VibeSuperTonic.Core.Models;
 using VibeSuperTonic.Core.Settings;
 using VibeSuperTonic.Core.Synthesis;
+using VibeSuperTonic.Core.Synthesis.BlueTts;
 using VibeSuperTonic.Core.Text;
 
 namespace VibeSuperTonic.Ui;
@@ -70,6 +73,10 @@ public sealed class VoicesTab : UserControl
     private readonly ComboBox _mapLanguage = new() { Width = 210 };
     private readonly ComboBox _mapVoice = new() { Width = 250 };
     private readonly StackPanel _languageMappings = new() { Spacing = 4 };
+    private readonly StackPanel _blueTtsActions = new() { Orientation = Orientation.Horizontal, Spacing = 8, IsVisible = false };
+    private readonly Button _installBlueTtsHebrew = new() { Content = "Install BlueTTS Hebrew (RenikudPlus, 297 MB)" };
+    private readonly Button _cloneBlueTtsVoice = new() { Content = "Clone Voice (BlueTTS)…" };
+    private readonly TextBlock _blueTtsPackStatus = Ui.Label("");
 
     /// <summary>The last reply, kept so filtering does not need a round trip.</summary>
     private VoicesPayload? _payload;
@@ -87,6 +94,7 @@ public sealed class VoicesTab : UserControl
     private bool _loading;
     private bool _removing;
     internal Func<VoiceEntry, Task<bool>>? ConfirmLicenceForTest { get; set; }
+    internal Func<bool, Task<(string Name, string WavPath, bool AcceptLicence)?>>? PromptCloneForTest { get; set; }
 
     public VoicesTab(DaemonClient client)
     {
@@ -100,6 +108,14 @@ public sealed class VoicesTab : UserControl
         AutomationProperties.SetName(_haniLanguage, "CJK Han script default language");
         AutomationProperties.SetName(_mapLanguage, "Language for voice mapping");
         AutomationProperties.SetName(_mapVoice, "Installed voice for language mapping");
+        AutomationProperties.SetName(_installBlueTtsHebrew, "Install BlueTTS Hebrew pack");
+        AutomationProperties.SetName(_cloneBlueTtsVoice, "Clone local WAV voice for BlueTTS");
+
+        _installBlueTtsHebrew.Click += async (_, _) => await InstallBlueTtsHebrewAsync();
+        _cloneBlueTtsVoice.Click += async (_, _) => await CloneBlueTtsVoiceAsync();
+        _blueTtsActions.Children.Add(_installBlueTtsHebrew);
+        _blueTtsActions.Children.Add(_cloneBlueTtsVoice);
+        _blueTtsActions.Children.Add(_blueTtsPackStatus);
 
         _cyrlLanguage.ItemsSource = CyrlScriptOptions;
         _cyrlLanguage.SelectedIndex = 0;
@@ -145,6 +161,7 @@ public sealed class VoicesTab : UserControl
                 },
                 Heading("INSTALLED"),
                 _installed,
+                _blueTtsActions,
                 new StackPanel
                 {
                     Spacing = 6,
@@ -244,6 +261,7 @@ public sealed class VoicesTab : UserControl
                 _installed.Children.Clear();
                 _available.Children.Clear();
                 _languageMappings.Children.Clear();
+                _blueTtsActions.IsVisible = false;
                 return;
             }
 
@@ -379,6 +397,26 @@ public sealed class VoicesTab : UserControl
 
         _notes.Text = string.Join("\n", (payload.Notes ?? Array.Empty<string>())
             .Prepend($"store: {payload.StoreRoot}"));
+
+        bool hasBlueTtsInstalled = payload.Installed.Any(v =>
+            string.Equals(v.Engine, EngineCapabilities.BlueTts.Key, StringComparison.OrdinalIgnoreCase));
+        bool hasBlueTtsAvailable = payload.Available.Any(v =>
+            string.Equals(v.Engine, EngineCapabilities.BlueTts.Key, StringComparison.OrdinalIgnoreCase));
+        bool showBlueTtsActions = hasBlueTtsInstalled || hasBlueTtsAvailable
+                                  || payload.BlueTtsHebrewInstalled is not null
+                                  || payload.BlueTtsClonerInstalled is not null;
+        _blueTtsActions.IsVisible = showBlueTtsActions;
+        if (showBlueTtsActions)
+        {
+            bool heInstalled = payload.BlueTtsHebrewInstalled == true;
+            bool clonerInstalled = payload.BlueTtsClonerInstalled == true;
+            _installBlueTtsHebrew.IsVisible = !heInstalled;
+            _installBlueTtsHebrew.IsEnabled = !_tracker.IsActive;
+            _cloneBlueTtsVoice.IsEnabled = hasBlueTtsInstalled && !_tracker.IsActive;
+            _blueTtsPackStatus.Text =
+                $"BlueTTS Hebrew (RenikudPlus): {(heInstalled ? "installed" : "not installed")} · "
+                + $"Voice cloner: {(clonerInstalled ? "ready" : "downloads ~129 MB on first clone")}";
+        }
     }
 
     private void RenderAvailable()
@@ -515,12 +553,14 @@ public sealed class VoicesTab : UserControl
         sample.Click += async (_, _) =>
         {
             int statusSeq = ++_statusSeq;
+            string? sampleLang = SampleLanguage(v);
             var reply = await _client.SendAsync(new Request
             {
                 Verb = RequestVerb.Seek,
                 Offset = 0,
                 Voice = Chosen(),
-                Text = SampleText(v),
+                Language = sampleLang,
+                Text = VoiceSampleText.ForLanguage(sampleLang, tuneTest: false),
             });
             if (statusSeq != _statusSeq) return;
             if (reply is null) { _statusSeq++; _status.Text = "no daemon is running — the next hotkey press starts one."; }
@@ -636,7 +676,7 @@ public sealed class VoicesTab : UserControl
     /// Language-appropriate sample sentence so Hebrew, Japanese, Ukrainian, etc.
     /// voices are auditioned in their own language rather than English.
     /// </summary>
-    private static string SampleText(VoiceEntry v)
+    private static string? SampleLanguage(VoiceEntry v)
     {
         string? lang = v.LanguageCode;
         if (string.IsNullOrWhiteSpace(lang))
@@ -669,8 +709,11 @@ public sealed class VoicesTab : UserControl
                 if (dash > 0) lang = bare[..dash];
             }
         }
-        return VoiceSampleText.ForLanguage(lang, tuneTest: false);
+        return lang;
     }
+
+    private static string SampleText(VoiceEntry v) =>
+        VoiceSampleText.ForLanguage(SampleLanguage(v), tuneTest: false);
 
     private static readonly PickerRow[] CyrlScriptOptions =
     [
@@ -959,7 +1002,14 @@ public sealed class VoicesTab : UserControl
         }
 
         int installSeq = ++_installSeq;
+        _installBlueTtsHebrew.IsEnabled = false;
+        _cloneBlueTtsVoice.IsEnabled = false;
         RenderAvailable();
+        if (_activeRow is null)
+        {
+            _statusSeq++;
+            _status.Text = $"downloading {v.Name}…";
+        }
         string? status = null;
 
         try
@@ -981,6 +1031,11 @@ public sealed class VoicesTab : UserControl
                     {
                         row.Bar.Value = _tracker.ProgressFraction;
                         row.Text.Text = _tracker.StatusText;
+                    }
+                    else
+                    {
+                        _statusSeq++;
+                        _status.Text = p.Message ?? $"{v.Name}: {_tracker.StatusText}";
                     }
                 }));
 
@@ -1100,5 +1155,255 @@ public sealed class VoicesTab : UserControl
         else dialog.Show();
 
         return await accepted.Task;
+    }
+
+    private bool IsAllowedCloneName(string bare)
+    {
+        if (!StorePath.IsSafeVoiceId(bare)) return false;
+        string lower = bare.Trim().ToLowerInvariant();
+        if (lower is "hebrew" or "renikud" or "cloner" or "reference_encoder"
+            or "fp32" or "int8" or "bluetts-hebrew" or "bluetts-cloner" or "bluetts-fp32" or "bluetts-int8")
+            return false;
+        if (_payload is { } p)
+        {
+            // Refuse overwriting a built-in catalog BlueTTS voice.
+            foreach (var v in p.Available)
+            {
+                if (string.Equals(v.Engine, EngineCapabilities.BlueTts.Key, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(VoiceId.Parse(v.Id).Bare, bare, StringComparison.OrdinalIgnoreCase))
+                    return false;
+            }
+            foreach (var v in p.Installed)
+            {
+                if (string.Equals(v.Engine, EngineCapabilities.BlueTts.Key, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(VoiceId.Parse(v.Id).Bare, bare, StringComparison.OrdinalIgnoreCase)
+                    && !(v.Name ?? "").Contains("(cloned)", StringComparison.OrdinalIgnoreCase))
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    private async Task InstallBlueTtsHebrewAsync()
+    {
+        var packEntry = new VoiceEntry(
+            Id: "bluetts:hebrew",
+            Engine: EngineCapabilities.BlueTts.Key,
+            Name: "BlueTTS Hebrew G2P (RenikudPlus)",
+            Installed: false,
+            IsDefault: false,
+            LanguageCode: "he",
+            Language: "Hebrew",
+            SampleRate: BlueTtsAssets.SampleRate,
+            Bytes: 311_605_741,
+            Licence: "Apache-2.0 (model weights) / CC BY 4.0 (G2P attribution)",
+            LicenceClass: "apache",
+            LicenceUrl: "https://huggingface.co/notmax123/RenikudPlus",
+            EstimatedRamMb: BlueTtsAssets.RenikudEstimatedRamMb);
+        await InstallAsync(packEntry);
+    }
+
+    private async Task CloneBlueTtsVoiceAsync()
+    {
+        if (_tracker.IsActive)
+        {
+            _statusSeq++;
+            _status.Text = "one download or clone at a time.";
+            return;
+        }
+
+        bool clonerInstalled = _payload?.BlueTtsClonerInstalled == true;
+        var choice = PromptCloneForTest is { } testPrompt
+            ? await testPrompt(clonerInstalled)
+            : await PromptCloneVoiceDialogAsync(clonerInstalled);
+        if (choice is null) return;
+
+        string bare = VoiceId.Parse(choice.Value.Name).Bare.Trim();
+        string rawWav = choice.Value.WavPath.Trim();
+        if (!IsAllowedCloneName(bare))
+        {
+            _statusSeq++;
+            _status.Text = $"'{choice.Value.Name}' is not a valid custom voice name (use letters, digits, hyphens, or underscores, and avoid built-in or pack names).";
+            return;
+        }
+        string wavPath;
+        try
+        {
+            wavPath = rawWav.Length > 0 ? Path.GetFullPath(rawWav) : "";
+        }
+        catch
+        {
+            wavPath = "";
+        }
+        if (string.IsNullOrWhiteSpace(wavPath) || !File.Exists(wavPath))
+        {
+            _statusSeq++;
+            _status.Text = $"reference WAV file not found: '{rawWav}'.";
+            return;
+        }
+
+        string qualified = VoiceId.ForBlueTts(bare).ToString();
+        if (!_tracker.TryBegin(qualified))
+        {
+            _statusSeq++;
+            _status.Text = "one download or clone at a time.";
+            return;
+        }
+
+        int cloneSeq = ++_installSeq;
+        _cloneBlueTtsVoice.IsEnabled = false;
+        _installBlueTtsHebrew.IsEnabled = false;
+        _statusSeq++;
+        _status.Text = $"cloning {qualified}…";
+        string? status = null;
+
+        try
+        {
+            var final = await _client.SendStreamingAsync(
+                new Request
+                {
+                    Verb = RequestVerb.VoiceClone,
+                    Voice = bare,
+                    Text = wavPath,
+                    AcceptLicence = choice.Value.AcceptLicence ? true : null,
+                },
+                reply => Dispatcher.UIThread.Post(() =>
+                {
+                    if (cloneSeq != _installSeq) return;
+                    if (reply.VoiceProgress is not { } p) return;
+                    _tracker.Update(p);
+                    _statusSeq++;
+                    _status.Text = p.Message ?? $"{qualified}: {_tracker.StatusText}";
+                }));
+
+            status = final is null
+                ? "the daemon closed the connection mid-clone."
+                : final.Voice?.Message ?? final.Error ?? "voice clone finished.";
+        }
+        catch (Exception ex)
+        {
+            status = $"voice clone failed: {ex.Message}";
+        }
+        finally
+        {
+            ++_installSeq;
+            _tracker.Complete();
+            await RefreshAsync(status, force: true);
+        }
+    }
+
+    private async Task<(string Name, string WavPath, bool AcceptLicence)?> PromptCloneVoiceDialogAsync(bool clonerInstalled)
+    {
+        var tcs = new TaskCompletionSource<(string Name, string WavPath, bool AcceptLicence)?>();
+
+        var nameBox = new TextBox { Watermark = "e.g. my_voice" };
+        var wavBox = new TextBox { Watermark = "Path to local clean 8–10 s WAV file", Width = 360 };
+        var browse = new Button { Content = "Browse…" };
+        var agree = new CheckBox
+        {
+            Content = "I accept the MIT licence to download reference_encoder.onnx (~129 MB) once",
+            IsChecked = clonerInstalled,
+            IsVisible = !clonerInstalled,
+        };
+        var errLabel = new TextBlock { Foreground = Brushes.OrangeRed, TextWrapping = TextWrapping.Wrap, IsVisible = false };
+        var cloneBtn = new Button { Content = "Clone voice", IsEnabled = false };
+        var cancelBtn = new Button { Content = "Cancel" };
+
+        void UpdateEnabled()
+        {
+            bool nameOk = IsAllowedCloneName(VoiceId.Parse(nameBox.Text ?? "").Bare);
+            bool wavOk = !string.IsNullOrWhiteSpace(wavBox.Text);
+            bool licOk = clonerInstalled || agree.IsChecked == true;
+            cloneBtn.IsEnabled = nameOk && wavOk && licOk;
+        }
+
+        nameBox.TextChanged += (_, _) => UpdateEnabled();
+        wavBox.TextChanged += (_, _) => UpdateEnabled();
+        agree.IsCheckedChanged += (_, _) => UpdateEnabled();
+
+        var dialog = new Window
+        {
+            Title = "Clone Voice (BlueTTS V3 — offline)",
+            Width = 560,
+            SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+        };
+
+        browse.Click += async (_, _) =>
+        {
+            try
+            {
+                var files = await dialog.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+                {
+                    Title = "Select reference WAV clip (8–10 s clean speech)",
+                    AllowMultiple = false,
+                    FileTypeFilter =
+                    [
+                        new FilePickerFileType("WAV audio") { Patterns = ["*.wav", "*.WAV"] },
+                    ],
+                });
+                if (files.Count > 0)
+                    wavBox.Text = files[0].TryGetLocalPath() ?? files[0].Path.LocalPath;
+            }
+            catch (Exception ex)
+            {
+                errLabel.Text = ex.Message;
+                errLabel.IsVisible = true;
+            }
+        };
+
+        cloneBtn.Click += (_, _) =>
+        {
+            string bare = VoiceId.Parse(nameBox.Text ?? "").Bare.Trim();
+            string wav = wavBox.Text?.Trim() ?? "";
+            if (!File.Exists(wav))
+            {
+                errLabel.Text = $"WAV file not found: {wav}";
+                errLabel.IsVisible = true;
+                return;
+            }
+            tcs.TrySetResult((bare, wav, clonerInstalled || agree.IsChecked == true));
+            dialog.Close();
+        };
+        cancelBtn.Click += (_, _) => { tcs.TrySetResult(null); dialog.Close(); };
+        dialog.Closed += (_, _) => tcs.TrySetResult(null);
+
+        dialog.Content = new StackPanel
+        {
+            Margin = new Thickness(16),
+            Spacing = 10,
+            Children =
+            {
+                new TextBlock
+                {
+                    Text = "Create a local BlueTTS voice style from a clean 8–10 second WAV recording. "
+                           + "Everything runs offline on this machine and writes models/bluetts/voices/<name>.json.",
+                    TextWrapping = TextWrapping.Wrap,
+                },
+                new TextBlock { Text = "Voice name (letters, digits, hyphens, underscores):" },
+                nameBox,
+                new TextBlock { Text = "Reference WAV file:" },
+                new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    Spacing = 8,
+                    Children = { wavBox, browse },
+                },
+                agree,
+                errLabel,
+                new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    Spacing = 8,
+                    HorizontalAlignment = HorizontalAlignment.Right,
+                    Children = { cancelBtn, cloneBtn },
+                },
+            },
+        };
+
+        if (TopLevel.GetTopLevel(this) is Window owner) await dialog.ShowDialog(owner);
+        else dialog.Show();
+
+        return await tcs.Task;
     }
 }

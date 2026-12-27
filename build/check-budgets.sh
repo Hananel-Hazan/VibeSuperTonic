@@ -41,6 +41,12 @@ ARCHIVE_BUDGET_MIB=75
 # is ~25 MB of dictionaries, so this is on the useful side of that.
 ESPEAK_BUDGET_MIB=18
 
+# 4 MiB against ~2.8 MiB measured for the stripped 6-language Rust C-ABI
+# libpolyg2p.so + LICENSE-POLYG2P.txt + BUILD-INFO (Stage 4 BlueTTS V3).
+# Catches accidentally embedding unused language tables, debug info, or
+# bundling polyg2p_data_nolex/ (~18 MB) into the app archive.
+POLYG2P_BUDGET_MIB=4
+
 # Above this machine's own fork/exec floor, measured here and now, because the
 # absolute number is a property of the machine as much as of the binary — a
 # loaded CI runner spawns processes slower and would fail an absolute budget
@@ -111,6 +117,23 @@ if [[ -d "$tree/espeak" ]]; then
     info "espeak payload $(numfmt --to=iec "$bytes") (budget ${ESPEAK_BUDGET_MIB} MiB)"
 else
     die "no espeak/ in $tree — the phonemiser payload is not optional since P5"
+fi
+
+# --------------------------------------------------------- the polyg2p payload
+if [[ -d "$tree/polyg2p" ]]; then
+    [[ -f "$tree/polyg2p/libpolyg2p.so" ]] || die "polyg2p/libpolyg2p.so is missing from $tree"
+    bytes=$(du -sb "$tree/polyg2p" | cut -f1)
+    if (( bytes > POLYG2P_BUDGET_MIB * 1024 * 1024 )); then
+        printf '\n'
+        biggest "$tree/polyg2p"
+        die "polyg2p/ is $(numfmt --to=iec "$bytes"), over the ${POLYG2P_BUDGET_MIB} MiB budget.
+       libpolyg2p.so must stay stripped (opt-level=\"z\", lto=true, panic=\"abort\")
+       and polyg2p_data_nolex/ must download on demand beside BlueTTS models,
+       never bundled inside the release archive."
+    fi
+    info "polyg2p payload $(numfmt --to=iec "$bytes") (budget ${POLYG2P_BUDGET_MIB} MiB)"
+else
+    die "no polyg2p/ in $tree — the BlueTTS phonemiser payload is not optional since Stage 4"
 fi
 
 # ------------------------------------------------------------------- startup

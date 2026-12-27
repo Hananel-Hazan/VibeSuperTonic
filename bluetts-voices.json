@@ -1,0 +1,792 @@
+{
+  "version": "1",
+  "source": {
+    "repo": "notmax123/BlueV3-onnx",
+    "revision": "e9fbcd90b01e0f265c176ce00533bb14fc329944",
+    "renikudRepo": "notmax123/RenikudPlus",
+    "renikudRevision": "679c56ca449d41873fb8ff7711ddf7563d28198f",
+    "generated": "2026-12-26",
+    "licence": "MIT + BigScience OpenRAIL-M (vocoder) + CC BY 4.0 (voices) + Apache-2.0 (RenikudPlus / polyg2p)"
+  },
+  "sharedDependencies": {
+    "bluetts-int8": {
+      "id": "bluetts-int8",
+      "name": "BlueTTS V3 Core (INT8 flow + Vocoder + permissive polyg2p data)",
+      "folder": "bluetts",
+      "precision": "int8",
+      "estimatedRamMb": 475,
+      "licence": {
+        "name": "MIT + BigScience OpenRAIL-M (vocoder) + Apache-2.0/BSD/MIT (polyg2p data)",
+        "class": "openrail-m",
+        "url": "https://huggingface.co/notmax123/BlueV3-onnx/blob/e9fbcd90b01e0f265c176ce00533bb14fc329944/LICENSES.md"
+      },
+      "source": {
+        "repo": "notmax123/BlueV3-onnx",
+        "revision": "e9fbcd90b01e0f265c176ce00533bb14fc329944"
+      },
+      "files": [
+        {
+          "name": "duration_predictor_style.onnx",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/onnx/duration_predictor_style.onnx",
+          "mirrors": [],
+          "sha256": "46197a2c10f06e151adc6dd109082889e6aaf903c46ce25d798eebaa7b07e313",
+          "bytes": 1524267
+        },
+        {
+          "name": "text_encoder.onnx",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/onnx/text_encoder.onnx",
+          "mirrors": [],
+          "sha256": "9dd84651a48048dce980d9d54c11fd3c04170602fb4f9e66957c08eeee2e55ba",
+          "bytes": 27951369
+        },
+        {
+          "name": "vocoder.onnx",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/onnx/vocoder.onnx",
+          "mirrors": [],
+          "sha256": "054a700e9ef17d43de203212dca335fa2cd000cd9ca7701df49fcc544b49ccbe",
+          "bytes": 101428551
+        },
+        {
+          "name": "tts.json",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/onnx/tts.json",
+          "mirrors": [],
+          "sha256": "38c65e35451577954dd94eaf7fc619b8231cc37b3328ffb95556fa821983ef48",
+          "bytes": 8654
+        },
+        {
+          "name": "vocab.json",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/onnx/vocab.json",
+          "mirrors": [],
+          "sha256": "9cf96e595f62ea8a36d3be6724b06fb821614c2938d0724852d1a25feff5bad5",
+          "bytes": 3382
+        },
+        {
+          "name": "vector_estimator.int8.onnx",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/onnx/vector_estimator.int8.onnx",
+          "mirrors": [],
+          "sha256": "0f9ac63e1e501a1b4996d508b2c3b1aeb5d4ff4b4e91aa5e46fdbe9dc967f61e",
+          "bytes": 66080072
+        },
+        {
+          "name": "polyg2p_data/en.lex",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/frontend/polyg2p_data_nolex/en.lex",
+          "mirrors": [],
+          "sha256": "713aaed9ce1891e111eab2d213df560f043947b9268c6411b26a8c756ea99d32",
+          "bytes": 2759393
+        },
+        {
+          "name": "polyg2p_data/en.g2p",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/frontend/polyg2p_data_nolex/en.g2p",
+          "mirrors": [],
+          "sha256": "2f638c5358a2a90075a575024d747931d1d92160e18ce0f9ed7176894a366808",
+          "bytes": 1780155
+        },
+        {
+          "name": "polyg2p_data/en-large.g2p",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/frontend/polyg2p_data_nolex/en-large.g2p",
+          "mirrors": [],
+          "sha256": "a119ddaabc98ceb2696f2d9af52cfc0733388286d489b175c43129365ea15c4b",
+          "bytes": 4880559
+        },
+        {
+          "name": "polyg2p_data/ru_accents.lex",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/frontend/polyg2p_data_nolex/ru_accents.lex",
+          "mirrors": [],
+          "sha256": "505e3235f41a61fb54af70fb0a426f6ae68bb75e4d422841f4063a08865c8b07",
+          "bytes": 5529194
+        },
+        {
+          "name": "polyg2p_data/ru_homographs.lex",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/frontend/polyg2p_data_nolex/ru_homographs.lex",
+          "mirrors": [],
+          "sha256": "27a3bb226121130717c7e44fb21a25b826e1e5b77900f0a151bdf560bbaaa9e0",
+          "bytes": 82364
+        },
+        {
+          "name": "polyg2p_data/ru_suffix.lex",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/frontend/polyg2p_data_nolex/ru_suffix.lex",
+          "mirrors": [],
+          "sha256": "139cf5af5174d9408b27c428be5b341aaeeac144f3dd23bed0ab740a2b871ea6",
+          "bytes": 399562
+        },
+        {
+          "name": "polyg2p_data/ru_yo.lex",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/frontend/polyg2p_data_nolex/ru_yo.lex",
+          "mirrors": [],
+          "sha256": "16dbb14ea719a5f8562f64a41873e701c6163737cb03af55efa038c07b112165",
+          "bytes": 2163336
+        },
+        {
+          "name": "polyg2p_data/ru_yo_homographs.lex",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/frontend/polyg2p_data_nolex/ru_yo_homographs.lex",
+          "mirrors": [],
+          "sha256": "057cddf02713732706127274c796a6f418ad7096679ac532f7c31cf7c9266064",
+          "bytes": 19043
+        }
+      ]
+    },
+    "bluetts-fp32": {
+      "id": "bluetts-fp32",
+      "name": "BlueTTS V3 Core (FP32 flow + Vocoder + permissive polyg2p data)",
+      "folder": "bluetts",
+      "precision": "fp32",
+      "estimatedRamMb": 720,
+      "licence": {
+        "name": "MIT + BigScience OpenRAIL-M (vocoder) + Apache-2.0/BSD/MIT (polyg2p data)",
+        "class": "openrail-m",
+        "url": "https://huggingface.co/notmax123/BlueV3-onnx/blob/e9fbcd90b01e0f265c176ce00533bb14fc329944/LICENSES.md"
+      },
+      "source": {
+        "repo": "notmax123/BlueV3-onnx",
+        "revision": "e9fbcd90b01e0f265c176ce00533bb14fc329944"
+      },
+      "files": [
+        {
+          "name": "duration_predictor_style.onnx",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/onnx/duration_predictor_style.onnx",
+          "mirrors": [],
+          "sha256": "46197a2c10f06e151adc6dd109082889e6aaf903c46ce25d798eebaa7b07e313",
+          "bytes": 1524267
+        },
+        {
+          "name": "text_encoder.onnx",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/onnx/text_encoder.onnx",
+          "mirrors": [],
+          "sha256": "9dd84651a48048dce980d9d54c11fd3c04170602fb4f9e66957c08eeee2e55ba",
+          "bytes": 27951369
+        },
+        {
+          "name": "vocoder.onnx",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/onnx/vocoder.onnx",
+          "mirrors": [],
+          "sha256": "054a700e9ef17d43de203212dca335fa2cd000cd9ca7701df49fcc544b49ccbe",
+          "bytes": 101428551
+        },
+        {
+          "name": "tts.json",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/onnx/tts.json",
+          "mirrors": [],
+          "sha256": "38c65e35451577954dd94eaf7fc619b8231cc37b3328ffb95556fa821983ef48",
+          "bytes": 8654
+        },
+        {
+          "name": "vocab.json",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/onnx/vocab.json",
+          "mirrors": [],
+          "sha256": "9cf96e595f62ea8a36d3be6724b06fb821614c2938d0724852d1a25feff5bad5",
+          "bytes": 3382
+        },
+        {
+          "name": "vector_estimator.onnx",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/onnx/vector_estimator.onnx",
+          "mirrors": [],
+          "sha256": "2f0e4af007f166afdc020331b863b1ea6b93c29258ae3b649f81234c1d7ad7c1",
+          "bytes": 256556761
+        },
+        {
+          "name": "polyg2p_data/en.lex",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/frontend/polyg2p_data_nolex/en.lex",
+          "mirrors": [],
+          "sha256": "713aaed9ce1891e111eab2d213df560f043947b9268c6411b26a8c756ea99d32",
+          "bytes": 2759393
+        },
+        {
+          "name": "polyg2p_data/en.g2p",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/frontend/polyg2p_data_nolex/en.g2p",
+          "mirrors": [],
+          "sha256": "2f638c5358a2a90075a575024d747931d1d92160e18ce0f9ed7176894a366808",
+          "bytes": 1780155
+        },
+        {
+          "name": "polyg2p_data/en-large.g2p",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/frontend/polyg2p_data_nolex/en-large.g2p",
+          "mirrors": [],
+          "sha256": "a119ddaabc98ceb2696f2d9af52cfc0733388286d489b175c43129365ea15c4b",
+          "bytes": 4880559
+        },
+        {
+          "name": "polyg2p_data/ru_accents.lex",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/frontend/polyg2p_data_nolex/ru_accents.lex",
+          "mirrors": [],
+          "sha256": "505e3235f41a61fb54af70fb0a426f6ae68bb75e4d422841f4063a08865c8b07",
+          "bytes": 5529194
+        },
+        {
+          "name": "polyg2p_data/ru_homographs.lex",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/frontend/polyg2p_data_nolex/ru_homographs.lex",
+          "mirrors": [],
+          "sha256": "27a3bb226121130717c7e44fb21a25b826e1e5b77900f0a151bdf560bbaaa9e0",
+          "bytes": 82364
+        },
+        {
+          "name": "polyg2p_data/ru_suffix.lex",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/frontend/polyg2p_data_nolex/ru_suffix.lex",
+          "mirrors": [],
+          "sha256": "139cf5af5174d9408b27c428be5b341aaeeac144f3dd23bed0ab740a2b871ea6",
+          "bytes": 399562
+        },
+        {
+          "name": "polyg2p_data/ru_yo.lex",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/frontend/polyg2p_data_nolex/ru_yo.lex",
+          "mirrors": [],
+          "sha256": "16dbb14ea719a5f8562f64a41873e701c6163737cb03af55efa038c07b112165",
+          "bytes": 2163336
+        },
+        {
+          "name": "polyg2p_data/ru_yo_homographs.lex",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/frontend/polyg2p_data_nolex/ru_yo_homographs.lex",
+          "mirrors": [],
+          "sha256": "057cddf02713732706127274c796a6f418ad7096679ac532f7c31cf7c9266064",
+          "bytes": 19043
+        }
+      ]
+    },
+    "bluetts-hebrew": {
+      "id": "bluetts-hebrew",
+      "name": "RenikudPlus Hebrew G2P (INT8, on-demand for Hebrew BlueTTS)",
+      "folder": "bluetts",
+      "precision": "int8",
+      "estimatedRamMb": 350,
+      "licence": {
+        "name": "Apache-2.0 (notmax123/RenikudPlus)",
+        "class": "apache",
+        "url": "https://huggingface.co/notmax123/RenikudPlus/blob/679c56ca449d41873fb8ff7711ddf7563d28198f/LICENSE"
+      },
+      "source": {
+        "repo": "notmax123/RenikudPlus",
+        "revision": "679c56ca449d41873fb8ff7711ddf7563d28198f"
+      },
+      "files": [
+        {
+          "name": "renikud/model_int8.onnx",
+          "url": "https://huggingface.co/notmax123/RenikudPlus/resolve/679c56ca449d41873fb8ff7711ddf7563d28198f/model_int8.onnx",
+          "mirrors": [],
+          "sha256": "0337468fad56eadf5ecc7becfdf21648a4d668de41de5bc27e860141b5afcadd",
+          "bytes": 311605741
+        }
+      ]
+    },
+    "bluetts-cloner": {
+      "id": "bluetts-cloner",
+      "name": "BlueTTS V3 Offline Voice Cloner (reference_encoder.onnx)",
+      "folder": "bluetts",
+      "precision": "fp32",
+      "estimatedRamMb": 300,
+      "licence": {
+        "name": "MIT (BlueTTS reference_encoder)",
+        "class": "mit",
+        "url": "https://huggingface.co/notmax123/BlueV3-onnx/blob/e9fbcd90b01e0f265c176ce00533bb14fc329944/LICENSES.md"
+      },
+      "source": {
+        "repo": "notmax123/BlueV3-onnx",
+        "revision": "e9fbcd90b01e0f265c176ce00533bb14fc329944"
+      },
+      "files": [
+        {
+          "name": "reference_encoder.onnx",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/onnx/reference_encoder.onnx",
+          "mirrors": [],
+          "sha256": "11c0ddffa7187dd01aebf2099e2da8d32d2176bcddfd4b3b42c1f55f7cc32812",
+          "bytes": 135735177
+        }
+      ]
+    }
+  },
+  "voices": [
+    {
+      "id": "adam",
+      "name": "Adam",
+      "language": "en",
+      "languages": [
+        "he",
+        "en",
+        "es",
+        "it",
+        "de",
+        "ru"
+      ],
+      "gender": "male",
+      "description": "Warm, steady male voice (multilingual HE/EN/ES/IT/DE/RU).",
+      "sampleRate": 44100,
+      "sharedDependencies": [
+        "bluetts-int8"
+      ],
+      "licence": {
+        "name": "CC BY 4.0 (LibriTTS-R voices) + BigScience OpenRAIL-M (vocoder)",
+        "class": "openrail-m",
+        "url": "https://huggingface.co/notmax123/BlueV3-onnx/blob/e9fbcd90b01e0f265c176ce00533bb14fc329944/LICENSES.md"
+      },
+      "files": [
+        {
+          "name": "adam.json",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/voices/adam.json",
+          "mirrors": [],
+          "sha256": "6b296fe8cb515aca19c5e6accdfc755fe9450867cdd2c4a223414b8e7a734d03",
+          "bytes": 288306
+        }
+      ]
+    },
+    {
+      "id": "ariel",
+      "name": "Ariel",
+      "language": "en",
+      "languages": [
+        "he",
+        "en",
+        "es",
+        "it",
+        "de",
+        "ru"
+      ],
+      "gender": "male",
+      "description": "Clear, balanced voice (multilingual HE/EN/ES/IT/DE/RU).",
+      "sampleRate": 44100,
+      "sharedDependencies": [
+        "bluetts-int8"
+      ],
+      "licence": {
+        "name": "CC BY 4.0 (LibriTTS-R voices) + BigScience OpenRAIL-M (vocoder)",
+        "class": "openrail-m",
+        "url": "https://huggingface.co/notmax123/BlueV3-onnx/blob/e9fbcd90b01e0f265c176ce00533bb14fc329944/LICENSES.md"
+      },
+      "files": [
+        {
+          "name": "ariel.json",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/voices/ariel.json",
+          "mirrors": [],
+          "sha256": "ac793ec51a7c4cf9fe4980fe254cbdb04f42ac2fbf37007b6e714a9348b9d6f2",
+          "bytes": 288782
+        }
+      ]
+    },
+    {
+      "id": "daniel",
+      "name": "Daniel",
+      "language": "en",
+      "languages": [
+        "he",
+        "en",
+        "es",
+        "it",
+        "de",
+        "ru"
+      ],
+      "gender": "male",
+      "description": "Natural conversational male voice (multilingual HE/EN/ES/IT/DE/RU).",
+      "sampleRate": 44100,
+      "sharedDependencies": [
+        "bluetts-int8"
+      ],
+      "licence": {
+        "name": "CC BY 4.0 (LibriTTS-R voices) + BigScience OpenRAIL-M (vocoder)",
+        "class": "openrail-m",
+        "url": "https://huggingface.co/notmax123/BlueV3-onnx/blob/e9fbcd90b01e0f265c176ce00533bb14fc329944/LICENSES.md"
+      },
+      "files": [
+        {
+          "name": "daniel.json",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/voices/daniel.json",
+          "mirrors": [],
+          "sha256": "4114b4183caa2f6336f575d380b877ea23015adc92f8d5184c9fef1b031c143a",
+          "bytes": 288934
+        }
+      ]
+    },
+    {
+      "id": "david",
+      "name": "David",
+      "language": "en",
+      "languages": [
+        "he",
+        "en",
+        "es",
+        "it",
+        "de",
+        "ru"
+      ],
+      "gender": "male",
+      "description": "Deep, calm male voice (multilingual HE/EN/ES/IT/DE/RU).",
+      "sampleRate": 44100,
+      "sharedDependencies": [
+        "bluetts-int8"
+      ],
+      "licence": {
+        "name": "CC BY 4.0 (LibriTTS-R voices) + BigScience OpenRAIL-M (vocoder)",
+        "class": "openrail-m",
+        "url": "https://huggingface.co/notmax123/BlueV3-onnx/blob/e9fbcd90b01e0f265c176ce00533bb14fc329944/LICENSES.md"
+      },
+      "files": [
+        {
+          "name": "david.json",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/voices/david.json",
+          "mirrors": [],
+          "sha256": "07a2f81ac84142602c1c90dcea254af5c8497c4f116f71b2aaa403764c795945",
+          "bytes": 288731
+        }
+      ]
+    },
+    {
+      "id": "emma",
+      "name": "Emma",
+      "language": "en",
+      "languages": [
+        "he",
+        "en",
+        "es",
+        "it",
+        "de",
+        "ru"
+      ],
+      "gender": "female",
+      "description": "Warm, bright female voice (multilingual HE/EN/ES/IT/DE/RU).",
+      "sampleRate": 44100,
+      "sharedDependencies": [
+        "bluetts-int8"
+      ],
+      "licence": {
+        "name": "CC BY 4.0 (LibriTTS-R voices) + BigScience OpenRAIL-M (vocoder)",
+        "class": "openrail-m",
+        "url": "https://huggingface.co/notmax123/BlueV3-onnx/blob/e9fbcd90b01e0f265c176ce00533bb14fc329944/LICENSES.md"
+      },
+      "files": [
+        {
+          "name": "emma.json",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/voices/emma.json",
+          "mirrors": [],
+          "sha256": "e547c10547a306d3b81448c56e49a6ab03fababce23f15dc121eee19f4a1e9c4",
+          "bytes": 288500
+        }
+      ]
+    },
+    {
+      "id": "ethan",
+      "name": "Ethan",
+      "language": "en",
+      "languages": [
+        "he",
+        "en",
+        "es",
+        "it",
+        "de",
+        "ru"
+      ],
+      "gender": "male",
+      "description": "Crisp, articulate male voice (multilingual HE/EN/ES/IT/DE/RU).",
+      "sampleRate": 44100,
+      "sharedDependencies": [
+        "bluetts-int8"
+      ],
+      "licence": {
+        "name": "CC BY 4.0 (LibriTTS-R voices) + BigScience OpenRAIL-M (vocoder)",
+        "class": "openrail-m",
+        "url": "https://huggingface.co/notmax123/BlueV3-onnx/blob/e9fbcd90b01e0f265c176ce00533bb14fc329944/LICENSES.md"
+      },
+      "files": [
+        {
+          "name": "ethan.json",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/voices/ethan.json",
+          "mirrors": [],
+          "sha256": "441e9ed43f163784d435353fe8baca5fb90a978450542eb993d6e656ceef3ab0",
+          "bytes": 288722
+        }
+      ]
+    },
+    {
+      "id": "jonathan",
+      "name": "Jonathan",
+      "language": "en",
+      "languages": [
+        "he",
+        "en",
+        "es",
+        "it",
+        "de",
+        "ru"
+      ],
+      "gender": "male",
+      "description": "Smooth narrative male voice (multilingual HE/EN/ES/IT/DE/RU).",
+      "sampleRate": 44100,
+      "sharedDependencies": [
+        "bluetts-int8"
+      ],
+      "licence": {
+        "name": "CC BY 4.0 (LibriTTS-R voices) + BigScience OpenRAIL-M (vocoder)",
+        "class": "openrail-m",
+        "url": "https://huggingface.co/notmax123/BlueV3-onnx/blob/e9fbcd90b01e0f265c176ce00533bb14fc329944/LICENSES.md"
+      },
+      "files": [
+        {
+          "name": "jonathan.json",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/voices/jonathan.json",
+          "mirrors": [],
+          "sha256": "90f38ae4f18f585419c2705ed5ce0099a4e591258f75d5e872536318ff16bcd9",
+          "bytes": 288527
+        }
+      ]
+    },
+    {
+      "id": "lily",
+      "name": "Lily",
+      "language": "en",
+      "languages": [
+        "he",
+        "en",
+        "es",
+        "it",
+        "de",
+        "ru"
+      ],
+      "gender": "female",
+      "description": "Light, clear female voice (multilingual HE/EN/ES/IT/DE/RU).",
+      "sampleRate": 44100,
+      "sharedDependencies": [
+        "bluetts-int8"
+      ],
+      "licence": {
+        "name": "CC BY 4.0 (LibriTTS-R voices) + BigScience OpenRAIL-M (vocoder)",
+        "class": "openrail-m",
+        "url": "https://huggingface.co/notmax123/BlueV3-onnx/blob/e9fbcd90b01e0f265c176ce00533bb14fc329944/LICENSES.md"
+      },
+      "files": [
+        {
+          "name": "lily.json",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/voices/lily.json",
+          "mirrors": [],
+          "sha256": "8e3d320955ff8faf9ee5363111f9883ad476dd60d9919137d2851dd8c1ecefc1",
+          "bytes": 288400
+        }
+      ]
+    },
+    {
+      "id": "maya",
+      "name": "Maya",
+      "language": "en",
+      "languages": [
+        "he",
+        "en",
+        "es",
+        "it",
+        "de",
+        "ru"
+      ],
+      "gender": "female",
+      "description": "Natural expressive female voice (multilingual HE/EN/ES/IT/DE/RU).",
+      "sampleRate": 44100,
+      "sharedDependencies": [
+        "bluetts-int8"
+      ],
+      "licence": {
+        "name": "CC BY 4.0 (LibriTTS-R voices) + BigScience OpenRAIL-M (vocoder)",
+        "class": "openrail-m",
+        "url": "https://huggingface.co/notmax123/BlueV3-onnx/blob/e9fbcd90b01e0f265c176ce00533bb14fc329944/LICENSES.md"
+      },
+      "files": [
+        {
+          "name": "maya.json",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/voices/maya.json",
+          "mirrors": [],
+          "sha256": "e0e1ab7de876c6097b2c3e378ed4add4aef2744d98a7755c38e684f2d3760c41",
+          "bytes": 288319
+        }
+      ]
+    },
+    {
+      "id": "michael",
+      "name": "Michael",
+      "language": "en",
+      "languages": [
+        "he",
+        "en",
+        "es",
+        "it",
+        "de",
+        "ru"
+      ],
+      "gender": "male",
+      "description": "Measured, informative male voice (multilingual HE/EN/ES/IT/DE/RU).",
+      "sampleRate": 44100,
+      "sharedDependencies": [
+        "bluetts-int8"
+      ],
+      "licence": {
+        "name": "CC BY 4.0 (LibriTTS-R voices) + BigScience OpenRAIL-M (vocoder)",
+        "class": "openrail-m",
+        "url": "https://huggingface.co/notmax123/BlueV3-onnx/blob/e9fbcd90b01e0f265c176ce00533bb14fc329944/LICENSES.md"
+      },
+      "files": [
+        {
+          "name": "michael.json",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/voices/michael.json",
+          "mirrors": [],
+          "sha256": "6ddf319b702b438cc500bee7b85be47cc42d1259282b91428679636e37b2cd91",
+          "bytes": 288321
+        }
+      ]
+    },
+    {
+      "id": "noa",
+      "name": "Noa",
+      "language": "en",
+      "languages": [
+        "he",
+        "en",
+        "es",
+        "it",
+        "de",
+        "ru"
+      ],
+      "gender": "female",
+      "description": "Clean modern female voice (multilingual HE/EN/ES/IT/DE/RU).",
+      "sampleRate": 44100,
+      "sharedDependencies": [
+        "bluetts-int8"
+      ],
+      "licence": {
+        "name": "CC BY 4.0 (LibriTTS-R voices) + BigScience OpenRAIL-M (vocoder)",
+        "class": "openrail-m",
+        "url": "https://huggingface.co/notmax123/BlueV3-onnx/blob/e9fbcd90b01e0f265c176ce00533bb14fc329944/LICENSES.md"
+      },
+      "files": [
+        {
+          "name": "noa.json",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/voices/noa.json",
+          "mirrors": [],
+          "sha256": "34fea6e7746dc16399640604c8de87564bd759659ee91c536c1d30a3e9bab49d",
+          "bytes": 287992
+        }
+      ]
+    },
+    {
+      "id": "sara",
+      "name": "Sara",
+      "language": "en",
+      "languages": [
+        "he",
+        "en",
+        "es",
+        "it",
+        "de",
+        "ru"
+      ],
+      "gender": "female",
+      "description": "Gentle, articulate female voice (multilingual HE/EN/ES/IT/DE/RU).",
+      "sampleRate": 44100,
+      "sharedDependencies": [
+        "bluetts-int8"
+      ],
+      "licence": {
+        "name": "CC BY 4.0 (LibriTTS-R voices) + BigScience OpenRAIL-M (vocoder)",
+        "class": "openrail-m",
+        "url": "https://huggingface.co/notmax123/BlueV3-onnx/blob/e9fbcd90b01e0f265c176ce00533bb14fc329944/LICENSES.md"
+      },
+      "files": [
+        {
+          "name": "sara.json",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/voices/sara.json",
+          "mirrors": [],
+          "sha256": "373ff9b480cc74961c0df98f9c7cfad9feff000b5ab08237d0e22844546c97a4",
+          "bytes": 288412
+        }
+      ]
+    },
+    {
+      "id": "shira",
+      "name": "Shira",
+      "language": "en",
+      "languages": [
+        "he",
+        "en",
+        "es",
+        "it",
+        "de",
+        "ru"
+      ],
+      "gender": "female",
+      "description": "Fluent, lively female voice (multilingual HE/EN/ES/IT/DE/RU).",
+      "sampleRate": 44100,
+      "sharedDependencies": [
+        "bluetts-int8"
+      ],
+      "licence": {
+        "name": "CC BY 4.0 (LibriTTS-R voices) + BigScience OpenRAIL-M (vocoder)",
+        "class": "openrail-m",
+        "url": "https://huggingface.co/notmax123/BlueV3-onnx/blob/e9fbcd90b01e0f265c176ce00533bb14fc329944/LICENSES.md"
+      },
+      "files": [
+        {
+          "name": "shira.json",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/voices/shira.json",
+          "mirrors": [],
+          "sha256": "b42d26f1cb8d6ae58b0df074eba753442b56291aaf8d6e5ad2ac45ab66efcd53",
+          "bytes": 288188
+        }
+      ]
+    },
+    {
+      "id": "tamar",
+      "name": "Tamar",
+      "language": "en",
+      "languages": [
+        "he",
+        "en",
+        "es",
+        "it",
+        "de",
+        "ru"
+      ],
+      "gender": "female",
+      "description": "Steady, clear female voice (multilingual HE/EN/ES/IT/DE/RU).",
+      "sampleRate": 44100,
+      "sharedDependencies": [
+        "bluetts-int8"
+      ],
+      "licence": {
+        "name": "CC BY 4.0 (LibriTTS-R voices) + BigScience OpenRAIL-M (vocoder)",
+        "class": "openrail-m",
+        "url": "https://huggingface.co/notmax123/BlueV3-onnx/blob/e9fbcd90b01e0f265c176ce00533bb14fc329944/LICENSES.md"
+      },
+      "files": [
+        {
+          "name": "tamar.json",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/voices/tamar.json",
+          "mirrors": [],
+          "sha256": "2ee2bcce78444da3f29417812695ae54d075b95fafaaa05eab40bb1e7ed19766",
+          "bytes": 288221
+        }
+      ]
+    },
+    {
+      "id": "yael",
+      "name": "Yael",
+      "language": "en",
+      "languages": [
+        "he",
+        "en",
+        "es",
+        "it",
+        "de",
+        "ru"
+      ],
+      "gender": "female",
+      "description": "Natural, friendly female voice (multilingual HE/EN/ES/IT/DE/RU).",
+      "sampleRate": 44100,
+      "sharedDependencies": [
+        "bluetts-int8"
+      ],
+      "licence": {
+        "name": "CC BY 4.0 (LibriTTS-R voices) + BigScience OpenRAIL-M (vocoder)",
+        "class": "openrail-m",
+        "url": "https://huggingface.co/notmax123/BlueV3-onnx/blob/e9fbcd90b01e0f265c176ce00533bb14fc329944/LICENSES.md"
+      },
+      "files": [
+        {
+          "name": "yael.json",
+          "url": "https://huggingface.co/notmax123/BlueV3-onnx/resolve/e9fbcd90b01e0f265c176ce00533bb14fc329944/voices/yael.json",
+          "mirrors": [],
+          "sha256": "d8019210bc57798ae03448ecf71e58538d23a69c0c120f7989fa851fc99d1d5a",
+          "bytes": 288284
+        }
+      ]
+    }
+  ]
+}

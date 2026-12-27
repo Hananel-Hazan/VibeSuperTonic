@@ -68,6 +68,10 @@ vst_check_composed_tree() {
 
     [[ -x "$staging/sandbox-setup.sh" ]] || die "sandbox-setup.sh is missing from the composed tree.
        Without it a snap or Flatpak user has no way to bind the hotkeys."
+
+    [[ -s "$staging/polyg2p/libpolyg2p.so" ]] || die "polyg2p/libpolyg2p.so is missing from the composed tree."
+    [[ -s "$staging/LICENSE-POLYG2P.txt" ]] || die "LICENSE-POLYG2P.txt is missing from the composed tree."
+    [[ -s "$staging/bluetts-voices.json" ]] || die "bluetts-voices.json is missing from the composed tree."
 }
 
 # The store listing. Separate from the tree checks because only the store

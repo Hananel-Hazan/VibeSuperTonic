@@ -3,8 +3,10 @@ using VibeSuperTonic.Core.Ipc;
 using VibeSuperTonic.Core.Models;
 using VibeSuperTonic.Core.Session;
 using VibeSuperTonic.Core.Synthesis;
+using VibeSuperTonic.Core.Synthesis.BlueTts;
 using VibeSuperTonic.Core.Synthesis.Phonon;
 using VibeSuperTonic.Onnx.Shared;
+using VibeSuperTonic.Onnx.Shared.BlueTts;
 
 namespace VibeSuperTonic.Daemon;
 
@@ -38,6 +40,8 @@ public sealed partial class DaemonServer
     private bool _kokoroCatalogLoaded;
     private PhononCatalog? _phononCatalog;
     private bool _phononCatalogLoaded;
+    private BlueTtsCatalog? _blueTtsCatalog;
+    private bool _blueTtsCatalogLoaded;
 
     /// <summary>One install/remove mutation at a time so concurrent fetches/deletes never race on one directory.</summary>
     private int _installing;
@@ -102,9 +106,30 @@ public sealed partial class DaemonServer
         }
     }
 
+    private BlueTtsCatalog? BlueTtsCatalogInstance()
+    {
+        lock (_catalogGate)
+        {
+            if (_blueTtsCatalogLoaded) return _blueTtsCatalog;
+            _blueTtsCatalog = BlueTtsCatalog.TryLoad(LinuxDataPaths.BaseDir);
+            _blueTtsCatalogLoaded = true;
+            return _blueTtsCatalog;
+        }
+    }
+
+    internal void SetBlueTtsCatalogForTest(BlueTtsCatalog? catalog)
+    {
+        lock (_catalogGate)
+        {
+            _blueTtsCatalog = catalog;
+            _blueTtsCatalogLoaded = true;
+        }
+    }
+
     private PiperVoiceInstaller Installer() => new(_config.ModelsRoot);
     private KokoroVoiceInstaller KokoroInstaller() => new(_config.ModelsRoot);
     private PhononVoiceInstaller PhononInstaller() => new(_config.ModelsRoot);
+    private BlueTtsVoiceInstaller BlueTtsInstaller() => new(_config.ModelsRoot);
 
     private static void WriteLocked(StreamWriter writer, object gate, Response response)
     {
@@ -125,9 +150,11 @@ public sealed partial class DaemonServer
         var installer = Installer();
         var kokoroInstaller = KokoroInstaller();
         var phononInstaller = PhononInstaller();
+        var blueTtsInstaller = BlueTtsInstaller();
         var catalog = Catalog();
         var kokoroCatalog = KokoroCatalogInstance();
         var phononCatalog = PhononCatalogInstance();
+        var blueTtsCatalog = BlueTtsCatalogInstance();
         var notes = new List<string>();
 
         string effectiveVoice;
@@ -288,8 +315,45 @@ public sealed partial class DaemonServer
         if (!hasRealPhononMarker)
             AppendInstalledEngineVoices(installed, VoiceEngine.Phonon, "phonon", ["*.bin", "*.json"], "Apache-2.0", "apache", def, defEngine, installedPhononSet);
 
-        // Discover any installed BlueTTS voices under models/bluetts/voices/.
-        AppendInstalledEngineVoices(installed, VoiceEngine.BlueTts, "bluetts", ["*.json", "*.bin"], "MIT", "mit", def, defEngine);
+        // Installed BlueTTS V3 voices (built-in catalog voices + local Stage 4B cloned voices).
+        var installedBlueTtsIds = blueTtsInstaller.Installed();
+        var installedBlueTtsSet = new HashSet<string>(installedBlueTtsIds, StringComparer.OrdinalIgnoreCase);
+        bool hasBlueTtsHebrew = _config.BlueTtsVoices.HasHebrewPack;
+        foreach (string id in installedBlueTtsIds)
+        {
+            var entry = blueTtsCatalog?.Find(id);
+            string qualified = VoiceId.ForBlueTts(id).ToString();
+            string prec = _config.PrecisionFor(qualified);
+            bool isDefault = defEngine == VoiceEngine.BlueTts
+                && string.Equals(def.Bare, id, StringComparison.OrdinalIgnoreCase);
+            bool isCloned = entry is null && _config.BlueTtsVoices.IsClonedVoice(id);
+            int ramMb = blueTtsCatalog?.EstimatedRamMb(prec) ?? EngineCapabilities.BlueTts.EstimatedRamMb(prec);
+
+            installed.Add(new VoiceEntry(
+                Id: qualified,
+                Engine: EngineCapabilities.BlueTts.Key,
+                Name: entry?.Name ?? (isCloned ? $"{id} (cloned)" : id),
+                Installed: true,
+                IsDefault: isDefault,
+                LanguageCode: hasBlueTtsHebrew ? "he_IL" : "en_US",
+                Language: hasBlueTtsHebrew
+                    ? "Hebrew / English / ES / IT / DE / RU"
+                    : "English / ES / IT / DE / RU (Hebrew optional)",
+                SampleRate: entry?.SampleRate ?? BlueTtsAssets.SampleRate,
+                Bytes: blueTtsInstaller.BytesOnDisk(id),
+                Licence: entry?.Licence.Name ?? (isCloned ? "Local cloned voice" : "MIT + OpenRAIL-M vocoder"),
+                LicenceClass: entry?.Licence.Class ?? (isCloned ? "local" : "openrail-m"),
+                LicenceUrl: entry?.Licence.Url,
+                EstimatedRamMb: ramMb));
+        }
+        string blueDir = BlueTtsAssets.DirectoryFor(_config.ModelsRoot);
+        bool hasRealBlueTtsMarker = File.Exists(Path.Combine(blueDir, BlueTtsAssets.TextEncoderFileName))
+                                    || File.Exists(Path.Combine(blueDir, BlueTtsAssets.DurationPredictorFileName))
+                                    || File.Exists(Path.Combine(blueDir, BlueTtsAssets.VectorEstimatorInt8FileName))
+                                    || File.Exists(Path.Combine(blueDir, BlueTtsAssets.VectorEstimatorFp32FileName))
+                                    || File.Exists(Path.Combine(blueDir, BlueTtsAssets.VocoderFileName));
+        if (!hasRealBlueTtsMarker)
+            AppendInstalledEngineVoices(installed, VoiceEngine.BlueTts, "bluetts", ["*.json", "*.bin"], "MIT", "mit", def, defEngine, installedBlueTtsSet);
 
         var available = new List<VoiceEntry>();
         if (catalog is null)
@@ -374,13 +438,40 @@ public sealed partial class DaemonServer
             }
         }
 
+        if (blueTtsCatalog is not null)
+        {
+            foreach (var v in blueTtsCatalog.Voices)
+            {
+                if (installedBlueTtsSet.Contains(v.Id)) continue;
+                string qualified = v.Qualified().ToString();
+                string prec = _config.PrecisionFor(qualified);
+                available.Add(new VoiceEntry(
+                    Id: qualified,
+                    Engine: EngineCapabilities.BlueTts.Key,
+                    Name: v.Name,
+                    Installed: false,
+                    IsDefault: false,
+                    LanguageCode: "en_US",
+                    Language: "Multilingual (EN / HE / ES / IT / DE / RU)",
+                    SampleRate: v.SampleRate,
+                    Bytes: blueTtsCatalog.EstimatedDownloadBytes(v, modelsRoot: _config.ModelsRoot, precision: prec, includeHebrew: false),
+                    Licence: v.Licence.Name,
+                    LicenceClass: v.Licence.Class,
+                    LicenceUrl: v.Licence.Url,
+                    EstimatedRamMb: blueTtsCatalog.EstimatedRamMb(prec)));
+            }
+        }
+
+        bool reportBlueTtsPacks = blueTtsCatalog is not null || installedBlueTtsIds.Count > 0 || hasRealBlueTtsMarker;
         return new Response
         {
             Ok = true,
             Voices = new VoicesPayload(
                 installed, available, installer.StoreRoot,
                 catalog?.Source?.Revision,
-                notes.Count > 0 ? notes : null),
+                notes.Count > 0 ? notes : null,
+                BlueTtsHebrewInstalled: reportBlueTtsPacks ? _config.BlueTtsVoices.HasHebrewPack : null,
+                BlueTtsClonerInstalled: reportBlueTtsPacks ? _config.BlueTtsVoices.HasReferenceEncoder : null),
         };
     }
 
@@ -484,6 +575,11 @@ public sealed partial class DaemonServer
             await InstallPhononVoiceAsync(writer, request, wanted, token);
             return;
         }
+        if (wanted.Engine == VoiceEngine.BlueTts)
+        {
+            await InstallBlueTtsVoiceAsync(writer, request, wanted, token);
+            return;
+        }
         if (!wanted.MayBePiper)
         {
             await WriteAsync(writer, Response.Fail(
@@ -492,7 +588,7 @@ public sealed partial class DaemonServer
         }
 
         // Unqualified ids check Piper first (preserving existing behavior), then fall back
-        // to Kokoro and Phonon catalogs when no Piper voice matches.
+        // to Kokoro, Phonon, and BlueTTS catalogs when no Piper voice matches.
         if (wanted.Engine == VoiceEngine.Unspecified
             && Catalog()?.Find(wanted.Bare) is null)
         {
@@ -504,6 +600,11 @@ public sealed partial class DaemonServer
             if (PhononCatalogInstance()?.Find(wanted.Bare) is not null)
             {
                 await InstallPhononVoiceAsync(writer, request, VoiceId.ForPhonon(wanted.Bare), token);
+                return;
+            }
+            if (BlueTtsCatalogInstance()?.Find(wanted.Bare) is not null)
+            {
+                await InstallBlueTtsVoiceAsync(writer, request, VoiceId.ForBlueTts(wanted.Bare), token);
                 return;
             }
         }
@@ -830,6 +931,344 @@ public sealed partial class DaemonServer
         }
     }
 
+    private async Task InstallBlueTtsVoiceAsync(StreamWriter writer, Request request, VoiceId wanted, CancellationToken token)
+    {
+        if (BlueTtsCatalogInstance() is not { } catalog)
+        {
+            await WriteAsync(writer, Response.Fail(
+                $"no {BlueTtsCatalog.FileName} beside {LinuxDataPaths.BaseDir} — " +
+                "this install has no BlueTTS catalog to download from"));
+            return;
+        }
+
+        string bareLower = wanted.Bare.Trim().ToLowerInvariant();
+        string? packId = bareLower switch
+        {
+            "hebrew" or "renikud" or "bluetts-hebrew" => BlueTtsCatalog.HebrewDependencyId,
+            "cloner" or "reference_encoder" or "bluetts-cloner" => BlueTtsCatalog.ClonerDependencyId,
+            "fp32" or "bluetts-fp32" => BlueTtsCatalog.Fp32DependencyId,
+            "int8" or "bluetts-int8" => BlueTtsCatalog.Int8DependencyId,
+            _ => null,
+        };
+
+        if (packId is not null)
+        {
+            if (!catalog.SharedDependencies.TryGetValue(packId, out var pack))
+            {
+                await WriteAsync(writer, Response.Fail($"BlueTTS catalog does not declare pack '{packId}'."));
+                return;
+            }
+
+            string packLabel = VoiceId.ForBlueTts(wanted.Bare).ToString();
+            if (request.AcceptLicence != true)
+            {
+                await WriteAsync(writer, Response.Fail(
+                    $"{pack.Name} ({FormatBytesShort(pack.Bytes)}) is licensed \"{pack.Licence.Name}\"" +
+                    (string.IsNullOrWhiteSpace(pack.Licence.Url) ? "" : $" ({pack.Licence.Url})") +
+                    ". Re-send with acceptLicence to download it."));
+                return;
+            }
+
+            if (Interlocked.CompareExchange(ref _installing, 1, 0) != 0)
+            {
+                await WriteAsync(writer, Response.Fail("a voice install is already running"));
+                return;
+            }
+
+            try
+            {
+                var installer = BlueTtsInstaller();
+                var writeLock = new object();
+                var log = CreateInstallLogProgress(writer, writeLock, packLabel);
+                var bytes = CreateInstallByteProgress(writer, writeLock, packLabel);
+
+                long missingBytes = catalog.MissingDependencyBytes(packId, _config.ModelsRoot);
+                Log($"voice install: {packLabel} ({FormatBytesShort(missingBytes)}, {pack.Licence.Name})");
+
+                VoiceInstallResult result;
+                try
+                {
+                    result = packId switch
+                    {
+                        BlueTtsCatalog.HebrewDependencyId => await installer.InstallHebrewPackAsync(catalog, log, bytes, token),
+                        BlueTtsCatalog.ClonerDependencyId => await installer.InstallClonerAsync(catalog, log, bytes, token),
+                        _ => await installer.InstallSharedPackAsync(catalog, packId, log, bytes, token),
+                    };
+                }
+                catch (OperationCanceledException)
+                {
+                    Log($"voice install: {packLabel} cancelled");
+                    WriteLocked(writer, writeLock, Response.Fail($"{packLabel} install cancelled"));
+                    return;
+                }
+
+                if (!result.Ok)
+                {
+                    Log($"voice install: {result.Message}");
+                    WriteLocked(writer, writeLock, new Response
+                    {
+                        Ok = false,
+                        Error = result.Message,
+                        Voice = new VoiceActionPayload(packLabel, false, result.Path, result.Message),
+                    });
+                    return;
+                }
+
+                _engines?.InvalidateStores();
+                _config.BlueTtsVoices.Invalidate();
+                Log($"voice install: {result.Message}");
+
+                WriteLocked(writer, writeLock, new Response
+                {
+                    Ok = true,
+                    Voice = new VoiceActionPayload(packLabel, true, result.Path, result.Message),
+                });
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _installing, 0);
+            }
+            return;
+        }
+
+        if (catalog.Find(wanted.Bare) is not { } voice)
+        {
+            await WriteAsync(writer, Response.Fail(
+                $"'{wanted.Bare}' is not in the BlueTTS catalog. `vst-ctl voices` lists what is."));
+            return;
+        }
+
+        if (request.AcceptLicence != true)
+        {
+            await WriteAsync(writer, Response.Fail(
+                $"{voice.Qualified()} is licensed \"{voice.Licence.Name}\"" +
+                (string.IsNullOrWhiteSpace(voice.Licence.Url) ? "" : $" ({voice.Licence.Url})") +
+                ". Re-send with acceptLicence to download it."));
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _installing, 1, 0) != 0)
+        {
+            await WriteAsync(writer, Response.Fail("a voice install is already running"));
+            return;
+        }
+
+        try
+        {
+            var installer = BlueTtsInstaller();
+            string qualifiedId = voice.Qualified().ToString();
+            string precision;
+            lock (_configGate) precision = _config.PrecisionFor(qualifiedId);
+            bool includeHebrew = !string.IsNullOrWhiteSpace(request.Language)
+                && string.Equals(BlueTtsAssets.NormalizeModelLanguage(request.Language), "he", StringComparison.OrdinalIgnoreCase);
+
+            var writeLock = new object();
+            var log = CreateInstallLogProgress(writer, writeLock, qualifiedId);
+            var bytes = CreateInstallByteProgress(writer, writeLock, qualifiedId);
+
+            long downloadBytes = catalog.EstimatedDownloadBytes(
+                voice, modelsRoot: _config.ModelsRoot, precision: precision, includeHebrew: includeHebrew);
+            Log($"voice install: {qualifiedId} ({FormatBytesShort(downloadBytes)}, {precision}" +
+                $"{(includeHebrew ? ", +hebrew" : "")}, {voice.Licence.Name})");
+
+            VoiceInstallResult result;
+            try
+            {
+                result = await installer.InstallAsync(
+                    voice, catalog, log: log, bytes: bytes, ct: token,
+                    precision: precision, includeHebrew: includeHebrew);
+            }
+            catch (OperationCanceledException)
+            {
+                Log($"voice install: {qualifiedId} cancelled");
+                WriteLocked(writer, writeLock, Response.Fail($"{qualifiedId} install cancelled"));
+                return;
+            }
+
+            if (!result.Ok)
+            {
+                Log($"voice install: {result.Message}");
+                WriteLocked(writer, writeLock, new Response
+                {
+                    Ok = false,
+                    Error = result.Message,
+                    Voice = new VoiceActionPayload(qualifiedId, false, result.Path, result.Message),
+                });
+                return;
+            }
+
+            _engines?.InvalidateStores();
+            _config.BlueTtsVoices.Invalidate();
+            Log($"voice install: {result.Message}");
+
+            WriteLocked(writer, writeLock, new Response
+            {
+                Ok = true,
+                Voice = new VoiceActionPayload(qualifiedId, true, result.Path, result.Message),
+            });
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _installing, 0);
+        }
+    }
+
+    private async Task VoiceCloneAsync(StreamWriter writer, Request request, CancellationToken token)
+    {
+        RefreshConfig(force: false);
+
+        if (string.IsNullOrWhiteSpace(request.Voice))
+        {
+            await WriteAsync(writer, Response.Fail("voice clone needs a target voice name"));
+            return;
+        }
+
+        var wanted = VoiceId.Parse(request.Voice);
+        if (wanted.Engine is not (VoiceEngine.Unspecified or VoiceEngine.BlueTts))
+        {
+            await WriteAsync(writer, Response.Fail("offline voice cloning is supported for BlueTTS voices only"));
+            return;
+        }
+
+        string bare = wanted.Bare.Trim();
+        if (!StorePath.IsSafeVoiceId(bare)
+            || bare.ToLowerInvariant() is "hebrew" or "renikud" or "cloner" or "reference_encoder"
+                or "fp32" or "int8" or "bluetts-hebrew" or "bluetts-cloner" or "bluetts-fp32" or "bluetts-int8")
+        {
+            await WriteAsync(writer, Response.Fail(
+                $"'{bare}' is not a valid voice name (use letters, digits, hyphens, or underscores)."));
+            return;
+        }
+
+        if (BlueTtsCatalogInstance()?.Find(bare) is not null)
+        {
+            await WriteAsync(writer, Response.Fail(
+                $"'{bare}' is a built-in BlueTTS voice name — pick a distinct custom name so the built-in voice is not overwritten."));
+            return;
+        }
+
+        string wavPath = request.Text?.Trim() ?? "";
+        if (wavPath.Length == 0)
+        {
+            await WriteAsync(writer, Response.Fail(
+                "reference WAV file not found: ''. Supply a local 8–10 s WAV clip."));
+            return;
+        }
+
+        try
+        {
+            BlueTtsVoiceCloner.ValidateReferenceFile(wavPath);
+        }
+        catch (FileNotFoundException)
+        {
+            await WriteAsync(writer, Response.Fail(
+                $"reference WAV file not found: '{wavPath}'. Supply a local 8–10 s WAV clip."));
+            return;
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or ArgumentException)
+        {
+            await WriteAsync(writer, Response.Fail(ex.Message));
+            return;
+        }
+
+        if (!_config.BlueTtsVoices.HasAnyModel)
+        {
+            await WriteAsync(writer, Response.Fail(
+                "BlueTTS core models are not installed yet — install any BlueTTS voice first (e.g. `vst-ctl voice install bluetts:adam --accept-licence`)."));
+            return;
+        }
+
+        bool needsClonerDownload = !BlueTtsAssets.HasReferenceEncoder(_config.ModelsRoot);
+        BlueTtsCatalog? catalog = null;
+        if (needsClonerDownload)
+        {
+            catalog = BlueTtsCatalogInstance();
+            if (catalog is null || !catalog.SharedDependencies.TryGetValue(BlueTtsCatalog.ClonerDependencyId, out var clonerPack))
+            {
+                await WriteAsync(writer, Response.Fail(
+                    $"no {BlueTtsCatalog.FileName} cloner entry beside {LinuxDataPaths.BaseDir} — cannot download reference_encoder.onnx."));
+                return;
+            }
+
+            if (request.AcceptLicence != true)
+            {
+                await WriteAsync(writer, Response.Fail(
+                    $"BlueTTS voice cloning requires downloading {clonerPack.Name} ({FormatBytesShort(clonerPack.Bytes)}), " +
+                    $"licensed \"{clonerPack.Licence.Name}\"" +
+                    (string.IsNullOrWhiteSpace(clonerPack.Licence.Url) ? "" : $" ({clonerPack.Licence.Url})") +
+                    ". Re-send with acceptLicence to download it."));
+                return;
+            }
+        }
+
+        if (Interlocked.CompareExchange(ref _installing, 1, 0) != 0)
+        {
+            await WriteAsync(writer, Response.Fail("a voice install or clone is already running"));
+            return;
+        }
+
+        string qualifiedId = VoiceId.ForBlueTts(bare).ToString();
+        var writeLock = new object();
+        try
+        {
+            var log = CreateInstallLogProgress(writer, writeLock, qualifiedId);
+            var bytes = CreateInstallByteProgress(writer, writeLock, qualifiedId);
+
+            if (needsClonerDownload && catalog is not null)
+            {
+                Log($"voice clone: downloading reference_encoder.onnx for {qualifiedId}");
+                var dl = await BlueTtsInstaller().InstallClonerAsync(catalog, log, bytes, token);
+                if (!dl.Ok)
+                {
+                    Log($"voice clone: {dl.Message}");
+                    WriteLocked(writer, writeLock, Response.Fail(dl.Message));
+                    return;
+                }
+            }
+
+            log.Report($"Extracting BlueTTS voice style for {qualifiedId} from {Path.GetFileName(wavPath)}…");
+            int threads = Execution.Threads;
+            var cloned = await Task.Run(
+                () => BlueTtsVoiceCloner.CloneFromWav(
+                    _config.ModelsRoot, wavPath, bare,
+                    provider: ExecutionProviders.Cpu,
+                    intraOpThreads: threads,
+                    cancellationToken: token),
+                token);
+
+            _engines?.InvalidateStores();
+            _config.BlueTtsVoices.Invalidate();
+
+            string msg = $"{qualifiedId} cloned from {Path.GetFileName(wavPath)} ({cloned.SourceDurationSeconds:0.1} s, {cloned.SourceSampleRate / 1000.0:0.#} kHz)";
+            Log($"voice clone: {msg}");
+
+            WriteLocked(writer, writeLock, new Response
+            {
+                Ok = true,
+                Voice = new VoiceActionPayload(qualifiedId, true, cloned.OutputPath, msg),
+            });
+        }
+        catch (OperationCanceledException)
+        {
+            Log($"voice clone: {qualifiedId} cancelled");
+            WriteLocked(writer, writeLock, Response.Fail($"{qualifiedId} voice clone cancelled"));
+        }
+        catch (Exception ex) when (ex is ArgumentException or FileNotFoundException or InvalidDataException or IOException)
+        {
+            Log($"voice clone: {qualifiedId} failed — {ex.Message}");
+            WriteLocked(writer, writeLock, Response.Fail(ex.Message));
+        }
+        catch (Exception ex)
+        {
+            Log($"voice clone: {qualifiedId} failed — {ex.GetType().Name}: {ex.Message}");
+            WriteLocked(writer, writeLock, Response.Fail($"voice clone failed: {ex.Message}"));
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _installing, 0);
+        }
+    }
+
     private static InlineProgress<string> CreateInstallLogProgress(
         StreamWriter writer, object writeLock, string voiceId) =>
         new(line =>
@@ -906,11 +1345,16 @@ public sealed partial class DaemonServer
                     else if (PhononInstaller().IsInstalled(wanted.Bare)
                              || (PhononAssets.VoicePathFor(_config.ModelsRoot, wanted.Bare) is { } pp && File.Exists(pp)))
                         targetEngine = VoiceEngine.Phonon;
+                    else if (BlueTtsInstaller().IsInstalled(wanted.Bare)
+                             || (StorePath.IsSafeVoiceId(wanted.Bare)
+                                 && StorePath.Under(BlueTtsAssets.VoicesDirectoryFor(_config.ModelsRoot), wanted.Bare + ".json") is { } bp
+                                 && File.Exists(bp)))
+                        targetEngine = VoiceEngine.BlueTts;
                     else
                         targetEngine = VoiceEngine.Piper;
                 }
 
-                if (targetEngine is not (VoiceEngine.Piper or VoiceEngine.Kokoro or VoiceEngine.Phonon))
+                if (targetEngine is not (VoiceEngine.Piper or VoiceEngine.Kokoro or VoiceEngine.Phonon or VoiceEngine.BlueTts))
                 {
                     return Response.Fail(
                         $"'{request.Voice.Trim()}' is a {EngineCapabilities.For(targetEngine).DisplayName} voice and cannot be removed with voice remove.");
@@ -932,6 +1376,10 @@ public sealed partial class DaemonServer
                 else if (targetEngine == VoiceEngine.Phonon)
                 {
                     reply = RemovePhononVoiceLocked(request, wanted, def, defEngine);
+                }
+                else if (targetEngine == VoiceEngine.BlueTts)
+                {
+                    reply = RemoveBlueTtsVoiceLocked(request, wanted, def, defEngine);
                 }
                 else
                 {
@@ -1101,6 +1549,65 @@ public sealed partial class DaemonServer
             }
             _engines?.InvalidateStores();
             _config.PhononVoices.Invalidate();
+            _engines?.UnloadVoice(qualifiedId, unloadSharedSlot: noneLeft);
+            Log($"voice remove: {result.Message}");
+        }
+
+        return new Response
+        {
+            Ok = result.Ok,
+            Error = result.Ok ? null : result.Message,
+            Voice = new VoiceActionPayload(qualifiedId, false, result.Path, result.Message),
+        };
+    }
+
+    private Response RemoveBlueTtsVoiceLocked(Request request, VoiceId wanted, VoiceId def, VoiceEngine defEngine)
+    {
+        var installer = BlueTtsInstaller();
+        string qualifiedId = VoiceId.ForBlueTts(wanted.Bare).ToString();
+        string? voicePath = StorePath.IsSafeVoiceId(wanted.Bare)
+            ? StorePath.Under(BlueTtsAssets.VoicesDirectoryFor(_config.ModelsRoot), wanted.Bare + ".json")
+            : null;
+        if (voicePath is null || !File.Exists(voicePath))
+            return Response.Fail($"'{qualifiedId}' is not installed");
+
+        if (defEngine == VoiceEngine.BlueTts
+            && string.Equals(def.Bare, wanted.Bare, StringComparison.OrdinalIgnoreCase)
+            && !(request.Force ?? false))
+        {
+            return Response.Fail(
+                $"'{qualifiedId}' is the configured default voice — choose another voice first, " +
+                "or re-send with force.");
+        }
+
+        bool isLastVoice = installer.Installed()
+            .All(v => string.Equals(v, wanted.Bare, StringComparison.OrdinalIgnoreCase));
+
+        if (_engines?.IsRendering(qualifiedId) == true
+            || _engines?.ActiveEngine == VoiceEngine.BlueTts
+            && _engines.ActiveVoice is { } speaking
+            && string.Equals(speaking, wanted.Bare, StringComparison.OrdinalIgnoreCase)
+            && _session.State != SpeechState.Idle
+            || (isLastVoice && (_engines?.IsEngineRendering(VoiceEngine.BlueTts) == true
+                                || (_engines?.ActiveEngine == VoiceEngine.BlueTts && _session.State != SpeechState.Idle))))
+        {
+            return Response.Fail($"'{qualifiedId}' is speaking right now — stop it first");
+        }
+
+        _engines?.UnloadVoice(qualifiedId, unloadSharedSlot: isLastVoice);
+        var result = installer.Remove(wanted.Bare);
+        if (result.Ok)
+        {
+            bool noneLeft = installer.Installed().Count == 0;
+            if (noneLeft)
+            {
+                string cacheDir = OptCacheManager.CacheDirectoryFor(_config.ModelsRoot);
+                OptCacheManager.PurgeOwner(cacheDir, "bluetts-int8");
+                OptCacheManager.PurgeOwner(cacheDir, "bluetts-fp32");
+                OptCacheManager.PurgeOwner(cacheDir, "bluetts-renikud");
+            }
+            _engines?.InvalidateStores();
+            _config.BlueTtsVoices.Invalidate();
             _engines?.UnloadVoice(qualifiedId, unloadSharedSlot: noneLeft);
             Log($"voice remove: {result.Message}");
         }

@@ -12,12 +12,13 @@
 <component type="desktop-application">
   <id>io.github.hananel_hazan.VibeSuperTonic</id>
   <metadata_license>CC0-1.0</metadata_license>
-  <!-- The source is MIT. The packages bundle espeak-ng, which makes each
-       package as a whole GPL-3.0-or-later; see LICENSE-PHONEMIZER.txt. The
-       snap and the Flatpak, whose store pages this file feeds, also bundle an
-       LGPL ffmpeg and LAME (LICENSE-FFMPEG.txt), so the string matches the
-       snap's. The tarball and the AppImage carry no ffmpeg. -->
-  <project_license>MIT AND GPL-3.0-or-later AND LGPL-2.1-or-later AND LGPL-2.0-or-later</project_license>
+  <!-- The source is MIT. The packages bundle polyg2p (Apache-2.0,
+       LICENSE-POLYG2P.txt) and espeak-ng, which makes each package as a whole
+       GPL-3.0-or-later (LICENSE-PHONEMIZER.txt). The snap and the Flatpak,
+       whose store pages this file feeds, also bundle an LGPL ffmpeg and LAME
+       (LICENSE-FFMPEG.txt), so the string matches the snap's. The tarball and
+       the AppImage carry no ffmpeg. -->
+  <project_license>MIT AND Apache-2.0 AND GPL-3.0-or-later AND LGPL-2.1-or-later AND LGPL-2.0-or-later</project_license>
 
   <name>VibeSuperTonic</name>
   <summary>Private, offline text to speech (TTS): reads selected text aloud</summary>

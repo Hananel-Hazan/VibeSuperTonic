@@ -161,21 +161,23 @@ public sealed record PhononOptions(
 /// Per-utterance options for BlueTTS V3 (multilingual EN/HE/ES/IT/DE/RU/YI, 44.1 kHz, MIT + Apache 2.0).
 /// </summary>
 /// <param name="VoiceId">BlueTTS voice key (built-in or local cloned voice).</param>
-/// <param name="Language">Primary utterance language code (e.g. <c>he</c>, <c>en</c>, <c>yi</c>).</param>
-/// <param name="TotalStep">Flow-matching / diffusion step count (default 10).</param>
-/// <param name="Speed">Model-side speed multiplier (combined with per-language calibration).</param>
-/// <param name="CfgScale">Classifier-free guidance scale (default 1.0).</param>
+/// <param name="Language">Primary utterance language code (e.g. <c>he</c>, <c>en</c>, <c>es</c>, <c>it</c>, <c>de</c>, <c>ru</c>).</param>
+/// <param name="TotalStep">Flow-matching / diffusion step count (BlueV3 release default 8).</param>
+/// <param name="Speed">Model-side speed multiplier (combined with per-language voice calibration).</param>
+/// <param name="CfgScale">Classifier-free guidance scale (BlueV3 release default 4.0).</param>
 /// <param name="AllowInlineCodeSwitch">
 /// When true, <c>BlueTtsSynthesizer</c> handles inline Latin spans inside Hebrew runs
 /// internally without injecting markup tags into <c>SentenceChunker</c> or <c>BoundaryPlanner</c>.
 /// </param>
 /// <param name="SilenceSeconds">Silence appended between internally split sub-chunks.</param>
+/// <param name="Seed">Optional deterministic noise seed for parity and regression testing.</param>
 public sealed record BlueTtsOptions(
     string VoiceId,
     string Language = "en",
-    int TotalStep = 10,
+    int TotalStep = 8,
     float Speed = 1.0f,
-    float CfgScale = 1.0f,
+    float CfgScale = 4.0f,
     bool AllowInlineCodeSwitch = false,
-    float SilenceSeconds = 0.3f)
+    float SilenceSeconds = 0.1f,
+    int? Seed = null)
     : SynthesisOptions(VoiceId, SilenceSeconds);

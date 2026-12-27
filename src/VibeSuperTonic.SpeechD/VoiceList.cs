@@ -150,7 +150,8 @@ internal static class VoiceList
         IReadOnlyList<string> supertonicLanguages,
         IReadOnlyList<string>? kokoroVoiceIds,
         IReadOnlyList<string>? phononVoiceIds,
-        IReadOnlyList<string>? blueTtsVoiceIds)
+        IReadOnlyList<string>? blueTtsVoiceIds,
+        bool blueTtsHebrewInstalled = true)
     {
         var rows = new List<SpeechdVoice>();
 
@@ -246,7 +247,9 @@ internal static class VoiceList
 
         if (blueTtsVoiceIds is { Count: > 0 })
         {
-            string[] blueLangs = ["he", "en", "es", "it", "de", "ru", "yi"];
+            string[] blueLangs = blueTtsHebrewInstalled
+                ? ["he", "en", "es", "it", "de", "ru", "yi"]
+                : ["en", "es", "it", "de", "ru"];
             foreach (string lang in blueLangs)
             {
                 int rank = 0;

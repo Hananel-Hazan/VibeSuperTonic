@@ -254,9 +254,9 @@ public static class EngineCapabilities
         SupportsInlineCodeSwitch: true,
         DefaultPrecision64Bit: PrecisionInt8,
         DefaultPrecision32Bit: PrecisionInt8,
-        EstimatedRamMbFp32: 750,
-        EstimatedRamMbInt8: 480,
-        DefaultSteps: 10);
+        EstimatedRamMbFp32: 720,
+        EstimatedRamMbInt8: 475,
+        DefaultSteps: 8);
 
     public static readonly IReadOnlyList<EngineDescriptor> All =
         [Supertonic, Piper, Kokoro, Phonon, BlueTts];

@@ -172,9 +172,9 @@ if (-not (Test-Path "$root\models-manifest.json")) {
     throw "models-manifest.json not found at $root — the Status tab fetches and verifies the models against it"
 }
 Copy-Item "$root\models-manifest.json" "$staging\models-manifest.json"
-foreach ($cat in @("kokoro-voices.json", "phonon-voices.json")) {
+foreach ($cat in @("kokoro-voices.json", "phonon-voices.json", "bluetts-voices.json")) {
     if (-not (Test-Path "$root\$cat")) {
-        throw "$cat not found at $root — required for on-demand Kokoro/Phonon voice downloads"
+        throw "$cat not found at $root — required for on-demand Kokoro/Phonon/BlueTTS voice downloads"
     }
     Copy-Item "$root\$cat" "$staging\$cat"
 }
@@ -206,6 +206,13 @@ verified against pinned SHA-256 hashes.
 3. Phonon 31M Streaming English (Apache-2.0)
    Downloaded on demand via phonon-voices.json (onnx-community/phonon-31m-en-ONNX
    and gradium/phonon-voices, Apache-2.0).
+
+4. BlueTTS V3 Multilingual & Voice Cloning (MIT + OpenRAIL-M vocoder + CC BY 4.0 voices)
+   Downloaded on demand via bluetts-voices.json (notmax123/BlueV3-onnx). Acoustic
+   ONNX graphs and optional reference_encoder.onnx are MIT; vocoder.onnx is
+   BigScience OpenRAIL-M; 15 built-in voices are CC BY 4.0; polyg2p_data_nolex is
+   Apache-2.0 / BSD-2-Clause / MIT; optional RenikudPlus Hebrew G2P (model_int8.onnx)
+   is Apache-2.0 with CC BY 4.0 attribution.
 "@ | Out-File "$staging\LICENSE-MODELS.txt" -Encoding utf8
 
 # Brief plain-text install instructions for users who don't read the README

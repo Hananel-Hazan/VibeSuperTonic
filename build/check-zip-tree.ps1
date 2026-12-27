@@ -60,7 +60,7 @@ if (-not (Test-Path -LiteralPath $manifest)) {
     }
 }
 
-foreach ($catName in @('kokoro-voices.json', 'phonon-voices.json')) {
+foreach ($catName in @('kokoro-voices.json', 'phonon-voices.json', 'bluetts-voices.json')) {
     $catPath = Join-Path $Tree $catName
     if (-not (Test-Path -LiteralPath $catPath)) {
         Fail "$catName is missing from the tree"

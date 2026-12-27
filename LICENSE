@@ -55,3 +55,17 @@ Optional Kokoro pronunciation lexicons (hexgrad/misaki under Apache-2.0,
 mozillazg/pinyin-data & phrase-pinyin-data under MIT, and
 davidluzgouveia/kanji-data under MIT) are also downloaded on demand under their
 respective permissive licenses.
+
+Optional BlueTTS V3 (notmax123/BlueV3-onnx) weights and voices are NOT
+redistributed in this repository or release archives; they download on demand
+via bluetts-voices.json (core graphs and reference_encoder.onnx under MIT,
+vocoder.onnx fine-tuned from Supertonic-3 under BigScience OpenRAIL-M, 15
+built-in voices under CC BY 4.0, and permissive polyg2p_data_nolex/ tables
+under Apache-2.0 / BSD-2-Clause CMUdict / MIT RUAccent — zero CC-BY-SA
+lexicons). The thin Rust C-ABI wrapper in build/polyg2p-ffi/ wraps
+maxmelichov/polyg2p under the Apache License 2.0 (see LICENSE-POLYG2P.txt in
+release archives). The pure-C# Hebrew RenikudPlus frontend in
+src/VibeSuperTonic.Onnx.Shared/BlueTts/RenikudPlusPhonemizer.cs is adapted and
+ported to C# from maxmelichov/RenikudPlus (CC BY 4.0 / Apache-2.0), and the
+optional RenikudPlus ONNX model (notmax123/RenikudPlus model_int8.onnx,
+Apache-2.0) downloads on demand only when Hebrew BlueTTS is used.

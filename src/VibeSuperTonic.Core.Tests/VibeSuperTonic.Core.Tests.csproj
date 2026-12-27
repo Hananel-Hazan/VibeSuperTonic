@@ -48,6 +48,8 @@
           CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\..\phonon-voices.json" Link="Resources\phonon-voices.json"
           CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\bluetts-voices.json" Link="Resources\bluetts-voices.json"
+          CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

@@ -222,7 +222,7 @@ public class EngineRegistry : IStreamingSynthesizer
         public required int SampleRate { get; init; }
         public required int EstimatedRamMb { get; init; }
         public required bool OwnedByRegistry { get; init; }
-        public required bool UsesExternalResource { get; init; }
+        public required bool UsesExternalResource { get; set; }
         public required string Precision { get; init; }
         public long LastUsedMs;
     }
@@ -366,11 +366,41 @@ public class EngineRegistry : IStreamingSynthesizer
     public void InvalidateStores()
     {
         IEngineProvider[] providers;
-        lock (_gate) providers = _providers.Values.ToArray();
+        (string SlotKey, VoiceEngine Engine, string? BareVoice)[] slotSnapshots;
+        lock (_gate)
+        {
+            providers = _providers.Values.ToArray();
+            slotSnapshots = _slots.Values
+                .Select(s => (s.SlotKey, s.Engine, s.BareVoice))
+                .ToArray();
+        }
         foreach (var p in providers) p.InvalidateStore();
+
+        // Refresh UsesExternalResource off-gate (e.g. bluetts:hebrew installed while
+        // bluetts:int8 is already warm) and apply atomically under _gate.
+        var refreshed = new List<(string SlotKey, bool UsesExternal)>(slotSnapshots.Length);
+        foreach (var snap in slotSnapshots)
+        {
+            IEngineProvider? prov = null;
+            foreach (var p in providers)
+            {
+                if (p.Engine == snap.Engine) { prov = p; break; }
+            }
+            if (prov is not null)
+                refreshed.Add((snap.SlotKey, prov.UsesExternalResource(new VoiceId(snap.Engine, snap.BareVoice ?? ""))));
+        }
+
         // Bump generation INSIDE _gate AFTER invalidation so any concurrent cold load
         // committing under _gate sees the mutation atomically and re-checks OwnsVoice off-gate.
-        lock (_gate) Interlocked.Increment(ref _storeMutationGeneration);
+        lock (_gate)
+        {
+            foreach (var (slotKey, usesExt) in refreshed)
+            {
+                if (_slots.TryGetValue(slotKey, out var slot))
+                    slot.UsesExternalResource = usesExt;
+            }
+            Interlocked.Increment(ref _storeMutationGeneration);
+        }
     }
 
     /// <summary>Which engine is currently active, as its canonical lowercase key.</summary>
@@ -688,6 +718,14 @@ public class EngineRegistry : IStreamingSynthesizer
             return SelectSupertonic(requestedId, pin, out lease);
         }
 
+        bool hasWarm;
+        lock (_gate)
+        {
+            if (_disposed)
+                return new Selection(false, 0, "the engine registry has been shut down");
+            hasWarm = _slots.ContainsKey(targetSlotKey);
+        }
+
         ISynthesizer? busyCurrent = null;
         int busyCachedRate = 0;
         List<ExternalUnloadRequest>? externalsToUnload = null;
@@ -695,6 +733,7 @@ public class EngineRegistry : IStreamingSynthesizer
         Selection? fastResult = null;
         try
         {
+            bool? dynamicUsesExternal = hasWarm ? provider.UsesExternalResource(effectiveId) : null;
             lock (_gate)
             {
                 if (_disposed)
@@ -706,7 +745,8 @@ public class EngineRegistry : IStreamingSynthesizer
                     fastResult = ActivateSlotLocked(
                         warm, provider, effectiveId, pin, out lease,
                         out busyCurrent, out busyCachedRate, out externalsToUnload,
-                        out prevCalToCancel, ref warmOwns);
+                        out prevCalToCancel, ref warmOwns,
+                        usesExternalOverride: dynamicUsesExternal);
                 }
                 else if (_sessionIdle() != SpeechStateProbe.Idle)
                 {
@@ -747,8 +787,16 @@ public class EngineRegistry : IStreamingSynthesizer
             prevCalToCancel = null;
             Selection? racedResult = null;
             long genBeforeLoad;
+            bool hasRacedWarm;
+            lock (_gate)
+            {
+                if (_disposed)
+                    return new Selection(false, 0, "the engine registry has been shut down");
+                hasRacedWarm = _slots.ContainsKey(targetSlotKey);
+            }
             try
             {
+                bool? racedUsesExternal = hasRacedWarm ? provider.UsesExternalResource(effectiveId) : null;
                 lock (_gate)
                 {
                     if (_disposed)
@@ -762,7 +810,8 @@ public class EngineRegistry : IStreamingSynthesizer
                         racedResult = ActivateSlotLocked(
                             raced, provider, effectiveId, pin, out lease,
                             out busyCurrent, out busyCachedRate, out externalsToUnload,
-                            out prevCalToCancel, ref racedOwns);
+                            out prevCalToCancel, ref racedOwns,
+                            usesExternalOverride: racedUsesExternal);
                     }
                     else if (_sessionIdle() != SpeechStateProbe.Idle)
                     {
@@ -1058,13 +1107,17 @@ public class EngineRegistry : IStreamingSynthesizer
         out List<ExternalUnloadRequest>? externalsToUnload,
         out CancellationTokenSource? prevCalibrationToCancel,
         ref bool ownsBuilt,
-        bool insertOnCommit = false)
+        bool insertOnCommit = false,
+        bool? usesExternalOverride = null)
     {
         lease = null;
         busyCurrent = null;
         busyCachedRate = 0;
         externalsToUnload = null;
         prevCalibrationToCancel = null;
+
+        if (usesExternalOverride is { } refreshedExt)
+            slot.UsesExternalResource = refreshedExt;
 
         bool alreadyCurrent = string.Equals(_currentSlotKey, slot.SlotKey, StringComparison.OrdinalIgnoreCase)
                               && ReferenceEquals(_current, slot.Synth);
@@ -1167,6 +1220,16 @@ public class EngineRegistry : IStreamingSynthesizer
     {
         string slotKey = provider.SlotKey(voice, precision);
 
+        bool hasWarmSlot;
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            hasWarmSlot = _slots.ContainsKey(slotKey);
+        }
+
+        // Refresh dynamic external-resource dependency off-gate ONLY when a warm slot exists
+        // (so cold loads only invoke UsesExternalResource after Create()).
+        bool? dynamicUsesExternal = hasWarmSlot ? provider.UsesExternalResource(voice) : null;
         EngineLease? warmLease = null;
         List<ExternalUnloadRequest>? warmExternals = null;
         try
@@ -1176,6 +1239,8 @@ public class EngineRegistry : IStreamingSynthesizer
                 ObjectDisposedException.ThrowIf(_disposed, this);
                 if (_slots.TryGetValue(slotKey, out var existing))
                 {
+                    if (dynamicUsesExternal is { } refreshedExt)
+                        existing.UsesExternalResource = refreshedExt;
                     existing.LastUsedMs = BumpActivityLocked(externalEngine: existing.UsesExternalResource ? existing.Engine : null);
                     if (existing.UsesExternalResource)
                         _retiredExternals.Remove(existing.Engine);

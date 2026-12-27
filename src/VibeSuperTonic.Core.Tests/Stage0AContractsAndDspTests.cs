@@ -889,9 +889,10 @@ public sealed class Stage0AContractsAndDspTests
     public void KnobRanges_validates_v10_knobs_and_engine_aware_checks()
     {
         Assert.Null(KnobRanges.Check("CfgScale", 1.0));
-        Assert.Null(KnobRanges.Check("CfgScale", 3.0));
+        Assert.Null(KnobRanges.Check("CfgScale", 4.0));
+        Assert.Null(KnobRanges.Check("CfgScale", 8.0));
         Assert.NotNull(KnobRanges.Check("CfgScale", 0.4));
-        Assert.NotNull(KnobRanges.Check("CfgScale", 3.1));
+        Assert.NotNull(KnobRanges.Check("CfgScale", 8.1));
 
         Assert.Null(KnobRanges.Check("MaxResidentModelMb", 1500));
         Assert.NotNull(KnobRanges.Check("MaxResidentModelMb", 100));

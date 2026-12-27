@@ -5,6 +5,7 @@ using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Threading;
 using VibeSuperTonic.Core.Models;
+using VibeSuperTonic.Core.Synthesis.BlueTts;
 using VibeSuperTonic.Core.Synthesis.Phonon;
 using VibeSuperTonic.Core.Session;
 using VibeSuperTonic.Core.Ipc;
@@ -420,6 +421,16 @@ public sealed class MainWindow : Window
                                          || File.Exists(PhononAssets.Fp32ModelPathFor(modelsRoot))
                                          || File.Exists(PhononAssets.MimiDecoderPathFor(modelsRoot));
                     if (hasRealMarker && !PhononAssets.HasAnyModelAssets(modelsRoot))
+                        continue;
+                }
+                else if (engineDir == "bluetts")
+                {
+                    bool hasRealMarker = File.Exists(Path.Combine(dir, BlueTtsAssets.TextEncoderFileName))
+                                         || File.Exists(Path.Combine(dir, BlueTtsAssets.DurationPredictorFileName))
+                                         || File.Exists(Path.Combine(dir, BlueTtsAssets.VectorEstimatorInt8FileName))
+                                         || File.Exists(Path.Combine(dir, BlueTtsAssets.VectorEstimatorFp32FileName))
+                                         || File.Exists(Path.Combine(dir, BlueTtsAssets.VocoderFileName));
+                    if (hasRealMarker && !BlueTtsAssets.IsCoreInstalled(modelsRoot))
                         continue;
                 }
 

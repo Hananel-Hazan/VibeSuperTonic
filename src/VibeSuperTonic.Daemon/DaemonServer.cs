@@ -713,6 +713,15 @@ public sealed partial class DaemonServer : IDisposable
                     continue;
                 }
 
+                if (request.Verb == RequestVerb.VoiceClone)
+                {
+                    // Stage 4B offline BlueTTS voice cloning: streams download progress
+                    // when fetching reference_encoder.onnx on demand, then writes the
+                    // final cloned voice reply.
+                    await VoiceCloneAsync(writer, request, token);
+                    continue;
+                }
+
                 if (request.Verb == RequestVerb.Shutdown)
                 {
                     // Answer BEFORE tearing anything down. Cancelling first would
@@ -982,6 +991,9 @@ public sealed partial class DaemonServer : IDisposable
                 // direct call, and answering honestly beats "unsupported verb"
                 // about a verb that exists.
                 return Response.Fail("voice install streams progress and must be sent over a connection");
+
+            case RequestVerb.VoiceClone:
+                return Response.Fail("voice clone streams progress and must be sent over a connection");
 
             case RequestVerb.Shutdown:
                 // Handled in the connection loop, which owns the ordering between

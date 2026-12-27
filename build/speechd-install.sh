@@ -160,7 +160,14 @@ count_voices() {
         for f in "$models"/phonon/voices/*.json; do [[ -f "$f" && ! -f "${f%.json}.bin" ]] && n=$((n + 1)); done
     fi
     has_onnx=0
-    for f in "$models"/bluetts/*.onnx; do [[ -f "$f" ]] && has_onnx=1; done
+    if [[ -f "$models/bluetts/text_encoder.onnx" || -f "$models/bluetts/duration_predictor_style.onnx" || -f "$models/bluetts/vector_estimator.int8.onnx" || -f "$models/bluetts/vector_estimator.onnx" || -f "$models/bluetts/vocoder.onnx" ]]; then
+        if [[ -f "$models/bluetts/text_encoder.onnx" && -f "$models/bluetts/duration_predictor_style.onnx" && -f "$models/bluetts/vocoder.onnx" && -f "$models/bluetts/tts.json" && -f "$models/bluetts/vocab.json" ]] \
+           && { [[ -f "$models/bluetts/vector_estimator.int8.onnx" ]] || [[ -f "$models/bluetts/vector_estimator.onnx" ]]; }; then
+            has_onnx=1
+        fi
+    else
+        for f in "$models"/bluetts/*.onnx; do [[ -f "$f" ]] && has_onnx=1; done
+    fi
     if (( has_onnx )); then
         for f in "$models"/bluetts/voices/*.json; do [[ -f "$f" ]] && n=$((n + 1)); done
         for f in "$models"/bluetts/voices/*.bin; do [[ -f "$f" && ! -f "${f%.bin}.json" ]] && n=$((n + 1)); done

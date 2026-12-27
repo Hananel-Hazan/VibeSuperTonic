@@ -1,5 +1,6 @@
 using VibeSuperTonic.Core.Models;
 using VibeSuperTonic.Core.Synthesis;
+using VibeSuperTonic.Core.Synthesis.BlueTts;
 using VibeSuperTonic.Core.Synthesis.Phonon;
 
 namespace VibeSuperTonic.SpeechD;
@@ -51,7 +52,7 @@ internal sealed class InstalledVoices
     {
         try
         {
-            var (stamp, styles, piperVoices, kokoroVoices, phononVoices, blueTtsVoices) = SnapshotStore();
+            var (stamp, styles, piperVoices, kokoroVoices, phononVoices, blueTtsVoices, blueTtsHebrew) = SnapshotStore();
             lock (_gate)
             {
                 if (_cached is not null && _cachedStamp is not null
@@ -63,7 +64,7 @@ internal sealed class InstalledVoices
                 RebuildCount++;
                 var built = VoiceList.Build(
                     styles, piperVoices, AllSupertonicLanguageCodes,
-                    kokoroVoices, phononVoices, blueTtsVoices);
+                    kokoroVoices, phononVoices, blueTtsVoices, blueTtsHebrew);
                 _cachedStamp = stamp;
                 _cached = built;
                 return built;
@@ -80,7 +81,8 @@ internal sealed class InstalledVoices
         IReadOnlyList<string> PiperVoices,
         IReadOnlyList<string> KokoroVoices,
         IReadOnlyList<string> PhononVoices,
-        IReadOnlyList<string> BlueTtsVoices)
+        IReadOnlyList<string> BlueTtsVoices,
+        bool BlueTtsHebrewInstalled)
         SnapshotStore()
     {
         var entries = new List<(string Path, long Ticks, long Length)>();
@@ -139,19 +141,21 @@ internal sealed class InstalledVoices
         }
         catch { /* unreadable piper directory */ }
 
-        ScanEngineVoices("kokoro", ["*.bin"], entries, kokoro);
-        ScanEngineVoices("phonon", ["*.bin", "*.json"], entries, phonon);
-        ScanEngineVoices("bluetts", ["*.json", "*.bin"], entries, blueTts);
+        ScanEngineVoices("kokoro", ["*.bin"], entries, kokoro, out _);
+        ScanEngineVoices("phonon", ["*.bin", "*.json"], entries, phonon, out _);
+        ScanEngineVoices("bluetts", ["*.json", "*.bin"], entries, blueTts, out bool blueTtsHebrew);
 
-        return (entries.ToArray(), styles, piper, kokoro, phonon, blueTts);
+        return (entries.ToArray(), styles, piper, kokoro, phonon, blueTts, blueTtsHebrew);
     }
 
     private void ScanEngineVoices(
         string folder,
         string[] voicePatterns,
         List<(string Path, long Ticks, long Length)> entries,
-        List<string> target)
+        List<string> target,
+        out bool blueTtsHebrewInstalled)
     {
+        blueTtsHebrewInstalled = true;
         try
         {
             var engineDir = new DirectoryInfo(Path.Combine(_modelsRoot, folder));
@@ -160,6 +164,7 @@ internal sealed class InstalledVoices
             entries.Add((folder + ":", engineDir.LastWriteTimeUtc.Ticks, 0));
             bool hasOnnx = false;
             bool hasRealPhononMarker = false;
+            bool hasRealBlueTtsMarker = false;
             foreach (var f in engineDir.EnumerateFiles("*.onnx").OrderBy(x => x.Name, StringComparer.Ordinal))
             {
                 try
@@ -172,6 +177,15 @@ internal sealed class InstalledVoices
                             || string.Equals(f.Name, PhononAssets.MimiDecoderFileName, StringComparison.OrdinalIgnoreCase)))
                     {
                         hasRealPhononMarker = true;
+                    }
+                    else if (folder == "bluetts"
+                             && (string.Equals(f.Name, BlueTtsAssets.TextEncoderFileName, StringComparison.OrdinalIgnoreCase)
+                                 || string.Equals(f.Name, BlueTtsAssets.DurationPredictorFileName, StringComparison.OrdinalIgnoreCase)
+                                 || string.Equals(f.Name, BlueTtsAssets.VectorEstimatorInt8FileName, StringComparison.OrdinalIgnoreCase)
+                                 || string.Equals(f.Name, BlueTtsAssets.VectorEstimatorFp32FileName, StringComparison.OrdinalIgnoreCase)
+                                 || string.Equals(f.Name, BlueTtsAssets.VocoderFileName, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        hasRealBlueTtsMarker = true;
                     }
                 }
                 catch { /* vanished mid-scan */ }
@@ -199,6 +213,34 @@ internal sealed class InstalledVoices
                     catch { /* vanished mid-scan */ }
                 }
                 engineReady = PhononAssets.HasAnyModelAssets(_modelsRoot);
+            }
+            else if (folder == "bluetts" && hasRealBlueTtsMarker)
+            {
+                // Fold tts.json, vocab.json, and optional renikud/model_int8.onnx into the stamp
+                // so completing a partial BlueTTS install or adding the Hebrew pack invalidates immediately.
+                foreach (string companion in new[]
+                {
+                    BlueTtsAssets.TtsConfigFileName,
+                    BlueTtsAssets.VocabFileName,
+                })
+                {
+                    try
+                    {
+                        var cf = new FileInfo(Path.Combine(engineDir.FullName, companion));
+                        if (cf.Exists)
+                            entries.Add((folder + ":dep:" + cf.Name, cf.LastWriteTimeUtc.Ticks, cf.Length));
+                    }
+                    catch { /* vanished mid-scan */ }
+                }
+                try
+                {
+                    var ren = new FileInfo(BlueTtsAssets.RenikudModelPathFor(_modelsRoot));
+                    blueTtsHebrewInstalled = ren.Exists;
+                    if (ren.Exists)
+                        entries.Add((folder + ":dep:renikud", ren.LastWriteTimeUtc.Ticks, ren.Length));
+                }
+                catch { blueTtsHebrewInstalled = false; }
+                engineReady = BlueTtsAssets.IsCoreInstalled(_modelsRoot);
             }
 
             var voicesDir = new DirectoryInfo(Path.Combine(engineDir.FullName, "voices"));

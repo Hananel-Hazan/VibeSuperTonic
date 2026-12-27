@@ -217,22 +217,36 @@ public sealed class CtlArgs
         if (positional.Count == 0)
             return Fail($"no verb in: {string.Join(' ', args)}", usage: true);
 
-        // `voice install <id>` and `voice remove <id>`: two words, one wire verb.
+        // `voice install <id>`, `voice remove <id>`, and `voice clone <name> <wavPath>`:
+        // two words, one wire verb.
         string verbWord = positional[0];
         if (string.Equals(verbWord, "voice", StringComparison.OrdinalIgnoreCase))
         {
             if (positional.Count < 2)
-                return Fail("voice needs an action: `voice install <id>` or `voice remove <id>`");
+                return Fail("voice needs an action: `voice install <id>`, `voice remove <id>`, or `voice clone <name> <wavPath>`");
 
             string action = positional[1].ToLowerInvariant();
-            if (action is not ("install" or "remove"))
-                return Fail($"unknown voice action: {positional[1]} (install, remove)");
+            if (action is not ("install" or "remove" or "clone"))
+                return Fail($"unknown voice action: {positional[1]} (install, remove, clone)");
 
-            r.VoiceSubject = positional.Count > 2 ? positional[2] : r.Voice;
-            if (string.IsNullOrWhiteSpace(r.VoiceSubject))
-                return Fail($"voice {action} needs a voice id — `vst-ctl voices` lists them");
+            if (action == "clone")
+            {
+                if (positional.Count < 4 || string.IsNullOrWhiteSpace(positional[2]))
+                    return Fail("voice clone needs a voice name and local WAV path: `voice clone <name> <wavPath>`");
+                r.VoiceSubject = positional[2];
+                string wavPath = string.Join(' ', positional.Skip(3));
+                if (string.IsNullOrWhiteSpace(wavPath))
+                    return Fail("voice clone needs a local WAV path: `voice clone <name> <wavPath>`");
+                positional = ["voiceclone", wavPath];
+            }
+            else
+            {
+                r.VoiceSubject = positional.Count > 2 ? positional[2] : r.Voice;
+                if (string.IsNullOrWhiteSpace(r.VoiceSubject))
+                    return Fail($"voice {action} needs a voice id — `vst-ctl voices` lists them");
 
-            positional = [action == "install" ? "voiceinstall" : "voiceremove"];
+                positional = [action == "install" ? "voiceinstall" : "voiceremove"];
+            }
             verbWord = positional[0];
         }
 
@@ -352,6 +366,7 @@ public sealed class CtlArgs
         if (word.Equals("voices", StringComparison.OrdinalIgnoreCase)) { verb = RequestVerb.Voices; return true; }
         if (word.Equals("voiceinstall", StringComparison.OrdinalIgnoreCase)) { verb = RequestVerb.VoiceInstall; return true; }
         if (word.Equals("voiceremove", StringComparison.OrdinalIgnoreCase)) { verb = RequestVerb.VoiceRemove; return true; }
+        if (word.Equals("voiceclone", StringComparison.OrdinalIgnoreCase)) { verb = RequestVerb.VoiceClone; return true; }
         if (word.Equals("render", StringComparison.OrdinalIgnoreCase)) { verb = RequestVerb.Render; return true; }
         if (word.Equals("diagnostics", StringComparison.OrdinalIgnoreCase)) { verb = RequestVerb.Diagnostics; return true; }
         if (word.Equals("shutdown", StringComparison.OrdinalIgnoreCase)) { verb = RequestVerb.Shutdown; return true; }

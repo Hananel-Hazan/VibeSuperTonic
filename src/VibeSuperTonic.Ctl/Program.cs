@@ -172,6 +172,8 @@ var request = new Request
         // The only meaning diagnostics gives its text field; see Protocol.DiagnosticsSnippet.
         : verb == RequestVerb.Diagnostics
             ? (withText ? Protocol.DiagnosticsSnippet : null)
+        : verb == RequestVerb.VoiceClone && positional.Length > 1
+            ? Path.GetFullPath(string.Join(' ', positional.Skip(1)))
         : textFromStdin ? stdinText
         : positional.Length > 1 ? string.Join(' ', positional.Skip(1)) : null,
 
@@ -234,9 +236,9 @@ var request = new Request
     // otherwise so the flag cannot quietly acquire a second meaning later.
     Force = verb is RequestVerb.Benchmark or RequestVerb.VoiceRemove && force ? true : null,
 
-    // Only the install reads it, and sending it on anything else would let the
-    // flag quietly acquire a second meaning later.
-    AcceptLicence = verb == RequestVerb.VoiceInstall && acceptLicence ? true : null,
+    // Only voice install / voice clone read it, and sending it on anything else
+    // would let the flag quietly acquire a second meaning later.
+    AcceptLicence = verb is RequestVerb.VoiceInstall or RequestVerb.VoiceClone && acceptLicence ? true : null,
 };
 
 if (verb == RequestVerb.Speak && string.IsNullOrWhiteSpace(request.Text))
@@ -357,9 +359,9 @@ using (var writer = new StreamWriter(stream, new UTF8Encoding(false), leaveOpen:
     // undisturbed.
     if (verb == RequestVerb.Benchmark) return RunBenchmark(reader);
 
-    // The second streaming verb, and it reads by the same rule: lines until one
-    // arrives without a progress field.
-    if (verb == RequestVerb.VoiceInstall) return RunVoiceInstall(reader);
+    // The second streaming verb (install + offline voice clone), and it reads
+    // by the same rule: lines until one arrives without a progress field.
+    if (verb is RequestVerb.VoiceInstall or RequestVerb.VoiceClone) return RunVoiceInstall(reader);
 
     // The third, and the only one whose payload is bytes rather than text.
     if (verb == RequestVerb.Render)
@@ -547,17 +549,21 @@ static void PrintUsage() =>
                        underruns, memory, last error. A table; --json for one line
           benchmark    measure this machine's best thread count and record it
           voices       list installed voices and what the catalog offers
-          voice install ID   download a catalog voice (Piper, Kokoro, or Phonon)
-          voice remove ID    delete an installed Piper, Kokoro, or Phonon voice
+          voice install ID   download a catalog voice (Piper, Kokoro, Phonon, or BlueTTS;
+                             `bluetts:hebrew` installs optional RenikudPlus Hebrew G2P)
+          voice clone NAME WAV
+                             clone a local 8–10 s WAV clip into a local BlueTTS voice
+          voice remove ID    delete an installed Piper, Kokoro, Phonon, or BlueTTS voice
           shutdown     stop the daemon; the next hotkey press starts it again
 
         Options:
           --voice ID   (`--voice=ID` works too, for every option with a value)
                        speak with this voice — a Supertonic style (M1) or an
-                       installed Piper/Kokoro/Phonon voice (e.g. kokoro:af_heart,
-                       phonon:ada, en_US-lessac-medium), which also chooses the engine
-          --language C speak Supertonic in this language (de, fr, ja); fixed-language
-                       voices (Piper, Kokoro, Phonon) use their own trained language
+                       installed Piper/Kokoro/Phonon/BlueTTS voice (e.g. kokoro:af_heart,
+                       phonon:ada, bluetts:adam, en_US-lessac-medium), which also chooses
+                       the engine
+          --language C speak Supertonic or BlueTTS in this language (e.g. he, en, de, fr, es, it, ru);
+                       fixed-language voices (Piper, Kokoro, Phonon) use their own trained language
           --rate N     render at a speech-dispatcher rate, -100..100, adjusting
                        whatever settings.json asks for. `render` only; 0 changes
                        nothing. This is what carries a screen reader's speed.
@@ -989,6 +995,12 @@ static void PrintVoices(VoicesPayload list)
 
     Console.WriteLine();
     Console.WriteLine($"store: {list.StoreRoot}");
+    if (list.BlueTtsHebrewInstalled is not null || list.BlueTtsClonerInstalled is not null)
+    {
+        string he = list.BlueTtsHebrewInstalled == true ? "installed" : "not installed (`vst-ctl voice install bluetts:hebrew --accept-licence`)";
+        string cl = list.BlueTtsClonerInstalled == true ? "installed" : "not installed (downloads on demand via `vst-ctl voice clone`)";
+        Console.WriteLine($"bluetts packs: hebrew (RenikudPlus) {he}; voice cloner {cl}");
+    }
     foreach (string note in list.Notes ?? Array.Empty<string>())
         Console.WriteLine($"note:  {note}");
 }

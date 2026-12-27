@@ -36,7 +36,7 @@ base: core24
 version: '@VERSION@'
 grade: @GRADE@
 confinement: strict
-license: MIT AND GPL-3.0-or-later AND LGPL-2.1-or-later AND LGPL-2.0-or-later
+license: MIT AND Apache-2.0 AND GPL-3.0-or-later AND LGPL-2.1-or-later AND LGPL-2.0-or-later
 adopt-info: vibesupertonic
 icon: snap/gui/vibesupertonic.png
 website: https://github.com/Hananel-Hazan/VibeSuperTonic

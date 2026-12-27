@@ -271,6 +271,17 @@ jobs:
         if: steps.espeak-cache.outputs.cache-hit != 'true'
         run: bash build/build-espeak.sh
 
+      - name: Cache the polyg2p payload
+        id: polyg2p-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: build/polyg2p-out/polyg2p
+          key: polyg2p-${{ runner.os }}-${{ hashFiles('build/build-polyg2p.sh', 'build/polyg2p-ffi/**') }}
+
+      - name: Build polyg2p
+        if: steps.polyg2p-cache.outputs.cache-hit != 'true'
+        run: bash build/build-polyg2p.sh
+
       # No -v: the default is <VstVersion> from Directory.Build.props, which is
       # what assertion 1 checks the binaries against. Passing a version here
       # would test the flag rather than the agreement.
@@ -332,17 +343,31 @@ jobs:
         if: steps.espeak-cache.outputs.cache-hit != 'true'
         run: bash build/build-espeak.sh
 
+      - name: Cache the polyg2p payload
+        id: polyg2p-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: build/polyg2p-out/polyg2p
+          key: polyg2p-${{ runner.os }}-${{ hashFiles('build/build-polyg2p.sh', 'build/polyg2p-ffi/**') }}
+
+      - name: Build polyg2p
+        if: steps.polyg2p-cache.outputs.cache-hit != 'true'
+        run: bash build/build-polyg2p.sh
+
       # Exit codes, which is what makes this a check rather than a report:
       # 1 a sentence diverged, 2 the payload was not found, 3 a sabotage in the
       # negative control was NOT caught. All three were watched happening before
       # this job was written.
-      - name: Phoneme parity against piper, with its negative control
+      - name: Phoneme parity against piper and BlueTTS, with negative controls
         env:
           VST_ESPEAK_LIB: ${{ github.workspace }}/build/espeak-out/espeak/libespeak-ng.so.1
           VST_ESPEAK_DATA: ${{ github.workspace }}/build/espeak-out/espeak/espeak-ng-data
+          VST_POLYG2P_LIB: ${{ github.workspace }}/build/polyg2p-out/polyg2p/libpolyg2p.so
         run: |
           if dotnet run --project spike/piper-phonemes -c Release -- --negative-control \
-               > /tmp/parity.log 2>&1; then
+               > /tmp/parity.log 2>&1 \
+             && dotnet run --project spike/bluetts-parity -c Release -- --negative-control \
+               >> /tmp/parity.log 2>&1; then
             cat /tmp/parity.log
           else
             cat /tmp/parity.log

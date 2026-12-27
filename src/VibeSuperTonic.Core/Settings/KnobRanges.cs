@@ -19,7 +19,7 @@ public static class KnobRanges
     public const double RateClampMin = 1.05, RateClampMax = 1.50;
     public const double SilenceMin = 0.0, SilenceMax = 1.0;
     public const double PitchSemitonesMin = -6.0, PitchSemitonesMax = 6.0;
-    public const double CfgScaleMin = 0.5, CfgScaleMax = 3.0;
+    public const double CfgScaleMin = 0.5, CfgScaleMax = 8.0;
     public const int MaxResidentModelMbMin = 256, MaxResidentModelMbMax = 65536;
     public const int IdleUnloadSecondsMin = 0, IdleUnloadSecondsMax = 86400;
     public const int MaxOptCacheMbMin = 0, MaxOptCacheMbMax = 16384;

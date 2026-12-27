@@ -128,6 +128,7 @@ manifest="$work/$app_id.yml"
 out="$root/dist/VibeSuperTonic-$version-x86_64-source.flatpak"
 template="$root/build/flatpak/$app_id.source.yml.in"
 nuget="$root/build/flatpak/nuget-sources.json"
+cargo_sources="$root/build/flatpak/cargo-sources.json"
 
 # THE ESPEAK PIN. build-espeak.sh checks out its PIN inside the build, and the
 # manifest supplies the commit. Two copies of one number: when the script's
@@ -139,6 +140,46 @@ commit="$(awk '/espeak-ng.git/ { want = 1; next } want && /commit:/ { print $2; 
 [[ "$commit" == "$pin"* ]] || die "the manifest builds espeak-ng $commit, but build-espeak.sh pins $pin.
        Put the new pin's full commit in $template."
 info "espeak-ng $commit, build-espeak.sh's pin"
+
+# THE POLYG2P PIN AND CARGO SOURCES (Stage 4 BlueTTS V3).
+poly_pin="$(awk -F= '/^PIN=/ { print $2; exit }' "$root/build/build-polyg2p.sh")"
+[[ "$poly_pin" =~ ^[0-9a-f]{40}$ ]] || die "no 40-hex PIN= line in build/build-polyg2p.sh"
+poly_commit="$(awk '/polyg2p.git/ { want = 1; next } want && /commit:/ { print $2; exit }' "$template")"
+[[ "$poly_commit" == "$poly_pin" ]] || die "the manifest builds polyg2p '$poly_commit', but build-polyg2p.sh pins $poly_pin.
+       Update the polyg2p source in $template."
+info "polyg2p $poly_commit, build-polyg2p.sh's pin"
+
+[[ -f "$cargo_sources" ]] || die "no $cargo_sources. Generate it: python3 build/flatpak/gen-cargo-sources.py"
+python3 - "$cargo_sources" "$root/build/polyg2p-ffi/Cargo.lock" <<'PY' || die "cargo-sources.json is malformed or drifted from Cargo.lock"
+import json, re, sys, tomllib
+src = json.load(open(sys.argv[1]))
+assert src, "empty"
+archives = [s for s in src if s.get("type") == "archive"]
+assert archives, "no crate archives"
+for s in archives:
+    assert s["url"].startswith("https://static.crates.io/crates/"), s
+    assert re.fullmatch(r"[0-9a-f]{64}", s["sha256"]), s
+    assert s["dest"].startswith("build/polyg2p-ffi/cargo-vendor/"), s
+lock = tomllib.loads(open(sys.argv[2], encoding="utf-8").read())
+lock_crates = {
+    (p["name"], p["version"]): p["checksum"]
+    for p in lock.get("package", [])
+    if str(p.get("source", "")).startswith("registry+")
+}
+manifest_crates = {}
+for s in archives:
+    m = re.fullmatch(r"https://static\.crates\.io/crates/([^/]+)/([^/]+)\.crate", s["url"])
+    assert m, f"unexpected crate URL: {s['url']}"
+    crate_name, filename = m.group(1), m.group(2)
+    assert filename.startswith(f"{crate_name}-"), f"crate filename mismatch: {s['url']}"
+    crate_ver = filename[len(crate_name) + 1:]
+    manifest_crates[(crate_name, crate_ver)] = s["sha256"]
+assert manifest_crates == lock_crates, (
+    f"cargo-sources.json drifted from Cargo.lock: "
+    f"missing={set(lock_crates) - set(manifest_crates)}, extra={set(manifest_crates) - set(lock_crates)}"
+)
+print(f"    {len(archives)} Cargo crates, each pinned by SHA-256 and matching Cargo.lock")
+PY
 
 # THE PACKAGE LIST. Only a restore inside the SDK can say it is complete (CI's
 # flathub job regenerates it and compares); what is checked here is that it
@@ -189,13 +230,16 @@ else
           - .git
           - .flatpak-builder
           - build/espeak-out
-          - build/ffmpeg-out"
+          - build/ffmpeg-out
+          - build/polyg2p-out
+          - build/polyg2p-ffi/target"
 fi
 
 rm -rf "$work"
 mkdir -p "$work"
 awk -v src="$app_source" '$0 == "@APP_SOURCE@" { print src; next } { print }' "$template" > "$manifest"
 cp "$nuget" "$work/nuget-sources.json"
+cp "$cargo_sources" "$work/cargo-sources.json"
 cp "$flathub_json" "$work/flathub.json"
 if grep -c '@[A-Z_]*@' "$manifest" >/dev/null; then
     die "a placeholder survived in $manifest"
@@ -219,8 +263,9 @@ if [[ -n "$flathub_tag" ]]; then
     step "Done: Flathub's submission, pinned to $flathub_tag ($tag_commit)."
     info "$manifest"
     info "$work/nuget-sources.json"
+    info "$work/cargo-sources.json"
     info "$work/flathub.json"
-    info "All three go into the pull request against flathub/flathub's new-pr branch."
+    info "All four go into the pull request against flathub/flathub's new-pr branch."
     info "The tag must be pushed before Flathub can fetch it."
     exit 0
 fi
@@ -433,6 +478,7 @@ if (( lint )); then
         commit: $head_commit"
     awk -v src="$lint_source" '$0 == "@APP_SOURCE@" { print src; next } { print }' "$template" > "$lintdir/$app_id.yml"
     cp "$nuget" "$lintdir/nuget-sources.json"
+    cp "$cargo_sources" "$lintdir/cargo-sources.json"
     cp "$flathub_json" "$lintdir/flathub.json"
 
     flatpak --user install -y --noninteractive flathub org.flatpak.Builder >/dev/null \

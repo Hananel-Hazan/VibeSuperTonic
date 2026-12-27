@@ -8,6 +8,7 @@ using VibeSuperTonic.Core.Ipc;
 using VibeSuperTonic.Core.Session;
 using VibeSuperTonic.Core.Settings;
 using VibeSuperTonic.Core.Synthesis;
+using VibeSuperTonic.Core.Synthesis.BlueTts;
 using VibeSuperTonic.Core.Synthesis.Kokoro;
 using VibeSuperTonic.Core.Synthesis.Piper;
 using VibeSuperTonic.Core.Telemetry;
@@ -15,6 +16,7 @@ using VibeSuperTonic.Daemon;
 using VibeSuperTonic.Linux.Audio;
 using VibeSuperTonic.Onnx.Ort;
 using VibeSuperTonic.Onnx.Shared;
+using VibeSuperTonic.Onnx.Shared.BlueTts;
 using VibeSuperTonic.Onnx.Shared.Kokoro;
 using VibeSuperTonic.Onnx.Shared.Phonon;
 using VibeSuperTonic.Onnx.Shared.Piper;
@@ -367,6 +369,18 @@ using var phonikudPhonemizer = PhonikudPhonemizer.FromModelsRoot(
     optCacheDir: optCacheDir,
     maxOptCacheBytes: MaxOptCacheBytes());
 
+// BlueTTS V3 phonemizers (zero eager startup cost: neither opens libpolyg2p.so,
+// polyg2p_data, nor RenikudPlus model_int8.onnx until a BlueTTS utterance arrives).
+// Declared before `engines` so `engines.Dispose()` drains BlueTTS synthesizers first.
+using var blueTtsPolyg2p = new LazyPolyg2pPhonemizer(modelsRoot, LinuxDataPaths.BaseDir);
+using var blueTtsRenikud = RenikudPlusPhonemizer.FromModelsRoot(
+    modelsRoot,
+    ExecutionProviders.Cpu,
+    intraOpThreads: switcher.Decision.Threads,
+    interOpThreads: CpuBudget.InterOpThreads(config.Settings.OnnxInterOpThreads),
+    optCacheDir: optCacheDir,
+    maxOptCacheBytes: MaxOptCacheBytes());
+
 // CPU, and the same thread count the Supertonic decision arrived at. P2 measured
 // CUDA buying the `high` tier 399 -> 116 ms and the `medium` tier only
 // 72 -> 61 ms for 350 MB of resident set, so the provider is worth choosing per
@@ -426,6 +440,21 @@ engines.RegisterProvider(new PhononEngineProvider(
         intraOpThreads: switcher.Decision.Threads,
         interOpThreads: CpuBudget.InterOpThreads(config.Settings.OnnxInterOpThreads),
         maxOptCacheBytes: MaxOptCacheBytes())));
+
+engines.RegisterProvider(new BlueTtsEngineProvider(
+    config.BlueTtsVoices,
+    precision => BlueTtsSynthesizer.FromModelsRoot(
+        modelsRoot,
+        blueTtsPolyg2p,
+        blueTtsRenikud,
+        precision: precision,
+        provider: ExecutionProviders.Cpu,
+        intraOpThreads: switcher.Decision.Threads,
+        interOpThreads: CpuBudget.InterOpThreads(config.Settings.OnnxInterOpThreads),
+        optCacheDir: optCacheDir,
+        maxOptCacheBytes: MaxOptCacheBytes()),
+    renikud: blueTtsRenikud,
+    onStoreInvalidated: blueTtsPolyg2p.Invalidate));
 
 // Opened on the first request that needs to play, not here. Opening here meant a
 // machine whose audio server was unreachable got an unhandled exception and a

@@ -256,11 +256,14 @@ public sealed class AboutTab : UserControl
 
                     LICENCES. The program's own source is MIT. The Linux packages (since
                     0.2.11) are GPL-3.0-or-later as a whole, because they include espeak-ng;
-                    see LICENSE-PHONEMIZER.txt. No voice models are shipped in the package:
-                    Supertonic downloads on first run under Supertone's OpenRAIL-M licence
-                    (LICENSE-MODELS.txt), Piper voices each carry their own licence, and
-                    Kokoro 82M and Phonon 31M download on demand under the Apache-2.0
-                    licence — all shown to you before download in the Voices tab.
+                    see LICENSE-PHONEMIZER.txt. Linux packages also include the Apache-2.0
+                    polyg2p G2P library for BlueTTS (see LICENSE-POLYG2P.txt). No voice models
+                    are shipped in the package: Supertonic downloads on first run under
+                    Supertone's OpenRAIL-M licence (LICENSE-MODELS.txt), Piper voices each
+                    carry their own licence, Kokoro 82M and Phonon 31M download on demand
+                    under Apache-2.0, and BlueTTS V3 downloads on demand (MIT acoustic graphs,
+                    OpenRAIL-M vocoder, CC BY 4.0 voices, optional Apache-2.0 / CC BY 4.0
+                    RenikudPlus Hebrew G2P) — all shown to you before download in the Voices tab.
 
                     https://github.com/Hananel-Hazan/VibeSuperTonic
                     """))
