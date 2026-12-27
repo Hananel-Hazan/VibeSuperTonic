@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Stage 3 parity spike: verifies our pure-C# PhononTextPreprocessor +
+    UnigramTokenizer + PhononSynthesizer (zero-copy KV slab, cached 125-frame
+    voice-prompt KV prefix, 2-stage overlapped Mimi decoder) against upstream
+    Python Phonon ONNX at temperature=0, with 5 deliberate sabotages
+    (negative-control) that must all be caught before reporting a pass.
+
+    References our shipped VibeSuperTonic.Onnx.Ort (which compiles
+    Onnx.Shared/Phonon/*) and VibeSuperTonic.Core so the spike tests the exact
+    production code with zero duplicated implementation.
+  -->
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>vst-phonon-parity</AssemblyName>
+    <RootNamespace>VibeSuperTonic.Spike.PhononParity</RootNamespace>
+    <RuntimeIdentifiers>linux-x64</RuntimeIdentifiers>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\VibeSuperTonic.Core\VibeSuperTonic.Core.csproj" />
+    <ProjectReference Include="..\..\src\VibeSuperTonic.Onnx.Ort\VibeSuperTonic.Onnx.Ort.csproj" />
+  </ItemGroup>
+
+</Project>

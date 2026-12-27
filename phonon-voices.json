@@ -1,0 +1,4769 @@
+{
+  "version": "1",
+  "source": {
+    "repo": "onnx-community/phonon-31m-en-ONNX",
+    "revision": "56191e76bdb2564dc2e3eef862504172abf748a4",
+    "voicesRepo": "gradium/phonon-voices",
+    "voicesRevision": "48cc4f312168a83651a71485b58640f09ad4bc36",
+    "generated": "2026-12-25",
+    "licence": "Apache-2.0"
+  },
+  "sharedDependencies": {
+    "phonon-int8": {
+      "id": "phonon-int8",
+      "name": "Phonon 31M Streaming English TTS (INT8 + Mimi FP32)",
+      "folder": "phonon",
+      "precision": "int8",
+      "estimatedRamMb": 150,
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "source": {
+        "repo": "onnx-community/phonon-31m-en-ONNX",
+        "revision": "56191e76bdb2564dc2e3eef862504172abf748a4"
+      },
+      "files": [
+        {
+          "name": "model_int8.onnx_data",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/onnx/model_int8.onnx_data",
+          "mirrors": [],
+          "sha256": "35582f56a6e78e49e03bd21f5adc5581a0ea9b111caf5f691ae3e5d3618cf91b",
+          "bytes": 38322176
+        },
+        {
+          "name": "model_int8.onnx",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/onnx/model_int8.onnx",
+          "mirrors": [],
+          "sha256": "58b6cdf0b79a10ad426d960258ef8017083f2eaa0a430985bdf0297070566d66",
+          "bytes": 771209
+        },
+        {
+          "name": "mimi_decoder.onnx_data",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/onnx/mimi_decoder.onnx_data",
+          "mirrors": [],
+          "sha256": "35c735bfde62100182ee84747135515612c960f9b54e74233d44a9b509e4128e",
+          "bytes": 43670480
+        },
+        {
+          "name": "mimi_decoder.onnx",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/onnx/mimi_decoder.onnx",
+          "mirrors": [],
+          "sha256": "3a33403772d285ac77279b61902e836c1ef031568548f83831f04da889a457f8",
+          "bytes": 33479
+        },
+        {
+          "name": "tokenizer.json",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/tokenizer.json",
+          "mirrors": [],
+          "sha256": "bb2fb782d5a88704e224b6cb23663b44e60a29dc7c15fde71a2991a3efd0bdf0",
+          "bytes": 169734
+        }
+      ]
+    },
+    "phonon-fp32": {
+      "id": "phonon-fp32",
+      "name": "Phonon 31M Streaming English TTS (FP32 + Mimi FP32)",
+      "folder": "phonon",
+      "precision": "fp32",
+      "estimatedRamMb": 260,
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "source": {
+        "repo": "onnx-community/phonon-31m-en-ONNX",
+        "revision": "56191e76bdb2564dc2e3eef862504172abf748a4"
+      },
+      "files": [
+        {
+          "name": "model.onnx_data",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/onnx/model.onnx_data",
+          "mirrors": [],
+          "sha256": "404bd74fa953816404a5be303f3362bf7afebd4f9b752b4e5c80f86589a50138",
+          "bytes": 121833472
+        },
+        {
+          "name": "model.onnx",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/onnx/model.onnx",
+          "mirrors": [],
+          "sha256": "4374b2f3bf69f2dcc0bcecfc91742f46d3b0934c9c4fa2f52126d02fb2de6c94",
+          "bytes": 225310
+        },
+        {
+          "name": "mimi_decoder.onnx_data",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/onnx/mimi_decoder.onnx_data",
+          "mirrors": [],
+          "sha256": "35c735bfde62100182ee84747135515612c960f9b54e74233d44a9b509e4128e",
+          "bytes": 43670480
+        },
+        {
+          "name": "mimi_decoder.onnx",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/onnx/mimi_decoder.onnx",
+          "mirrors": [],
+          "sha256": "3a33403772d285ac77279b61902e836c1ef031568548f83831f04da889a457f8",
+          "bytes": 33479
+        },
+        {
+          "name": "tokenizer.json",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/tokenizer.json",
+          "mirrors": [],
+          "sha256": "bb2fb782d5a88704e224b6cb23663b44e60a29dc7c15fde71a2991a3efd0bdf0",
+          "bytes": 169734
+        }
+      ]
+    }
+  },
+  "voices": [
+    {
+      "id": "default",
+      "upstreamId": "default",
+      "name": "Default (Marlowe)",
+      "language": "en",
+      "locale": "en-us",
+      "gender": "female",
+      "age": "Young Adult",
+      "description": "Default Phonon English voice (Marlowe): warm, bubbly young American voice.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "default.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/default.bin",
+          "mirrors": [],
+          "sha256": "d9291d795d2b3b3ca5aaf0d61c44b378918c840824e7c0bc41cfb63e5b0c560b",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "zoey",
+      "upstreamId": "NbpkqMVS3CJeq2j8",
+      "name": "Zoey",
+      "language": "en",
+      "locale": "en-us",
+      "gender": "female",
+      "age": "Adult",
+      "description": "Playful, upbeat and Gen Z energy voice with a standard American accent. Perfect for engaging conversations!",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "zoey.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/NbpkqMVS3CJeq2j8.bin",
+          "mirrors": [],
+          "sha256": "2023c0fddede488a609b911803345ebc333b406fbfb39d3444fae5c7459000db",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "juniper",
+      "upstreamId": "NIWIOv5vTi5eRMj8",
+      "name": "Juniper",
+      "language": "en",
+      "locale": "en-us",
+      "gender": "female",
+      "age": "Young Adult",
+      "description": "Cheerful presence with real resonance under it, personable when the copy turns intimate and decisive on the final line.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "juniper.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/NIWIOv5vTi5eRMj8.bin",
+          "mirrors": [],
+          "sha256": "762de2a472be583d3e358ad1c1e3fca0e16e7d0be7c96c70ff5116ce7437e633",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "everly",
+      "upstreamId": "vjFyp2BcCyTlUmYb",
+      "name": "Everly",
+      "language": "en",
+      "locale": "en-us",
+      "gender": "female",
+      "age": "Middle-age",
+      "description": "Rounded, soft-edged tone with gentle lift at the end of phrases and an easy, relaxed delivery.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "everly.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/vjFyp2BcCyTlUmYb.bin",
+          "mirrors": [],
+          "sha256": "a2bbd50a8587c0236c0d84ed81e10d91bce89ff92bb6604f830c4dcc0fc294e2",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "harper",
+      "upstreamId": "4SZHfMpw-p46Ywgs",
+      "name": "Harper",
+      "language": "en",
+      "locale": "en-us",
+      "gender": "female",
+      "age": "Adult",
+      "description": "Modern, confident and friendly voice with a standard American accent.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "harper.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/4SZHfMpw-p46Ywgs.bin",
+          "mirrors": [],
+          "sha256": "331b969dbe31746edfdff9937fa8c27029d21c1fb3f41a6aa3dee6def0d17ce2",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "hadley",
+      "upstreamId": "bXwrkHhURL1VFJdG",
+      "name": "Hadley",
+      "language": "en",
+      "locale": "en-us",
+      "gender": "female",
+      "age": "Middle-age",
+      "description": "Settled, even-toned and genuinely kind, with crisp consonants that hold up over a handset.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "hadley.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/bXwrkHhURL1VFJdG.bin",
+          "mirrors": [],
+          "sha256": "6c0812d2a2da1659202b46b8e08c68708a6ba30cf684ffc05737a1e7eda01383",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "delia",
+      "upstreamId": "nGzMHMPAWGaJFHOo",
+      "name": "Delia",
+      "language": "en",
+      "locale": "en-us",
+      "gender": "female",
+      "age": "Middle-age",
+      "description": "Low, grounded and quick to the point, with a sincerity that keeps an apology honest.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "delia.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/nGzMHMPAWGaJFHOo.bin",
+          "mirrors": [],
+          "sha256": "a5e6eadb0436a229373833fe0cb790d3317e04ab227d4c8fbd2e3e68411dd329",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "easton",
+      "upstreamId": "LMDIYE0Oa377Qh6Z",
+      "name": "Easton",
+      "language": "en",
+      "locale": "en-us",
+      "gender": "male",
+      "age": "Young Adult",
+      "description": "Punchy and close in, with crisp consonant attack that cuts through a music bed and pitch that lifts across each line.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "easton.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/LMDIYE0Oa377Qh6Z.bin",
+          "mirrors": [],
+          "sha256": "6467e69cb22525b9a2784f661a543c0b018cba655ccc30be2e153ed2ac0f30ef",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "micah",
+      "upstreamId": "40QrMVgAxFiUnP9f",
+      "name": "Micah",
+      "language": "en",
+      "locale": "en-us",
+      "gender": "male",
+      "age": "Young Adult",
+      "description": "Buoyant and high in energy, with a playful lift at the ends of phrases and clean attack that survives a loud mix.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "micah.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/40QrMVgAxFiUnP9f.bin",
+          "mirrors": [],
+          "sha256": "186b193668d0e53f7570d24aa0f68609b6111208740eede15c15d52861c0457a",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "trevor",
+      "upstreamId": "0zLApsZfVLLNaEGl",
+      "name": "Trevor",
+      "language": "en",
+      "locale": "en-us",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Buoyant energy over a resonant mid-low core, phrases landing softly and consonants cutting through a handset.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "trevor.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/0zLApsZfVLLNaEGl.bin",
+          "mirrors": [],
+          "sha256": "fc996d45cca76d38aa33f9cbedf5ac9c70bd692029287c8d4c49bc2a06b90206",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "russell",
+      "upstreamId": "_6Aslh2DxfmnRLmP",
+      "name": "Russell",
+      "language": "en",
+      "locale": "en-us",
+      "gender": "male",
+      "age": "Adult",
+      "description": "A high-energy American adult voice that pushes and encourages with the intensity of someone who genuinely believes in you.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "russell.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/_6Aslh2DxfmnRLmP.bin",
+          "mirrors": [],
+          "sha256": "c1d99829cddde28781e82aa81f020fb33a529b79c980406e0e03fb57f3dc1e08",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "preston",
+      "upstreamId": "qIxlZ7Ei8KvWlyQH",
+      "name": "Preston",
+      "language": "en",
+      "locale": "en-us",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Trim, focused delivery with clean edges on every consonant and a steady, low-set core that carries through phone bandwidth.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "preston.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/qIxlZ7Ei8KvWlyQH.bin",
+          "mirrors": [],
+          "sha256": "1b81d1228569972a7abeb81a854d34f18f37c1f6f7243a02b31c184308ebbae7",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "miles",
+      "upstreamId": "d9XCyhjo4JhkHF1d",
+      "name": "Miles",
+      "language": "en",
+      "locale": "en-us",
+      "gender": "male",
+      "age": "Young Adult",
+      "description": "Resonant and decisive, with genuine dynamic range, dropping right down for one clause then driving back up.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "miles.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/d9XCyhjo4JhkHF1d.bin",
+          "mirrors": [],
+          "sha256": "ab542932f553e16be04d530ea2cddf1fbfc655d13074343d416bb76efaee86ae",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "sterling",
+      "upstreamId": "6MFfc37kq0sBjBjy",
+      "name": "Sterling",
+      "language": "en",
+      "locale": "en-us",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "A warm energetic American adult voice with theatrical flair that makes every sentence feel like the start of something big.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "sterling.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/6MFfc37kq0sBjBjy.bin",
+          "mirrors": [],
+          "sha256": "2b1dc37cd8c74517000d582788e6dce1fc04ec8deccc21badf6438349d98cf05",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "marlowe",
+      "upstreamId": "Bla6SbVMczYnOhfK",
+      "name": "Marlowe",
+      "language": "en",
+      "locale": "en-us",
+      "gender": "female",
+      "age": "Young Adult",
+      "description": "A bubbly, warm young American voice full of girly charm and a laugh under every word, ideal for friendly support and assistant chats.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "marlowe.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/Bla6SbVMczYnOhfK.bin",
+          "mirrors": [],
+          "sha256": "d9291d795d2b3b3ca5aaf0d61c44b378918c840824e7c0bc41cfb63e5b0c560b",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "brooklyn",
+      "upstreamId": "D6COLz20Hw7uh3UK",
+      "name": "Brooklyn",
+      "language": "en",
+      "locale": "en-us",
+      "gender": "female",
+      "age": "Young Adult",
+      "description": "A warm, effusive young American voice with girly charm and contagious laughter, greeting customers and making everyone feel at home.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "brooklyn.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/D6COLz20Hw7uh3UK.bin",
+          "mirrors": [],
+          "sha256": "4e119d030b3b57af65846c41097ffa5a61359d338a95867e5179542a800d38a7",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "maeve",
+      "upstreamId": "6PWnV0Nq4wu7RVBT",
+      "name": "Maeve",
+      "language": "en",
+      "locale": "en-gb",
+      "gender": "female",
+      "age": "Adult",
+      "description": "A sparky, attentive British English adult voice that gets to the point with a smile. Ideal for fast, efficient customer support and helpful voice assistants.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "maeve.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/6PWnV0Nq4wu7RVBT.bin",
+          "mirrors": [],
+          "sha256": "f00756d86bcd873c0ab3c240a52a7470ac7f02e8cb12718e86d7563ecd9fa932",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "freya",
+      "upstreamId": "GgfEkEJtxZR7gnpy",
+      "name": "Freya",
+      "language": "en",
+      "locale": "en-gb",
+      "gender": "female",
+      "age": "Young",
+      "description": "A young British voice, glossy and confident with fast, girly chatter and bubbly sparkle, perfect for a friendly receptionist or assistant.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "freya.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/GgfEkEJtxZR7gnpy.bin",
+          "mirrors": [],
+          "sha256": "ad1c36dc0e9a601ee13c75a418314263b7555ab44ee4428490c27c36d9b0ffa6",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "pippa",
+      "upstreamId": "uem82D50GRv2Dwma",
+      "name": "Pippa",
+      "language": "en",
+      "locale": "en-gb",
+      "gender": "female",
+      "age": "Adult",
+      "description": "A confident, upbeat British English adult voice with infectious energy. Perfect for proactive assistants and motivating customer success calls.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "pippa.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/uem82D50GRv2Dwma.bin",
+          "mirrors": [],
+          "sha256": "d6f8b84bd21462f3adf3b9a1b867ed01cfb57f7bc07ec000e7745d792f6be6d3",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "elodie_rose",
+      "upstreamId": "y9bQqIDnyxwqK01t",
+      "name": "Elodie-Rose",
+      "language": "en",
+      "locale": "en-gb",
+      "gender": "female",
+      "age": "Young",
+      "description": "A young British voice with sharp, enthusiastic energy and crisp articulation, sparky and to the point for customer support and care.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "elodie_rose.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/y9bQqIDnyxwqK01t.bin",
+          "mirrors": [],
+          "sha256": "67398bd736ee16da7c4311f7810b5e4c31f7470780e36538f1a9ad5574f857ea",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "imogen",
+      "upstreamId": "gDT1nz7Ie36ZhL-C",
+      "name": "Imogen",
+      "language": "en",
+      "locale": "en-gb",
+      "gender": "female",
+      "age": "Adult",
+      "description": "A bubbly, friendly British English adult voice that puts callers instantly at ease. Great for onboarding assistants and warm concierge interactions.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "imogen.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/gDT1nz7Ie36ZhL-C.bin",
+          "mirrors": [],
+          "sha256": "3158772a170e412789815f86182f953c8b55abf1d657817b7d0c4fa80498a06c",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "lottie",
+      "upstreamId": "m9MxpY6IUGXtWp76",
+      "name": "Lottie",
+      "language": "en",
+      "locale": "en-gb",
+      "gender": "female",
+      "age": "Young Adult",
+      "description": "Sparky and to the point, high forward energy with clean edges on the consonants and the range to drop low for one line then climb back.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "lottie.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/m9MxpY6IUGXtWp76.bin",
+          "mirrors": [],
+          "sha256": "4a5e5aa843c7f0435301924a168b02578a532b4bd9e174af8036738214383625",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "alfie",
+      "upstreamId": "X6NceqF285Gr04gb",
+      "name": "Alfie",
+      "language": "en",
+      "locale": "en-gb",
+      "gender": "male",
+      "age": "Young Adult",
+      "description": "Punchy and forward, with crisp consonant attack and a pitch that lifts across a line, sitting high over a music bed.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "alfie.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/X6NceqF285Gr04gb.bin",
+          "mirrors": [],
+          "sha256": "58792454eab6b4f10235bec6f37c50794965ad60e24af349acaf784cdae3539b",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "hugh",
+      "upstreamId": "YyKcxPG7iIgS3jsK",
+      "name": "Hugh",
+      "language": "en",
+      "locale": "en-gb",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Soft and close, airy in texture, with lively pitch movement and an attentive, sincere delivery.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "hugh.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/YyKcxPG7iIgS3jsK.bin",
+          "mirrors": [],
+          "sha256": "f73e14157996adc0b4269acbe3d5b6d7d069e814452edd811686aaa913090af4",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "edwin",
+      "upstreamId": "zUCxzrOrugTSis03",
+      "name": "Edwin",
+      "language": "en",
+      "locale": "en-gb",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Efficient and firm, sincere in attention, with tidy articulation that holds up at phone bandwidth.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "edwin.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/zUCxzrOrugTSis03.bin",
+          "mirrors": [],
+          "sha256": "4c24cb5301e5a0412d4db3161f76b710f6674b25226c9ea6851c900873c7c0fb",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "spencer",
+      "upstreamId": "JOW0vchyswkQUMDS",
+      "name": "Spencer",
+      "language": "en",
+      "locale": "en-gb",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Light and airy, sitting a touch higher, with crisp consonants and a slow, patient delivery.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "spencer.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/JOW0vchyswkQUMDS.bin",
+          "mirrors": [],
+          "sha256": "40de871900a04e3ba8ca5c4cb2cbff899d2c1f0e763584758fb775f0a641c99d",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "toby",
+      "upstreamId": "dME3IWyZBvmh1n1q",
+      "name": "Toby",
+      "language": "en",
+      "locale": "en-gb",
+      "gender": "male",
+      "age": "Adult",
+      "description": "A sparky, attentive British English adult voice that gets to the point with a smile. Ideal for fast, efficient customer support and helpful voice assistants.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "toby.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/dME3IWyZBvmh1n1q.bin",
+          "mirrors": [],
+          "sha256": "235d93042993b414466b634d85a819525962f4eabd49f6b72bc04dcc452b493b",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "teddy",
+      "upstreamId": "Zn7g6NxLqXlJb7Qi",
+      "name": "Teddy",
+      "language": "en",
+      "locale": "en-gb",
+      "gender": "male",
+      "age": "Young Adult",
+      "description": "Sparky and close in, quick off the mark, with firm consonants and the range to drop right down for a clause then come back up.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "teddy.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/Zn7g6NxLqXlJb7Qi.bin",
+          "mirrors": [],
+          "sha256": "b9e3ac95e09b85eea9bf92b79ac498bea93ab8c3c6e1402e14af5968bdcc0f14",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "noa",
+      "upstreamId": "b6FvJAiokjdqIti4",
+      "name": "Noa",
+      "language": "en",
+      "locale": "es-es",
+      "gender": "female",
+      "age": "Young",
+      "description": "A glossy, confident young Castilian Spanish voice with fast, girly charm and warmth, a bubbly assistant that makes every chat sparkle.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "noa.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/b6FvJAiokjdqIti4.bin",
+          "mirrors": [],
+          "sha256": "45b80271c12fa6899c9b74f1ba28c118ae88f0d3c42730fb1e1f4c8d9b66d484",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "lucia_sol",
+      "upstreamId": "3p0eIGbkmny71GlA",
+      "name": "Lucía-Sol",
+      "language": "en",
+      "locale": "es-es",
+      "gender": "female",
+      "age": "Young",
+      "description": "A bouncy, chipper young Castilian Spanish voice with a cute upward lilt, bringing playful energy to friendly reception and support.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "lucia_sol.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/3p0eIGbkmny71GlA.bin",
+          "mirrors": [],
+          "sha256": "fb59420a37640887d270af1c940906a2edc9b97cc4070b70845c290686b5db6f",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "candela",
+      "upstreamId": "c9wqBDmQiBie5q6Y",
+      "name": "Candela",
+      "language": "en",
+      "locale": "es-es",
+      "gender": "female",
+      "age": "Young",
+      "description": "An enthusiastic, bubbly young Castilian Spanish voice, animated like a beauty guru mid-tutorial, adding fun energy to customer care.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "candela.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/c9wqBDmQiBie5q6Y.bin",
+          "mirrors": [],
+          "sha256": "9f45cf23bc282bed3849b2ea40018650f0b6951a6192405e31f9efae49f0fb1f",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "celia",
+      "upstreamId": "rmLBOdHrfkFym9MM",
+      "name": "Celia",
+      "language": "en",
+      "locale": "es-es",
+      "gender": "female",
+      "age": "Young Adult",
+      "description": "Sparky and forward, light on the air but firm on every consonant, landing the final line without pushing.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "celia.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/rmLBOdHrfkFym9MM.bin",
+          "mirrors": [],
+          "sha256": "39083ea4d1c98b04ec0732e855ffa1c716ad23c2d0c22e619b5d0bd35304f6d0",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "alba",
+      "upstreamId": "u2UscyAnHilpiwmf",
+      "name": "Alba",
+      "language": "en",
+      "locale": "es-es",
+      "gender": "female",
+      "age": "Young",
+      "description": "A sweet, expressive young Castilian Spanish voice, soft and girly with lively emphasis, sparky and to the point for efficient support.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "alba.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/u2UscyAnHilpiwmf.bin",
+          "mirrors": [],
+          "sha256": "f8c3625cefa77fecf02847240f41d47632d780a07646ee4238989aa3eec5b1dd",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "alicia",
+      "upstreamId": "4701YgRXjkBcg6sL",
+      "name": "Alicia",
+      "language": "en",
+      "locale": "es-es",
+      "gender": "female",
+      "age": "Middle-age",
+      "description": "Rounded and softly resonant, settling low in the range, with phrases that land gently and an apology that sounds genuinely meant.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "alicia.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/4701YgRXjkBcg6sL.bin",
+          "mirrors": [],
+          "sha256": "6bcc1f559426c812d02ccadf2c7004f18a00297bbfe0923c4a91c34c690597cb",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "marcos",
+      "upstreamId": "jvPx8j8zLGQ3utZz",
+      "name": "Marcos",
+      "language": "en",
+      "locale": "es-es",
+      "gender": "male",
+      "age": "Adult",
+      "description": "A confident, upbeat Peninsular Spanish adult voice with infectious energy. Perfect for proactive assistants and motivating customer success calls.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "marcos.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/jvPx8j8zLGQ3utZz.bin",
+          "mirrors": [],
+          "sha256": "d6e316c4471be691b896d0303fa3e76f869be9a1b16c2ee34ef97a5ea199f8b0",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "borja",
+      "upstreamId": "tIjCgP8v3RY8UpgM",
+      "name": "Borja",
+      "language": "en",
+      "locale": "es-es",
+      "gender": "male",
+      "age": "Young Adult",
+      "description": "Resonant and punchy, driving a rhythmic read that cuts over a loud music bed and lands squarely on the brand name.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "borja.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/tIjCgP8v3RY8UpgM.bin",
+          "mirrors": [],
+          "sha256": "bb2a51068940a505ff1d93ec6a62aae7e94d49b464a4a9daa066e6628931f251",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "iker",
+      "upstreamId": "t-_TS1e-0GzDAX02",
+      "name": "Iker",
+      "language": "en",
+      "locale": "es-es",
+      "gender": "male",
+      "age": "Adult",
+      "description": "An easy-going, friendly Peninsular Spanish adult voice that puts callers instantly at ease. Great for onboarding assistants and warm concierge interactions.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "iker.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/t-_TS1e-0GzDAX02.bin",
+          "mirrors": [],
+          "sha256": "e824680ab0e40a8a2cd2e01fecb9d479d8e60fa810328fe44dbf36ebdabf132e",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "nuno",
+      "upstreamId": "fghJGlv90qu8OJ36",
+      "name": "Nuno",
+      "language": "en",
+      "locale": "es-es",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Resonant and easy-going, with a relaxed mid-range delivery and a hint of playful lift at the end of phrases.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "nuno.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/fghJGlv90qu8OJ36.bin",
+          "mirrors": [],
+          "sha256": "8fe9bf03417b69fa21567af63aed0fd83e91e5b869d045fdf861ce00e4a08e2f",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "izan",
+      "upstreamId": "Ejb29qHnSOK0cIHY",
+      "name": "Izan",
+      "language": "en",
+      "locale": "es-es",
+      "gender": "male",
+      "age": "Young Adult",
+      "description": "Crisp consonant attack, forward energy and a punchy delivery that sits on top of a music bed.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "izan.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/Ejb29qHnSOK0cIHY.bin",
+          "mirrors": [],
+          "sha256": "cd7bc0489947635087bdc43e3d4b548a151b648e06ccc954fcd167053e9db0cb",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "guillermo",
+      "upstreamId": "FaLVVqpFQcDOtq45",
+      "name": "Guillermo",
+      "language": "en",
+      "locale": "es-es",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Low and resonant, settled in tone, with phrases that land softly and an apology that sounds genuinely meant.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "guillermo.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/FaLVVqpFQcDOtq45.bin",
+          "mirrors": [],
+          "sha256": "c76378bc3009951aec6224ed1164403e9f20b402f7e41f0c927215df6d94e0cb",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "rebeca",
+      "upstreamId": "Sx8m6WdXBG06zwZT",
+      "name": "Rebeca",
+      "language": "en",
+      "locale": "es-mx",
+      "gender": "female",
+      "age": "Young Adult",
+      "description": "Fuller and grounded in the low end, with hard consonant edges and a decisive punch saved for the brand name.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "rebeca.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/Sx8m6WdXBG06zwZT.bin",
+          "mirrors": [],
+          "sha256": "2db967c6a8c985ef41876f11bb6118aa48bda973d98af44c2b61f9aa5be741f0",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "regina",
+      "upstreamId": "s58clrg2fe0MO7Y-",
+      "name": "Regina",
+      "language": "en",
+      "locale": "es-mx",
+      "gender": "female",
+      "age": "Adult",
+      "description": "A confident, upbeat Mexican Spanish adult voice with the natural assurance of a closer. Ideal for proactive assistants and sales-led customer interactions.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "regina.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/s58clrg2fe0MO7Y-.bin",
+          "mirrors": [],
+          "sha256": "09e1f105b308606197d179cc1819b5ec9abfd184c900e38fc633491f8afc75c3",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "danae",
+      "upstreamId": "evfxKSxpDIhmsNoq",
+      "name": "Danae",
+      "language": "en",
+      "locale": "es-mx",
+      "gender": "female",
+      "age": "Young Adult",
+      "description": "Sparky and punchy, with a light, airy top end, clean attack on every word and a brisk rhythm that lands the brand name.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "danae.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/evfxKSxpDIhmsNoq.bin",
+          "mirrors": [],
+          "sha256": "0b2d93f27cbf2ce7de2145adf04284d5148bb5dad82cd51832c199c8371ad29f",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "azucena",
+      "upstreamId": "KJpIQlbYrZPA4aLq",
+      "name": "Azucena",
+      "language": "en",
+      "locale": "es-mx",
+      "gender": "female",
+      "age": "Older Adult",
+      "description": "Weighted lower register with steady authority that comes from calm rather than volume, and diction that survives raised playback speed.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "azucena.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/KJpIQlbYrZPA4aLq.bin",
+          "mirrors": [],
+          "sha256": "d08b2f4196ba8b4aee8fbb1ee4832411ea268fb298283d97166a857e31024f9f",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "jimena",
+      "upstreamId": "qG5BXOJYrKEnXLIX",
+      "name": "Jimena",
+      "language": "en",
+      "locale": "es-mx",
+      "gender": "female",
+      "age": "Young Adult",
+      "description": "Crisp consonant attack and a forward, sparky delivery that sits over a music bed, with pitch that lifts and drops inside a single line.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "jimena.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/qG5BXOJYrKEnXLIX.bin",
+          "mirrors": [],
+          "sha256": "9c3c99d048bbd5847569b11f76db9d57339b3f648ede7ee58c2177f245eec140",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "ximena",
+      "upstreamId": "VDwnGxAo68C8U8vC",
+      "name": "Ximena",
+      "language": "en",
+      "locale": "es-mx",
+      "gender": "female",
+      "age": "Adult",
+      "description": "A playful, expressive Mexican Spanish adult voice that turns everyday moments into stories. Great for engaging assistants and personable conversational AI.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "ximena.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/VDwnGxAo68C8U8vC.bin",
+          "mirrors": [],
+          "sha256": "ed6892d430241c948df2dbe47fc9cbd7bac5e310bab898785dc668ba61580107",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "lalo",
+      "upstreamId": "F05gqkzX7WhKVpSL",
+      "name": "Lalo",
+      "language": "en",
+      "locale": "es-mx",
+      "gender": "male",
+      "age": "Young Adult",
+      "description": "Fuller and rounder low end, concise phrasing and a decisive drop on the last line, with range to pull back for one clause and push again.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "lalo.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/F05gqkzX7WhKVpSL.bin",
+          "mirrors": [],
+          "sha256": "e355d6eff2c4fc55045774e6089093b3820081b12f1011e83a4e534611ac1dc0",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "aldo",
+      "upstreamId": "ax7dW1XB0eiMfHgO",
+      "name": "Aldo",
+      "language": "en",
+      "locale": "es-mx",
+      "gender": "male",
+      "age": "Young Adult",
+      "description": "Forward, close-miked energy with crisp consonant attack and pitch that climbs and drops across a line.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "aldo.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/ax7dW1XB0eiMfHgO.bin",
+          "mirrors": [],
+          "sha256": "0ca70807444171a9d2d710d3ec6231436425f1e6c260bcb0a99ab8fc50fa6f0e",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "yael",
+      "upstreamId": "ALczEazoF4n6PmGl",
+      "name": "Yael",
+      "language": "en",
+      "locale": "es-mx",
+      "gender": "male",
+      "age": "Young Adult",
+      "description": "Close, ringing tone with a grin in it, dropping right down for one clause then climbing into the payoff.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "yael.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/ALczEazoF4n6PmGl.bin",
+          "mirrors": [],
+          "sha256": "f61c52133a721aefc7bbeeae13f9c9855a0e9758fb98c2b51207ab357f48ddb9",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "ulises",
+      "upstreamId": "G5HLUsQd659UtRe7",
+      "name": "Ulises",
+      "language": "en",
+      "locale": "es-mx",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Low and resonant, with a settled delivery and consonants that survive a handset.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "ulises.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/G5HLUsQd659UtRe7.bin",
+          "mirrors": [],
+          "sha256": "29d4ea3186e72c03a50a5a1a80e093244993972fa273cc9ce1f9b6fef1949887",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "leonel",
+      "upstreamId": "BkuASiOJRrJEB5qA",
+      "name": "Leonel",
+      "language": "en",
+      "locale": "es-mx",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Velvety and even tempered, sincere when an apology is due and genuinely pleased when the news is good.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "leonel.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/BkuASiOJRrJEB5qA.bin",
+          "mirrors": [],
+          "sha256": "5c61e89284b35535df144f9b799bed60c45583a023c10c08385bdccaaa31cce0",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "nico",
+      "upstreamId": "PwgPEaweQILZdGc4",
+      "name": "Nico",
+      "language": "en",
+      "locale": "es-mx",
+      "gender": "male",
+      "age": "Young Adult",
+      "description": "Sparky and to the point, with clean articulation that cuts through a loud music bed and a brisk rhythm that follows the copy's beats.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "nico.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/PwgPEaweQILZdGc4.bin",
+          "mirrors": [],
+          "sha256": "e0e61817ed8ea192573978ef25d2127e34c1cb8ca0e398d1bbe6a72f2177ec08",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "nele",
+      "upstreamId": "2A2fFf8SkDEJ8nzx",
+      "name": "Nele",
+      "language": "en",
+      "locale": "de-de",
+      "gender": "female",
+      "age": "Middle-age",
+      "description": "Rounded, open tone with gentle lift at the ends of phrases and an easy, flowing rhythm.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "nele.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/2A2fFf8SkDEJ8nzx.bin",
+          "mirrors": [],
+          "sha256": "3c8e72ee59cde8d0d134fa3ae59637f479847f08477e0d4946ca9cfdf18451d6",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "jette",
+      "upstreamId": "4Mn9VfG2wsLLEzi5",
+      "name": "Jette",
+      "language": "en",
+      "locale": "de-de",
+      "gender": "female",
+      "age": "Young",
+      "description": "An upbeat young German voice with a light girlish tone and warm bounce, a chipper assistant who keeps things moving with a smile.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "jette.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/4Mn9VfG2wsLLEzi5.bin",
+          "mirrors": [],
+          "sha256": "9703881a3826d3f9da3c5fa90d6d97f7d22309929b5bd52d2af325cb4f8e1c61",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "annika",
+      "upstreamId": "p6Uutkyi3j2iNAUu",
+      "name": "Annika",
+      "language": "en",
+      "locale": "de-de",
+      "gender": "female",
+      "age": "Adult",
+      "description": "A sparky, attentive German adult voice that gets to the point with a smile. Ideal for fast, efficient customer support and helpful voice assistants.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "annika.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/p6Uutkyi3j2iNAUu.bin",
+          "mirrors": [],
+          "sha256": "7a3e18ab85c53da798548a5a47723b6e67e625685b16d0f4747fe376cd144d66",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "jule",
+      "upstreamId": "MxhgvuHuUER7qjmL",
+      "name": "Jule",
+      "language": "en",
+      "locale": "de-de",
+      "gender": "female",
+      "age": "Young Adult",
+      "description": "Open and cheerful, sitting high and close over music, with an airy lift that softens where the copy turns personal.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "jule.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/MxhgvuHuUER7qjmL.bin",
+          "mirrors": [],
+          "sha256": "e0de80c2f89e55597ecb8c122f05d9a85464e92231488df41b292dfe3a201a96",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "lotta",
+      "upstreamId": "MOrDPn052KUlnKXk",
+      "name": "Lotta",
+      "language": "en",
+      "locale": "de-de",
+      "gender": "female",
+      "age": "Young Adult",
+      "description": "High forward energy with a close, present tone and crisp consonant attack that cuts through a music bed, plus real lift on the punchline.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "lotta.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/MOrDPn052KUlnKXk.bin",
+          "mirrors": [],
+          "sha256": "ba79370b6a21f3281939ca07f165e81a92c70332f3f9fc24486b50748f2c8a2e",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "josefine",
+      "upstreamId": "yadpmqsHVrYC0NJp",
+      "name": "Josefine",
+      "language": "en",
+      "locale": "de-de",
+      "gender": "female",
+      "age": "Middle-age",
+      "description": "Rounded and even in tone, sincere at the phrase ends, with consonants that hold up over a handset.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "josefine.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/yadpmqsHVrYC0NJp.bin",
+          "mirrors": [],
+          "sha256": "6b02a05ed68852fed30377bb2434c7c1888d5226fa5a696f72149ac4e53c912d",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "anton",
+      "upstreamId": "3ZKKapPOvuWFcw9f",
+      "name": "Anton",
+      "language": "en",
+      "locale": "de-de",
+      "gender": "male",
+      "age": "Adult",
+      "description": "A vibrant, engaging German adult voice that makes every explanation feel personal. Built for product guides and walk-through assistants.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "anton.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/3ZKKapPOvuWFcw9f.bin",
+          "mirrors": [],
+          "sha256": "0a559071e40abe4e9c792120799681d258fa34148539b73eca4ae6fccf0bc4b8",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "mirko",
+      "upstreamId": "Xn9xDzqSSr4xGTNg",
+      "name": "Mirko",
+      "language": "en",
+      "locale": "de-de",
+      "gender": "male",
+      "age": "Young Adult",
+      "description": "Punchy and close-miked in feel, with hard edges on the consonants and a decisive drop on the final line.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "mirko.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/Xn9xDzqSSr4xGTNg.bin",
+          "mirrors": [],
+          "sha256": "b3ac3c0d01b99823b5b4666abe78e9a4eef063e79a11befec3dc4e4b652ab4fb",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "mats",
+      "upstreamId": "Kf5m22mROozoMWj3",
+      "name": "Mats",
+      "language": "en",
+      "locale": "de-de",
+      "gender": "male",
+      "age": "Adult",
+      "description": "A sparky, attentive German adult voice that gets to the point with a smile. Ideal for fast, efficient customer support and helpful voice assistants.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "mats.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/Kf5m22mROozoMWj3.bin",
+          "mirrors": [],
+          "sha256": "502fa8d1181769ca7f9ef9195849b1712c95f1ad28915ddbbafb67354a057128",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "henrik",
+      "upstreamId": "yyS1KYWs6mXoEw7D",
+      "name": "Henrik",
+      "language": "en",
+      "locale": "de-de",
+      "gender": "male",
+      "age": "Adult",
+      "description": "An easy-going, friendly German adult voice that puts callers instantly at ease. Great for onboarding assistants and warm concierge interactions.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "henrik.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/yyS1KYWs6mXoEw7D.bin",
+          "mirrors": [],
+          "sha256": "c84bf376eb63cff1945b2071357bc3dc33cd6f58666d01532c53877685e14f12",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "leon",
+      "upstreamId": "20zdyYrQPzKlCwkk",
+      "name": "Leon",
+      "language": "en",
+      "locale": "de-de",
+      "gender": "male",
+      "age": "Adult",
+      "description": "A bright, welcoming German adult voice with the warmth of a great receptionist. Perfect for greeting customers and friendly front-line support.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "leon.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/20zdyYrQPzKlCwkk.bin",
+          "mirrors": [],
+          "sha256": "5a91615d23150f9cad8eebc347846e4c88bb954fc8b5cf0eeed5be40136379a3",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "mika",
+      "upstreamId": "R3uU1GTAZJotUhUs",
+      "name": "Mika",
+      "language": "en",
+      "locale": "de-de",
+      "gender": "male",
+      "age": "Young Adult",
+      "description": "Punchy and to the point, with a firm, resonant core, clean word endings and real snap between loud and quiet.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "mika.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/R3uU1GTAZJotUhUs.bin",
+          "mirrors": [],
+          "sha256": "63b0963e52c6559a2ef058d9c714396151dbe8c440b85da5895552ea3c8cd2de",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "noemie",
+      "upstreamId": "FXxJ9mANRq6BCTX5",
+      "name": "Noémie",
+      "language": "en",
+      "locale": "fr-fr",
+      "gender": "female",
+      "age": "Young",
+      "description": "A young Parisian voice, warm and expressive with a quick playful pace and delicate high notes, a care specialist who stays bright and witty.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "noemie.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/FXxJ9mANRq6BCTX5.bin",
+          "mirrors": [],
+          "sha256": "8078abe34bd7aac3239661a398d3ec0544e8d5f2c7d59cd0dcfcdbef1c39f860",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "coralie",
+      "upstreamId": "ZeSg853xFACESHHI",
+      "name": "Coralie",
+      "language": "en",
+      "locale": "fr-fr",
+      "gender": "female",
+      "age": "Young",
+      "description": "A young Parisian voice, sweet and airy with fast, giggly girly charm, a bubbly assistant who makes every interaction feel light.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "coralie.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/ZeSg853xFACESHHI.bin",
+          "mirrors": [],
+          "sha256": "602579b41804bbd863562d17360e5e208a68ac2cbf94bc8fb4b602f3cff20da5",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "tiphaine",
+      "upstreamId": "0fvH6XAKvA748v2v",
+      "name": "Tiphaine",
+      "language": "en",
+      "locale": "fr-fr",
+      "gender": "female",
+      "age": "Middle-age",
+      "description": "Rounded, low-set tone with even phrasing and consonants that stay crisp through a handset.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "tiphaine.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/0fvH6XAKvA748v2v.bin",
+          "mirrors": [],
+          "sha256": "200f04771ddef4e592444c728ceda3a7394b42ef8c7084016a468c3e4d9c16f2",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "maelys",
+      "upstreamId": "s048cR1l2Jmu4k3B",
+      "name": "Maëlys",
+      "language": "en",
+      "locale": "fr-fr",
+      "gender": "female",
+      "age": "Young",
+      "description": "A young French voice, energetic and enthusiastic with a welcoming, upbeat delivery, sparky and to the point for responsive support.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "maelys.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/s048cR1l2Jmu4k3B.bin",
+          "mirrors": [],
+          "sha256": "d180677b69a9b4e6033f9dba225715ae4034fcdf1c9a70b6670331e631a9f067",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "orianne",
+      "upstreamId": "TUk4X11S6UytB3G6",
+      "name": "Orianne",
+      "language": "en",
+      "locale": "fr-fr",
+      "gender": "female",
+      "age": "Middle-age",
+      "description": "Airy and higher-set, gently buoyant, with sincerity that holds through an apology.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "orianne.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/TUk4X11S6UytB3G6.bin",
+          "mirrors": [],
+          "sha256": "bae1e2a47a1c4c536f6654ee397cd24f83b66e808ba4c6f35c88925eea45ad3a",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "solene",
+      "upstreamId": "YhIHaAfQ0cQPDV9R",
+      "name": "Solène",
+      "language": "en",
+      "locale": "fr-fr",
+      "gender": "female",
+      "age": "Young",
+      "description": "A young French voice, bright and high-pitched, warm and enthusiastic at a lively pace, a receptionist who greets everyone with delight.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "solene.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/YhIHaAfQ0cQPDV9R.bin",
+          "mirrors": [],
+          "sha256": "9c65f1b494836930382cefcce90b9099d7f7a9ee134c3f75f69209ca8f773f34",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "augustin",
+      "upstreamId": "Tek4tJXiX6_yvXq7",
+      "name": "Augustin",
+      "language": "en",
+      "locale": "fr-fr",
+      "gender": "male",
+      "age": "Adult",
+      "description": "A curious, animated French adult voice that lights up when sharing an unexpected fact. Perfect for geeky explainers and trivia-driven dialogue.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "augustin.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/Tek4tJXiX6_yvXq7.bin",
+          "mirrors": [],
+          "sha256": "f07554b2d4df7c477c8e6ae9bea9a403b31ae87e6634412acbf70ff6b589e2b9",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "arnaud",
+      "upstreamId": "aXMVwiUhITMrwPzd",
+      "name": "Arnaud",
+      "language": "en",
+      "locale": "fr-fr",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Low and firm, quick to the point, consonants holding their shape at phone bandwidth.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "arnaud.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/aXMVwiUhITMrwPzd.bin",
+          "mirrors": [],
+          "sha256": "1dcb89b47c53dd25d0e991053e8bd88e56df69e3299b70b9924f07096739383f",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "jules",
+      "upstreamId": "YKeBw3OV1RgpdhLh",
+      "name": "Jules",
+      "language": "en",
+      "locale": "fr-fr",
+      "gender": "male",
+      "age": "Adult",
+      "description": "A lively, expressive French adult voice that lights up around topics it loves. Great for animated recommendations and high-energy dialogue.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "jules.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/YKeBw3OV1RgpdhLh.bin",
+          "mirrors": [],
+          "sha256": "790bea6084bbd21408d2b5092a033aa23575661555be3b82d6c538106c76f010",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "baptiste",
+      "upstreamId": "rqqeErpASHVQXHDd",
+      "name": "Baptiste",
+      "language": "en",
+      "locale": "fr-fr",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Lively and expressive, with pitch that lifts and dips across a phrase and a playful edge to every line.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "baptiste.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/rqqeErpASHVQXHDd.bin",
+          "mirrors": [],
+          "sha256": "224c681b2ecb40336733751fe5dff80c46c871a1a1f51b458d972291af13120c",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "lucien",
+      "upstreamId": "LIv4NaG8ay4Mhqtd",
+      "name": "Lucien",
+      "language": "en",
+      "locale": "fr-fr",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Rounded and settled, phrases landing softly, with an apology that sounds genuinely meant and good news that sounds like good news.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "lucien.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/LIv4NaG8ay4Mhqtd.bin",
+          "mirrors": [],
+          "sha256": "b693ac8cb76f26e8825b9589947f007192bba12388124a1b44016aa818daa328",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "marius",
+      "upstreamId": "biuhvu17TxVKOcyy",
+      "name": "Marius",
+      "language": "en",
+      "locale": "fr-fr",
+      "gender": "male",
+      "age": "Adult",
+      "description": "An energetic, well-poised French adult voice with the confident assurance of a natural closer. Ideal for sales pitches and high-conviction content.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "marius.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/biuhvu17TxVKOcyy.bin",
+          "mirrors": [],
+          "sha256": "d20422ec65f145ba77ad90c1e3701ad4e89759c974a3385e4ac6a543c5430595",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "manuela_lu",
+      "upstreamId": "KgC2Nqnjj48NUiyV",
+      "name": "Manuela-Lu",
+      "language": "en",
+      "locale": "pt-br",
+      "gender": "female",
+      "age": "Young",
+      "description": "A bright, sweet, chirpy young voice with breathless excitement and a constant smile, a warm receptionist who greets everyone like a friend.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "manuela_lu.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/KgC2Nqnjj48NUiyV.bin",
+          "mirrors": [],
+          "sha256": "bec195995bd2b419db9bef1909b940047e7805c465a765ae34e8ea953216f4ee",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "isadora",
+      "upstreamId": "CtNvKUUMrx1h56ih",
+      "name": "Isadora",
+      "language": "en",
+      "locale": "pt-br",
+      "gender": "female",
+      "age": "Young",
+      "description": "An upbeat young voice with a light girlish tone and warm bounce, quick and to the point, ideal for efficient, caring customer service.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "isadora.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/CtNvKUUMrx1h56ih.bin",
+          "mirrors": [],
+          "sha256": "f862ea0c080b0a4b69f1a261e8a1d0ce9104d8040ed1f7879bf1c8eddee9ad77",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "debora",
+      "upstreamId": "K8mj96kYHMy8q3Hb",
+      "name": "Débora",
+      "language": "en",
+      "locale": "pt-br",
+      "gender": "female",
+      "age": "Middle-age",
+      "description": "Low-set and resonant, with firm even phrasing and short decisive sentences.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "debora.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/K8mj96kYHMy8q3Hb.bin",
+          "mirrors": [],
+          "sha256": "73acec4a6d54deb110bbfea5a3ae8234d05923abb6e41946fd677ea5e64cce12",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "rafaela",
+      "upstreamId": "6k6cRt7QJfm5ChrH",
+      "name": "Rafaela",
+      "language": "en",
+      "locale": "pt-br",
+      "gender": "female",
+      "age": "Young",
+      "description": "A spirited young voice with bell-like clarity and joyful bounce, narrating like the best sleepover ever, a light, fun personal assistant.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "rafaela.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/6k6cRt7QJfm5ChrH.bin",
+          "mirrors": [],
+          "sha256": "cc4c5ac7e05d44d3e06f3d62ed3872f5dfcee799ff2b9e065c48760524703d5c",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "clarice",
+      "upstreamId": "sGCMzFIA53ppIngM",
+      "name": "Clarice",
+      "language": "en",
+      "locale": "pt-br",
+      "gender": "female",
+      "age": "Older Adult",
+      "description": "Quiet authority in a deep, resonant lower range, even in dynamics and firm at the end of every sentence.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "clarice.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/sGCMzFIA53ppIngM.bin",
+          "mirrors": [],
+          "sha256": "29d818fdea06f22234212e3682715c282decdf79b75b3da33a81c890fdc9c2a8",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "flavia",
+      "upstreamId": "gOc90Rjmv5CobHCj",
+      "name": "Flávia",
+      "language": "en",
+      "locale": "pt-br",
+      "gender": "female",
+      "age": "Middle-age",
+      "description": "Compact, resonant timbre with crisp consonants and focused, forward phrasing.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "flavia.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/gOc90Rjmv5CobHCj.bin",
+          "mirrors": [],
+          "sha256": "98ea72621e8ac2ce733a05e08140d8441f6bcf8f9b367778cb483f0b4f72171c",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "davi",
+      "upstreamId": "NuUr_x5V90hSHzCJ",
+      "name": "Davi",
+      "language": "en",
+      "locale": "pt-br",
+      "gender": "male",
+      "age": "Adult",
+      "description": "A confident, upbeat Brazilian Portuguese adult voice with infectious energy. Perfect for proactive assistants and motivating customer success calls.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "davi.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/NuUr_x5V90hSHzCJ.bin",
+          "mirrors": [],
+          "sha256": "f5a321893b81416ffcbda8ea819fb06ba520548d2553f3b9eb32cf1dae091585",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "igor",
+      "upstreamId": "l7520SIXi14iEamd",
+      "name": "Igor",
+      "language": "en",
+      "locale": "pt-br",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Lifted and lively, pitch moving across a phrase, articulation quick and tidy.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "igor.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/l7520SIXi14iEamd.bin",
+          "mirrors": [],
+          "sha256": "f662a1d650fd55815cc39247fa3d3b649288feb8ec4ef640cccfbcd24bc8abb7",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "kaua",
+      "upstreamId": "6HftnVU1XqVBJS8t",
+      "name": "Kauã",
+      "language": "en",
+      "locale": "pt-br",
+      "gender": "male",
+      "age": "Young Adult",
+      "description": "Sparky and close, with clean attack, brisk rhythm and a decisive push on the final clause that cuts over a loud music bed.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "kaua.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/6HftnVU1XqVBJS8t.bin",
+          "mirrors": [],
+          "sha256": "28ad260529e7c5982f69afba0c40ecd9c7d7d3af24496dd78573b90c500a5ff0",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "vitor",
+      "upstreamId": "mWgyMRkFED70QxQv",
+      "name": "Vitor",
+      "language": "en",
+      "locale": "pt-br",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Lean and focused, with light pitch movement and a tidy rhythm that stays on point.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "vitor.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/mWgyMRkFED70QxQv.bin",
+          "mirrors": [],
+          "sha256": "e15b2c60d386003e23730686a3966c9035f678bb6cf3994e4a194a271c7686fb",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "otavio",
+      "upstreamId": "JYtmeaysoaR0Wybf",
+      "name": "Otávio",
+      "language": "en",
+      "locale": "pt-br",
+      "gender": "male",
+      "age": "Older Adult",
+      "description": "Low, chest-resonant and settled, with even dynamics and real pauses that hold a paragraph together.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "otavio.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/JYtmeaysoaR0Wybf.bin",
+          "mirrors": [],
+          "sha256": "c9ffd8e13fa516c560355468925743fbfde41f2a653c9c548046f38a8d98abb9",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "marcelo",
+      "upstreamId": "qDeAnE4L4bk0BRz1",
+      "name": "Marcelo",
+      "language": "en",
+      "locale": "pt-br",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Low and grounded, consonants firm, phrases short and sure of themselves.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "marcelo.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/qDeAnE4L4bk0BRz1.bin",
+          "mirrors": [],
+          "sha256": "cc1ad68bf3d15717802ca8e7b44eaa553ee16421a42303fedf306190fc5fd602",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "bryony",
+      "upstreamId": "gfP44RlHwr2kEwk7",
+      "name": "Bryony",
+      "language": "en",
+      "locale": "en-gb",
+      "gender": "female",
+      "age": "Middle-age",
+      "description": "Full, rich mid-range tones, softly relaxed and spoken close to the mic, moving briskly with light pitch play.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "bryony.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/gfP44RlHwr2kEwk7.bin",
+          "mirrors": [],
+          "sha256": "03e842cf581b6ca3071706e8314c5536dc9b0b649aef602477100e6c22406bd2",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "reuben",
+      "upstreamId": "CF0NgaMwHMMrHZn0",
+      "name": "Reuben",
+      "language": "en",
+      "locale": "en-gb",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "A confident, upbeat British English adult voice with infectious energy. Perfect for proactive assistants and motivating customer success calls.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "reuben.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/CF0NgaMwHMMrHZn0.bin",
+          "mirrors": [],
+          "sha256": "953fe339dde46fdf955c778ade54305648c1b73c1ebbe93fd7ad068efabc0f27",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "tilly",
+      "upstreamId": "4rdlkbxRv4m3UQTW",
+      "name": "Tilly",
+      "language": "en",
+      "locale": "en-gb",
+      "gender": "female",
+      "age": "Middle-age",
+      "description": "A bright, welcoming British English adult voice with the warmth of a great receptionist. Perfect for greeting customers and friendly front-line support.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "tilly.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/4rdlkbxRv4m3UQTW.bin",
+          "mirrors": [],
+          "sha256": "482b029ec4158c4eb6276d502b034dae7696cc5315e4355e05626c79509bd121",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "ninon",
+      "upstreamId": "qtPlUYAZ4EJDuWMm",
+      "name": "Ninon",
+      "language": "en",
+      "locale": "fr-fr",
+      "gender": "female",
+      "age": "Middle-age",
+      "description": "Pitch that moves across a sentence, a rounded mid tone and a sense of humour kept well in check.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "ninon.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/qtPlUYAZ4EJDuWMm.bin",
+          "mirrors": [],
+          "sha256": "07736f7ed2ca933d3112702a41e66c753fd16d03b0b6f61e1a7610e610c51b5c",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "nerea",
+      "upstreamId": "EQcQFGkYfMn5YJgx",
+      "name": "Nerea",
+      "language": "en",
+      "locale": "es-es",
+      "gender": "female",
+      "age": "Middle-age",
+      "description": "Rounded, lightly resonant tone with gentle lift at the end of phrases and an even, relaxed delivery.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "nerea.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/EQcQFGkYfMn5YJgx.bin",
+          "mirrors": [],
+          "sha256": "a74fa6fb648d9bfe07e41bf2cade131825ad07c9690b8e933311150bd50e96bf",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "svea",
+      "upstreamId": "Adoh4wA9tp5QXJi9",
+      "name": "Svea",
+      "language": "en",
+      "locale": "de-de",
+      "gender": "female",
+      "age": "Young Adult",
+      "description": "Sparky and to the point, with clean consonant edges, brisk rhythm and a decisive drop on the final line.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "svea.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/Adoh4wA9tp5QXJi9.bin",
+          "mirrors": [],
+          "sha256": "c65357d4c36661b232e95679cb8dca120499d120be4e4ff69b052428345d0a75",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "lilou",
+      "upstreamId": "4iKxBtHBRzr1YOph",
+      "name": "Lilou",
+      "language": "en",
+      "locale": "fr-fr",
+      "gender": "female",
+      "age": "Young",
+      "description": "A young Parisian voice, buoyant and tender with rippling laughter, a light-hearted support voice that smiles while it helps.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "lilou.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/4iKxBtHBRzr1YOph.bin",
+          "mirrors": [],
+          "sha256": "426993c6e236c6ae0121e4cca7da9183a7434f841b8c9960dd9523ea52846568",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "helene",
+      "upstreamId": "Vvakv7iWZCUrBooR",
+      "name": "Hélène",
+      "language": "en",
+      "locale": "fr-fr",
+      "gender": "female",
+      "age": "Older Adult",
+      "description": "Deep and resonant, carrying authority through steadiness rather than volume, with diction that survives raised playback speed.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "helene.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/Vvakv7iWZCUrBooR.bin",
+          "mirrors": [],
+          "sha256": "8a5638efbc25b166a34d84023c93ee366d7981dba75e0a8c5b6f6a8b8830e5bb",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "captain_silas_blackwater",
+      "upstreamId": "xPDpsV3F592srkjA",
+      "name": "Captain Silas Blackwater",
+      "language": "en",
+      "locale": "characters",
+      "gender": "",
+      "age": "",
+      "description": "An old British pirate captain from the West Country, around sixty. Deep, gravelly and booming, rolling his Rs, salt-cracked from decades of shouting over gales. Roguish and hearty, with a wicked chuckle under every boast.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "captain_silas_blackwater.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/xPDpsV3F592srkjA.bin",
+          "mirrors": [],
+          "sha256": "912924e4e01b22611359e2410242a97b8144dc7b7303f848e7bfce766f720d01",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "morwenna_of_the_deep",
+      "upstreamId": "nOykTmcH9ydsGGIc",
+      "name": "Morwenna of the Deep",
+      "language": "en",
+      "locale": "characters",
+      "gender": "",
+      "age": "",
+      "description": "A sultry, seductive woman in her thirties. Low, husky alto, close to the microphone and almost whispered, slow and languid, purring, with a warm knowing smile in every word. Intimate, flirtatious and teasing, like a late-night torch singer luring someone closer, with a hint of danger underneath.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "morwenna_of_the_deep.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/nOykTmcH9ydsGGIc.bin",
+          "mirrors": [],
+          "sha256": "a722d2c1add8deb449126e573cd07a09d5412df62fc171f71ec9121a46819323",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "old_mortlake",
+      "upstreamId": "lX3LavMNdlIbgEHH",
+      "name": "Old Mortlake",
+      "language": "en",
+      "locale": "characters",
+      "gender": "",
+      "age": "",
+      "description": "An elderly gravedigger in a Victorian churchyard. Low, raspy and half whispered, melancholic, with heavy pauses that let every word settle like dirt on a coffin lid.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "old_mortlake.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/lX3LavMNdlIbgEHH.bin",
+          "mirrors": [],
+          "sha256": "7a283d9b61198604ad9b63109b60286988dc89b4f5bf449a3dea673f7f98eff5",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "azgorath",
+      "upstreamId": "dGyGDKo2osj7h3s7",
+      "name": "Azgorath",
+      "language": "en",
+      "locale": "characters",
+      "gender": "",
+      "age": "",
+      "description": "An enormous ancient demon. A cavernous, impossibly deep bass voice that rumbles like stone grinding in a crypt, with a dry rasping edge and a faint hiss on every s. Calm, slow and amused, never shouting, every syllable set down deliberately, menace held under perfect control.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "azgorath.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/dGyGDKo2osj7h3s7.bin",
+          "mirrors": [],
+          "sha256": "500fcf0eac0af082f35da94cd5ddd52908ca1ec81f9e57ac3445fa864f0bea63",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "fennick_the_young_elf",
+      "upstreamId": "cXoIXJ2llS8S0WOW",
+      "name": "Fennick the Young Elf",
+      "language": "en",
+      "locale": "characters",
+      "gender": "",
+      "age": "",
+      "description": "A curious, kind-hearted elf boy of about ten. A natural child's voice in a warm, soft middle range, never squeaky or shrill, earnest and wide-eyed, a little breathless with excitement, speaking quickly when amazed. Clean, close studio recording with no background noise or hiss.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "fennick_the_young_elf.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/cXoIXJ2llS8S0WOW.bin",
+          "mirrors": [],
+          "sha256": "1c29ad1330431a1e575abe8f8e4202e424219ec359a166743f69f2167d8ecb1f",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "the_thing_under_the_stairs",
+      "upstreamId": "GXaSqMEmOg12OIYb",
+      "name": "The Thing Under the Stairs",
+      "language": "en",
+      "locale": "characters",
+      "gender": "",
+      "age": "",
+      "description": "A monstrous creature lurking in the dark. Gravelly, breathy and pitched near the floor, a threatening growl that stays quiet to stay frightening, with a slow mocking sneer.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "the_thing_under_the_stairs.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/GXaSqMEmOg12OIYb.bin",
+          "mirrors": [],
+          "sha256": "dec73768fcc4d11c6d41b4abe59eb297e0c033c9b7a039ae26729e049a069387",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "vyrmathrax_the_ancient",
+      "upstreamId": "xO8xQo3BrB8FuI6J",
+      "name": "Vyrmathrax the Ancient",
+      "language": "en",
+      "locale": "characters",
+      "gender": "",
+      "age": "",
+      "description": "An ancient dragon, thousands of years old. Very low and resonant, deep chest weight with gravel at the bottom of the register, slow and controlled with long pauses, dry and offhand, with the flat calm of something far too old to be impressed.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "vyrmathrax_the_ancient.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/xO8xQo3BrB8FuI6J.bin",
+          "mirrors": [],
+          "sha256": "83a6971ff65e789a539f06fe6e70b65a0376ceb89bfb4c5c45b5f776a2c47556",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "grub_the_ogre",
+      "upstreamId": "cYtsRSxV5q9IMehn",
+      "name": "Grub the Ogre",
+      "language": "en",
+      "locale": "characters",
+      "gender": "",
+      "age": "",
+      "description": "A big, good-natured ogre who lives under a bridge. Gruff and grainy, rumbling low end, heavy chest resonance, slow lumbering rhythm with loose rounded words, and warm humour sitting just under the grumble.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "grub_the_ogre.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/cYtsRSxV5q9IMehn.bin",
+          "mirrors": [],
+          "sha256": "1b7bad4d3a81d7ad1dd3117166df6fd5a94a75db2f1e3431451bda3aaedef89b",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "master_aldric",
+      "upstreamId": "gSgG5Tor0GPEnqzC",
+      "name": "Master Aldric",
+      "language": "en",
+      "locale": "characters",
+      "gender": "",
+      "age": "",
+      "description": "A wise old British wizard, around eighty. Rich and resonant with an aged grain, warm and kindly, deliberate pace with weighted pauses before the words that matter, able to rise into a ringing incantation.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "master_aldric.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/gSgG5Tor0GPEnqzC.bin",
+          "mirrors": [],
+          "sha256": "7d092280b59854b57ca6bd8775203dd9bd54b09983bcc9975cc4bdfb2488ded7",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "the_snow_queen",
+      "upstreamId": "NIWoEurJHMJjyUTe",
+      "name": "The Snow Queen",
+      "language": "en",
+      "locale": "characters",
+      "gender": "",
+      "age": "",
+      "description": "A regal, cold-hearted queen of ice. A cool, crystalline mezzo voice, poised and elegant, precise articulation, unhurried and quietly commanding, with an enigmatic chill and a faint smile that never warms.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "the_snow_queen.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/NIWoEurJHMJjyUTe.bin",
+          "mirrors": [],
+          "sha256": "9a1eab420fa3bc69962fe9db70a256eeb0ebad7f37a90acb6eb001e106227038",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "sir_bramwell",
+      "upstreamId": "y2eiKxtQo2B67deU",
+      "name": "Sir Bramwell",
+      "language": "en",
+      "locale": "characters",
+      "gender": "",
+      "age": "",
+      "description": "A brave but pompous English knight, middle-aged. Booming, plummy and theatrical, full of puffed-up self-importance, rolling grand phrases, with a comic wobble of nerves showing through the bravado.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "sir_bramwell.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/y2eiKxtQo2B67deU.bin",
+          "mirrors": [],
+          "sha256": "1b2d2326e4d9de2bbcf9d15a7aa4f1959636c455c048f3d529482b14a9d4d5c8",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "fairy_godmother",
+      "upstreamId": "QXNr0SvkukLB4wPq",
+      "name": "Fairy Godmother",
+      "language": "en",
+      "locale": "characters",
+      "gender": "",
+      "age": "",
+      "description": "A kind fairy godmother, an older woman in her sixties. A low, warm, velvety alto voice, cosy and grandmotherly, unhurried and soothing, with a soft rich chuckle and a twinkle in every word. Gentle and reassuring, never high, never thin.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "fairy_godmother.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/QXNr0SvkukLB4wPq.bin",
+          "mirrors": [],
+          "sha256": "216361b1ee1bf207a54d6f69e2ca7006856bef7f479ef3b76ea904a1069e9da8",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "giulia",
+      "upstreamId": "63hMklyfBFgOe0Im",
+      "name": "Giulia",
+      "language": "en",
+      "locale": "it-it",
+      "gender": "female",
+      "age": "Young Adult",
+      "description": "Confident, helpful Italian voice with a slightly rough, textured edge. Clear and direct, for support calls and order updates.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "giulia.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/63hMklyfBFgOe0Im.bin",
+          "mirrors": [],
+          "sha256": "06cc6ffa93886c9a6d9dde31b885d75400daaeb3c54e18b35f00522af4d77caf",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "martina",
+      "upstreamId": "WBWFrHMTL955tQO7",
+      "name": "Martina",
+      "language": "en",
+      "locale": "it-it",
+      "gender": "female",
+      "age": "Young Adult",
+      "description": "Soft, gentle Italian voice, cheerful and upbeat without turning loud. Suits friendly support calls and booking confirmations.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "martina.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/WBWFrHMTL955tQO7.bin",
+          "mirrors": [],
+          "sha256": "1d616fe117cc7d8ff644427d11df577da2c3612b89871dd8d61d5c77201e7fa8",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "francesca",
+      "upstreamId": "1QupXFbRKqU8ni74",
+      "name": "Francesca",
+      "language": "en",
+      "locale": "it-it",
+      "gender": "female",
+      "age": "Young Adult",
+      "description": "Light, airy Italian voice, patient and attentive, with a calm, easy rhythm. Suits customer support and account help.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "francesca.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/1QupXFbRKqU8ni74.bin",
+          "mirrors": [],
+          "sha256": "925b9dac69693615ca0c0e2604d1feac45f9323a1183e686230637cde24aae64",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "luca",
+      "upstreamId": "BxI28qurKTzagdm8",
+      "name": "Luca",
+      "language": "en",
+      "locale": "it-it",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Steady, trustworthy Italian male voice, dry and direct without sounding cold. Suits account support and billing questions.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "luca.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/BxI28qurKTzagdm8.bin",
+          "mirrors": [],
+          "sha256": "a3565b9e5df7a07552952f3b5bb8164989d20324656a98ae6bf475e63538ded3",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "matteo",
+      "upstreamId": "7P5WbpIP4WLo1Py8",
+      "name": "Matteo",
+      "language": "en",
+      "locale": "it-it",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Light, airy Italian male voice, higher than most, confident and helpful. A bright fit for customer support and quick answers.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "matteo.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/7P5WbpIP4WLo1Py8.bin",
+          "mirrors": [],
+          "sha256": "1afa9e7be587e9d91db27b7b02117a0f1bb80d3ca3a3762217a4803916d6f88a",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "corrado",
+      "upstreamId": "G6wDuPnpBxf1NQIz",
+      "name": "Corrado",
+      "language": "en",
+      "locale": "it-it",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Calm and reassuring, with a slightly husky texture and a steady, even pace that keeps calls easy to follow.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "corrado.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/G6wDuPnpBxf1NQIz.bin",
+          "mirrors": [],
+          "sha256": "6d3efcb3477deafcb4e45165ccad1979edf0149377cbf2e5e74ae69cb10e64e6",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "asma",
+      "upstreamId": "RX79B6PN2qWr6sGA",
+      "name": "Asma",
+      "language": "en",
+      "locale": "ar",
+      "gender": "female",
+      "age": "Young Adult",
+      "description": "Bright, clear and smooth Standard Arabic voice in a higher register, warm and friendly. Fits customer service, bookings and conversational assistants.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "asma.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/RX79B6PN2qWr6sGA.bin",
+          "mirrors": [],
+          "sha256": "0798f3f2fd87402eb1de59400efd29266c2191cd41b939183c2e6ebfae271b98",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "zainab",
+      "upstreamId": "PUoFLcuDs7uLLVcB",
+      "name": "Zainab",
+      "language": "en",
+      "locale": "ar",
+      "gender": "female",
+      "age": "Young Adult",
+      "description": "Dark, weighty Standard Arabic voice, calm and reassuring. A composed sound for customer service, refunds and serious account matters.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "zainab.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/PUoFLcuDs7uLLVcB.bin",
+          "mirrors": [],
+          "sha256": "d4cf46b01d8a1af38a121e391224a57e44f75f2f9f0fd85d8df51e65a3aa9278",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "tala",
+      "upstreamId": "ZNlfF1JSkEzvVvzA",
+      "name": "Tala",
+      "language": "en",
+      "locale": "ar",
+      "gender": "female",
+      "age": "Young Adult",
+      "description": "Slightly husky with a lower pitch, steady and genuinely friendly.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "tala.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/ZNlfF1JSkEzvVvzA.bin",
+          "mirrors": [],
+          "sha256": "408d8e85ef5d55fc70221cea5763418d610ca24a1921208d39dcea18238bfa0a",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "ammar",
+      "upstreamId": "tXOcU3EZ6Iigoooy",
+      "name": "Ammar",
+      "language": "en",
+      "locale": "ar",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Warm, rounded Standard Arabic voice, patient and attentive at a mid-range pitch. Suits support lines and careful step-by-step help.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "ammar.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/tXOcU3EZ6Iigoooy.bin",
+          "mirrors": [],
+          "sha256": "514fbe74a577911ca28c66902b699a9c5544d866f492d90b0b816911c7fb009d",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "bilal",
+      "upstreamId": "mEJ34ERFCMzvH7hM",
+      "name": "Bilal",
+      "language": "en",
+      "locale": "ar",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Warm, rounded Standard Arabic voice, polite and composed. Suits formal customer support, greetings and calls that need courtesy.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "bilal.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/mEJ34ERFCMzvH7hM.bin",
+          "mirrors": [],
+          "sha256": "6a4c5e48f034f26c33ddb83ec01cc495c292b0f58430ae2de8bb5f70aa36e3f4",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "suhaib",
+      "upstreamId": "wqZDmYnNtlsuBaDn",
+      "name": "Suhaib",
+      "language": "en",
+      "locale": "ar",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Textured, slightly rough Standard Arabic voice, warm and friendly. A characterful sound for customer service and conversational agents.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "suhaib.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/wqZDmYnNtlsuBaDn.bin",
+          "mirrors": [],
+          "sha256": "e8231f270c48ab20809a528a18d505970503854567139f8c865c03a42a3afd91",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "neha",
+      "upstreamId": "SQgpIzX5a9SGAWKG",
+      "name": "Neha",
+      "language": "en",
+      "locale": "hi-in",
+      "gender": "female",
+      "age": "Young Adult",
+      "description": "Soft, gentle Standard Hindi voice with a patient, attentive manner. Calm and easy to follow, suited to support calls that need care.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "neha.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/SQgpIzX5a9SGAWKG.bin",
+          "mirrors": [],
+          "sha256": "e0f7da40e402367ac68771f2b0f6cb6106ac6b7be19d21a154817b1c0044d1cc",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "priya",
+      "upstreamId": "jFWJL3QSYTW93PXP",
+      "name": "Priya",
+      "language": "en",
+      "locale": "hi-in",
+      "gender": "female",
+      "age": "Young Adult",
+      "description": "Bright, welcoming Standard Hindi voice, lower than most, with a dry, direct delivery. Clear and approachable, suited to customer support calls.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "priya.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/jFWJL3QSYTW93PXP.bin",
+          "mirrors": [],
+          "sha256": "95ef520cafe67b3569b2224b3097e116f9311483db62f10cfa85674084a9747a",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "shreya",
+      "upstreamId": "kZLaGesrIKfpKwyV",
+      "name": "Shreya",
+      "language": "en",
+      "locale": "hi-in",
+      "gender": "female",
+      "age": "Young Adult",
+      "description": "Breathy, unhurried Standard Hindi voice with a patient, attentive manner. Soft and reassuring, made for customer service and step by step help.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "shreya.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/kZLaGesrIKfpKwyV.bin",
+          "mirrors": [],
+          "sha256": "f437a56c668812471ee397b47c4eb67448dd0179739912487910870a03246eaa",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "siddharth",
+      "upstreamId": "Rvx7upiOiOQ1q1mC",
+      "name": "Siddharth",
+      "language": "en",
+      "locale": "hi-in",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Warm, friendly Standard Hindi voice with a rich, resonant tone and an easy, positive manner. Suited to customer service and conversational assistants.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "siddharth.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/Rvx7upiOiOQ1q1mC.bin",
+          "mirrors": [],
+          "sha256": "ccf810ba48b4fd80309f8321302d8a3fc4df4af1f052227c42ff90cb2b9e68ff",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "aditya",
+      "upstreamId": "jVVCNYgum8HHwQ3e",
+      "name": "Aditya",
+      "language": "en",
+      "locale": "hi-in",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Deep, low Standard Hindi voice with a steady, dry and direct delivery. Confident and trustworthy, suited to support lines where clear answers matter.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "aditya.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/jVVCNYgum8HHwQ3e.bin",
+          "mirrors": [],
+          "sha256": "5ca21a1e5a22e1866610f5d3d74b3f6f638a4d120356412f2161aeb997fb5f2f",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "rahul",
+      "upstreamId": "PvPzJDkSRwW4LuQK",
+      "name": "Rahul",
+      "language": "en",
+      "locale": "hi-in",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Soft, gentle Standard Hindi voice with a steady, trustworthy manner. Warm without being loud, suited to customer support and everyday help.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "rahul.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/PvPzJDkSRwW4LuQK.bin",
+          "mirrors": [],
+          "sha256": "aa01ce8ad9ea65ba80f6db80859dc92556a83bbe77247f67e3e4118c77633196",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "mattias",
+      "upstreamId": "PiP1wSh70Cudzh8r",
+      "name": "Mattias",
+      "language": "en",
+      "locale": "sv-se",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Calm and reassuring in a mid-high register, he keeps an even pace that settles frustrated callers quickly.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "mattias.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/PiP1wSh70Cudzh8r.bin",
+          "mirrors": [],
+          "sha256": "9445cace709c8ab139f59b7e53b2d274fcfe5fa34dd1cf3f2decf5fc2c5cf6ad",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "gustav",
+      "upstreamId": "Ziz51z9s7PXM52FN",
+      "name": "Gustav",
+      "language": "en",
+      "locale": "sv-se",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Warm, friendly Swedish male voice, clear, smooth and noticeably higher than most. Suits support calls and assistants.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "gustav.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/Ziz51z9s7PXM52FN.bin",
+          "mirrors": [],
+          "sha256": "259ad662273e94fc7c6e0b43bee43ed5cc2d62ed1370881aa68aa62135f292a9",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "fredrik",
+      "upstreamId": "h3eV32E3eQhK6fq7",
+      "name": "Fredrik",
+      "language": "en",
+      "locale": "sv-se",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Lower and steady, with a calm, reassuring manner that makes problems sound solvable.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "fredrik.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/h3eV32E3eQhK6fq7.bin",
+          "mirrors": [],
+          "sha256": "d2cf59f16fdf5466254655ff506f07572ae78caa33a4bc976aae2a7bf2a37175",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "yerin",
+      "upstreamId": "m53CDWnTOObw46D8",
+      "name": "Yerin",
+      "language": "en",
+      "locale": "ko-kr",
+      "gender": "female",
+      "age": "Young Adult",
+      "description": "Friendly and attentive in a mid-high register, silky and steady throughout. Suits customer service lines, reservation desks and first-contact support.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "yerin.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/m53CDWnTOObw46D8.bin",
+          "mirrors": [],
+          "sha256": "abf5d17783a008ce4f7945f827b3f8f900679f499bde50451028408fb9e47c92",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "mijin",
+      "upstreamId": "H0WjBRkRqKpzxPh5",
+      "name": "Mijin",
+      "language": "en",
+      "locale": "ko-kr",
+      "gender": "female",
+      "age": "Middle-age",
+      "description": "Light and conversational, with a higher tone that keeps listeners company. For podcasts, vlogs and talk shows.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "mijin.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/H0WjBRkRqKpzxPh5.bin",
+          "mirrors": [],
+          "sha256": "0ac8a25be661e8bc098ba779ff0db4f21ae0f9499ee725d46cf5f9a874549119",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "hyesun",
+      "upstreamId": "HCTEsoihszkrGi2w",
+      "name": "Hyesun",
+      "language": "en",
+      "locale": "ko-kr",
+      "gender": "female",
+      "age": "Middle-age",
+      "description": "Low and composed, with crisp articulation. The Korean voice for corporate messages, briefings and announcements.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "hyesun.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/HCTEsoihszkrGi2w.bin",
+          "mirrors": [],
+          "sha256": "8581df5436dee654ee8fe1df61c73f654cdc5b7609ec12955f6598e53bf3c84b",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "hyunwoo",
+      "upstreamId": "6IV9sp4Tw1mEQxLL",
+      "name": "Hyunwoo",
+      "language": "en",
+      "locale": "ko-kr",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Mid-high and slightly husky, with a gentle, poised read that lets each line breathe.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "hyunwoo.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/6IV9sp4Tw1mEQxLL.bin",
+          "mirrors": [],
+          "sha256": "73758a068c6b4d66241d2466c57191828d7c5749743b1f358e8f3dc1483a9d57",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "jinwoo",
+      "upstreamId": "aQtjZAz2UFAnBlsT",
+      "name": "Jinwoo",
+      "language": "en",
+      "locale": "ko-kr",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Measured and attentive, the agent who walks callers through each step without rushing.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "jinwoo.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/aQtjZAz2UFAnBlsT.bin",
+          "mirrors": [],
+          "sha256": "00144f46b8c33dc5bf00205670ca5f5308ef4d7f01a4258a99cd254abb704bc1",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "kyungmin",
+      "upstreamId": "QXVwBfAKlTCQJyrp",
+      "name": "Kyungmin",
+      "language": "en",
+      "locale": "ko-kr",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Deep, calm and reassuring. Suited to support lines, account issues and calls that need patience.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "kyungmin.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/QXVwBfAKlTCQJyrp.bin",
+          "mirrors": [],
+          "sha256": "4927e7a5a2feb95e0ef459d3fb5c62456d277c439878fde6c9fd11003e0a1c39",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "karolina",
+      "upstreamId": "AdkkAibS2NuBXIoo",
+      "name": "Karolina",
+      "language": "en",
+      "locale": "pl-pl",
+      "gender": "female",
+      "age": "Young Adult",
+      "description": "Friendly and attentive, with a silky lower tone and a steady pace that keeps callers at ease. Designed for customer support lines and help desks.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "karolina.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/AdkkAibS2NuBXIoo.bin",
+          "mirrors": [],
+          "sha256": "938a80ee83dfdbe0f5435d215d9e0a1f12ae3f8bcc6782b0ac57504709b107d3",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "marta",
+      "upstreamId": "wzz1LszeW9kOSsYy",
+      "name": "Marta",
+      "language": "en",
+      "locale": "pl-pl",
+      "gender": "female",
+      "age": "Middle-age",
+      "description": "Relaxed and conversational, like a host chatting with a guest. Suits podcasts, talk shows and explainers.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "marta.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/wzz1LszeW9kOSsYy.bin",
+          "mirrors": [],
+          "sha256": "0186a9451fe286ed444b9c4139efa4285612862c09e6bd0aaf22fa7967a70aac",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "natalia",
+      "upstreamId": "3cGDqxECSIwbbKst",
+      "name": "Natalia",
+      "language": "en",
+      "locale": "pl-pl",
+      "gender": "female",
+      "age": "Middle-age",
+      "description": "Unhurried and natural, the Polish voice for long-form talk, interviews and episode intros.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "natalia.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/3cGDqxECSIwbbKst.bin",
+          "mirrors": [],
+          "sha256": "a670ee5deca03683739e0cf8c9d9fb05063387b9b0fd7994389f91d12bf3715f",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "pawe",
+      "upstreamId": "HRhovt10DHZWtLT9",
+      "name": "Paweł",
+      "language": "en",
+      "locale": "pl-pl",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Patient and reassuring, with a higher tone. Works for customer support, claims and order tracking.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "pawe.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/HRhovt10DHZWtLT9.bin",
+          "mirrors": [],
+          "sha256": "323e9d7de0a51e31f26195092f338f0cefffc95e29f283ad21b186dd83993b98",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "ukasz",
+      "upstreamId": "0Pak5sD3E4uyVSpb",
+      "name": "Łukasz",
+      "language": "en",
+      "locale": "pl-pl",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Poised and evocative, made for documentaries, nature films and slow, thoughtful narration.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "ukasz.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/0Pak5sD3E4uyVSpb.bin",
+          "mirrors": [],
+          "sha256": "11f7f334339b8b95aed8b9d9e00ecb10567bdc76d2bb014b83379516b7df51aa",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "micha",
+      "upstreamId": "1JsurIoznDCTSXrT",
+      "name": "Michał",
+      "language": "en",
+      "locale": "pl-pl",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Low, composed and easy to trust. Brings calm to complaints, billing questions and service calls.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "micha.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/1JsurIoznDCTSXrT.bin",
+          "mirrors": [],
+          "sha256": "9e8c1f353cf2e368980a3e0ef409a68be46116cf2e9bb8f68070be4d4ac62655",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "ingrid",
+      "upstreamId": "TMGTBijOEMQhDd6x",
+      "name": "Ingrid",
+      "language": "en",
+      "locale": "nl-nl",
+      "gender": "female",
+      "age": "Middle-age",
+      "description": "Easygoing and chatty, with a higher, lively tone. Made for podcasts, interviews and long conversations.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "ingrid.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/TMGTBijOEMQhDd6x.bin",
+          "mirrors": [],
+          "sha256": "c22bf37f1512b3e4b0c30e13b76049950d20d078feb248af433cd8a0fca01da7",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "eva",
+      "upstreamId": "xHb5UQPRvbzBPuhX",
+      "name": "Eva",
+      "language": "en",
+      "locale": "nl-nl",
+      "gender": "female",
+      "age": "Young Adult",
+      "description": "Attentive and upbeat, with a higher tone that keeps service calls light. Fits help desks, bookings and order updates.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "eva.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/xHb5UQPRvbzBPuhX.bin",
+          "mirrors": [],
+          "sha256": "e411f6f69131c1e9b92c2ce072ceaed03e94ac3109a1d9770ab837ff9d3286af",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "annemiek",
+      "upstreamId": "lrAO0rYsFwoBIdpH",
+      "name": "Annemiek",
+      "language": "en",
+      "locale": "nl-nl",
+      "gender": "female",
+      "age": "Middle-age",
+      "description": "Crisp and composed, with a mid-high register and polished articulation that keeps every figure easy to follow.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "annemiek.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/lrAO0rYsFwoBIdpH.bin",
+          "mirrors": [],
+          "sha256": "d57fcbae0138f4aa5815adbfd8f63748a2158dbea0ad19e74fa5a87d7f2c99a7",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "thijs",
+      "upstreamId": "VsPYagmioRP34WvJ",
+      "name": "Thijs",
+      "language": "en",
+      "locale": "nl-nl",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Calm and patient, a higher-pitched Dutch agent who explains things one step at a time.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "thijs.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/VsPYagmioRP34WvJ.bin",
+          "mirrors": [],
+          "sha256": "999b0b3920ed39ffc796ea8ff602eb76953d464681c5d46c38b033ee9df4e66b",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "rutger",
+      "upstreamId": "7PHhi7FbtTtc6KqE",
+      "name": "Rutger",
+      "language": "en",
+      "locale": "nl-nl",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Reassuring and measured. Built for support lines, account questions and calls that need a level head.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "rutger.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/7PHhi7FbtTtc6KqE.bin",
+          "mirrors": [],
+          "sha256": "0ae367e685a3174ecdcbcc8d8b24f0317538e7955db3f61fce3f4a6bf57b593d",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "maarten",
+      "upstreamId": "bdMubAaVnuVJ9YoF",
+      "name": "Maarten",
+      "language": "en",
+      "locale": "nl-nl",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Low and silky, this composed voice speaks at an even pace and sounds steady from greeting to goodbye.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "maarten.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/bdMubAaVnuVJ9YoF.bin",
+          "mirrors": [],
+          "sha256": "328415b08a1a92e5d1fa033a40ede3e150e64d49734d85ad6892267f33fb5498",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "lovisa",
+      "upstreamId": "P8ikEI8UDKhWxyEN",
+      "name": "Lovisa",
+      "language": "en",
+      "locale": "sv-se",
+      "gender": "female",
+      "age": "Young Adult",
+      "description": "Warm, friendly Swedish voice, clear and smooth, with an easy manner. Suits customer service calls and conversational assistants.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "lovisa.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/P8ikEI8UDKhWxyEN.bin",
+          "mirrors": [],
+          "sha256": "b0afaebc3764d19a5b96139c1f365376cf6fb4230560b61dcbc601c16caee98a",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "maja",
+      "upstreamId": "q7ZenNgV6r3XSqGz",
+      "name": "Maja",
+      "language": "en",
+      "locale": "sv-se",
+      "gender": "female",
+      "age": "Young Adult",
+      "description": "Bright, crisp Swedish voice with a calm and reassuring tone. Clear on the phone, suited to support lines, bookings and service calls.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "maja.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/q7ZenNgV6r3XSqGz.bin",
+          "mirrors": [],
+          "sha256": "dbf801664eeff5cd878e7602fbb674732e7bad0d39bdb0add882fa26ef075331",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "saga",
+      "upstreamId": "FYQOG9zCxVD3xpaD",
+      "name": "Saga",
+      "language": "en",
+      "locale": "sv-se",
+      "gender": "female",
+      "age": "Young Adult",
+      "description": "Slightly lower in pitch, attentive and patient, she listens before she answers and never rushes.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "saga.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/FYQOG9zCxVD3xpaD.bin",
+          "mirrors": [],
+          "sha256": "f81b66adaca4f58263faad8c38d941cf009680372ee74006889244b38744ba28",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "emmi",
+      "upstreamId": "gfk9VOQEKFfIIUez",
+      "name": "Emmi",
+      "language": "en",
+      "locale": "fi-fi",
+      "gender": "female",
+      "age": "Young Adult",
+      "description": "Cheerful, upbeat young Finnish voice with a bright, crisp sound. Lively and easy to follow, suited to friendly support chats and order updates.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "emmi.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/gfk9VOQEKFfIIUez.bin",
+          "mirrors": [],
+          "sha256": "a6d1067cb1d34cdb1f7382158c87ab4462a943e329acdacfbb3e546b45fe5243",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "aino",
+      "upstreamId": "GaFJ6DaiBtM9Q0ur",
+      "name": "Aino",
+      "language": "en",
+      "locale": "fi-fi",
+      "gender": "female",
+      "age": "Young Adult",
+      "description": "Bright, welcoming young Finnish voice with a dry, direct delivery that sits a little low. Clear and efficient for customer service lines.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "aino.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/GaFJ6DaiBtM9Q0ur.bin",
+          "mirrors": [],
+          "sha256": "d358379ab969247648bad450c86bfc0324018c8f171def539d72f6d97eac2af3",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "sami",
+      "upstreamId": "NdveHDEwQSnuPmlA",
+      "name": "Sami",
+      "language": "en",
+      "locale": "fi-fi",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Rich, resonant Finnish voice pitched on the higher side, calm and reassuring. Warm presence for customer service calls and friendly conversation.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "sami.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/NdveHDEwQSnuPmlA.bin",
+          "mirrors": [],
+          "sha256": "bbb907e063e8af79a04c5767afafcfd4bb5fd8c5ba63a3347096fffb9ea603c1",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "petri",
+      "upstreamId": "FNNORZdLMmuYp91E",
+      "name": "Petri",
+      "language": "en",
+      "locale": "fi-fi",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Calm and reassuring, pitched mid-high with a silky, steady delivery that keeps routine calls pleasant.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "petri.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/FNNORZdLMmuYp91E.bin",
+          "mirrors": [],
+          "sha256": "7601ec3b07f4dcaaba3134af01ce8990663fa6161f8b6ca272aa790e0f917ad7",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "juha",
+      "upstreamId": "CcbGTEi5TjGqfxy8",
+      "name": "Juha",
+      "language": "en",
+      "locale": "fi-fi",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Calm Finnish voice with a soft, breathy texture and a reassuring manner. Relaxed and approachable for customer service and conversational support.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "juha.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/CcbGTEi5TjGqfxy8.bin",
+          "mirrors": [],
+          "sha256": "3953df2cdc50c53cc5be548548ac9dbbf50d18e1fbc18b69fc91f2c21533f004",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "hanne",
+      "upstreamId": "TpKpxbBelOMORwqI",
+      "name": "Hanne",
+      "language": "en",
+      "locale": "no-no",
+      "gender": "female",
+      "age": "Young Adult",
+      "description": "Warm, friendly young Norwegian voice, clear and smooth with an easy manner. Pleasant for customer service and conversational support.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "hanne.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/TpKpxbBelOMORwqI.bin",
+          "mirrors": [],
+          "sha256": "287d2eb0291a176d89ea954dd036b217fa89c71e9eae1c73b6bb8841a26bbcea",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "marte",
+      "upstreamId": "SiKWGHafDxoBjXeT",
+      "name": "Marte",
+      "language": "en",
+      "locale": "no-no",
+      "gender": "female",
+      "age": "Young Adult",
+      "description": "Bright, welcoming young Norwegian voice with a warm, rounded tone. Friendly and inviting for support calls and customer chats.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "marte.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/SiKWGHafDxoBjXeT.bin",
+          "mirrors": [],
+          "sha256": "5fd1d4ff99293d02d5a13ba821292a557f2145ea60a5078af9a9b65a4bd49959",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "eirik",
+      "upstreamId": "6xtZodQeUOVgDiC9",
+      "name": "Eirik",
+      "language": "en",
+      "locale": "no-no",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Low, dry Norwegian voice with a calm, direct delivery. Clear and steady for support lines, troubleshooting and account help.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "eirik.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/6xtZodQeUOVgDiC9.bin",
+          "mirrors": [],
+          "sha256": "4e1be9c8469b3a37e6f9dac1eb464648c67f5289c3183cbe4bc732dbda848daf",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "morten",
+      "upstreamId": "Zmp54cW7BVIYDY3P",
+      "name": "Morten",
+      "language": "en",
+      "locale": "no-no",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Warm, friendly Norwegian voice, clear and smooth with an easy delivery. Approachable for customer support and everyday conversation.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "morten.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/Zmp54cW7BVIYDY3P.bin",
+          "mirrors": [],
+          "sha256": "bc67985ef197aaa0f752e6e19497f9dfe2757ffc89db2e1b735ade2c12f3a85d",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "kjetil",
+      "upstreamId": "43ZbaUGrnA3H4fWf",
+      "name": "Kjetil",
+      "language": "en",
+      "locale": "no-no",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Calm, reassuring Norwegian voice with a rough, textured sound. Grounded and steady for customer service calls and support lines.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "kjetil.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/43ZbaUGrnA3H4fWf.bin",
+          "mirrors": [],
+          "sha256": "2b4bdfb62ec0fd2664f56e516e15ec5d402670b534ea9d553e31930ad4759398",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "yui",
+      "upstreamId": "hbEXKABK1hUi4NQZ",
+      "name": "Yui",
+      "language": "en",
+      "locale": "ja-jp",
+      "gender": "female",
+      "age": "Young Adult",
+      "description": "Calm, reassuring Standard Japanese voice, lower than most, with a dry, direct delivery. Composed and clear, suited to support lines.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "yui.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/hbEXKABK1hUi4NQZ.bin",
+          "mirrors": [],
+          "sha256": "85e319fc52f1845931f1b020d234cf5b768bc5f482f0dd28a99ed43bd917b8e3",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "rina",
+      "upstreamId": "NzvUwgIwDOX0yHRH",
+      "name": "Rina",
+      "language": "en",
+      "locale": "ja-jp",
+      "gender": "female",
+      "age": "Young Adult",
+      "description": "Bright, welcoming Standard Japanese voice with a dry, direct delivery and a friendly edge. Suited to everyday customer support and quick, clear help.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "rina.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/NzvUwgIwDOX0yHRH.bin",
+          "mirrors": [],
+          "sha256": "b65d6e0a6042cdff186715eaf9bb7410160ad62bfc2340cb4f808c3965e7b009",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "haruka",
+      "upstreamId": "DKEh7gWf5QisCWB8",
+      "name": "Haruka",
+      "language": "en",
+      "locale": "ja-jp",
+      "gender": "female",
+      "age": "Young Adult",
+      "description": "Cheerful, upbeat Standard Japanese voice with a darker, fuller tone than most. Lively and friendly, suited to customer service and assistants.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "haruka.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/DKEh7gWf5QisCWB8.bin",
+          "mirrors": [],
+          "sha256": "3badffe43f2a33e026aa220c56df4b56907bd74f09824070a9a66f466e81fbd1",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "kenji",
+      "upstreamId": "P9Jm4SxNHyfNo00n",
+      "name": "Kenji",
+      "language": "en",
+      "locale": "ja-jp",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Light, soft and gentle Standard Japanese voice with a steady, trustworthy manner. Kind and polite, suited to customer service calls and everyday help.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "kenji.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/P9Jm4SxNHyfNo00n.bin",
+          "mirrors": [],
+          "sha256": "6017cfadfa17aabfe317d1617eb2d239239e4b7b1f95a18b24690fed57ff6405",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "takumi",
+      "upstreamId": "X4bPnlXBXoWuBrEY",
+      "name": "Takumi",
+      "language": "en",
+      "locale": "ja-jp",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "High, textured Standard Japanese voice with a slightly rough edge and a steady, trustworthy manner. Suited to support lines and helpful phone agents.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "takumi.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/X4bPnlXBXoWuBrEY.bin",
+          "mirrors": [],
+          "sha256": "81af81eada7b83441aa0eddf0d8cee5eb125f6e2133844e01830cb07b40e9e6b",
+          "bytes": 256000
+        }
+      ]
+    },
+    {
+      "id": "haruto",
+      "upstreamId": "oTELpIPLXz0V1T0X",
+      "name": "Haruto",
+      "language": "en",
+      "locale": "ja-jp",
+      "gender": "male",
+      "age": "Middle-age",
+      "description": "Warm, friendly Standard Japanese voice, low, clear and smooth. Calm and approachable, suited to customer support calls and conversational assistants.",
+      "sampleRate": 24000,
+      "sharedDependencies": [
+        "phonon-int8"
+      ],
+      "licence": {
+        "name": "Apache-2.0",
+        "class": "apache",
+        "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/blob/56191e76bdb2564dc2e3eef862504172abf748a4/LICENSE-VOICE.txt"
+      },
+      "files": [
+        {
+          "name": "haruto.bin",
+          "url": "https://huggingface.co/onnx-community/phonon-31m-en-ONNX/resolve/56191e76bdb2564dc2e3eef862504172abf748a4/voices/oTELpIPLXz0V1T0X.bin",
+          "mirrors": [],
+          "sha256": "022f6a73ea24176b532f3a16a9e8fa388a2c8b2594019a322190fd2f92f94f06",
+          "bytes": 256000
+        }
+      ]
+    }
+  ]
+}
