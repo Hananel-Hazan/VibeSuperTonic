@@ -259,4 +259,20 @@ public sealed class EngineExecutionPolicyTests
         Assert.Equal(2, decision.Threads);
         Assert.True(decision.FromProfile);
     }
+
+    [Fact]
+    public void Supertonic_honors_engineGpuFallbackReason_when_gpuUnavailable_is_null()
+    {
+        var decision = EngineExecutionPolicy.DecideForEngine(
+            VoiceEngine.Supertonic, "fp32",
+            SupertonicCudaProfile(), SupertonicMachine(PowerStates.Ac),
+            maxCpuPercent: 20, processorCount: 20,
+            preference: ProviderPreference.Auto,
+            gpuUnavailable: null, powerState: PowerStates.Ac, gpuOnBattery: false,
+            gpuProvider: ExecutionProviders.Cuda,
+            engineGpuFallbackReason: "CUDA failure 100: device reset");
+
+        Assert.Equal(ExecutionProviders.Cpu, decision.Provider);
+        Assert.Contains("device reset", decision.Reason);
+    }
 }

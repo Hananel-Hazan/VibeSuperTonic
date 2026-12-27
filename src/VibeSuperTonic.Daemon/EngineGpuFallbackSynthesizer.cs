@@ -245,6 +245,20 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
                         shouldRetry = true;
                         break;
                     }
+                    catch (Exception ex) when (
+                        yieldedAny
+                        && !fellBack
+                        && provider != ExecutionProviders.Cpu
+                        && ex is not OperationCanceledException
+                        && !cancellationToken.IsCancellationRequested
+                        && ProviderSwitchingSynthesizer.CouldBeTheProvider(ex))
+                    {
+                        // Already yielded audio for this utterance: do NOT replay from the
+                        // beginning (no double audio), but still latch GPU off and swap the
+                        // resident synthesizer to CPU so subsequent utterances recover cleanly.
+                        _ = FallBackToCpu(ex, provider);
+                        throw;
+                    }
                     catch (Exception again) when (!yieldedAny && fellBack && again.GetType() == gpuFailureType)
                     {
                         UnlatchFalseGpuFailure(again);
@@ -406,8 +420,17 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
             }
             catch (Exception ex)
             {
-                _log($"inference ({_engineLabel}): CPU fallback session failed to build too " +
-                     $"({ex.GetType().Name}: {ex.Message.Split('\n')[0].Trim()})");
+                if (ex.GetType() == cause.GetType())
+                {
+                    _onGpuUnlatched();
+                    _log($"inference ({_engineLabel}): CPU fallback session failed the same way " +
+                         $"({ex.GetType().Name}: {ex.Message.Split('\n')[0].Trim()}) — clearing GPU fallback latch");
+                }
+                else
+                {
+                    _log($"inference ({_engineLabel}): CPU fallback session failed to build too " +
+                         $"({ex.GetType().Name}: {ex.Message.Split('\n')[0].Trim()})");
+                }
                 return null;
             }
 
@@ -431,6 +454,16 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
 
     private void UnlatchFalseGpuFailure(Exception proof)
     {
+        lock (_gate)
+        {
+            if (!_disposed && _decision.Provider == ExecutionProviders.Cpu)
+            {
+                // Keep Provider = Cpu so EngineRegistry sees the signature mismatch against
+                // the unlatched GPU policy and rebuilds on the next idle Select, while
+                // removing the false "GPU fallback" blame from CurrentDecision immediately.
+                _decision = _decision with { Reason = $"CPU retry failed ({proof.GetType().Name}; GPU unlatched)" };
+            }
+        }
         _onGpuUnlatched();
         _log($"inference ({_engineLabel}): CPU failed the same way ({proof.GetType().Name}), " +
              "so the GPU was not the problem — clearing GPU fallback latch");

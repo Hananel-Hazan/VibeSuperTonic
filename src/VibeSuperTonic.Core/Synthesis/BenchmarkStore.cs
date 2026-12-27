@@ -138,7 +138,16 @@ public static class BenchmarkStore
     public static BenchmarkProfile? LoadFor(string path, BenchmarkMachine current)
     {
         ArgumentNullException.ThrowIfNull(current);
-        var root = Load(path);
+        return SelectFor(Load(path), current);
+    }
+
+    /// <summary>
+    /// Select the stored profile matching <paramref name="current"/> from an already
+    /// loaded <paramref name="root"/> profile file without re-reading disk.
+    /// </summary>
+    public static BenchmarkProfile? SelectFor(BenchmarkProfile? root, BenchmarkMachine current)
+    {
+        ArgumentNullException.ThrowIfNull(current);
         if (root is null) return null;
 
         string key = KeyFor(current);

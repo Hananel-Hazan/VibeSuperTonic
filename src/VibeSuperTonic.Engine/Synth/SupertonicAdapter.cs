@@ -190,6 +190,10 @@ internal sealed class SupertonicAdapter
             dead = _sharedTts;
             Volatile.Write(ref _sharedTts, null);
             _ttsOnnxDir = null;
+            _sharedProvider = "";
+            _sharedIntraOpThreads = -1;
+            _sharedProfileApplied = false;
+            _sharedGpuSkippedForBattery = false;
             EffectiveIntraOpThreads = -1;
             EffectiveProvider = "";
         }
@@ -310,7 +314,17 @@ internal sealed class SupertonicAdapter
     private static TextToSpeech GetSharedTtsLocked(out string baseDir, bool forceCpu = false)
     {
         baseDir = GetBaseDirOrThrow();
-        if (_sharedTts is not null) return _sharedTts;
+        if (_sharedTts is not null)
+        {
+            // Restore Supertonic's own telemetry fields in case another engine (e.g.
+            // Phonon or Kokoro INT8 on CPU) updated the process-wide snapshot since
+            // Supertonic last spoke.
+            EffectiveProvider = _sharedProvider;
+            EffectiveIntraOpThreads = _sharedIntraOpThreads;
+            ProfileApplied = _sharedProfileApplied;
+            GpuSkippedForBattery = _sharedGpuSkippedForBattery;
+            return _sharedTts;
+        }
 
         string onnxDir = Path.Combine(baseDir, "models", "onnx");
         if (!Directory.Exists(onnxDir))
@@ -407,7 +421,8 @@ internal sealed class SupertonicAdapter
                 intraOpThreads: intraOp, interOpThreads: interOp, directMLDevice: dmlDevice);
             Volatile.Write(ref _lastKnownSampleRate, loaded.SampleRate > 0 ? loaded.SampleRate : EngineCapabilities.Supertonic.DefaultSampleRate);
             Volatile.Write(ref _sharedTts, loaded);
-            EffectiveProvider = gpuActive ? "directml" : "cpu";
+            _sharedProvider = gpuActive ? "directml" : "cpu";
+            EffectiveProvider = _sharedProvider;
         }
         catch (Exception ex) when (IsNativeLoadFailure(ex))
         {
@@ -419,10 +434,18 @@ internal sealed class SupertonicAdapter
         // that the thread count it requested reached ORT at all — without it, every
         // way that request could fail produces one symptom: a full table of numbers
         // that all describe the same configuration.
+        _sharedIntraOpThreads = intraOp;
+        _sharedProfileApplied = ProfileApplied;
+        _sharedGpuSkippedForBattery = GpuSkippedForBattery;
         EffectiveIntraOpThreads = intraOp;
         _ttsOnnxDir = onnxDir;
         return _sharedTts;
     }
+
+    private static volatile string _sharedProvider = "";
+    private static volatile int _sharedIntraOpThreads = -1;
+    private static volatile bool _sharedProfileApplied;
+    private static volatile bool _sharedGpuSkippedForBattery;
 
     private static volatile int _effectiveIntraOpThreads = -1;
     private static volatile string _effectiveProvider = "";
@@ -554,6 +577,10 @@ internal sealed class SupertonicAdapter
         var dead = _sharedTts;
         Volatile.Write(ref _sharedTts, null);
         _ttsOnnxDir = null;
+        _sharedProvider = "";
+        _sharedIntraOpThreads = -1;
+        _sharedProfileApplied = false;
+        _sharedGpuSkippedForBattery = false;
         // No session, so nothing is in force. Reported rather than left stale:
         // telemetry publishing the dead session's thread count would tell a sweep
         // (or the Status tab) about a configuration that no longer exists.
@@ -732,7 +759,9 @@ internal sealed class SupertonicAdapter
                 // could already have been freed and reused, turning the next
                 // Run into an AV that takes down the SAPI host.
                 var tts = GetSharedTtsLocked(out _, forceCpu: attempt > 0);
-                bool sessionIsGpu = string.Equals(EffectiveProvider, "directml", StringComparison.OrdinalIgnoreCase);
+                // Read Supertonic's own _sharedProvider (not the process-wide EffectiveProvider
+                // telemetry field, which a concurrent non-Supertonic engine may overwrite).
+                bool sessionIsGpu = string.Equals(_sharedProvider, "directml", StringComparison.OrdinalIgnoreCase);
                 Task? orphanedCall = null;
                 RunOptions? runOptions = null;
                 bool runOptionsTransferred = false;

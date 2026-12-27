@@ -1,4 +1,7 @@
+using VibeSuperTonic.Core.Models;
 using VibeSuperTonic.Core.Synthesis;
+using VibeSuperTonic.Core.Synthesis.BlueTts;
+using VibeSuperTonic.Core.Synthesis.Phonon;
 using VibeSuperTonic.Core.Telemetry;
 using VibeSuperTonic.Launcher.Bench;
 using VibeSuperTonic.Launcher.Telemetry;
@@ -81,6 +84,17 @@ internal sealed class InferenceReport
             return new InferenceReport(configured, ReadLive(), "unknown (settings unreadable)");
         }
 
+        // Resolve the active engine from DefaultVoice so non-Supertonic voices
+        // (Kokoro, Phonon, Piper, BlueTTS) report their own execution policy rather
+        // than Supertonic's benchmark thread count or DirectML setting.
+        var activeVoice = VoiceId.TryParse(settings.DefaultVoice, out var parsedVoice)
+            ? parsedVoice
+            : new VoiceId(VoiceEngine.Supertonic, "M1");
+        VoiceEngine activeEngine = activeVoice.Engine is VoiceEngine.Unspecified
+            ? VoiceEngine.Supertonic
+            : activeVoice.Engine;
+        var resolvedForVoice = settings.ResolveFor(settings.DefaultVoice);
+
         // ---- Mirror of the engine's decision, in the engine's order.
         //
         // SupertonicAdapter reads both values from settings, then — and only when
@@ -89,7 +103,7 @@ internal sealed class InferenceReport
         // measured CPU as the winner turns DirectML off even though the Advanced
         // tab still shows the box ticked, and a report that read the checkbox
         // alone would confidently name the wrong provider.
-        int threads = settings.OnnxThreads;
+        int threads = resolvedForVoice.OnnxThreads;
         bool useDml = settings.UseDirectML;
 
         BenchmarkProfile? stored = null;
@@ -102,9 +116,10 @@ internal sealed class InferenceReport
         {
             try
             {
+                string benchVoice = activeEngine == VoiceEngine.Supertonic ? activeVoice.Bare : "M1";
                 var now = MachineFacts.Current(
                     MachineFacts.ModelsRoot, settings.TotalStep,
-                    settings.DefaultVoice, settings.Language);
+                    benchVoice, settings.Language);
                 stale = stored.StalenessAgainst(now);
             }
             catch (Exception ex)
@@ -122,25 +137,6 @@ internal sealed class InferenceReport
         bool byHand = threads != CpuBudget.Auto;
         string reason;
 
-        if (byHand)
-        {
-            // A knob that silently loses to a measurement is a knob that generates
-            // bug reports — the precedence decision recorded in W1, and the one
-            // place Windows deliberately differs from Linux.
-            reason = "set by hand on the Advanced tab";
-        }
-        else if (profileApplies)
-        {
-            threads = stored!.Threads;
-            reason = $"benchmark {ShortDate(stored.MeasuredUtc)}";
-        }
-        else
-        {
-            reason = stored is null
-                ? "ONNX Runtime's own pick — this machine has never been measured"
-                : "ONNX Runtime's own pick — the stored benchmark does not apply here";
-        }
-
         // The engine's own rule, not a copy of it: the checkbox vetoes, an
         // applicable profile picks among what is left, the battery rule can still
         // knock DirectML out. Power is read now, which is what a session started
@@ -151,32 +147,90 @@ internal sealed class InferenceReport
             settings.UseDirectML,
             MachineFacts.PowerState(),
             settings.GpuOnBattery);
-        useDml = decision.Provider == ExecutionProviders.DirectMl;
-        if (!byHand && profileApplies && decision.FromProfile)
-            threads = decision.Threads;
 
-        string providerText = useDml ? "DirectML (GPU)" : "CPU";
+        string providerText;
+        string providerWhy;
+        string threadsText;
 
-        // A DirectML row carries Threads = 0 because the ops run on the GPU, so a
-        // GPU profile applies "auto" as its thread count. Reporting that as "ONNX
-        // Runtime decides" is true and reads as though the benchmark declined to
-        // choose, when in fact it chose the provider and the CPU thread count
-        // stopped being the lever.
-        string threadsText = threads != CpuBudget.Auto
-            ? $"{threads} intra-op"
-            : useDml
-                ? "auto — inference runs on the GPU, so the CPU thread count is not the lever"
-                : "auto — ONNX Runtime decides";
+        if (activeEngine != VoiceEngine.Supertonic)
+        {
+            string modelsRoot = MachineFacts.ModelsRoot;
+            string precision = ResolveInstalledPrecision(activeEngine, modelsRoot, resolvedForVoice.Precision);
+            bool gpuEligible = EngineExecutionPolicy.IsGpuEligible(activeEngine, precision, ExecutionProviders.DirectMl);
+            useDml = decision.Provider == ExecutionProviders.DirectMl && gpuEligible;
+            bool skippedForBattery = gpuEligible && decision.SkippedForBattery;
 
-        string providerWhy = decision.SkippedForBattery
-            ? "on battery — DirectML skipped; tick \"Keep GPU on battery\" on the Advanced tab to use it"
-            : !settings.UseDirectML && stored?.Provider == ExecutionProviders.DirectMl && profileApplies && !byHand
-                ? "DirectML is switched off on the Advanced tab, which wins over the benchmark"
-                : byHand || !profileApplies ? "from settings" : reason;
+            threads = byHand
+                ? resolvedForVoice.OnnxThreads
+                : CpuBudget.RecommendedDefaultThreads(Environment.ProcessorCount);
+            reason = byHand
+                ? "set by hand on the Advanced tab"
+                : $"recommended default for {EngineCapabilities.For(activeEngine).DisplayName}";
+            threadsText = $"{threads} intra-op";
+
+            providerText = useDml ? "DirectML (GPU)" : "CPU";
+            providerWhy = !gpuEligible
+                ? (activeEngine == VoiceEngine.Kokoro
+                    ? "Kokoro INT8 runs on CPU"
+                    : $"{EngineCapabilities.For(activeEngine).DisplayName} runs on CPU")
+                : skippedForBattery
+                    ? "on battery — DirectML skipped; tick \"Keep GPU on battery\" on the Advanced tab to use it"
+                    : !settings.UseDirectML
+                        ? "DirectML is switched off on the Advanced tab"
+                        : byHand || !profileApplies
+                            ? "from settings"
+                            : $"benchmark {ShortDate(stored!.MeasuredUtc)}";
+
+            configured.Add(new("Active engine", $"{EngineCapabilities.For(activeEngine).DisplayName} ({precision})"));
+        }
+        else
+        {
+            if (byHand)
+            {
+                // A knob that silently loses to a measurement is a knob that generates
+                // bug reports — the precedence decision recorded in W1, and the one
+                // place Windows deliberately differs from Linux.
+                reason = "set by hand on the Advanced tab";
+            }
+            else if (profileApplies)
+            {
+                threads = stored!.Threads;
+                reason = $"benchmark {ShortDate(stored.MeasuredUtc)}";
+            }
+            else
+            {
+                reason = stored is null
+                    ? "ONNX Runtime's own pick — this machine has never been measured"
+                    : "ONNX Runtime's own pick — the stored benchmark does not apply here";
+            }
+
+            useDml = decision.Provider == ExecutionProviders.DirectMl;
+            if (!byHand && profileApplies && decision.FromProfile)
+                threads = decision.Threads;
+
+            providerText = useDml ? "DirectML (GPU)" : "CPU";
+
+            // A DirectML row carries Threads = 0 because the ops run on the GPU, so a
+            // GPU profile applies "auto" as its thread count. Reporting that as "ONNX
+            // Runtime decides" is true and reads as though the benchmark declined to
+            // choose, when in fact it chose the provider and the CPU thread count
+            // stopped being the lever.
+            threadsText = threads != CpuBudget.Auto
+                ? $"{threads} intra-op"
+                : useDml
+                    ? "auto — inference runs on the GPU, so the CPU thread count is not the lever"
+                    : "auto — ONNX Runtime decides";
+
+            providerWhy = decision.SkippedForBattery
+                ? "on battery — DirectML skipped; tick \"Keep GPU on battery\" on the Advanced tab to use it"
+                : !settings.UseDirectML && stored?.Provider == ExecutionProviders.DirectMl && profileApplies && !byHand
+                    ? "DirectML is switched off on the Advanced tab, which wins over the benchmark"
+                    : byHand || !profileApplies ? "from settings" : reason;
+        }
         configured.Add(new("Provider", $"{providerText} ({providerWhy})"));
         configured.Add(new("Threads", $"{threadsText} ({reason})"));
-        configured.Add(new("Inter-op threads", settings.OnnxInterOpThreads.ToString()));
-        configured.Add(new("Quality", $"TotalStep {settings.TotalStep} ({settings.Preset})"));
+        configured.Add(new("Inter-op threads", resolvedForVoice.OnnxInterOpThreads.ToString()));
+        configured.Add(new("Quality", $"TotalStep {resolvedForVoice.TotalStep} ({settings.Preset})"));
 
         if (useDml)
         {
@@ -247,6 +301,9 @@ internal sealed class InferenceReport
 
         foreach (var s in sessions)
         {
+            string providerPrefix = !string.IsNullOrWhiteSpace(s.Provider)
+                ? $"{ExecutionProviders.Display(s.Provider)}, "
+                : "";
             string threads = s.OnnxThreads > 0 ? $"{s.OnnxThreads} threads" : "auto";
             string why = s.ProfileApplied ? "from the stored benchmark" : "from settings";
             string dml = s.DmlLatchedOff
@@ -257,7 +314,7 @@ internal sealed class InferenceReport
 
             rows.Add(new(
                 $"{s.ProcessName} (pid {s.Pid})",
-                $"{threads} {why}{battery}{dml}{loss}"));
+                $"{providerPrefix}{threads} {why}{battery}{dml}{loss}"));
         }
         return rows;
     }
@@ -309,4 +366,25 @@ internal sealed class InferenceReport
     /// <summary>The date half of a round-trip UTC stamp, for a human reading a row.</summary>
     private static string ShortDate(string measuredUtc) =>
         measuredUtc.Length >= 10 ? measuredUtc[..10] : measuredUtc;
+
+    private static string ResolveInstalledPrecision(VoiceEngine engine, string modelsRoot, string? requestedPrecision) => engine switch
+    {
+        VoiceEngine.Kokoro => KokoroAssets.ResolveInstalledModel(modelsRoot, requestedPrecision)?.Precision
+                              ?? EngineCapabilities.Kokoro.ResolvePrecision(requestedPrecision),
+        VoiceEngine.BlueTts => BlueTtsAssets.ResolveInstalledPrecision(modelsRoot, requestedPrecision)
+                               ?? EngineCapabilities.BlueTts.ResolvePrecision(requestedPrecision),
+        VoiceEngine.Phonon => ResolvePhononPrecision(modelsRoot, requestedPrecision),
+        _ => EngineCapabilities.For(engine).ResolvePrecision(requestedPrecision),
+    };
+
+    private static string ResolvePhononPrecision(string modelsRoot, string? requestedPrecision)
+    {
+        string want = EngineCapabilities.Phonon.ResolvePrecision(requestedPrecision);
+        if (PhononAssets.HasPrecisionAssets(modelsRoot, want))
+            return want;
+        string alt = string.Equals(want, EngineCapabilities.PrecisionFp32, StringComparison.OrdinalIgnoreCase)
+            ? EngineCapabilities.PrecisionInt8
+            : EngineCapabilities.PrecisionFp32;
+        return PhononAssets.HasPrecisionAssets(modelsRoot, alt) ? alt : want;
+    }
 }

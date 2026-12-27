@@ -27,9 +27,9 @@ public sealed class EngineExecutionCoordinator
 
     private readonly ConcurrentDictionary<VoiceEngine, string> _engineGpuFallbacks = new();
     private readonly object _profileGate = new();
-    private BenchmarkProfile? _cachedProfile;
-    private BenchmarkMachine? _cachedMachine;
+    private BenchmarkProfile? _cachedRawProfile;
     private long _profileMtime = long.MinValue;
+    private bool _profileLoadedOnce;
 
     public EngineExecutionCoordinator(
         HostConfig config,
@@ -91,7 +91,8 @@ public sealed class EngineExecutionCoordinator
         string power = _powerState();
         _engineGpuFallbacks.TryGetValue(engine, out string? fallbackReason);
 
-        var (profile, machine) = LoadProfileAndMachine();
+        int procCount = _processorCount();
+        var (profile, machine) = LoadProfileAndMachine(procCount, power);
 
         return EngineExecutionPolicy.DecideForEngine(
             engine: engine,
@@ -99,7 +100,7 @@ public sealed class EngineExecutionCoordinator
             storedSupertonicProfile: profile,
             supertonicMachineNow: machine,
             maxCpuPercent: settings.MaxCpuPercent,
-            processorCount: _processorCount(),
+            processorCount: procCount,
             preference: settings.Provider,
             gpuUnavailable: gpuUnavailable,
             powerState: power,
@@ -148,34 +149,44 @@ public sealed class EngineExecutionCoordinator
             log: _log);
     }
 
-    private (BenchmarkProfile? Profile, BenchmarkMachine? Machine) LoadProfileAndMachine()
+    private (BenchmarkProfile? Profile, BenchmarkMachine? Machine) LoadProfileAndMachine(
+        int processorCount, string powerState)
     {
         try
         {
+            string benchVoice = _config.BenchmarkVoiceFor(_voiceOverride);
+            var machine = MachineFacts.Current(
+                _config.ModelsRoot,
+                _config.TotalStepFor(benchVoice),
+                benchVoice,
+                _languageOverride ?? _config.Settings.Language,
+                engine: EngineCapabilities.Supertonic.Key,
+                precision: EngineCapabilities.Supertonic.DefaultPrecision) with
+            {
+                LogicalProcessors = Math.Max(1, processorCount),
+                PowerState = powerState,
+            };
+
             string path = LinuxDataPaths.BenchmarkFile(_config.DataDir);
             long mtime = File.Exists(path) ? File.GetLastWriteTimeUtc(path).Ticks : long.MinValue;
+            BenchmarkProfile? raw;
             lock (_profileGate)
             {
-                if (mtime == _profileMtime && _cachedMachine is not null)
-                    return (_cachedProfile, _cachedMachine);
-
-                _profileMtime = mtime;
-                string benchVoice = _config.BenchmarkVoiceFor(_voiceOverride);
-                var machine = MachineFacts.Current(
-                    _config.ModelsRoot,
-                    _config.TotalStepFor(benchVoice),
-                    benchVoice,
-                    _languageOverride ?? _config.Settings.Language,
-                    engine: EngineCapabilities.Supertonic.Key,
-                    precision: EngineCapabilities.Supertonic.DefaultPrecision);
-                _cachedMachine = machine;
-                _cachedProfile = BenchmarkStore.LoadFor(path, machine);
-                return (_cachedProfile, _cachedMachine);
+                if (!_profileLoadedOnce || mtime != _profileMtime)
+                {
+                    _profileMtime = mtime;
+                    _profileLoadedOnce = true;
+                    _cachedRawProfile = mtime == long.MinValue ? null : BenchmarkStore.Load(path);
+                }
+                raw = _cachedRawProfile;
             }
+
+            BenchmarkProfile? matched = raw is null ? null : BenchmarkStore.SelectFor(raw, machine);
+            return (matched, machine);
         }
         catch
         {
-            lock (_profileGate) return (_cachedProfile, _cachedMachine);
+            return (null, null);
         }
     }
 }

@@ -786,7 +786,7 @@ internal static class WindowsEngineManager
     /// - On 32-bit (<c>win-x86</c>): strict single-active-engine eviction — drop every
     ///   other resident engine (including Supertonic and auxiliary Hebrew models) so
     ///   32-bit working set stays safely under 750 MB (&lt; 1.5 GB VA ceiling).
-    /// - On 64-bit: LRU eviction down to <c>MaxResidentModelMb</c> (default 1500 MB).
+    /// - On 64-bit: LRU eviction down to <c>MaxResidentModelMb</c> (default 2560 MB).
     /// </summary>
     private static void EvictForIncoming(string incomingSlotKey, VoiceEngine incomingEngine, int incomingRamMb, EngineSettings resolved)
     {

@@ -31,11 +31,10 @@ using VibeSuperTonic.Piper;
 // copied to a USB stick or another machine and resume with every setting it was
 // last used with. Nothing is read from or written to $HOME. See LinuxDataPaths.
 //
-// The model is loaded lazily by default. It is ~830 MB resident once warm,
-// which on a desktop is a permanent cost rather than the transient one it is on
-// Windows (where the engine lives only as long as its SAPI host), so paying it
-// at login for a user who may never press the key is the wrong default. The
-// tray icon makes the first-press wait legible instead.
+// Active-voice preloading runs non-blockingly on a background worker after the
+// control socket is bound (disable with --no-preload), so the first hotkey press
+// avoids a cold ONNX load while IdleUnloadSeconds (default 300 s) releases weights
+// automatically when idle.
 
 [assembly: SupportedOSPlatform("linux")]
 
@@ -371,19 +370,6 @@ var executionCoordinator = new EngineExecutionCoordinator(
     voice,
     language);
 
-{
-    string activeStartupVoice = EngineRegistry.StartupVoice(voice, config);
-    VoiceEngine activeStartupEngine = config.ResolveEngine(activeStartupVoice);
-    if (activeStartupEngine != VoiceEngine.Supertonic)
-    {
-        string activePrecision = config.PrecisionFor(activeStartupVoice);
-        var activeDecision = executionCoordinator.Decide(activeStartupEngine, activePrecision);
-        DaemonLog.Write(
-            $"active engine {EngineCapabilities.KeyFor(activeStartupEngine)} ({activePrecision}): " +
-            $"{activeDecision.Describe()}, aux CPU {executionCoordinator.AuxiliaryCpuThreads} threads");
-    }
-}
-
 // Pure-C# Phonikud Hebrew diacritizer + IPA phonemizer. Construction performs
 // zero disk I/O and loads zero weights; the ~294 MB INT8 ONNX model loads lazily
 // on the first Phonikud voice utterance (or active-voice preload) and unloads cleanly
@@ -499,6 +485,27 @@ engines.RegisterProvider(new BlueTtsEngineProvider(
     onStoreInvalidated: blueTtsPolyg2p.Invalidate,
     resolveExecution: p => executionCoordinator.Decide(VoiceEngine.BlueTts, p),
     resolveInterOp: () => executionCoordinator.InterOpThreads));
+
+{
+    string activeStartupVoice = EngineRegistry.StartupVoice(voice, config);
+    VoiceEngine activeStartupEngine = config.ResolveEngine(activeStartupVoice);
+    if (activeStartupEngine != VoiceEngine.Supertonic)
+    {
+        string requestedPrecision = config.PrecisionFor(activeStartupVoice);
+        string resolvedPrecision = activeStartupEngine switch
+        {
+            VoiceEngine.Kokoro => config.KokoroVoices.ResolvePrecision(requestedPrecision),
+            VoiceEngine.Phonon => config.PhononVoices.ResolveEffectivePrecision(requestedPrecision) ?? requestedPrecision,
+            VoiceEngine.BlueTts => config.BlueTtsVoices.ResolveEffectivePrecision(requestedPrecision) ?? requestedPrecision,
+            _ => requestedPrecision,
+        };
+        var (activeDecision, _) = engines.ResolveExecutionFor(activeStartupEngine, requestedPrecision);
+        activeDecision ??= executionCoordinator.Decide(activeStartupEngine, resolvedPrecision);
+        DaemonLog.Write(
+            $"active engine {EngineCapabilities.KeyFor(activeStartupEngine)} ({resolvedPrecision}): " +
+            $"{activeDecision.Describe()}, aux CPU {executionCoordinator.AuxiliaryCpuThreads} threads");
+    }
+}
 
 // Opened on the first request that needs to play, not here. Opening here meant a
 // machine whose audio server was unreachable got an unhandled exception and a

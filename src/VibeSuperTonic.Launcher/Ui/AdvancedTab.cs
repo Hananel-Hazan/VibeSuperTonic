@@ -61,12 +61,12 @@ internal sealed class AdvancedTab : UserControl
             "-1 scales it to the utterance: a tenth of its length, between 150 and 700 ms. " +
             "Raise it if a reader clips the end of short items; lower it for snappier key echo.");
         _maxResidentMb     = AddNumeric(grid, row++, "Max resident models (MB)", 256, 16384, 128,
-            "RAM budget for keeping multiple engines loaded simultaneously on 64-bit hosts (default 1500 MB). " +
+            "RAM budget for keeping multiple engines loaded simultaneously on 64-bit hosts (default 2560 MB). " +
             "32-bit SAPI hosts always enforce single-active-engine eviction under 750 MB.");
         _idleUnloadSec     = AddNumeric(grid, row++, "Idle model unload (sec, 0 = off)", 0, 86400, 30,
             "Unload inactive ONNX engines after this many idle seconds to release RAM (default 300 s; 0 disables).");
         _maxOptCacheMb     = AddNumeric(grid, row++, "Max ORT opt cache (MB, 0 = off)", 0, 4096, 64,
-            "On-disk cache budget under models\\.optcache\\ for optimised ONNX graphs (default 512 MB).");
+            "On-disk cache budget under models\\.optcache\\ for optimised ONNX graphs (default 1536 MB).");
 
         // GPU toggle row — adapter picker removed because DirectML's device_id
         // mapping doesn't reliably match any DXGI enumeration on all systems.

@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using VibeSuperTonic.Core.Models;
 using VibeSuperTonic.Core.Synthesis;
+using VibeSuperTonic.Core.Synthesis.Kokoro;
 using VibeSuperTonic.Core.Synthesis.Piper;
 
 namespace VibeSuperTonic.Daemon;
@@ -259,14 +260,19 @@ public class EngineRegistry : IStreamingSynthesizer
         return dec is null ? null : FormatExecutionSignature(dec, provider.ResolveInterOpThreads());
     }
 
-    /// <summary>Caller holds <c>_gate</c>. Retires an unpinned idle slot whose execution policy moved (e.g. AC <-> battery or settings change).</summary>
+    /// <summary>Caller holds <c>_gate</c>. Retires an unpinned slot whose execution policy moved (e.g. AC <-> battery or settings change).</summary>
     private bool TryRetireStaleSlotLocked(LoadedSlot slot, string? wantedExecSig)
     {
         if (wantedExecSig is null) return false;
         string? curSig = slot.CurrentExecutionSignature;
         if (curSig is null || string.Equals(curSig, wantedExecSig, StringComparison.Ordinal))
             return false;
-        if (_pins.ContainsKey(slot.Synth) || _sessionIdle() != SpeechStateProbe.Idle)
+        // Never retire a pinned slot, and never retire the currently active slot while
+        // SpeechSession is speaking. Unpinned non-current auxiliary slots (e.g. a secondary
+        // language slot during mixed-language reading after unplugging AC) can safely retire.
+        if (_pins.ContainsKey(slot.Synth))
+            return false;
+        if (ReferenceEquals(_current, slot.Synth) && _sessionIdle() != SpeechStateProbe.Idle)
             return false;
 
         _slots.Remove(slot.SlotKey);
@@ -1953,7 +1959,8 @@ public class EngineRegistry : IStreamingSynthesizer
                 cts.Token.ThrowIfCancellationRequested();
                 progress?.Invoke($"calibrating {voiceId} — measuring its rate curve");
                 built = _buildPiper(modelPath);
-                var voice = (built as Onnx.Ort.PiperSynthesizer)?.Voice ?? _piperStore.Config(voiceId);
+                var innerBuilt = built is IExecutionDecisionSource execSrc ? execSrc.InnerSynthesizer : built;
+                var voice = (innerBuilt as Onnx.Ort.PiperSynthesizer)?.Voice ?? _piperStore.Config(voiceId);
                 if (voice is null)
                 {
                     _log($"calibrate: '{voiceId}' has no readable voice config");
@@ -2160,7 +2167,8 @@ public class EngineRegistry : IStreamingSynthesizer
         if (_calibrationAttempted.Contains(voiceId)) return;
         if (_piperStore.Calibration(voiceId) is not null) return;
         if (_piperStore.ModelPath(voiceId) is not { } modelPath) return;
-        var voice = (synth as Onnx.Ort.PiperSynthesizer)?.Voice ?? _piperStore.Config(voiceId);
+        var innerSynth = synth is IExecutionDecisionSource execSrc ? execSrc.InnerSynthesizer : synth;
+        var voice = (innerSynth as Onnx.Ort.PiperSynthesizer)?.Voice ?? _piperStore.Config(voiceId);
         if (voice is null) return;
 
         string path = _piperStore.CalibrationPath(voiceId);
@@ -2689,6 +2697,28 @@ public class EngineRegistry : IStreamingSynthesizer
                 }
                 catch (OperationCanceledException) { throw; }
                 catch { /* non-fatal: first Synthesize falls back cleanly to full prefill */ }
+            }
+            // For Kokoro on a GPU provider (CUDA / OpenVINO / WebGPU), run a tiny 1-word
+            // warmup pass while idle so cuDNN/GPU kernel compilation, the Misaki lexicon,
+            // and the active voice style pack finish in the background instead of adding
+            // ~350 ms to the user's very first hotkey press. Runs through `current` (the
+            // GPU fallback wrapper) so broken-GPU runtime kernel faults also recover
+            // automatically before the first press.
+            else if (inner is Onnx.Shared.Kokoro.KokoroSynthesizer
+                     && current is IExecutionDecisionSource kokoroSrc
+                     && ExecutionProviders.IsGpu(kokoroSrc.CurrentDecision.Provider)
+                     && !string.IsNullOrWhiteSpace(activeVoiceBare)
+                     && _sessionIdle() == SpeechStateProbe.Idle)
+            {
+                try
+                {
+                    string lang = KokoroVocab.LanguageFromVoiceId(activeVoiceBare);
+                    var warmOpts = new KokoroOptions(activeVoiceBare, lang, Speed: 1.0f, SilenceSeconds: 0f);
+                    await Task.Run(() => _ = current.SynthesizeDetailed("Hi.", warmOpts, cancellationToken), cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) { throw; }
+                catch { /* non-fatal: first real utterance still runs cleanly */ }
             }
         }
         finally

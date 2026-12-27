@@ -131,7 +131,6 @@ internal sealed class PortalCopyKey : ICopyKey, IDisposable
         Connection? connection;
         string? session;
         Task? waitSetup = null;
-        bool hasSavedToken = ReadToken() is not null;
 
         lock (_lock)
         {
@@ -155,7 +154,7 @@ internal sealed class PortalCopyKey : ICopyKey, IDisposable
                     _setup = Task.Run(_setUpOverride ?? SetUpAsync);
                 }
 
-                if (hasSavedToken)
+                if (ReadToken() is not null)
                 {
                     waitSetup = _setup;
                 }
@@ -224,6 +223,7 @@ internal sealed class PortalCopyKey : ICopyKey, IDisposable
     private async Task SetUpAsync()
     {
         Connection? connection = null;
+        string? saved = null;
         try
         {
             string? address = Environment.GetEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS");
@@ -238,7 +238,7 @@ internal sealed class PortalCopyKey : ICopyKey, IDisposable
                 token => BuildCreateSession(connection, token, sessionToken), TimeSpan.FromSeconds(10)).ConfigureAwait(false);
             string session = created["session_handle"].GetString();
 
-            string? saved = ReadToken();
+            saved = ReadToken();
             await RequestAsync(connection, "SelectDevices",
                 token => BuildSelectDevices(connection, session, token, saved), TimeSpan.FromSeconds(10)).ConfigureAwait(false);
 
@@ -277,6 +277,8 @@ internal sealed class PortalCopyKey : ICopyKey, IDisposable
         catch (Exception ex)
         {
             connection?.Dispose();
+            if (ex is PortalDeniedException && saved is not null)
+                DeleteToken();
             string why = ex is PortalDeniedException
                 ? "the desktop did not allow the key press, so the hotkey will keep reading the selection only. Press again to be asked once more."
                 : $"could not set up the key press ({ex.Message})";
@@ -376,5 +378,11 @@ internal sealed class PortalCopyKey : ICopyKey, IDisposable
         {
             _log($"auto-copy: could not remember the permission ({ex.Message}); the desktop will ask again next start");
         }
+    }
+
+    private void DeleteToken()
+    {
+        try { if (File.Exists(_tokenFile)) File.Delete(_tokenFile); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
 }

@@ -632,4 +632,237 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
             Assert.True(warmed.Wait(TimeSpan.FromSeconds(5)), "TryWarmSavedSession should restore saved token in background.");
         }
     }
+
+    // --------------------------------------------------- Review regression tests
+
+    [Fact]
+    public async Task EngineGpuFallbackSynthesizer_mid_stream_failure_after_first_block_latches_gpu_off_without_double_audio()
+    {
+        static async IAsyncEnumerable<StreamingAudioBlock> FailAfterFirstBlock()
+        {
+            await Task.Yield();
+            yield return new StreamingAudioBlock([10, 20], 24000, IsFinal: false);
+            throw new InvalidOperationException("CUDA out of memory mid-stream");
+        }
+
+        static async IAsyncEnumerable<StreamingAudioBlock> CpuStream()
+        {
+            await Task.Yield();
+            yield return new StreamingAudioBlock([30, 40], 24000, IsFinal: true);
+        }
+
+        string? latched = null;
+        int gpuStreamCalls = 0;
+        var gpu = new FakeSynth(24000, streaming: true, onStream: () =>
+        {
+            Interlocked.Increment(ref gpuStreamCalls);
+            return FailAfterFirstBlock();
+        });
+        var cpu = new FakeSynth(24000, streaming: true, onStream: CpuStream);
+
+        using var sut = new EngineGpuFallbackSynthesizer(
+            "stream-mid-fail",
+            new ExecutionDecision(4, ExecutionProviders.Cuda, "GPU", FromProfile: false),
+            1,
+            (prov, _, _) => prov == ExecutionProviders.Cuda ? gpu : cpu,
+            () => new ExecutionDecision(4, ExecutionProviders.Cpu, "GPU fallback", FromProfile: false),
+            why => latched = why,
+            () => { },
+            _ => { });
+
+        // Utterance 1: yields block 1 once, then propagates mid-stream GPU error (no replay/double audio)
+        // while still latching GPU off and swapping _current to CPU.
+        var firstBlocks = new List<StreamingAudioBlock>();
+        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        {
+            await foreach (var b in sut.SynthesizeStreamAsync("hello", new PhononOptions("default")))
+                firstBlocks.Add(b);
+        });
+
+        Assert.Single(firstBlocks);
+        Assert.Equal([10, 20], firstBlocks[0].Pcm);
+        Assert.NotNull(latched);
+        Assert.Contains("out of memory", latched);
+        Assert.Equal(ExecutionProviders.Cpu, sut.CurrentDecision.Provider);
+        Assert.True(SpinWait.SpinUntil(() => gpu.Disposed, TimeSpan.FromSeconds(5)));
+
+        // Utterance 2: immediately runs on CPU without touching GPU again.
+        var secondBlocks = new List<StreamingAudioBlock>();
+        await foreach (var b in sut.SynthesizeStreamAsync("again", new PhononOptions("default")))
+            secondBlocks.Add(b);
+
+        Assert.Single(secondBlocks);
+        Assert.Equal([30, 40], secondBlocks[0].Pcm);
+        Assert.Equal(1, Volatile.Read(ref gpuStreamCalls));
+    }
+
+    [Fact]
+    public void EngineGpuFallbackSynthesizer_unlatches_on_same_cpu_build_error_and_clears_false_fallback_reason()
+    {
+        // Case A: GPU fails with InvalidDataException AND CPU _build fails with InvalidDataException -> must unlatch!
+        int latchedA = 0, unlatchedA = 0;
+        var badGpuA = new FakeSynth(24000, onSynth: () => throw new InvalidDataException("corrupt model"));
+        using (var sutA = new EngineGpuFallbackSynthesizer(
+            "kokoro",
+            new ExecutionDecision(4, ExecutionProviders.Cuda, "GPU", FromProfile: false),
+            1,
+            (prov, _, _) => prov == ExecutionProviders.Cuda
+                ? badGpuA
+                : throw new InvalidDataException("corrupt model on cpu build"),
+            () => new ExecutionDecision(4, ExecutionProviders.Cpu, "GPU fallback — corrupt", FromProfile: false),
+            _ => latchedA++,
+            () => unlatchedA++,
+            _ => { }))
+        {
+            Assert.Throws<InvalidDataException>(() => sutA.Synthesize("hi", new KokoroOptions("af_alloy", "en-us")));
+            Assert.Equal(1, latchedA);
+            Assert.Equal(1, unlatchedA);
+        }
+
+        // Case B: GPU fails with InvalidDataException, CPU builds then fails with InvalidDataException ->
+        // must unlatch AND clear the false "GPU fallback" blame from CurrentDecision.Reason.
+        int latchedB = 0, unlatchedB = 0;
+        var badGpuB = new FakeSynth(24000, onSynth: () => throw new InvalidDataException("corrupt"));
+        var badCpuB = new FakeSynth(24000, onSynth: () => throw new InvalidDataException("corrupt"));
+        using (var sutB = new EngineGpuFallbackSynthesizer(
+            "kokoro",
+            new ExecutionDecision(4, ExecutionProviders.Cuda, "GPU", FromProfile: false),
+            1,
+            (prov, _, _) => prov == ExecutionProviders.Cuda ? badGpuB : badCpuB,
+            () => new ExecutionDecision(4, ExecutionProviders.Cpu, "GPU fallback — corrupt", FromProfile: false),
+            _ => latchedB++,
+            () => unlatchedB++,
+            _ => { }))
+        {
+            Assert.Throws<InvalidDataException>(() => sutB.Synthesize("hi", new KokoroOptions("af_alloy", "en-us")));
+            Assert.Equal(1, latchedB);
+            Assert.Equal(1, unlatchedB);
+            Assert.DoesNotContain("GPU fallback", sutB.CurrentDecision.Reason, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("unlatched", sutB.CurrentDecision.Reason, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    [Fact]
+    public void EngineExecutionCoordinator_recomputes_machine_freshly_when_settings_TotalStep_changes()
+    {
+        var config = LoadedConfig("""{ "DefaultVoice": "M1", "TotalStep": 8 }""");
+        var benchMachine = MachineFacts.Current(
+            ModelsRoot, totalStep: 8, voice: "M1", language: "en",
+            engine: EngineCapabilities.Supertonic.Key,
+            precision: EngineCapabilities.Supertonic.DefaultPrecision) with
+        {
+            LogicalProcessors = 20,
+            PowerState = PowerStates.Ac,
+        };
+        var cpuBeatGpu = new BenchmarkProfile(
+            Threads: 4,
+            Provider: ExecutionProviders.Cpu,
+            MeasuredUtc: "2026-09-01T12:00:00Z",
+            Machine: benchMachine,
+            Table:
+            [
+                new BenchmarkRow("4", 4, ExecutionProviders.Cpu, 300, 0.12, 4.0, 1.2),
+                new BenchmarkRow("cuda (2)", 2, ExecutionProviders.Cuda, 800, 0.32, 1.0, 0.8),
+            ],
+            NotVaried: ["inter-op=1"],
+            SampleSeconds: 4.0);
+        Assert.True(BenchmarkStore.TrySaveFor(LinuxDataPaths.BenchmarkFile(DataDir), cpuBeatGpu, out _));
+
+        var coordinator = new EngineExecutionCoordinator(
+            config,
+            supertonicSwitcher: null,
+            gpuProvider: ExecutionProviders.Cuda,
+            startupGpuUnavailable: null,
+            log: _ => { },
+            processorCount: () => 20,
+            powerState: () => PowerStates.Ac);
+
+        // At TotalStep=8, benchmark matches and says CUDA was slower -> Kokoro stays on CPU.
+        var at8 = coordinator.Decide(VoiceEngine.Kokoro, EngineCapabilities.PrecisionFp32);
+        Assert.Equal(ExecutionProviders.Cpu, at8.Provider);
+        Assert.Contains("slower", at8.Reason);
+
+        // Edit settings.json to TotalStep=12 WITHOUT modifying benchmark.json ->
+        // benchmark is now stale and must NOT hold Kokoro on CPU.
+        File.WriteAllText(Path.Combine(DataDir, "settings.json"), """{ "DefaultVoice": "M1", "TotalStep": 12 }""");
+        config.Reload(force: true);
+
+        var at12 = coordinator.Decide(VoiceEngine.Kokoro, EngineCapabilities.PrecisionFp32);
+        Assert.Equal(ExecutionProviders.Cuda, at12.Provider);
+    }
+
+    [Fact]
+    public void EngineRegistry_retires_unpinned_auxiliary_slot_on_AC_to_battery_while_primary_is_busy()
+    {
+        InstallFakeKokoro("af_alloy", includeFp32: true);
+        var config = LoadedConfig("""{ "DefaultVoice": "M1" }""");
+        string power = PowerStates.Ac;
+        SpeechStateProbe probe = SpeechStateProbe.Idle;
+        var built = new List<(string Provider, int Threads, FakeSynth Synth)>();
+
+        var coordinator = new EngineExecutionCoordinator(
+            config,
+            supertonicSwitcher: null,
+            gpuProvider: ExecutionProviders.Cuda,
+            startupGpuUnavailable: null,
+            log: _ => { },
+            processorCount: () => 20,
+            powerState: () => power);
+
+        using var registry = new EngineRegistry(
+            new FakeSynth(44100), config.PiperVoices, _ => new FakeSynth(22050),
+            () => probe, _ => { },
+            precisionForVoice: v => config.PrecisionFor(v),
+            startIdleTimer: false);
+
+        registry.RegisterProvider(new KokoroEngineProvider(
+            config.KokoroVoices,
+            (_, precision) => coordinator.BuildWithFallback(
+                VoiceEngine.Kokoro,
+                precision,
+                (prov, intra, _) =>
+                {
+                    var s = new FakeSynth(24000);
+                    built.Add((prov, intra, s));
+                    return s;
+                }),
+            resolveExecution: p => coordinator.Decide(VoiceEngine.Kokoro, p),
+            resolveInterOp: () => coordinator.InterOpThreads));
+
+        // Load auxiliary Kokoro slot on AC (primary remains Supertonic).
+        using (var firstLease = registry.PinVoice("kokoro:af_alloy"))
+            Assert.NotNull(firstLease);
+        Assert.Single(built);
+        Assert.Equal(ExecutionProviders.Cuda, built[0].Provider);
+
+        // Transition to battery while primary Supertonic utterance is actively speaking (Busy),
+        // then pin unpinned auxiliary Kokoro for Run 2 -> must retire stale CUDA slot and rebuild CPU!
+        power = PowerStates.Battery;
+        probe = SpeechStateProbe.Busy;
+        using (var secondLease = registry.PinVoice("kokoro:af_alloy"))
+            Assert.NotNull(secondLease);
+
+        Assert.Equal(2, built.Count);
+        Assert.Equal((ExecutionProviders.Cpu, 4), (built[1].Provider, built[1].Threads));
+        Assert.True(SpinWait.SpinUntil(() => built[0].Synth.Disposed, TimeSpan.FromSeconds(5)));
+    }
+
+    [Fact]
+    public async Task PreloadActiveIfInstalledAsync_skips_empty_supertonic_onnx_directory()
+    {
+        Directory.CreateDirectory(Path.Combine(ModelsRoot, "onnx"));
+        var cfg = LoadedConfig("""{ "DefaultVoice": "M1" }""");
+        var stSynth = new FakeSynth(44100);
+        using var reg = new EngineRegistry(
+            stSynth, cfg.PiperVoices, _ => new FakeSynth(22050),
+            () => SpeechStateProbe.Idle, _ => { }, startIdleTimer: false);
+        using var session = new SpeechSession(reg, new NullSink());
+        using var server = new DaemonServer(new DaemonOptions(), cfg, reg, session, engines: reg);
+
+        server.RunStartupSelection();
+        await server.PreloadActiveIfInstalledAsync(CancellationToken.None);
+
+        Assert.Equal(0, stSynth.PreloadCalls);
+        Assert.False(server.Invoke(new Request { Verb = RequestVerb.Status }).Status!.ModelLoaded);
+    }
 }

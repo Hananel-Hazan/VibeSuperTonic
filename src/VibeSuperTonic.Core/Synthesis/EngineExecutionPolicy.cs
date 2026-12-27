@@ -83,6 +83,8 @@ public static class EngineExecutionPolicy
 
         if (engine is VoiceEngine.Supertonic or VoiceEngine.Unspecified)
         {
+            string? effectiveGpuUnavailable = gpuUnavailable
+                ?? (string.IsNullOrWhiteSpace(engineGpuFallbackReason) ? null : engineGpuFallbackReason);
             if (supertonicMachineNow is not null)
             {
                 return ExecutionDecision.Decide(
@@ -91,7 +93,7 @@ public static class EngineExecutionPolicy
                     maxCpuPercent,
                     processorCount,
                     pref,
-                    gpuUnavailable,
+                    effectiveGpuUnavailable,
                     powerState,
                     gpuOnBattery,
                     gpuProvider);
@@ -107,7 +109,7 @@ public static class EngineExecutionPolicy
                 maxCpuPercent,
                 processorCount,
                 pref,
-                gpuUnavailable,
+                effectiveGpuUnavailable,
                 powerState,
                 gpuOnBattery,
                 gpuProvider);

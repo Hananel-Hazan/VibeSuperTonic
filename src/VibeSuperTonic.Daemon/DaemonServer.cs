@@ -2531,7 +2531,9 @@ public sealed partial class DaemonServer : IDisposable
         }
         else
         {
-            installed = Directory.Exists(Path.Combine(_config.ModelsRoot, "onnx"));
+            string onnxDir = Path.Combine(_config.ModelsRoot, "onnx");
+            installed = File.Exists(Path.Combine(onnxDir, "tts.json"))
+                && File.Exists(Path.Combine(onnxDir, "vocoder.onnx"));
         }
 
         if (!installed) return;
