@@ -358,9 +358,6 @@ and closing the window.
 - A real X11 desktop after a real logout, for the daemon that outlived it
   (`NativeXAuthority` was seen failing and then passing against this machine's
   XWayland with a daemon started on a dead `XAUTHORITY`).
-- Whether Flathub's reviewers accept a bundled ffmpeg CLI. The usual alternative,
-  the `org.freedesktop.Platform.ffmpeg-full` extension, carries libraries rather
-  than the program, so it would still need a CLI built against it.
 - The two entries in [lint-exceptions.json](../build/flatpak/lint-exceptions.json)
   about screenshot mirroring (`appstream-external-screenshot-url` and
   `appstream-screenshots-not-mirrored-in-ostree`) have never been seen firing,
@@ -369,13 +366,13 @@ and closing the window.
 - AUR and winget have not been run through their own submission checks beyond
   what each section below lists.
 
-## Where each store stands (2026-11-30)
+## Where each store stands (2026-12-27)
 
 | Channel | State |
 | --- | --- |
 | Snap Store | `edge`: 0.3.0, revision 23, the stable-grade build from tag `v0.3.0`, the same file as the GitHub release asset (CI artifact, SHA-256 `3f4466de…`). Revision 22 (0.3.0, `devel`, from the merge to `main`) was replaced by it on `edge`. `stable` and `candidate`: 0.2.19, revision 21. `beta`: 0.2.18, revision 19 (read with `snap info` on 2026-11-30). Promoting 23 is the maintainer's decision |
-| GitHub Releases | Latest 0.3.0 (tag `v0.3.0`), with the tarball, AppImage, Windows ZIP, snap and Flatpak |
-| Flathub | flathub/flathub#10671, open, labels `leave-open` and `too-new`. Opened 2026-10-17 from `Hananel-Hazan/flathub` branch `add-vibesupertonic`, with a manifest the maintainer wrote by hand, building `v0.2.18`. Flathub's test build passed 2026-10-24 with one linter warning, `finish-args-contains-both-x11-and-wayland`. A reviewer objected to "vibe" in the name on 2026-10-21. On 2026-11-05 the submission bot answered that Flathub requires a meaningful history of development, evidence of real-world use and a commitment to ongoing maintenance, and that the submission will be revisited in 1 to 2 months |
+| GitHub Releases | Latest 0.3.2 (tag `v0.3.2`, published 2026-12-18) |
+| Flathub | Published at `https://flathub.org/apps/io.github.hananel_hazan.VibeSuperTonic`, currently `0.3.2` (x86_64). Submission `flathub/flathub#10671` (opened 2026-10-17 for `v0.2.18`, updated to `v0.3.2` on 2026-12-18) passed Flathub's review and bundled-ffmpeg build and was merged on 2026-12-26 into `flathub/io.github.hananel_hazan.VibeSuperTonic` (with the one expected linter warning `finish-args-contains-both-x11-and-wayland`). Collaborator invite accepted and repository watched on 2026-12-27; Flathub developer verification in progress |
 | AppImageHub | Listed (AppImage/appimage.github.io#10295, merged 2026-10-16) |
 | winget | 0.3.2 submitted 2026-12-18 as microsoft/winget-pkgs#510887 with `wingetcreate submit` (GitHub sign-in through the browser). Waiting on the maintainer to sign Microsoft's Contributor License Agreement (label `Needs-CLA`); validation has not started |
 | AUR | Drafted in `build/aur/` (0.3.2, AppImage SHA-256 pinned), not submitted: AUR account registration was closed on 2026-12-18 |
@@ -473,13 +470,14 @@ URL pinned to any tag but the one being built.
 | Prebuilt binaries in the NuGet packages? | ONNX Runtime (Microsoft) and SkiaSharp/HarfBuzzSharp (the .NET Foundation's Avalonia stack) ship their native libraries only inside their NuGet packages, pinned by SHA-512 in `nuget-sources.json`. Everything of ours, and espeak-ng, is compiled in the build |
 | Why no filesystem or host access for hotkeys and speech-dispatcher? | Both are the desktop's configuration. A script the package ships (`sandbox-setup.sh`) is run on the host once, by the user, instead of asking the sandbox for write access to `~/.config` |
 
-Once merged, the app gets its own repository,
-`flathub/io.github.hananel_hazan.VibeSuperTonic`, and each release is a pull request
-there that bumps the tag, the commit, and `nuget-sources.json` if it moved. Then the
-README's Flathub badge points at
-`https://flathub.org/apps/io.github.hananel_hazan.VibeSuperTonic` and the "coming
-soon" badge goes. The app id is permanent once published; `io.github.hananel_hazan`
-is verified through the GitHub account, so there is no domain to prove.
+The app's Flathub repository is
+`flathub/io.github.hananel_hazan.VibeSuperTonic`, and each release is a pull
+request there (written by hand) that bumps the tag, the commit, and
+`nuget-sources.json` if it moved. The README links directly to
+`https://flathub.org/apps/io.github.hananel_hazan.VibeSuperTonic`. The app id is
+permanent now that it is published; `io.github.hananel_hazan` is verified
+through the GitHub account in Flathub's Developer Portal, so there is no custom
+domain to prove.
 
 ### AUR: [build/aur/](../build/aur/PKGBUILD)
 

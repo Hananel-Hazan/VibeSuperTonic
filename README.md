@@ -11,13 +11,14 @@
 
 <p align="center">
   <a href="https://snapcraft.io/vibesupertonic"><img alt="Get it from the Snap Store" src="https://snapcraft.io/static/images/badges/en/snap-store-black.svg" height="48"></a>
+  <a href="https://flathub.org/apps/io.github.hananel_hazan.VibeSuperTonic"><img alt="Get it on Flathub" src="https://flathub.org/api/badge?svg&locale=en" height="48"></a>
   <a href="#appimage"><img alt="Download the AppImage" src="https://docs.appimage.org/_images/download-appimage-banner.svg" height="48"></a>
   <a href="#windows"><img alt="Download for Windows" src="https://img.shields.io/badge/Download%20for-Windows-0078D6?style=for-the-badge&logo=windows&logoColor=white" height="48"></a>
 </p>
 
 <p align="center">
   <a href="#snap-ubuntu-app-center-and-kubuntu-discover"><img alt="Snap: stable" src="https://img.shields.io/badge/snap-stable-82BEA0?logo=snapcraft&logoColor=white"></a>
-  <a href="#flatpak"><img alt="Flatpak: from Releases" src="https://img.shields.io/badge/Flatpak-from%20Releases-4A86CF?logo=flatpak&logoColor=white"></a>
+  <a href="#flatpak-flathub-and-kubuntu-discover"><img alt="Flatpak: Flathub" src="https://img.shields.io/badge/Flatpak-Flathub-4A86CF?logo=flathub&logoColor=white"></a>
   <a href="#tarball"><img alt="Tarball" src="https://img.shields.io/badge/tar.gz-portable-555555?logo=gnu&logoColor=white"></a>
   <a href="#windows"><img alt="Windows: SAPI 5" src="https://img.shields.io/badge/Windows-SAPI%205-0078D6?logo=windows&logoColor=white"></a>
   <br>
@@ -106,7 +107,6 @@ These are the missing things, stated plainly so you don't find them the hard way
 - 📦 **After a snap update, the screen-reader voice keeps running the old version until you next log in.** Speech Dispatcher never restarts a voice module, so we can't swap it underneath you. Updates wait until you choose **Update now** in the notification or tray menu (or until snapd applies them within 14 days).
 - 🎵 **No SSML phoneme tags yet.** Pitch shifting (−6 to +6 semitones) works on both Linux and Windows, while `<phoneme>` tags are not yet parsed; use the Pronunciations tab for custom words.
 - 🧪 **Orca works on Kubuntu, but it hasn't had a daily screen-reader user yet.** Someone who lives in Orca will notice things we don't. [We'd love your report](#calling-ai-riders-and-ai-agents).
-- 🏪 **It isn't on Flathub yet** (`flathub/flathub#10671` passed test build and awaits Flathub's `too-new` review window). Until then, download the `.flatpak` file on the [Releases page](https://github.com/Hananel-Hazan/VibeSuperTonic/releases/latest).
 - 🪟 **The Windows binaries are unsigned**, so SmartScreen will look at you suspiciously on first run.
 
 ## Install
@@ -128,14 +128,22 @@ Log out and back in on KDE. The first time you open the app it offers to downloa
 
 When snapd stages an update, the daemon shows a notification and tray menu item (**Update now** / **Later**); picking **Update now** stops the app so snapd can apply it (or snapd auto-applies within 14 days). For an unattended `sudo snap refresh vibesupertonic` while it's running, stop the processes first (`vibesupertonic.ctl shutdown`, `systemctl --user stop speech-dispatcher.service`, and close the window).
 
-### Flatpak
+### Flatpak (Flathub and Kubuntu Discover)
 
-Not on Flathub yet (`flathub/flathub#10671` is in review). Download `VibeSuperTonic-<version>-x86_64.flatpak` from the [Releases page](https://github.com/Hananel-Hazan/VibeSuperTonic/releases/latest), then:
+Install from [Flathub](https://flathub.org/apps/io.github.hananel_hazan.VibeSuperTonic):
 
 ```bash
-flatpak install --user VibeSuperTonic-*.flatpak
-bash "$(flatpak info --show-location io.github.hananel_hazan.VibeSuperTonic)/files/lib/vibesupertonic/sandbox-setup.sh" bind
+flatpak install flathub io.github.hananel_hazan.VibeSuperTonic
 ```
+
+Then, once, in a terminal:
+
+```bash
+bash "$(flatpak info --show-location io.github.hananel_hazan.VibeSuperTonic)/files/lib/vibesupertonic/sandbox-setup.sh" bind              # the hotkeys
+bash "$(flatpak info --show-location io.github.hananel_hazan.VibeSuperTonic)/files/lib/vibesupertonic/sandbox-setup.sh" speechd-install   # the screen reader voice (optional)
+```
+
+Log out and back in on KDE. Models and settings live in `~/.var/app/io.github.hananel_hazan.VibeSuperTonic/data` and survive updates. A standalone `.flatpak` bundle is also on the [Releases page](https://github.com/Hananel-Hazan/VibeSuperTonic/releases/latest).
 
 ### AppImage
 
@@ -320,7 +328,7 @@ In both cases the Control Panel's own Test button keeps working, because the Con
 - [x] Speech Dispatcher module for Orca *(0.2.11)*
 - [x] Snap, working under strict confinement on Kubuntu *(0.2.17)*
 - [x] Snap on `stable`, with a store listing and screenshots *(0.2.17)*
-- [ ] Flatpak on Flathub *(submission `flathub/flathub#10671` passed test build, awaiting `too-new` review)*
+- [x] Flatpak on Flathub *([flathub.org](https://flathub.org/apps/io.github.hananel_hazan.VibeSuperTonic), `flathub/flathub#10671` merged 2026-12-26)*
 - [x] Orca speaking through the snap on Kubuntu *(0.2.17)*
 - [x] The read key stops a reading of the same selection *(0.2.19)*
 - [x] Programs that publish no highlight: a clipboard switch, and opt-in AutoCopy through the RemoteDesktop portal, Wayland only *(0.2.19)*

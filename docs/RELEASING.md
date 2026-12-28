@@ -204,8 +204,8 @@ website, source and issue links come from the snap. The dashboard needs by hand:
   from Releases, so a release needs nothing more. The AppImage carries the store
   listing (`pack-appimage.sh` validates it), which is where the catalog takes the
   description and screenshots from.
-- **Flathub** is a pull request the maintainer writes by hand, and a repository
-  of its own once merged; each release is a pull request there. See
+- **Flathub** lives in `flathub/io.github.hananel_hazan.VibeSuperTonic`; each
+  release is a pull request there that the maintainer writes by hand. See
   [STORE-SUBMISSION.md](STORE-SUBMISSION.md), "Flathub".
 - **AUR and winget** are drafted in `build/aur/` and `build/winget/` and not yet
   submitted. When they are, each release bumps the version, the hashes, and for
