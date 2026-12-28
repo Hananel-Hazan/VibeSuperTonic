@@ -30,9 +30,9 @@ a category, set by the listing:
   does not read AppStream `<keywords>`**: on 2026-10-22, `snap find tts`,
   `snap find "text to speech"` and `snap find accessibility` did not list a snap
   whose summary contained none of those words, while every result for `tts` had
-  it in its summary. So the summary says "Text to speech (TTS)", the
+  it in its summary. So the summary says "text to speech (TTS)", the
   description's first sentence says "accessibility", and the summary stays at
-  78 characters or fewer (the snap limit). The App Center and Discover's snap
+  35 characters or fewer (Flathub's listing quality limit; Snap allows 78). The App Center and Discover's snap
   backend search the same index.
 
 ## How the packages are built
