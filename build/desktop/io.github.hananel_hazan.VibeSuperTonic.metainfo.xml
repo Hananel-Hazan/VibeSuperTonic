@@ -20,7 +20,12 @@
   <project_license>MIT AND GPL-3.0-or-later AND LGPL-2.1-or-later AND LGPL-2.0-or-later</project_license>
 
   <name>VibeSuperTonic</name>
-  <summary>Private, offline text to speech (TTS): reads selected text aloud</summary>
+  <summary>Offline text to speech (TTS)</summary>
+
+  <branding>
+    <color type="primary" scheme_preference="light">#d6f0dc</color>
+    <color type="primary" scheme_preference="dark">#143d23</color>
+  </branding>
 
   <developer id="io.github.hananel_hazan">
     <name>Hananel Hazan</name>
