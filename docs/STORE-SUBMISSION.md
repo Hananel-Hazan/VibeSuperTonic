@@ -436,7 +436,7 @@ made on a workstation can be wrong (a workstation list named runtime packs
 --from-source --test-install`, and refuses a stale list. The list is regenerated
 with `python3 build/flatpak/gen-nuget-sources.py --in-sdk 26.08`, and whenever a
 `PackageReference` changes it changes with it. It currently holds 33 packages, and
-the Flathub build and the other artifacts ship the same .NET runtime, 10.0.12.
+Flathub's `dotnet10//26.08` SDK restores .NET 10.0.16 runtime packs (bumped from 10.0.12 in late December 2026).
 Rehearsed locally: `pack-tar.sh` against a feed holding only those packages, with a
 fresh package cache and NativeAOT forced onto gcc (the SDK has no clang), passes
 all its assertions. The same job runs Flathub's linter and refuses a screenshot
