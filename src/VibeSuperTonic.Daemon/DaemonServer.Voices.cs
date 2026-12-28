@@ -42,6 +42,8 @@ public sealed partial class DaemonServer
     private bool _phononCatalogLoaded;
     private BlueTtsCatalog? _blueTtsCatalog;
     private bool _blueTtsCatalogLoaded;
+    private Manifest? _supertonicManifest;
+    private bool _supertonicManifestLoaded;
 
     /// <summary>One install/remove mutation at a time so concurrent fetches/deletes never race on one directory.</summary>
     private int _installing;
@@ -126,6 +128,27 @@ public sealed partial class DaemonServer
         }
     }
 
+    private Manifest? SupertonicManifestInstance()
+    {
+        lock (_catalogGate)
+        {
+            if (_supertonicManifestLoaded) return _supertonicManifest;
+            _supertonicManifest = Manifest.TryLoad(LinuxDataPaths.BaseDir);
+            _supertonicManifestLoaded = true;
+            return _supertonicManifest;
+        }
+    }
+
+    internal void SetSupertonicManifestForTest(Manifest? manifest)
+    {
+        lock (_catalogGate)
+        {
+            _supertonicManifest = manifest;
+            _supertonicManifestLoaded = true;
+        }
+    }
+
+    private SupertonicVoiceInstaller SupertonicInstaller() => new(_config.ModelsRoot);
     private PiperVoiceInstaller Installer() => new(_config.ModelsRoot);
     private KokoroVoiceInstaller KokoroInstaller() => new(_config.ModelsRoot);
     private PhononVoiceInstaller PhononInstaller() => new(_config.ModelsRoot);
@@ -147,6 +170,8 @@ public sealed partial class DaemonServer
     {
         RefreshConfig(force: false);
 
+        var supertonicInstaller = SupertonicInstaller();
+        var supertonicManifest = SupertonicManifestInstance();
         var installer = Installer();
         var kokoroInstaller = KokoroInstaller();
         var phononInstaller = PhononInstaller();
@@ -158,11 +183,9 @@ public sealed partial class DaemonServer
         var notes = new List<string>();
 
         string effectiveVoice;
-        string defaultVoice;
         lock (_configGate)
         {
             effectiveVoice = EffectiveVoice;
-            defaultVoice = _config.Settings.DefaultVoice;
         }
 
         var def = VoiceId.Parse(effectiveVoice);
@@ -178,36 +201,37 @@ public sealed partial class DaemonServer
 
         var installed = new List<VoiceEntry>();
 
-        var styles = SupertonicVoiceStore.InstalledStyles(_config.ModelsRoot);
+        IReadOnlyList<string> styles = supertonicInstaller.IsModelInstalled()
+            ? supertonicInstaller.Installed()
+            : (!supertonicInstaller.HasAnyOnnxFile()
+                ? SupertonicVoiceStore.InstalledStyles(_config.ModelsRoot)
+                : Array.Empty<string>());
+        var installedSupertonicSet = new HashSet<string>(styles, StringComparer.OrdinalIgnoreCase);
 
         bool defaultIsStyle = defEngine == VoiceEngine.Supertonic
-            && styles.Contains(def.Bare, StringComparer.OrdinalIgnoreCase);
+            && installedSupertonicSet.Contains(def.Bare);
         if (defEngine == VoiceEngine.Supertonic)
             defaultInstalled = defaultIsStyle;
 
-        if (styles.Count > 0)
+        foreach (string style in styles)
         {
+            bool isDefault = defEngine == VoiceEngine.Supertonic
+                && string.Equals(def.Bare, style, StringComparison.OrdinalIgnoreCase);
             installed.Add(new VoiceEntry(
-                Id: VoiceId.ForSupertonic(
-                        defaultIsStyle ? def.Bare
-                        : styles.FirstOrDefault(
-                            st => string.Equals(st, defaultVoice, StringComparison.OrdinalIgnoreCase))
-                          ?? styles[0]).ToString(),
-                Engine: "supertonic",
-                Name: "Supertonic",
+                Id: VoiceId.ForSupertonic(style).ToString(),
+                Engine: EngineCapabilities.Supertonic.Key,
+                Name: SupertonicVoiceInstaller.DisplayNameFor(style),
                 Installed: true,
-                IsDefault: defaultIsStyle,
+                IsDefault: isDefault,
                 Language: $"{SupertonicLanguages.All.Length} languages",
-                SampleRate: 44100,
-                Licence: "OpenRAIL-M",
-                LicenceClass: "openrail-m",
-                Speakers: styles.Count,
-                SpeakerNames: styles,
+                SampleRate: EngineCapabilities.Supertonic.DefaultSampleRate,
+                Bytes: supertonicInstaller.BytesOnDisk(style),
+                Licence: SupertonicVoiceInstaller.LicenceName,
+                LicenceClass: SupertonicVoiceInstaller.LicenceClass,
+                LicenceUrl: SupertonicVoiceInstaller.LicenceUrl,
+                Speakers: 1,
+                SpeakerNames: [style],
                 EstimatedRamMb: EngineCapabilities.Supertonic.EstimatedRamMb()));
-        }
-        else
-        {
-            notes.Add($"no voice_styles/ under {_config.ModelsRoot} — Supertonic is not installed here.");
         }
 
         if (!defaultInstalled && !defaultIsStyle)
@@ -356,6 +380,27 @@ public sealed partial class DaemonServer
             AppendInstalledEngineVoices(installed, VoiceEngine.BlueTts, "bluetts", ["*.json", "*.bin"], "MIT", "mit", def, defEngine, installedBlueTtsSet);
 
         var available = new List<VoiceEntry>();
+        if (supertonicManifest is not null)
+        {
+            foreach (var v in SupertonicVoiceInstaller.CatalogVoices(supertonicManifest))
+            {
+                if (installedSupertonicSet.Contains(v.Id)) continue;
+                available.Add(new VoiceEntry(
+                    Id: v.Qualified().ToString(),
+                    Engine: EngineCapabilities.Supertonic.Key,
+                    Name: v.Name,
+                    Installed: false,
+                    IsDefault: false,
+                    Language: $"Multilingual ({SupertonicLanguages.All.Length} languages)",
+                    SampleRate: EngineCapabilities.Supertonic.DefaultSampleRate,
+                    Bytes: supertonicInstaller.EstimatedDownloadBytes(supertonicManifest, v),
+                    Licence: SupertonicVoiceInstaller.LicenceName,
+                    LicenceClass: SupertonicVoiceInstaller.LicenceClass,
+                    LicenceUrl: SupertonicVoiceInstaller.LicenceUrl,
+                    EstimatedRamMb: EngineCapabilities.Supertonic.EstimatedRamMb()));
+            }
+        }
+
         if (catalog is null)
         {
             notes.Add($"no {PiperCatalog.FileName} beside {LinuxDataPaths.BaseDir} — " +
@@ -565,6 +610,11 @@ public sealed partial class DaemonServer
         }
 
         var wanted = VoiceId.Parse(request.Voice);
+        if (wanted.Engine == VoiceEngine.Supertonic)
+        {
+            await InstallSupertonicVoiceAsync(writer, request, wanted, token);
+            return;
+        }
         if (wanted.Engine == VoiceEngine.Kokoro)
         {
             await InstallKokoroVoiceAsync(writer, request, wanted, token);
@@ -588,10 +638,15 @@ public sealed partial class DaemonServer
         }
 
         // Unqualified ids check Piper first (preserving existing behavior), then fall back
-        // to Kokoro, Phonon, and BlueTTS catalogs when no Piper voice matches.
+        // to Supertonic, Kokoro, Phonon, and BlueTTS catalogs when no Piper voice matches.
         if (wanted.Engine == VoiceEngine.Unspecified
             && Catalog()?.Find(wanted.Bare) is null)
         {
+            if (SupertonicVoiceInstaller.FindVoice(SupertonicManifestInstance(), wanted.Bare) is not null)
+            {
+                await InstallSupertonicVoiceAsync(writer, request, VoiceId.ForSupertonic(wanted.Bare), token);
+                return;
+            }
             if (KokoroCatalogInstance()?.Find(wanted.Bare) is not null)
             {
                 await InstallKokoroVoiceAsync(writer, request, VoiceId.ForKokoro(wanted.Bare), token);
@@ -748,6 +803,87 @@ public sealed partial class DaemonServer
                     ? "measuring this voice's rate curve in the background — until it finishes, " +
                       "a requested rate is served by the uncalibrated reciprocal"
                     : null,
+            });
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _installing, 0);
+        }
+    }
+
+    private async Task InstallSupertonicVoiceAsync(StreamWriter writer, Request request, VoiceId wanted, CancellationToken token)
+    {
+        if (SupertonicManifestInstance() is not { } manifest)
+        {
+            await WriteAsync(writer, Response.Fail(
+                $"no {SupertonicVoiceInstaller.ManifestFileName} beside {LinuxDataPaths.BaseDir} — " +
+                "this install has no Supertonic manifest to download from"));
+            return;
+        }
+
+        if (SupertonicVoiceInstaller.FindVoice(manifest, wanted.Bare) is not { } voice)
+        {
+            await WriteAsync(writer, Response.Fail(
+                $"'{wanted.Bare}' is not in the Supertonic manifest. `vst-ctl voices` lists what is."));
+            return;
+        }
+
+        if (request.AcceptLicence != true)
+        {
+            await WriteAsync(writer, Response.Fail(
+                $"{voice.Qualified()} is licensed \"{SupertonicVoiceInstaller.LicenceName}\" " +
+                $"({SupertonicVoiceInstaller.LicenceUrl}). Re-send with acceptLicence to download it."));
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _installing, 1, 0) != 0)
+        {
+            await WriteAsync(writer, Response.Fail("a voice install is already running"));
+            return;
+        }
+
+        try
+        {
+            var installer = SupertonicInstaller();
+            string qualifiedId = voice.Qualified().ToString();
+            var writeLock = new object();
+            var log = CreateInstallLogProgress(writer, writeLock, qualifiedId);
+            var bytes = CreateInstallByteProgress(writer, writeLock, qualifiedId);
+
+            long downloadBytes = installer.EstimatedDownloadBytes(manifest, voice);
+            Log($"voice install: {qualifiedId} ({FormatBytesShort(downloadBytes)}, {SupertonicVoiceInstaller.LicenceName})");
+
+            VoiceInstallResult result;
+            try
+            {
+                result = await installer.InstallAsync(voice, manifest, log: log, bytes: bytes, ct: token);
+            }
+            catch (OperationCanceledException)
+            {
+                Log($"voice install: {qualifiedId} cancelled");
+                WriteLocked(writer, writeLock, Response.Fail($"{qualifiedId} install cancelled"));
+                return;
+            }
+
+            if (!result.Ok)
+            {
+                Log($"voice install: {result.Message}");
+                WriteLocked(writer, writeLock, new Response
+                {
+                    Ok = false,
+                    Error = result.Message,
+                    Voice = new VoiceActionPayload(qualifiedId, false, result.Path, result.Message),
+                });
+                return;
+            }
+
+            _engines?.InvalidateStores();
+            Log($"voice install: {result.Message}");
+
+            WriteLocked(writer, writeLock, new Response
+            {
+                Ok = true,
+                Voice = new VoiceActionPayload(qualifiedId, true, result.Path, result.Message),
             });
         }
         finally
@@ -1353,11 +1489,13 @@ public sealed partial class DaemonServer
                                  && StorePath.Under(BlueTtsAssets.VoicesDirectoryFor(_config.ModelsRoot), wanted.Bare + ".json") is { } bp
                                  && File.Exists(bp)))
                         targetEngine = VoiceEngine.BlueTts;
+                    else if (SupertonicInstaller().HasStyleFile(wanted.Bare))
+                        targetEngine = VoiceEngine.Supertonic;
                     else
                         targetEngine = VoiceEngine.Piper;
                 }
 
-                if (targetEngine is not (VoiceEngine.Piper or VoiceEngine.Kokoro or VoiceEngine.Phonon or VoiceEngine.BlueTts))
+                if (targetEngine is not (VoiceEngine.Supertonic or VoiceEngine.Piper or VoiceEngine.Kokoro or VoiceEngine.Phonon or VoiceEngine.BlueTts))
                 {
                     return Response.Fail(
                         $"'{request.Voice.Trim()}' is a {EngineCapabilities.For(targetEngine).DisplayName} voice and cannot be removed with voice remove.");
@@ -1372,7 +1510,11 @@ public sealed partial class DaemonServer
                 }
                 var def = VoiceId.Parse(effectiveVoice);
 
-                if (targetEngine == VoiceEngine.Kokoro)
+                if (targetEngine == VoiceEngine.Supertonic)
+                {
+                    reply = RemoveSupertonicVoiceLocked(request, wanted, def, defEngine);
+                }
+                else if (targetEngine == VoiceEngine.Kokoro)
                 {
                     reply = RemoveKokoroVoiceLocked(request, wanted, def, defEngine);
                 }
@@ -1397,6 +1539,58 @@ public sealed partial class DaemonServer
 
         if (configReloaded) ConfigReloaded?.Invoke();
         return reply;
+    }
+
+    private Response RemoveSupertonicVoiceLocked(Request request, VoiceId wanted, VoiceId def, VoiceEngine defEngine)
+    {
+        var installer = SupertonicInstaller();
+        if (!installer.TryResolveStyleFile(wanted.Bare, out string? canonicalId, out _)
+            || canonicalId is null)
+        {
+            return Response.Fail($"'{VoiceId.ForSupertonic(wanted.Bare)}' is not installed");
+        }
+
+        string qualifiedId = VoiceId.ForSupertonic(canonicalId).ToString();
+
+        if (defEngine == VoiceEngine.Supertonic
+            && string.Equals(def.Bare, canonicalId, StringComparison.OrdinalIgnoreCase)
+            && !(request.Force ?? false))
+        {
+            return Response.Fail(
+                $"'{qualifiedId}' is the configured default voice — choose another voice first, " +
+                "or re-send with force.");
+        }
+
+        bool isLastVoice = SupertonicVoiceStore.InstalledStyles(_config.ModelsRoot)
+            .All(s => string.Equals(s, canonicalId, StringComparison.OrdinalIgnoreCase));
+
+        if (_engines?.IsEngineRendering(VoiceEngine.Supertonic) == true
+            || (_engines?.ActiveEngine == VoiceEngine.Supertonic && _session.State != SpeechState.Idle))
+        {
+            return Response.Fail($"'{qualifiedId}' is speaking right now — stop it first");
+        }
+
+        _engines?.UnloadVoice(qualifiedId, unloadSharedSlot: isLastVoice);
+        var result = installer.Remove(canonicalId);
+        if (result.Ok)
+        {
+            bool noneLeft = SupertonicVoiceStore.InstalledStyles(_config.ModelsRoot).Count == 0;
+            if (noneLeft)
+            {
+                string cacheDir = OptCacheManager.CacheDirectoryFor(_config.ModelsRoot);
+                OptCacheManager.PurgeOwner(cacheDir, "supertonic");
+            }
+            _engines?.InvalidateStores();
+            _engines?.UnloadVoice(qualifiedId, unloadSharedSlot: noneLeft);
+            Log($"voice remove: {result.Message}");
+        }
+
+        return new Response
+        {
+            Ok = result.Ok,
+            Error = result.Ok ? null : result.Message,
+            Voice = new VoiceActionPayload(qualifiedId, false, result.Path, result.Message),
+        };
     }
 
     private Response RemovePiperVoiceLocked(Request request, VoiceId wanted, VoiceId def, VoiceEngine defEngine)

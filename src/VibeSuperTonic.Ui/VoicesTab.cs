@@ -495,6 +495,19 @@ public sealed class VoicesTab : UserControl
                 }
             }
         }
+        if (string.Equals(v.Engine, EngineCapabilities.Supertonic.Key, StringComparison.OrdinalIgnoreCase)
+            && (v.Language ?? "").StartsWith("Multilingual", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var lang in SupertonicLanguages.All)
+            {
+                if (selectedLanguage.Equals(lang.DisplayName, StringComparison.OrdinalIgnoreCase)
+                    || selectedLanguage.StartsWith(lang.DisplayName + " ", StringComparison.OrdinalIgnoreCase)
+                    || selectedLanguage.StartsWith(lang.DisplayName + "(", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
         return false;
     }
 
@@ -647,16 +660,10 @@ public sealed class VoicesTab : UserControl
         };
         buttons.Children.Add(sample);
 
-        // Supertonic has no Remove: it is the product's default engine and one
-        // shared model set, and a button that deleted 383 MB of it from a voice
-        // list would be a different feature wearing this one's clothes.
-        if (!string.Equals(v.Engine, EngineCapabilities.Supertonic.Key, StringComparison.OrdinalIgnoreCase))
-        {
-            var remove = new Button { Content = "Remove" };
-            AutomationProperties.SetName(remove, $"Remove {v.Id}");
-            remove.Click += async (_, _) => await RemoveAsync(v);
-            buttons.Children.Add(remove);
-        }
+        var remove = new Button { Content = "Remove" };
+        AutomationProperties.SetName(remove, $"Remove {v.Id}");
+        remove.Click += async (_, _) => await RemoveAsync(v);
+        buttons.Children.Add(remove);
 
         row.Children.Add(buttons);
         return row;
@@ -812,6 +819,7 @@ public sealed class VoicesTab : UserControl
     {
         var voiceRows = new List<PickerRow>();
         var installedBareSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        bool hasUnexpandedSupertonic = false;
         if (_payload is { } payload)
         {
             foreach (var entry in payload.Installed)
@@ -828,6 +836,8 @@ public sealed class VoicesTab : UserControl
                 }
                 else
                 {
+                    if (string.Equals(entry.Engine, EngineCapabilities.Supertonic.Key, StringComparison.OrdinalIgnoreCase))
+                        hasUnexpandedSupertonic = true;
                     string cleanId = VoiceId.Parse(entry.Id).WithSpeaker(null).ToString();
                     voiceRows.Add(new PickerRow(entry.Id, entry.Id));
                     installedBareSet.Add(cleanId);
@@ -877,7 +887,8 @@ public sealed class VoicesTab : UserControl
                 bool present = installedBareSet.Count == 0
                                || installedBareSet.Contains(voiceVal)
                                || installedBareSet.Contains(checkId)
-                               || (VoiceId.Parse(voiceVal).Engine == VoiceEngine.Supertonic
+                               || (hasUnexpandedSupertonic
+                                   && VoiceId.Parse(voiceVal).Engine == VoiceEngine.Supertonic
                                    && installedBareSet.Any(x => x.StartsWith("supertonic:", StringComparison.OrdinalIgnoreCase)));
 
                 var clearBtn = new Button { Content = "Clear mapping" };

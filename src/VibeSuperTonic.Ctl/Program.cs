@@ -30,7 +30,7 @@ using VibeSuperTonic.Core.Telemetry;
 //   vst-ctl render "text" --out f.mp3   export a file (wav; mp3, aac, flac via ffmpeg)
 //   vst-ctl voices              what is installed, and what the catalog offers
 //   vst-ctl voice install ID    download a catalog voice and calibrate it
-//   vst-ctl voice remove ID     delete an installed downloadable voice (Piper/Kokoro/Phonon)
+//   vst-ctl voice remove ID     delete an installed downloadable voice (Supertonic/Piper/Kokoro/Phonon/BlueTTS)
 //   vst-ctl shutdown            stop the daemon; the next press starts it again
 //
 // It holds no state. The daemon decides what a toggle means, which is what
@@ -549,11 +549,11 @@ static void PrintUsage() =>
                        underruns, memory, last error. A table; --json for one line
           benchmark    measure this machine's best thread count and record it
           voices       list installed voices and what the catalog offers
-          voice install ID   download a catalog voice (Piper, Kokoro, Phonon, or BlueTTS;
+          voice install ID   download a catalog voice (Supertonic, Piper, Kokoro, Phonon, or BlueTTS;
                              `bluetts:hebrew` installs optional RenikudPlus Hebrew G2P)
           voice clone NAME WAV
                              clone a local 8–10 s WAV clip into a local BlueTTS voice
-          voice remove ID    delete an installed Piper, Kokoro, Phonon, or BlueTTS voice
+          voice remove ID    delete an installed Supertonic, Piper, Kokoro, Phonon, or BlueTTS voice
           shutdown     stop the daemon; the next hotkey press starts it again
 
         Options:

@@ -731,4 +731,123 @@ public sealed class VoicesTabTests
         var ncBlock = Assert.Single(blocks, b => b.Text == "NON-COMMERCIAL use only");
         Assert.Equal(Brushes.OrangeRed, ncBlock.Foreground);
     }
+
+    [AvaloniaFact]
+    public async Task VoicesTab_Supertonic_Remove_and_Download_send_verbs_and_language_filter_matches_multilingual()
+    {
+        using var tmp = new TempDirectory();
+        var sent = new List<Request>();
+        bool f2Installed = true;
+
+        VoicesPayload BuildPayload() => new(
+            f2Installed
+                ? [
+                    TestHelpers.MakeVoice("supertonic:F2", "supertonic", "F2 (Female)", isDefault: false, language: "31 languages", sampleRate: 44100, speakers: 1, speakerNames: ["F2"]),
+                    TestHelpers.MakeVoice("piper:en_US-lessac-medium", "piper", "lessac", isDefault: true, languageCode: "en_US", language: "English (United States)", sampleRate: 22050),
+                ]
+                : [
+                    TestHelpers.MakeVoice("piper:en_US-lessac-medium", "piper", "lessac", isDefault: true, languageCode: "en_US", language: "English (United States)", sampleRate: 22050),
+                ],
+            f2Installed
+                ? [
+                    TestHelpers.MakeVoice("supertonic:M1", "supertonic", "M1 (Male)", installed: false, language: "Multilingual (31 languages)", sampleRate: 44100, bytes: 291_748, licence: "OpenRAIL-M", licenceClass: "openrail-m", licenceUrl: "https://huggingface.co/Supertone/supertonic-3"),
+                    TestHelpers.MakeVoice("piper:fr_FR-siwis-medium", "piper", "siwis", installed: false, languageCode: "fr_FR", language: "French (France)", sampleRate: 22050, bytes: 60_000_000),
+                    TestHelpers.MakeVoice("piper:he_IL-shaul-phonikud", "piper", "shaul", installed: false, languageCode: "he_IL", language: "Hebrew (Israel)", sampleRate: 22050, bytes: 60_000_000),
+                ]
+                : [
+                    TestHelpers.MakeVoice("supertonic:F2", "supertonic", "F2 (Female)", installed: false, language: "Multilingual (31 languages)", sampleRate: 44100, bytes: 398_000_000, licence: "OpenRAIL-M", licenceClass: "openrail-m", licenceUrl: "https://huggingface.co/Supertone/supertonic-3"),
+                    TestHelpers.MakeVoice("supertonic:M1", "supertonic", "M1 (Male)", installed: false, language: "Multilingual (31 languages)", sampleRate: 44100, bytes: 398_000_000, licence: "OpenRAIL-M", licenceClass: "openrail-m", licenceUrl: "https://huggingface.co/Supertone/supertonic-3"),
+                    TestHelpers.MakeVoice("piper:fr_FR-siwis-medium", "piper", "siwis", installed: false, languageCode: "fr_FR", language: "French (France)", sampleRate: 22050, bytes: 60_000_000),
+                    TestHelpers.MakeVoice("piper:he_IL-shaul-phonikud", "piper", "shaul", installed: false, languageCode: "he_IL", language: "Hebrew (Israel)", sampleRate: 22050, bytes: 60_000_000),
+                ],
+            "/tmp/store",
+            "rev-1",
+            null);
+
+        var client = TestHelpers.CreateAsyncFakeClient(
+            (req, _) =>
+            {
+                sent.Add(req);
+                if (req.Verb == RequestVerb.Voices)
+                    return Task.FromResult<Response?>(new Response { Ok = true, Voices = BuildPayload() });
+                if (req.Verb == RequestVerb.Config)
+                    return Task.FromResult<Response?>(new Response { Ok = true, Config = TestHelpers.MakeConfig(tmp.Path) });
+                if (req.Verb == RequestVerb.VoiceRemove && req.Voice == "supertonic:F2")
+                {
+                    f2Installed = false;
+                    return Task.FromResult<Response?>(new Response
+                    {
+                        Ok = true,
+                        Voice = new VoiceActionPayload("supertonic:F2", false, "/tmp/store/F2.json", "F2 removed — 398 MB freed"),
+                    });
+                }
+                return Task.FromResult<Response?>(new Response { Ok = true });
+            },
+            (req, _, _) =>
+            {
+                sent.Add(req);
+                if (req.Verb == RequestVerb.VoiceInstall && req.Voice == "supertonic:F2" && req.AcceptLicence == true)
+                {
+                    f2Installed = true;
+                    return Task.FromResult<Response?>(new Response
+                    {
+                        Ok = true,
+                        Voice = new VoiceActionPayload("supertonic:F2", true, "/tmp/store/F2.json", "F2 installed (44 kHz) — OpenRAIL-M"),
+                    });
+                }
+                return Task.FromResult<Response?>(Response.Fail("unexpected install"));
+            });
+
+        VoiceEntry? confirmedEntry = null;
+        var tab = new VoicesTab(client)
+        {
+            ConfirmLicenceForTest = entry =>
+            {
+                confirmedEntry = entry;
+                return Task.FromResult(true);
+            },
+        };
+        using var window = TestHelpers.HostInWindow(tab);
+        await TestHelpers.FlushAsync();
+
+        // 1. Installed Supertonic row has a Remove button; clicking it sends VoiceRemove and moves F2 to Available.
+        var installed = TestHelpers.GetPrivateField<StackPanel>(tab, "_installed");
+        var stRow = installed.Children.OfType<StackPanel>()
+            .Single(r => r.Children.OfType<TextBlock>().Any(t => t.Text == "supertonic:F2"));
+        var removeBtn = TestHelpers.Descendants<Button>(stRow).Single(b => b.Content?.ToString() == "Remove");
+        TestHelpers.Click(removeBtn);
+        await TestHelpers.FlushAsync();
+
+        Assert.Contains(sent, r => r.Verb == RequestVerb.VoiceRemove && r.Voice == "supertonic:F2");
+        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        Assert.Contains("398 MB freed", status.Text);
+
+        // 2. Language filter for French matches multilingual Supertonic; Hebrew does not.
+        var languageCombo = TestHelpers.GetPrivateField<ComboBox>(tab, "_language");
+        var available = TestHelpers.GetPrivateField<StackPanel>(tab, "_available");
+
+        languageCombo.SelectedItem = "French (France)";
+        await TestHelpers.FlushAsync();
+        Assert.Contains(TestHelpers.Descendants<TextBlock>(available), t => t.Text == "supertonic:F2");
+
+        languageCombo.SelectedItem = "Hebrew (Israel)";
+        await TestHelpers.FlushAsync();
+        Assert.DoesNotContain(TestHelpers.Descendants<TextBlock>(available), t => t.Text == "supertonic:F2");
+
+        languageCombo.SelectedItem = "all languages";
+        await TestHelpers.FlushAsync();
+
+        // 3. Clicking Download on supertonic:F2 triggers licence confirmation (OpenRAIL-M) and sends VoiceInstall.
+        var availF2Row = available.Children.OfType<StackPanel>()
+            .Single(r => r.Children.OfType<TextBlock>().Any(t => t.Text == "supertonic:F2"));
+        var downloadBtn = TestHelpers.Descendants<Button>(availF2Row).Single(b => b.Content?.ToString() == "Download");
+        TestHelpers.Click(downloadBtn);
+        await TestHelpers.FlushAsync();
+
+        Assert.NotNull(confirmedEntry);
+        Assert.Equal("supertonic:F2", confirmedEntry!.Id);
+        Assert.Equal("OpenRAIL-M", confirmedEntry.Licence);
+        Assert.Contains(sent, r => r.Verb == RequestVerb.VoiceInstall && r.Voice == "supertonic:F2" && r.AcceptLicence == true);
+        Assert.Contains(TestHelpers.Descendants<TextBlock>(installed), t => t.Text == "supertonic:F2");
+    }
 }

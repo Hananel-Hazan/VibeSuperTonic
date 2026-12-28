@@ -231,6 +231,17 @@ public sealed class OrtSynthesizer : ISynthesizer
         return _tts;
     }
 
+    /// <summary>Evict one cached voice style so a removed or replaced style JSON is never reused from memory.</summary>
+    public bool DropStyle(string voiceId)
+    {
+        if (string.IsNullOrWhiteSpace(voiceId)) return false;
+        lock (_lifecycle.SyncRoot)
+        {
+            if (_lifecycle.IsDisposedLocked) return false;
+            return _styles.Remove(voiceId.Trim());
+        }
+    }
+
     /// <summary>Caller holds <c>_gate</c>.</summary>
     private Style EnsureStyleLoadedLocked(string voiceId)
     {

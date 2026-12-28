@@ -171,14 +171,14 @@ public sealed class Stage0BUiTests
         Assert.Contains(texts, t => t.StartsWith("Kokoro (", StringComparison.Ordinal));
         Assert.Contains(texts, t => t.Contains("MB RAM", StringComparison.Ordinal));
 
-        // Remove button present for Kokoro and Piper, absent for Supertonic!
+        // Remove button present for Kokoro, Piper, and Supertonic!
         var kokoroRow = installed.Children.OfType<StackPanel>()
             .Single(r => r.Children.OfType<TextBlock>().Any(t => t.Text == "kokoro:af_heart"));
         Assert.Contains(TestHelpers.Descendants<Button>(kokoroRow), b => b.Content?.ToString() == "Remove");
 
         var stRow = installed.Children.OfType<StackPanel>()
             .Single(r => r.Children.OfType<TextBlock>().Any(t => t.Text == "supertonic:M1"));
-        Assert.DoesNotContain(TestHelpers.Descendants<Button>(stRow), b => b.Content?.ToString() == "Remove");
+        Assert.Contains(TestHelpers.Descendants<Button>(stRow), b => b.Content?.ToString() == "Remove");
 
         // Sampling the Hebrew Piper voice sends Hebrew text, NOT English!
         var hebRow = installed.Children.OfType<StackPanel>()

@@ -158,6 +158,17 @@ public sealed class ProviderSwitchingSynthesizer : IStreamingSynthesizer
     /// <summary>True once the underlying session has been loaded/rendered and not yet idle-unloaded.</summary>
     public bool IsSessionLoaded => _hasLoadedSession;
 
+    /// <summary>Evict one cached Supertonic style from the active synthesizer, if loaded.</summary>
+    public bool DropStyle(string voiceId)
+    {
+        if (string.IsNullOrWhiteSpace(voiceId)) return false;
+        lock (_gate)
+        {
+            if (_disposed) return false;
+            return _current is Onnx.Ort.OrtSynthesizer ort && ort.DropStyle(voiceId);
+        }
+    }
+
     /// <summary>
     /// Release the loaded underlying ONNX session while idle by swapping in a fresh
     /// unloaded lazy instance and disposing the previous one off-gate. Returns false

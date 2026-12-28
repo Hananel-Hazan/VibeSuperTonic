@@ -123,6 +123,10 @@ public sealed class SupertonicEngineProvider : IEngineProvider
     public bool TryUnloadExternal() => _switcher?.TryUnloadWhenIdle() ?? false;
     public bool TryUnloadExternal(Func<bool>? canUnload) => _switcher?.TryUnloadWhenIdle(canUnload) ?? false;
     public bool IsExternalResident() => _switcher?.IsSessionLoaded ?? false;
+    internal bool DropStyle(string voiceId) =>
+        _switcher?.DropStyle(voiceId)
+        ?? (_supertonic as Onnx.Ort.OrtSynthesizer)?.DropStyle(voiceId)
+        ?? false;
     public ExecutionDecision? ResolveExecution(string? precision) => _switcher?.Decision;
     public int ResolveInterOpThreads() => _switcher?.InterOpThreads ?? 0;
 }
@@ -353,7 +357,8 @@ public class EngineRegistry : IStreamingSynthesizer
     private readonly record struct ExternalUnloadRequest(
         IEngineProvider Provider,
         long Generation,
-        bool FromIdleSweep);
+        bool FromIdleSweep,
+        bool ExplicitUnload = false);
 
     private ISynthesizer _current;
     private VoiceEngine _currentEngine = VoiceEngine.Supertonic;
@@ -1694,6 +1699,8 @@ public class EngineRegistry : IStreamingSynthesizer
             if (_externalUseGeneration.GetValueOrDefault(req.Provider.Engine) != req.Generation)
                 return false;
             bool busy = _sessionIdle() != SpeechStateProbe.Idle;
+            if (req.ExplicitUnload && req.Provider.Engine == VoiceEngine.Supertonic)
+                return !busy && !_pins.ContainsKey(_supertonic);
             return !IsExternalResourceInUseLocked(req.Provider.Engine, protectedSlotKey: null, busy: busy);
         }
     }
@@ -2156,19 +2163,61 @@ public class EngineRegistry : IStreamingSynthesizer
         return UnloadVoiceCore(VoiceEngine.Piper, parsed.Bare);
     }
 
-    /// <summary>Unload any resident slot matching <paramref name="voiceId"/> for non-Supertonic engines.</summary>
+    /// <summary>Unload any resident slot or external Supertonic session/style matching <paramref name="voiceId"/>.</summary>
     /// <param name="unloadSharedSlot">
-    /// For multi-voice shared-slot engines (Kokoro, Phonon, BlueTTS), pass <c>false</c> when removing
-    /// a non-last voice so the warm shared ONNX session stays resident for remaining voices.
+    /// For multi-voice shared-slot engines (Supertonic, Kokoro, Phonon, BlueTTS), pass <c>false</c>
+    /// when removing a non-last voice so the warm shared ONNX session stays resident for remaining voices.
     /// </param>
     public bool UnloadVoice(string voiceId, bool unloadSharedSlot = true)
     {
         if (!VoiceId.TryParse(voiceId, out var parsed)) return false;
-        if (parsed.Engine == VoiceEngine.Supertonic) return false;
+        if (parsed.Engine == VoiceEngine.Supertonic)
+            return UnloadSupertonicVoiceCore(parsed.Bare, unloadSharedSlot);
         return UnloadVoiceCore(
             parsed.Engine == VoiceEngine.Unspecified ? VoiceEngine.Piper : parsed.Engine,
             parsed.Bare,
             unloadSharedSlot);
+    }
+
+    private bool UnloadSupertonicVoiceCore(string bare, bool unloadSharedSlot)
+    {
+        ExternalUnloadRequest? externalToUnload = null;
+        IDisposable? extScope = null;
+        SupertonicEngineProvider? stProvider = null;
+        lock (_gate)
+        {
+            if (_disposed) return false;
+            Interlocked.Increment(ref _storeMutationGeneration);
+            if (_providers.TryGetValue(VoiceEngine.Supertonic, out var prov))
+            {
+                stProvider = prov as SupertonicEngineProvider;
+                if (unloadSharedSlot
+                    && prov.IsExternalResident()
+                    && _sessionIdle() == SpeechStateProbe.Idle
+                    && !_pins.ContainsKey(_supertonic))
+                {
+                    externalToUnload = new ExternalUnloadRequest(
+                        prov,
+                        _externalUseGeneration.GetValueOrDefault(VoiceEngine.Supertonic),
+                        FromIdleSweep: false,
+                        ExplicitUnload: true);
+                    extScope = _backgroundWork.EnterScope();
+                }
+            }
+        }
+
+        bool droppedStyle = stProvider?.DropStyle(bare) ?? false;
+        bool unloaded = false;
+        using (extScope)
+        {
+            if (externalToUnload is { } req && TryUnloadExternalGuarded(req))
+                unloaded = true;
+        }
+
+        if (unloaded)
+            _log($"engine: unloaded Supertonic session after removing voice '{bare}'");
+
+        return unloaded || droppedStyle;
     }
 
     private bool UnloadVoiceCore(VoiceEngine engine, string bare, bool unloadSharedSlot = true)
