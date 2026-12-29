@@ -15,6 +15,8 @@ internal enum LauncherCommand
     Config,
     Diag,
     Set,
+    CheckUpdates,
+    Hygiene,
 }
 
 /// <summary>
@@ -33,6 +35,7 @@ internal sealed class LauncherCliArgs
     public bool ThisUser { get; private init; }
     public bool NoGpu { get; private init; }
     public bool Force { get; private init; }
+    public bool DryRun { get; private init; }
     public string? Voice { get; private init; }
     public int? Words { get; private init; }
     public string? Text { get; private init; }
@@ -59,6 +62,7 @@ internal sealed class LauncherCliArgs
         bool thisUser = false;
         bool noGpu = false;
         bool force = false;
+        bool dryRun = false;
         string? voice = null;
         int? words = null;
         string? text = null;
@@ -122,6 +126,20 @@ internal sealed class LauncherCliArgs
 
                 case "--diag":
                     if (!TrySelectPrimary(LauncherCommand.Diag, a, out error)) return false;
+                    break;
+
+                case "--check-updates":
+                    if (!TrySelectPrimary(LauncherCommand.CheckUpdates, a, out error)) return false;
+                    break;
+
+                case "--hygiene":
+                case "--cleanup":
+                    if (!TrySelectPrimary(LauncherCommand.Hygiene, a, out error)) return false;
+                    break;
+
+                case "--dry-run":
+                    dryRun = true;
+                    modifiersUsed.Add("--dry-run");
                     break;
 
                 case "--elevated":
@@ -220,7 +238,8 @@ internal sealed class LauncherCliArgs
                 "--words"     => (new[] { LauncherCommand.Bench }, "--bench"),
                 "--text"      => (new[] { LauncherCommand.Bench }, "--bench"),
                 "--no-gpu"    => (new[] { LauncherCommand.Sweep }, "--sweep"),
-                "--force"     => (new[] { LauncherCommand.Sweep }, "--sweep"),
+                "--force"     => (new[] { LauncherCommand.Sweep, LauncherCommand.CheckUpdates }, "--sweep or --check-updates"),
+                "--dry-run"   => (new[] { LauncherCommand.Hygiene }, "--hygiene"),
                 "--elevated"  => (new[] { LauncherCommand.Register, LauncherCommand.Unregister }, "--register or --unregister"),
                 "--all-users" => (new[] { LauncherCommand.Register }, "--register"),
                 "--this-user" => (new[] { LauncherCommand.Register }, "--register"),
@@ -248,6 +267,7 @@ internal sealed class LauncherCliArgs
             ThisUser = thisUser,
             NoGpu = noGpu,
             Force = force,
+            DryRun = dryRun,
             Voice = voice,
             Words = words,
             Text = text,

@@ -1,9 +1,15 @@
 using System.Windows.Forms;
+using VibeSuperTonic.Core.Settings;
+using VibeSuperTonic.Core.Updates;
 
 namespace VibeSuperTonic.Launcher.Ui;
 
 internal sealed class MainForm : Form
 {
+    private readonly WindowsUpdateService _updates = new();
+    private readonly UpdateBanner _updateBanner = new();
+    private readonly AboutTab _aboutTab;
+
     public MainForm()
     {
         Text = "VibeSuperTonic Control Panel";
@@ -23,6 +29,25 @@ internal sealed class MainForm : Form
         var exportTab = new ExportTab();
         var benchTab = new BenchmarkTab();
         var sweepPanel = new MachineSweepPanel();
+        _aboutTab = new AboutTab(_updates);
+
+        _aboutTab.UpdateChecked += res => _updateBanner.ShowResult(res);
+        _updateBanner.DownloadRequested += (res, progress) =>
+            res.Asset is { } asset
+                ? Task.Run(() => _updates.DownloadVerifiedZipAsync(asset, progress))
+                : Task.FromResult<(bool, string?, string?)>((false, null, "No matching Windows ZIP asset found."));
+        _updateBanner.SkipRequested += skippedVersion =>
+        {
+            try
+            {
+                if (!EngineSettingsRegistry.TryLoadStrict(out var s, out _) || s is null) return;
+                var upd = s.Updates?.Clone() ?? new UpdateOptions();
+                upd.SkippedVersion = skippedVersion;
+                s.Updates = upd;
+                EngineSettingsRegistry.Save(s);
+            }
+            catch { }
+        };
 
         voicesTab.VoicesChanged += () =>
         {
@@ -42,15 +67,46 @@ internal sealed class MainForm : Form
         tabs.TabPages.Add(MakeTabPage("Benchmark",      MeasurementTabs(benchTab, sweepPanel)));
         tabs.TabPages.Add(MakeTabPage("Monitor",        new MonitorTab()));
         tabs.TabPages.Add(MakeTabPage("Advanced",       new AdvancedTab()));
-        tabs.TabPages.Add(MakeTabPage("About",          new AboutTab()));
+        tabs.TabPages.Add(MakeTabPage("About",          _aboutTab));
+        // Fill first, Top second: WinForms docks in reverse order so the banner sits cleanly above the tabs.
         Controls.Add(tabs);
+        Controls.Add(_updateBanner);
 
         // The installer's question (review item 11, decided 2026-11-09): asked
         // when a Repair registers a machine that has no registration yet. The
         // Repair runs on a worker thread; the dialog belongs to this window.
         Registration.AskScope = () => (RegistrationScope?)Invoke(new Func<RegistrationScope?>(AskRegistrationScope));
 
-        Shown += (_, _) => WarnIfThirtyTwoBitBroken();
+        Shown += (_, _) =>
+        {
+            WarnIfThirtyTwoBitBroken();
+            _ = RunStartupHygieneAndUpdateCheckAsync();
+        };
+    }
+
+    private async Task RunStartupHygieneAndUpdateCheckAsync()
+    {
+        try
+        {
+            await Task.Run(() => _updates.RunStartupHygieneIfNeeded());
+        }
+        catch (Exception ex) { DiagLog.Write($"hygiene: startup check failed: {ex.Message}"); }
+
+        try
+        {
+            var opts = EngineSettingsRegistry.Load().Updates ?? new UpdateOptions();
+            if (opts.EffectiveMode == UpdateModes.Off) return;
+
+            var result = await Task.Run(() => _updates.CheckAsync(force: false));
+            if (IsDisposed || !IsHandleCreated) return;
+            BeginInvoke(() =>
+            {
+                if (IsDisposed) return;
+                _aboutTab.ShowUpdateResult(result);
+                _updateBanner.ShowResult(result);
+            });
+        }
+        catch (Exception ex) { DiagLog.Write($"update: startup check failed: {ex.Message}"); }
     }
 
     private RegistrationScope? AskRegistrationScope()

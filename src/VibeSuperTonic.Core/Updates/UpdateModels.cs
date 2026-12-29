@@ -84,6 +84,7 @@ public sealed record UpdateState
 
     public string? LastUpdateAppliedUtc { get; init; }
     public string? LastUpdateFromVersion { get; init; }
+    public string? LastSeenVersion { get; init; }
     public string? LastHygieneUtc { get; init; }
     public string? LastHygieneSummary { get; init; }
 }

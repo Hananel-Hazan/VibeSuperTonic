@@ -183,6 +183,55 @@ public sealed class StoreHygieneAndUpdatesTests : IDisposable
         Assert.Single(res.Items, i => i.Category == "update-rollback-backup");
     }
 
+    [Fact]
+    public void StoreHygiene_cleans_superseded_update_archives_and_abandoned_temps_while_keeping_newer_and_user_files()
+    {
+        DateTime now = new(2026, 12, 29, 12, 0, 0, DateTimeKind.Utc);
+        string dataDir = Path.Combine(_root, "data");
+        string updatesDir = Path.Combine(dataDir, "updates");
+        Directory.CreateDirectory(updatesDir);
+
+        string olderWin = Path.Combine(updatesDir, "VibeSuperTonic-0.3.2-win.zip");
+        string currentWin = Path.Combine(updatesDir, "VibeSuperTonic-0.4.0-win.zip");
+        string currentLinux = Path.Combine(updatesDir, "VibeSuperTonic-0.4.0-linux-x64.tar.gz");
+        string newerWin = Path.Combine(updatesDir, "VibeSuperTonic-0.5.0-win.zip");
+        string unrelatedUserFile = Path.Combine(updatesDir, "my-notes.zip");
+        string oldTmp = Path.Combine(updatesDir, ".vst-update-123.tmp");
+        string freshTmp = Path.Combine(updatesDir, ".vst-update-456.tmp");
+
+        foreach (string p in new[] { olderWin, currentWin, currentLinux, newerWin, unrelatedUserFile, oldTmp, freshTmp })
+            File.WriteAllBytes(p, new byte[256]);
+        File.SetLastWriteTimeUtc(oldTmp, now.AddHours(-2));
+        File.SetLastWriteTimeUtc(freshTmp, now.AddMinutes(-5));
+
+        // Dry run reports all 4 targets (3 superseded archives + 1 old temp) without deleting
+        var dry = StoreHygiene.Run(new StoreHygieneOptions(
+            dataDir, _root, DryRun: true, UtcNow: now, CurrentVersion: "0.4.0"));
+        Assert.Equal(4, dry.Items.Count);
+        Assert.Equal(3, dry.Items.Count(i => i.Category == "superseded-update-archive"));
+        Assert.Single(dry.Items, i => i.Category == "abandoned-update-temp");
+        Assert.True(File.Exists(olderWin));
+        Assert.True(File.Exists(currentWin));
+
+        // Without CurrentVersion, only old temp is touched (never deletes archives blind)
+        var noVer = StoreHygiene.Run(new StoreHygieneOptions(
+            dataDir, _root, DryRun: true, UtcNow: now, CurrentVersion: null));
+        Assert.Single(noVer.Items);
+        Assert.Equal("abandoned-update-temp", noVer.Items[0].Category);
+
+        // Real run with CurrentVersion = 0.4.0 removes <= 0.4.0 archives + old temp, preserves newer + user file + fresh temp
+        var clean = StoreHygiene.Run(new StoreHygieneOptions(
+            dataDir, _root, DryRun: false, UtcNow: now, CurrentVersion: "0.4.0"));
+        Assert.Equal(4, clean.Items.Count);
+        Assert.False(File.Exists(olderWin));
+        Assert.False(File.Exists(currentWin));
+        Assert.False(File.Exists(currentLinux));
+        Assert.False(File.Exists(oldTmp));
+        Assert.True(File.Exists(newerWin));
+        Assert.True(File.Exists(unrelatedUserFile));
+        Assert.True(File.Exists(freshTmp));
+    }
+
     // ---------------------------------------------------------------- UpdateVersion
 
     [Theory]

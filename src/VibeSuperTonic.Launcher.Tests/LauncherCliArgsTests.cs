@@ -121,4 +121,35 @@ public sealed class LauncherCliArgsTests
         Assert.Null(err);
         Assert.Equal(LauncherCommand.Version, parsed!.Command);
     }
+
+    [Fact]
+    public void CheckUpdatesAndHygieneFlags_ParseAndValidateModifiers()
+    {
+        Assert.True(LauncherCliArgs.TryParse(new[] { "--check-updates" }, out var upd, out var err1));
+        Assert.Null(err1);
+        Assert.Equal(LauncherCommand.CheckUpdates, upd!.Command);
+        Assert.False(upd.Force);
+
+        Assert.True(LauncherCliArgs.TryParse(new[] { "--check-updates", "--force" }, out var updForce, out var err2));
+        Assert.Null(err2);
+        Assert.Equal(LauncherCommand.CheckUpdates, updForce!.Command);
+        Assert.True(updForce.Force);
+
+        Assert.True(LauncherCliArgs.TryParse(new[] { "--hygiene", "--dry-run" }, out var hygDry, out var err3));
+        Assert.Null(err3);
+        Assert.Equal(LauncherCommand.Hygiene, hygDry!.Command);
+        Assert.True(hygDry.DryRun);
+
+        Assert.True(LauncherCliArgs.TryParse(new[] { "--cleanup" }, out var cleanup, out var err4));
+        Assert.Null(err4);
+        Assert.Equal(LauncherCommand.Hygiene, cleanup!.Command);
+        Assert.False(cleanup.DryRun);
+
+        // --dry-run must be rejected on other commands; primary conflicts rejected
+        Assert.False(LauncherCliArgs.TryParse(new[] { "--check-updates", "--dry-run" }, out _, out var err5));
+        Assert.Contains("--hygiene", err5, StringComparison.OrdinalIgnoreCase);
+
+        Assert.False(LauncherCliArgs.TryParse(new[] { "--check-updates", "--hygiene" }, out _, out var err6));
+        Assert.Contains("conflicting", err6, StringComparison.OrdinalIgnoreCase);
+    }
 }

@@ -70,6 +70,7 @@ internal sealed class EngineSettings : IWindowsMigratableSettings
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? MaxOptCacheMb { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Precision { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public float? CfgScale { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public UpdateOptions? Updates { get; set; }
 
     /// <summary>
     /// Schema version of the on-disk format. Bumped when fields are added or
@@ -124,6 +125,7 @@ internal sealed class EngineSettings : IWindowsMigratableSettings
         c.LanguageVoices = LanguageVoices is null ? null : new Dictionary<string, string>(LanguageVoices, StringComparer.OrdinalIgnoreCase);
         c.ScriptLanguages = ScriptLanguages is null ? null : new Dictionary<string, string>(ScriptLanguages, StringComparer.OrdinalIgnoreCase);
         c.TextCleanup = TextCleanup?.Clone();
+        c.Updates = Updates?.Clone();
         // Copied rather than shared: the UI clones settings to build an "edited"
         // candidate it may discard, and a shared dictionary would let a discarded
         // edit reach the live object. JsonElement itself is immutable, so a
@@ -329,6 +331,7 @@ internal sealed class VoiceOverride : IWindowsMigratableVoiceOverride
 [JsonSourceGenerationOptions(WriteIndented = true, PropertyNameCaseInsensitive = true)]
 [JsonSerializable(typeof(EngineSettings))]
 [JsonSerializable(typeof(TextCleanupOptions))]
+[JsonSerializable(typeof(UpdateOptions))]
 [JsonSerializable(typeof(Dictionary<string, string>))]
 internal partial class EngineSettingsJsonContext : JsonSerializerContext { }
 

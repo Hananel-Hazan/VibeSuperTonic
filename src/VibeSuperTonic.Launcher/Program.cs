@@ -109,6 +109,12 @@ internal static class Program
                 case LauncherCommand.Diag:
                     return RunDiagnosticsBundle(cli);
 
+                case LauncherCommand.CheckUpdates:
+                    return RunCheckUpdatesAsync(cli.Force).GetAwaiter().GetResult();
+
+                case LauncherCommand.Hygiene:
+                    return RunHygiene(cli.DryRun);
+
                 case LauncherCommand.Set:
                     // Every value is checked before anything is written: a bad
                     // value is a usage error (exit 2, like a bad flag), and a
@@ -153,6 +159,9 @@ internal static class Program
           --version              Print the version and exit.
           --config               Print what inference will use, and why.
           --diag [--out <path>]  Write a redacted diagnostics ZIP bundle.
+          --check-updates [--force]
+                                 Check GitHub Releases for a newer version.
+          --hygiene [--dry-run]  Clean leftover caches, backups, and old update ZIPs.
           --help, -h, -?         This text.
 
           --register             Register the voices. Keeps the scope already
@@ -187,6 +196,37 @@ internal static class Program
           PowerShell:  (Start-Process VibeSuperTonic.exe --sweep -Wait -PassThru).ExitCode
 
         """;
+
+    private static async Task<int> RunCheckUpdatesAsync(bool force)
+    {
+        var svc = new WindowsUpdateService();
+        var u = await svc.CheckAsync(force);
+        Console.WriteLine($"Current: {u.CurrentVersion}");
+        if (!string.IsNullOrWhiteSpace(u.LatestVersion))
+            Console.WriteLine($"Latest:  {u.LatestVersion}{(u.Prerelease ? " (pre-release)" : "")}");
+        if (!string.IsNullOrWhiteSpace(u.StatusMessage))
+            Console.WriteLine($"Status:  {u.StatusMessage}");
+        if (u.Asset is { } a)
+            Console.WriteLine($"Asset:   {a.Name} ({a.Size / (1024.0 * 1024.0):F1} MB, {(string.IsNullOrWhiteSpace(a.Sha256) ? "no sha256" : "sha256 verified")})");
+        if (!string.IsNullOrWhiteSpace(u.ReleaseUrl))
+            Console.WriteLine($"Release: {u.ReleaseUrl}");
+        if (!string.IsNullOrWhiteSpace(u.Error))
+            Console.Error.WriteLine($"Error:   {u.Error}");
+        return u.Ok ? 0 : 1;
+    }
+
+    private static int RunHygiene(bool dryRun)
+    {
+        var svc = new WindowsUpdateService();
+        var r = svc.RunHygiene(dryRun);
+        Console.WriteLine(r.Summary);
+        foreach (var item in r.Items)
+        {
+            string tag = r.DryRun ? "would remove" : (item.Removed ? "removed" : "skipped");
+            Console.WriteLine($"  [{tag}] {item.Path} ({item.Bytes} B) — {item.Reason}");
+        }
+        return 0;
+    }
 
     private static async Task<int> RunRepairAsync()
     {

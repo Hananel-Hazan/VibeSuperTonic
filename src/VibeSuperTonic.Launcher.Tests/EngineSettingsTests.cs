@@ -147,4 +147,36 @@ public sealed class EngineSettingsTests
         Assert.Equal(4, resolved.TotalStep);
         Assert.Equal(90, resolved.MaxChunkChars);
     }
+
+    [Fact]
+    public void UpdateOptions_RoundTripsThroughJsonAndDeepClones()
+    {
+        var original = new EngineSettings
+        {
+            Updates = new UpdateOptions
+            {
+                Mode = UpdateModes.Notify,
+                CheckIntervalHours = 72,
+                IncludePrereleases = true,
+                AutoCleanupAfterUpdate = false,
+                SkippedVersion = "0.5.0",
+            },
+        };
+
+        var cloned = original.Clone();
+        cloned.Updates!.SkippedVersion = "0.6.0";
+        Assert.Equal("0.5.0", original.Updates.SkippedVersion);
+
+        string json = System.Text.Json.JsonSerializer.Serialize(
+            original, EngineSettingsJsonContext.Default.EngineSettings);
+        var loaded = System.Text.Json.JsonSerializer.Deserialize(
+            json, EngineSettingsJsonContext.Default.EngineSettings);
+
+        Assert.NotNull(loaded?.Updates);
+        Assert.Equal(UpdateModes.Notify, loaded!.Updates!.EffectiveMode);
+        Assert.Equal(72, loaded.Updates.EffectiveIntervalHours);
+        Assert.True(loaded.Updates.IncludePrereleases);
+        Assert.False(loaded.Updates.AutoCleanupAfterUpdate);
+        Assert.Equal("0.5.0", loaded.Updates.SkippedVersion);
+    }
 }

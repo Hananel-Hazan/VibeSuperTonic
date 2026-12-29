@@ -124,7 +124,8 @@ internal sealed class AppUpdateService
             PendingRollbackBackupPath: state.PendingRollbackBackup,
             CleanRollbackBackup: cleanRollback,
             AppImageFile: AppImageFile,
-            UtcNow: _utcNow()));
+            UtcNow: _utcNow(),
+            CurrentVersion: _currentVersion));
 
         string? nextBackup = state.PendingRollbackBackup;
         if (cleanRollback || (!string.IsNullOrWhiteSpace(nextBackup) && !File.Exists(nextBackup)))
@@ -161,7 +162,8 @@ internal sealed class AppUpdateService
             PendingRollbackBackupPath: state.PendingRollbackBackup,
             CleanRollbackBackup: cleanRollback,
             AppImageFile: AppImageFile,
-            UtcNow: _utcNow()));
+            UtcNow: _utcNow(),
+            CurrentVersion: _currentVersion));
 
         if (!dryRun)
         {

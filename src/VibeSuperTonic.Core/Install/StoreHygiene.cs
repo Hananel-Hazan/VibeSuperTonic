@@ -3,6 +3,7 @@ using VibeSuperTonic.Core.Synthesis.BlueTts;
 using VibeSuperTonic.Core.Synthesis.Kokoro;
 using VibeSuperTonic.Core.Synthesis.Phonon;
 using VibeSuperTonic.Core.Synthesis.Piper;
+using VibeSuperTonic.Core.Updates;
 
 namespace VibeSuperTonic.Core.Install;
 
@@ -32,7 +33,8 @@ public sealed record StoreHygieneOptions(
     bool CleanRollbackBackup = false,
     string? AppImageFile = null,
     int MaxSettingsBackups = 2,
-    DateTime? UtcNow = null);
+    DateTime? UtcNow = null,
+    string? CurrentVersion = null);
 
 /// <summary>
 /// Cross-platform, post-update and on-demand file hygiene for a VibeSuperTonic store.
@@ -95,6 +97,7 @@ public static class StoreHygiene
             CleanObsoleteRootLogs(options.DataDir, now, options.DryRun, items);
             CleanExcessSettingsBackups(options.DataDir, Math.Max(0, options.MaxSettingsBackups), options.DryRun, items);
             CleanStaleGpuGuard(options.DataDir, options.GpuHealthy, options.ConfiguredProvider, options.DryRun, items);
+            CleanDownloadedUpdateArchives(options.DataDir, options.CurrentVersion, now, options.DryRun, items);
         }
 
         if (!string.IsNullOrWhiteSpace(options.AppImageFile))
@@ -364,6 +367,69 @@ public static class StoreHygiene
 
         TryCleanFile(marker, "stale-gpu-guard",
             "stale GPU fault marker (GPU is healthy and active)", dryRun, items);
+    }
+
+    private static void CleanDownloadedUpdateArchives(
+        string dataDir,
+        string? currentVersion,
+        DateTime now,
+        bool dryRun,
+        List<HygieneItem> items)
+    {
+        string? updatesDir = StorePath.Under(dataDir, "updates");
+        if (updatesDir is null || !Directory.Exists(updatesDir) || IsReparsePoint(updatesDir))
+            return;
+
+        UpdateVersion.TryParse(currentVersion, out var runningVer);
+
+        try
+        {
+            foreach (string file in Directory.EnumerateFiles(updatesDir, "*", SearchOption.TopDirectoryOnly))
+            {
+                string name = Path.GetFileName(file);
+                if (name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) && IsOlderThan(file, now, TempFileMaxAge))
+                {
+                    TryCleanFile(file, "abandoned-update-temp", "interrupted update download", dryRun, items);
+                    continue;
+                }
+
+                if (runningVer is null) continue;
+                if (!TryExtractArchiveVersion(name, out var archiveVer) || archiveVer is null) continue;
+
+                // Only delete downloaded release archives whose version is already installed (or older).
+                if (archiveVer.CompareTo(runningVer) <= 0)
+                {
+                    TryCleanFile(file, "superseded-update-archive",
+                        $"downloaded update archive for v{archiveVer.Normalized} (already running v{runningVer.Normalized})",
+                        dryRun, items);
+                }
+            }
+
+            if (!dryRun)
+                TryDeleteEmptyDir(updatesDir);
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    internal static bool TryExtractArchiveVersion(string fileName, out UpdateVersion? version)
+    {
+        version = null;
+        const string prefix = "VibeSuperTonic-";
+        if (!fileName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return false;
+
+        string rest = fileName[prefix.Length..];
+        string? verStr = null;
+        foreach (string suffix in new[] { "-win.zip", "-linux-x64.tar.gz", "-linux-arm64.tar.gz" })
+        {
+            if (rest.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+            {
+                verStr = rest[..^suffix.Length];
+                break;
+            }
+        }
+
+        return verStr is not null && UpdateVersion.TryParse(verStr, out version);
     }
 
     private static void CleanAppImageUpdateLeftovers(
