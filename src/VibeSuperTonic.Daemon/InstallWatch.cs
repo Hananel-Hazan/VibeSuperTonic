@@ -74,7 +74,13 @@ internal static class InstallWatch
 
         InstallStore.Save(path, new InstallFingerprint(now, DateTime.UtcNow.ToString("O")));
 
-        return new InstallCheck(changes, benchmarkStale, broken, FirstRun: recorded is null);
+        string? previousVersion = recorded?.Identity.Version is { Length: > 0 } prev
+            && !string.Equals(prev, version, StringComparison.Ordinal)
+            ? prev
+            : null;
+
+        return new InstallCheck(changes, benchmarkStale, broken,
+            FirstRun: recorded is null, PreviousVersion: previousVersion);
     }
 
     /// <summary>

@@ -346,7 +346,7 @@ public sealed class DaemonClient : IDisposable
                 // sentinel message. Both streaming verbs are listed here rather than
                 // testing "is any payload null", so that adding a third is a
                 // deliberate edit instead of an accident of field ordering.
-                if (reply.Progress is not null || reply.VoiceProgress is not null)
+                if (reply.Progress is not null || reply.VoiceProgress is not null || reply.UpdateProgress is not null)
                 {
                     onReply(reply);
                     continue;
@@ -461,7 +461,8 @@ public sealed class DaemonClient : IDisposable
         string? appImageEnv,
         string baseDir,
         FlatpakPeer? flatpak,
-        Func<string, bool> fileExists)
+        Func<string, bool> fileExists,
+        string? appDirEnv = null)
     {
         if (!string.IsNullOrWhiteSpace(overrideExe))
         {
@@ -475,8 +476,17 @@ public sealed class DaemonClient : IDisposable
         {
             try
             {
+                bool insideAppDir = true;
+                if (!string.IsNullOrWhiteSpace(appDirEnv) && !string.IsNullOrWhiteSpace(baseDir))
+                {
+                    string appDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(appDirEnv.Trim()));
+                    string cleanBase = Path.TrimEndingDirectorySeparator(Path.GetFullPath(baseDir));
+                    insideAppDir = string.Equals(cleanBase, appDir, StringComparison.Ordinal)
+                        || cleanBase.StartsWith(appDir + "/", StringComparison.Ordinal);
+                }
+
                 string img = Path.GetFullPath(appImageEnv.Trim());
-                if (fileExists(img))
+                if (insideAppDir && fileExists(img))
                     return (img, ["daemon"], null);
             }
             catch { /* ignore malformed APPIMAGE and fall back to sibling binary */ }
@@ -497,7 +507,8 @@ public sealed class DaemonClient : IDisposable
             Environment.GetEnvironmentVariable("APPIMAGE"),
             AppContext.BaseDirectory,
             FlatpakPeer.Current,
-            File.Exists);
+            File.Exists,
+            Environment.GetEnvironmentVariable("APPDIR"));
 
         if (resolveError is not null)
         {

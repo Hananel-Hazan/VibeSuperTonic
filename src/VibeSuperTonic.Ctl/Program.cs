@@ -232,13 +232,15 @@ var request = new Request
         ? Environment.GetEnvironmentVariable("XAUTHORITY")
         : null,
 
-    // Only benchmark reads it, and only to override its load guard. Sent as null
-    // otherwise so the flag cannot quietly acquire a second meaning later.
-    Force = verb is RequestVerb.Benchmark or RequestVerb.VoiceRemove && force ? true : null,
+    // Only benchmark, voice remove, and update verbs read Force.
+    Force = verb is RequestVerb.Benchmark or RequestVerb.VoiceRemove
+                    or RequestVerb.UpdateCheck or RequestVerb.UpdateApply && force ? true : null,
 
-    // Only voice install / voice clone read it, and sending it on anything else
-    // would let the flag quietly acquire a second meaning later.
-    AcceptLicence = verb is RequestVerb.VoiceInstall or RequestVerb.VoiceClone && acceptLicence ? true : null,
+    // Only voice install / voice clone / update apply read AcceptLicence.
+    AcceptLicence = verb is RequestVerb.VoiceInstall or RequestVerb.VoiceClone
+                            or RequestVerb.UpdateApply && acceptLicence ? true : null,
+
+    DryRun = verb == RequestVerb.Hygiene && parsed.DryRun ? true : null,
 };
 
 if (verb == RequestVerb.Speak && string.IsNullOrWhiteSpace(request.Text))
@@ -341,7 +343,8 @@ if (verb == RequestVerb.Render)
 socket.SendTimeout = 10_000;
 if (verb is RequestVerb.Status or RequestVerb.Config or RequestVerb.Reload
     or RequestVerb.Stop or RequestVerb.Pause or RequestVerb.Resume or RequestVerb.PauseToggle
-    or RequestVerb.Rate or RequestVerb.Voices or RequestVerb.Shutdown or RequestVerb.Shortcuts)
+    or RequestVerb.Rate or RequestVerb.Voices or RequestVerb.Shutdown or RequestVerb.Shortcuts
+    or RequestVerb.UpdateCheck or RequestVerb.Hygiene)
 {
     socket.ReceiveTimeout = 30_000;
 }
@@ -362,6 +365,7 @@ using (var writer = new StreamWriter(stream, new UTF8Encoding(false), leaveOpen:
     // The second streaming verb (install + offline voice clone), and it reads
     // by the same rule: lines until one arrives without a progress field.
     if (verb is RequestVerb.VoiceInstall or RequestVerb.VoiceClone) return RunVoiceInstall(reader);
+    if (verb == RequestVerb.UpdateApply) return RunUpdateApply(reader);
 
     // The third, and the only one whose payload is bytes rather than text.
     if (verb == RequestVerb.Render)
@@ -451,6 +455,30 @@ using (var writer = new StreamWriter(stream, new UTF8Encoding(false), leaveOpen:
     if (verb == RequestVerb.VoiceRemove)
     {
         Console.Error.WriteLine(response.Voice?.Message ?? "removed");
+        return 0;
+    }
+
+    if (verb == RequestVerb.UpdateCheck)
+    {
+        if (response.Update is not { } upd)
+        {
+            Console.Error.WriteLine("the daemon answered without update info — is it an older build?");
+            return 1;
+        }
+        if (asJson) Console.WriteLine(Protocol.Encode(upd));
+        else PrintUpdateCheck(upd);
+        return upd.Ok ? 0 : 1;
+    }
+
+    if (verb == RequestVerb.Hygiene)
+    {
+        if (response.Hygiene is not { } report)
+        {
+            Console.Error.WriteLine("the daemon answered without hygiene report — is it an older build?");
+            return 1;
+        }
+        if (asJson) Console.WriteLine(Protocol.Encode(report));
+        else PrintHygiene(report);
         return 0;
     }
 
@@ -554,6 +582,9 @@ static void PrintUsage() =>
           voice clone NAME WAV
                              clone a local 8–10 s WAV clip into a local BlueTTS voice
           voice remove ID    delete an installed Supertonic, Piper, Kokoro, Phonon, or BlueTTS voice
+          update check       check GitHub Releases for a newer version (--force refreshes cache)
+          update apply       download, verify, and apply a newer AppImage release
+          hygiene            clean up old caches, stale backups, and temporary files (--dry-run previews)
           shutdown     stop the daemon; the next hotkey press starts it again
 
         Options:
@@ -1237,5 +1268,81 @@ static int RunVoiceInstall(StreamReader reader)
         Console.Error.WriteLine(reply.Voice?.Message ?? "installed");
         if (reply.Notice is { } notice) Console.Error.WriteLine(notice);
         return 0;
+    }
+}
+
+static int RunUpdateApply(StreamReader reader)
+{
+    bool tty = !Console.IsErrorRedirected;
+    bool wroteBar = false;
+
+    while (true)
+    {
+        string? line = reader.ReadLine();
+        if (line is null)
+        {
+            Console.Error.WriteLine("the daemon closed the connection during update");
+            return 1;
+        }
+
+        var reply = Protocol.TryDecode<Response>(line);
+        if (reply is null)
+        {
+            Console.Error.WriteLine($"unparseable reply: {line}");
+            return 1;
+        }
+
+        if (reply.UpdateProgress is { } p)
+        {
+            if (p.Message is { } message)
+            {
+                if (wroteBar) { Console.Error.WriteLine(); wroteBar = false; }
+                Console.Error.WriteLine(message);
+            }
+            else if (p.BytesTotal > 0)
+            {
+                double pct = 100.0 * p.BytesReceived / p.BytesTotal;
+                string bar = $"  {p.Stage} {p.BytesReceived / (1024 * 1024),4}/{Math.Max(1, p.BytesTotal / (1024 * 1024))} MB  {pct,5:F1}%";
+                if (tty) { Console.Error.Write($"\r{bar}   "); wroteBar = true; }
+                else Console.Error.WriteLine(bar);
+            }
+            continue;
+        }
+
+        if (wroteBar) Console.Error.WriteLine();
+
+        if (!reply.Ok)
+        {
+            Console.Error.WriteLine(reply.Error ?? "update failed");
+            return 1;
+        }
+
+        Console.Error.WriteLine(reply.Update?.StatusMessage ?? reply.Notice ?? "updated");
+        return 0;
+    }
+}
+
+static void PrintUpdateCheck(VibeSuperTonic.Core.Updates.UpdateCheckResult u)
+{
+    Console.WriteLine($"current    {u.CurrentVersion} ({u.InstallKind})");
+    if (!string.IsNullOrWhiteSpace(u.LatestVersion))
+        Console.WriteLine($"latest     {u.LatestVersion}{(u.Prerelease ? " (pre-release)" : "")}");
+    if (!string.IsNullOrWhiteSpace(u.StatusMessage))
+        Console.WriteLine($"status     {u.StatusMessage}");
+    if (u.Asset is { } a)
+        Console.WriteLine($"asset      {a.Name} ({FormatSize(a.Size)}, {(string.IsNullOrWhiteSpace(a.Sha256) ? "no sha256" : "sha256 verified")})");
+    if (!string.IsNullOrWhiteSpace(u.ReleaseUrl))
+        Console.WriteLine($"release    {u.ReleaseUrl}");
+    if (!string.IsNullOrWhiteSpace(u.Error))
+        Console.Error.WriteLine($"error: {u.Error}");
+}
+
+static void PrintHygiene(VibeSuperTonic.Core.Install.HygieneReport r)
+{
+    Console.WriteLine(r.Summary);
+    foreach (var item in r.Items)
+    {
+        string tag = r.DryRun ? "would remove" : (item.Removed ? "removed" : "skipped");
+        Console.WriteLine($"  [{tag}] {item.Path} ({FormatSize(item.Bytes)}) — {item.Reason}");
     }
 }

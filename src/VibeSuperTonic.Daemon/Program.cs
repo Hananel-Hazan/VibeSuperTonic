@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using VibeSuperTonic.Core.Diagnostics;
@@ -89,7 +90,7 @@ for (int i = 0; i < args.Length; i++)
             if (LinuxDataPaths.AppImageFile is { } img)
             {
                 string? said = AppImageClient.EnsureInstalled(
-                    img, AppContext.BaseDirectory.TrimEnd('/'), version);
+                    img, AppContext.BaseDirectory.TrimEnd('/'), version, LinuxDataPaths.RealHome);
                 if (said is not null) Console.WriteLine(said);
             }
             return 0;
@@ -196,7 +197,7 @@ if (LinuxDataPaths.AppImageFile is { } appImage)
     // replacing one file that has nothing to do with that copy. Re-checked here
     // so that every way of waking this product up also repairs the client.
     string? installed = AppImageClient.EnsureInstalled(
-        appImage, AppContext.BaseDirectory.TrimEnd('/'), version);
+        appImage, AppContext.BaseDirectory.TrimEnd('/'), version, LinuxDataPaths.RealHome);
     if (installed is not null) DaemonLog.Write(installed);
 }
 else if (LinuxDataPaths.Sandbox is { } sandbox)
@@ -317,8 +318,29 @@ Func<int, string, ISynthesizer> synthesizerFor =
 // resource (server, session, audio sink, tray/MPRIS/shortcuts, EngineRegistry +
 // drained background disposals, phonemizers, and ProviderSwitchingSynthesizer)
 // completes deterministic Dispose() BEFORE we return or invoke _exit().
+string? pendingRestartAppImage = null;
 int finalExitCode = await RunDaemonAsync();
 DaemonLog.Write("stopped");
+if (pendingRestartAppImage is { Length: > 0 } restartImage && File.Exists(restartImage))
+{
+    try
+    {
+        var relaunch = new ProcessStartInfo(restartImage)
+        {
+            UseShellExecute = false,
+            RedirectStandardInput = false,
+            RedirectStandardOutput = false,
+            RedirectStandardError = false,
+        };
+        relaunch.ArgumentList.Add("daemon");
+        Process.Start(relaunch);
+        DaemonLog.Write($"update: relaunched updated daemon from {restartImage}");
+    }
+    catch (Exception ex)
+    {
+        DaemonLog.Write($"update: could not relaunch {restartImage}: {ex.Message}");
+    }
+}
 if (gpuUnavailable is null)
     GpuProviderPack.ExitCleanAfterTeardown(finalExitCode);
 return finalExitCode;
@@ -703,11 +725,31 @@ foreach (var signal in new[] { PosixSignal.SIGTERM, PosixSignal.SIGINT, PosixSig
 using var tray = new TrayIcon(
     server.Invoke, () => server.UiAttached, DaemonLog.Write, server.RaiseWindow,
     () => server.ClientDisplay.ForWindow(File.Exists),
-    server.ApplyUpdate);
+    server.ApplyUpdate,
+    server.ApplyGitHubUpdate);
 server.TrayStatus = () => tray.Status;
 server.UpdatePending += tray.OnUpdatePending;
+server.GitHubUpdateAvailable += tray.OnGitHubUpdateAvailable;
 session.Emitted += tray.OnSessionEvent;
 server.UiAttachedChanged += tray.OnUiAttachedChanged;
+
+var updateService = new AppUpdateService(
+    dataDir: dataDir,
+    modelsRoot: modelsRoot,
+    currentVersion: version,
+    getOptions: () => config.Settings.Updates ?? new UpdateOptions(),
+    isGpuHealthy: () => gpuUnavailable is null,
+    getConfiguredProvider: () => config.Settings.Provider,
+    isBusy: () => server.IsBusyForUpdate,
+    log: DaemonLog.Write,
+    triggerRestart: server.ScheduleAppImageRestart);
+server.UpdateService = updateService;
+_ = Task.Run(() =>
+{
+    try { updateService.RunStartupHygieneIfNeeded(installCheck); }
+    catch (Exception ex) { DaemonLog.Write($"hygiene: startup check failed: {ex.Message}"); }
+});
+
 await tray.StartAsync();
 
 // MPRIS2 media-player controls for headphones and desktop media widgets.
@@ -790,9 +832,11 @@ finally
     server.ConfigReloaded -= mpris.OnConfigChanged;
     session.Emitted -= mpris.OnSessionEvent;
     server.UpdatePending -= tray.OnUpdatePending;
+    server.GitHubUpdateAvailable -= tray.OnGitHubUpdateAvailable;
     session.Emitted -= tray.OnSessionEvent;
     server.UiAttachedChanged -= tray.OnUiAttachedChanged;
     server.TrayStatus = null;
+    pendingRestartAppImage = server.PendingRestartAppImage;
 
     foreach (var registration in signals) registration.Dispose();
 

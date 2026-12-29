@@ -661,6 +661,25 @@ if (( restart )) && command -v spd-say >/dev/null 2>&1; then
     fi
 fi
 
+# Keep at most two config backups (the active one recorded in $state plus the
+# one before it) so repeated upgrades do not accumulate stale copies.
+if [[ -n "$backup" && -d "$conf_dir" ]]; then
+    shopt -s nullglob
+    old_backups=("$conf".vst-backup.*)
+    shopt -u nullglob
+    if (( ${#old_backups[@]} > 2 )); then
+        # Timestamp suffix YYYYMMDD-HHMMSS sorts lexicographically oldest-first.
+        pruned=0
+        keep_from=$(( ${#old_backups[@]} - 2 ))
+        for (( idx = 0; idx < keep_from; idx++ )); do
+            candidate="${old_backups[$idx]}"
+            [[ "$candidate" == "$backup" ]] && continue
+            rm -f "$candidate" && (( pruned += 1 )) || true
+        done
+        (( pruned > 0 )) && say "  pruned $pruned older config backup(s)"
+    fi
+fi
+
 cat <<EOF
 
 Done. Try it:

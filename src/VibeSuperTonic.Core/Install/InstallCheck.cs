@@ -42,7 +42,8 @@ public sealed record InstallCheck(
     IReadOnlyList<InstallChange> Changes,
     IReadOnlyList<string> BenchmarkStale,
     IReadOnlyList<string> BrokenLaunchers,
-    bool FirstRun = false)
+    bool FirstRun = false,
+    string? PreviousVersion = null)
 {
     public static InstallCheck Unchanged { get; } =
         new(Array.Empty<InstallChange>(), Array.Empty<string>(), Array.Empty<string>());

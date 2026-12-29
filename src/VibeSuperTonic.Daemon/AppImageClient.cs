@@ -52,7 +52,11 @@ internal static class AppImageClient
     /// <param name="appImageFile">The <c>.AppImage</c> this process is running from.</param>
     /// <param name="payloadDir">Where <c>vst-ctl</c> sits inside the mounted image.</param>
     /// <param name="version">What this build reports, to compare against the copy.</param>
-    public static string? EnsureInstalled(string appImageFile, string payloadDir, string version)
+    public static string? EnsureInstalled(
+        string appImageFile,
+        string payloadDir,
+        string version,
+        string? realHome = null)
     {
         string source = Path.Combine(payloadDir, "vst-ctl");
         if (!File.Exists(source)) return null;              // not an install we composed
@@ -60,39 +64,153 @@ internal static class AppImageClient
         string? installed = TryVersionOf(ClientPath);
         bool sidecarCurrent = ReadSidecar() == appImageFile;
 
-        if (installed == version && sidecarCurrent) return null;
+        string? mainNote = null;
+        if (installed != version || !sidecarCurrent)
+        {
+            string? temp = null;
+            try
+            {
+                Directory.CreateDirectory(BinDir);
 
-        string? temp = null;
+                // Temp-and-rename, in the same directory so the rename cannot cross
+                // a filesystem and degrade into a copy.
+                temp = Path.Combine(BinDir, $".vst-ctl.{Environment.ProcessId}.{Guid.NewGuid():N}");
+                File.Copy(source, temp, overwrite: true);
+                File.SetUnixFileMode(temp,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                    UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                    UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+                File.Move(temp, ClientPath, overwrite: true);
+                temp = null;
+
+                AtomicFile.WriteAllText(SidecarPath, appImageFile + "\n");
+
+                mainNote = installed is null
+                    ? $"installed {ClientPath} ({version}) for the hotkeys"
+                    : installed != version
+                        ? $"replaced {ClientPath}: it reported {installed}, this build is {version}"
+                        : $"repointed {ClientPath} at {appImageFile}";
+            }
+            catch (Exception ex)
+            {
+                if (temp is not null)
+                    try { File.Delete(temp); } catch { }
+                return $"could not install {ClientPath}: {ex.GetType().Name}: {ex.Message}. " +
+                       "The hotkeys still work if they are bound to the AppImage itself.";
+            }
+        }
+
+        // Under a portable home, keep any existing real-home ~/.local/bin/vst-ctl
+        // that belongs to this AppImage linked to the portable home's copy so
+        // terminal invocations never drift behind after an upgrade.
+        string? syncNote = null;
+        if (!string.IsNullOrWhiteSpace(realHome))
+        {
+            string userHome = Path.TrimEndingDirectorySeparator(
+                Path.GetFullPath(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)));
+            string cleanReal = Path.TrimEndingDirectorySeparator(Path.GetFullPath(realHome));
+            if (!string.Equals(userHome, cleanReal, StringComparison.Ordinal))
+                syncNote = SyncRealHomeClient(appImageFile, ClientPath, cleanReal);
+        }
+
+        if (mainNote is not null && syncNote is not null) return $"{mainNote}; {syncNote}";
+        return mainNote ?? syncNote;
+    }
+
+    /// <summary>
+    /// Under a portable home, convert an owned duplicate <c>vst-ctl</c> copy in
+    /// <paramref name="realHome"/>/<c>.local/bin</c> into a symlink pointing at
+    /// <paramref name="portableClientPath"/> and remove its redundant sidecar.
+    /// Never touches unrelated binaries.
+    /// </summary>
+    internal static string? SyncRealHomeClient(
+        string appImageFile,
+        string portableClientPath,
+        string realHome)
+    {
+        if (string.IsNullOrWhiteSpace(appImageFile)
+            || string.IsNullOrWhiteSpace(portableClientPath)
+            || string.IsNullOrWhiteSpace(realHome)
+            || !File.Exists(portableClientPath))
+        {
+            return null;
+        }
+
         try
         {
-            Directory.CreateDirectory(BinDir);
+            string realBin = Path.Combine(realHome, ".local", "bin");
+            if (!Directory.Exists(realBin)) return null;
 
-            // Temp-and-rename, in the same directory so the rename cannot cross
-            // a filesystem and degrade into a copy.
-            temp = Path.Combine(BinDir, $".vst-ctl.{Environment.ProcessId}.{Guid.NewGuid():N}");
-            File.Copy(source, temp, overwrite: true);
-            File.SetUnixFileMode(temp,
-                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
-                UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
-                UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
-            File.Move(temp, ClientPath, overwrite: true);
-            temp = null;
+            string realClient = Path.Combine(realBin, "vst-ctl");
+            string realSidecar = Path.Combine(realBin, "vst-ctl.appimage");
+            var clientInfo = new FileInfo(realClient);
+            bool clientExists = clientInfo.Exists || clientInfo.LinkTarget is not null;
 
-            AtomicFile.WriteAllText(SidecarPath, appImageFile + "\n");
+            // Prune stale backup sidecars left by old manual upgrades (e.g. vst-ctl.appimage.bak-0.2.11).
+            foreach (string bak in Directory.EnumerateFiles(realBin, "vst-ctl.appimage.bak-*"))
+            {
+                try { File.Delete(bak); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
 
-            return installed is null
-                ? $"installed {ClientPath} ({version}) for the hotkeys"
-                : installed != version
-                    ? $"replaced {ClientPath}: it reported {installed}, this build is {version}"
-                    : $"repointed {ClientPath} at {appImageFile}";
+            if (!clientExists) return null;
+
+            // Already a symlink to our portable client: drop any leftover redundant sidecar.
+            if (clientInfo.LinkTarget is { Length: > 0 } linkTarget)
+            {
+                string resolvedTarget = Path.IsPathRooted(linkTarget)
+                    ? Path.GetFullPath(linkTarget)
+                    : Path.GetFullPath(Path.Combine(realBin, linkTarget));
+                if (string.Equals(resolvedTarget, Path.GetFullPath(portableClientPath), StringComparison.Ordinal))
+                {
+                    if (File.Exists(realSidecar) && SidecarMatches(realSidecar, appImageFile))
+                    {
+                        try { File.Delete(realSidecar); }
+                        catch (IOException) { }
+                        catch (UnauthorizedAccessException) { }
+                    }
+                    return null;
+                }
+                return null; // symlink to somewhere else; leave untouched
+            }
+
+            // Regular file: only replace when a companion sidecar proves it belongs to this AppImage.
+            if (!File.Exists(realSidecar) || !SidecarMatches(realSidecar, appImageFile))
+                return null;
+
+            string tempLink = Path.Combine(realBin, $".vst-ctl-link.{Environment.ProcessId}.{Guid.NewGuid():N}");
+            try
+            {
+                File.CreateSymbolicLink(tempLink, portableClientPath);
+                File.Move(tempLink, realClient, overwrite: true);
+                tempLink = "";
+                try { File.Delete(realSidecar); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                return $"linked {realClient} -> {portableClientPath} so terminal vst-ctl stays in sync";
+            }
+            finally
+            {
+                if (tempLink.Length > 0)
+                    try { File.Delete(tempLink); } catch { }
+            }
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            if (temp is not null)
-                try { File.Delete(temp); } catch { }
-            return $"could not install {ClientPath}: {ex.GetType().Name}: {ex.Message}. " +
-                   "The hotkeys still work if they are bound to the AppImage itself.";
+            return null;
         }
+    }
+
+    private static bool SidecarMatches(string sidecarPath, string appImageFile)
+    {
+        try
+        {
+            string recorded = File.ReadAllText(sidecarPath).Trim();
+            return recorded.Length > 0
+                && string.Equals(Path.GetFullPath(recorded), Path.GetFullPath(appImageFile), StringComparison.Ordinal);
+        }
+        catch { return false; }
     }
 
     private static string? ReadSidecar()

@@ -57,6 +57,21 @@ internal static class Program
     private static void EnsureHotkeyClient()
     {
         if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("APPIMAGE"))) return;
+        string? appDirEnv = Environment.GetEnvironmentVariable("APPDIR");
+        if (!string.IsNullOrWhiteSpace(appDirEnv))
+        {
+            try
+            {
+                string appDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(appDirEnv.Trim()));
+                string cleanBase = Path.TrimEndingDirectorySeparator(Path.GetFullPath(AppContext.BaseDirectory));
+                if (!string.Equals(cleanBase, appDir, StringComparison.Ordinal)
+                    && !cleanBase.StartsWith(appDir + "/", StringComparison.Ordinal))
+                {
+                    return;
+                }
+            }
+            catch { return; }
+        }
 
         try
         {

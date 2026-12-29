@@ -2,6 +2,7 @@ using System.Diagnostics;
 using Tmds.DBus.Protocol;
 using VibeSuperTonic.Core.Ipc;
 using VibeSuperTonic.Core.Session;
+using VibeSuperTonic.Core.Updates;
 
 namespace VibeSuperTonic.Daemon.Tray;
 
@@ -74,9 +75,11 @@ internal sealed class TrayIcon : IDisposable
         Action<string> log,
         Action? raiseWindow = null,
         Func<IReadOnlyDictionary<string, string?>>? windowSession = null,
-        Action? updateNow = null)
+        Action? updateNow = null,
+        Action? githubUpdateNow = null)
     {
         _updateNow = updateNow ?? (() => { });
+        _githubUpdateNow = githubUpdateNow ?? (() => { });
         _invoke = invoke;
         _uiAttached = uiAttached;
         _log = log;
@@ -95,6 +98,9 @@ internal sealed class TrayIcon : IDisposable
 
     /// <summary>The user chose to apply a waiting snap update. DaemonServer.ApplyUpdate.</summary>
     private readonly Action _updateNow;
+
+    /// <summary>The user chose to apply a waiting GitHub AppImage update.</summary>
+    private readonly Action _githubUpdateNow;
 
     /// <summary>
     /// What <c>status</c> reports. Never "fine" by default: until
@@ -391,9 +397,30 @@ internal sealed class TrayIcon : IDisposable
             () => $"Update now (revision {Volatile.Read(ref _pendingUpdate)} is ready)",
             () => _ = Task.Run(_updateNow))
         { Visible = () => Volatile.Read(ref _pendingUpdate) != 0 },
+
+        // Only when the GitHub release checker finds a newer version.
+        new MenuRow(7,
+            () =>
+            {
+                string? ver;
+                bool canSelf;
+                lock (_stateLock) { ver = _pendingGitHubVersion; canSelf = _pendingGitHubCanSelfUpdate; }
+                return canSelf
+                    ? $"Update now (v{ver} available)"
+                    : $"Update available (v{ver} — open window)";
+            },
+            () =>
+            {
+                bool canSelf;
+                lock (_stateLock) canSelf = _pendingGitHubCanSelfUpdate;
+                _ = Task.Run(canSelf ? _githubUpdateNow : OpenWindow);
+            })
+        { Visible = () => { lock (_stateLock) return !string.IsNullOrEmpty(_pendingGitHubVersion); } },
     ];
 
     private int _pendingUpdate;
+    private string? _pendingGitHubVersion;
+    private bool _pendingGitHubCanSelfUpdate;
     private UpdatePrompt? _prompt;
 
     /// <summary>
@@ -408,10 +435,33 @@ internal sealed class TrayIcon : IDisposable
         lock (_stateLock)
         {
             if (!_disposed && _connection is { } connection)
-                prompt = _prompt ??= new UpdatePrompt(connection, _updateNow, _log);
+                prompt = _prompt ??= new UpdatePrompt(connection, _updateNow, _log, _githubUpdateNow, OpenWindow);
         }
         if (prompt is not null)
             _ = prompt.ShowAsync(revision);
+    }
+
+    /// <summary>
+    /// GitHub Releases has a newer non-skipped version. Show the tray menu row
+    /// and notify the user once.
+    /// </summary>
+    public void OnGitHubUpdateAvailable(UpdateCheckResult result)
+    {
+        if (string.IsNullOrWhiteSpace(result.LatestVersion)) return;
+        lock (_stateLock)
+        {
+            _pendingGitHubVersion = result.LatestVersion;
+            _pendingGitHubCanSelfUpdate = result.CanSelfUpdate;
+        }
+        Refresh();
+        UpdatePrompt? prompt = null;
+        lock (_stateLock)
+        {
+            if (!_disposed && _connection is { } connection)
+                prompt = _prompt ??= new UpdatePrompt(connection, _updateNow, _log, _githubUpdateNow, OpenWindow);
+        }
+        if (prompt is not null)
+            _ = prompt.ShowGitHubAsync(result.LatestVersion, result.CanSelfUpdate);
     }
 
     /// <summary>

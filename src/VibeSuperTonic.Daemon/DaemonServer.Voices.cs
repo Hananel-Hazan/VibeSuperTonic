@@ -1579,6 +1579,7 @@ public sealed partial class DaemonServer
             {
                 string cacheDir = OptCacheManager.CacheDirectoryFor(_config.ModelsRoot);
                 OptCacheManager.PurgeOwner(cacheDir, "supertonic");
+                VibeSuperTonic.Core.Install.StoreHygiene.PurgeLegacyOnnxOptimized(_config.ModelsRoot);
             }
             _engines?.InvalidateStores();
             _engines?.UnloadVoice(qualifiedId, unloadSharedSlot: noneLeft);

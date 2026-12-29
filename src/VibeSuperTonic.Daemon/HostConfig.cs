@@ -251,6 +251,7 @@ public sealed class LinuxSettings
     public int MaxOptCacheMb { get; set; } = (int)(VibeSuperTonic.Onnx.Shared.OptCacheManager.DefaultMaxBytes / (1024L * 1024L));
     public string Precision { get; set; } = EngineCapabilities.PrecisionAuto;
     public float CfgScale { get; set; } = BlueTtsAssets.DefaultCfgScale;
+    public UpdateOptions? Updates { get; set; }
 
     /// <summary>
     /// Every key this type does not declare, carried through unchanged.
@@ -282,6 +283,7 @@ public sealed class LinuxSettings
 [JsonSerializable(typeof(PronunciationsConfig))]
 [JsonSerializable(typeof(Dictionary<string, string>))]
 [JsonSerializable(typeof(TextCleanupOptions))]
+[JsonSerializable(typeof(UpdateOptions))]
 internal partial class HostConfigJsonContext : JsonSerializerContext { }
 
 /// <summary>

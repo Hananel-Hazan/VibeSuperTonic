@@ -1029,8 +1029,22 @@ namespace Supertonic
                         var session = loadCpuSession is not null
                             ? loadCpuSession(srcPath, optimizedDir, name, NewOptions)
                             : OptimizedGraphCache.Load(srcPath, optimizedDir, name, NewOptions, out _);
-                        // Clean up unkeyed legacy graphs from earlier releases when present.
-                        try { File.Delete(Path.Combine(legacyOptimizedDir, name + ".onnx")); }
+                        // Clean up both unkeyed and keyed legacy graphs from earlier releases
+                        // (`models/onnx-optimized/`, superseded by `models/.optcache/`).
+                        try
+                        {
+                            string legacyUnkeyed = Path.Combine(legacyOptimizedDir, name + ".onnx");
+                            if (File.Exists(legacyUnkeyed)) File.Delete(legacyUnkeyed);
+                            if (Directory.Exists(legacyOptimizedDir))
+                            {
+                                foreach (string legacyKeyed in Directory.EnumerateFiles(legacyOptimizedDir, name + ".optimized-*.onnx"))
+                                {
+                                    try { File.Delete(legacyKeyed); }
+                                    catch (IOException) { }
+                                    catch (UnauthorizedAccessException) { }
+                                }
+                            }
+                        }
                         catch (IOException) { }
                         catch (UnauthorizedAccessException) { }
                         return session;
@@ -1040,6 +1054,17 @@ namespace Supertonic
                     textEncOrt = LoadCached(ModelNames[1]);
                     vectorEstOrt = LoadCached(ModelNames[2]);
                     vocoderOrt = LoadCached(ModelNames[3]);
+
+                    try
+                    {
+                        if (Directory.Exists(legacyOptimizedDir)
+                            && !Directory.EnumerateFileSystemEntries(legacyOptimizedDir).Any())
+                        {
+                            Directory.Delete(legacyOptimizedDir);
+                        }
+                    }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
                 }
 
                 var textProcessor = LoadTextProcessor(onnxDir);

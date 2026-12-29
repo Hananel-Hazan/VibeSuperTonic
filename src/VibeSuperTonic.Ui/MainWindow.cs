@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using Avalonia.Automation;
 using Avalonia;
 using Avalonia.Controls;
@@ -5,6 +6,7 @@ using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Threading;
 using VibeSuperTonic.Core.Models;
+using VibeSuperTonic.Core.Settings;
 using VibeSuperTonic.Core.Synthesis.BlueTts;
 using VibeSuperTonic.Core.Synthesis.Phonon;
 using VibeSuperTonic.Core.Session;
@@ -40,6 +42,7 @@ public sealed class MainWindow : Window
     private readonly StatusTab _status;
     private readonly TuneTab _tune;
     private readonly InstallBanner _banner = new();
+    private readonly UpdateBanner _updateBanner = new();
     private readonly EngineOfflineBar _offline = new(DaemonClient.StartDaemon);
     private readonly ScreenReaderBar _screenReader = new();
     private readonly TabControl _tabs;
@@ -149,10 +152,41 @@ public sealed class MainWindow : Window
                 new TabItem { Header = "Export", Content = new ExportTab(client, _reader) },
                 new TabItem { Header = "Shortcuts", Content = new ShortcutsTab(client) },
                 new TabItem { Header = "Status", Content = _status },
-                new TabItem { Header = "About", Content = new AboutTab() },
+                new TabItem { Header = "About", Content = new AboutTab(client) },
             },
         };
         AutomationProperties.SetName(_tabs, "VibeSuperTonic sections");
+
+        _updateBanner.ApplyRequested += async () =>
+        {
+            var final = await _client.SendStreamingAsync(
+                new Request { Verb = RequestVerb.UpdateApply, AcceptLicence = true },
+                reply =>
+                {
+                    if (reply.UpdateProgress is { } p) _updateBanner.ShowProgress(p);
+                });
+            if (final is { Ok: false })
+                _updateBanner.ShowError(final.Error ?? "update failed");
+        };
+
+        _updateBanner.SkipRequested += async skippedVersion =>
+        {
+            try
+            {
+                var cfg = await _client.SendAsync(new Request { Verb = RequestVerb.Config });
+                if (cfg?.Config?.DataDir is { Length: > 0 } dir)
+                {
+                    string path = Path.Combine(dir, "settings.json");
+                    var root = SettingsFile.Read(path);
+                    var upd = root[SettingsSchema.UpdatesKey] as JsonObject ?? new JsonObject();
+                    upd["SkippedVersion"] = skippedVersion;
+                    root[SettingsSchema.UpdatesKey] = upd;
+                    SettingsFile.Write(path, root);
+                    await _client.SendAsync(new Request { Verb = RequestVerb.Reload });
+                }
+            }
+            catch { /* banner hides regardless */ }
+        };
 
         // Take the user to the sweep rather than running it invisibly: it costs
         // about a minute and the daemon cannot speak while it runs, so it must
@@ -223,7 +257,7 @@ public sealed class MainWindow : Window
         // control with two visual parents, so leaving it in the shell's children
         // as well is not a layout quirk — it is a hard crash at startup, every
         // time, which is how this was found.
-        Content = new DockPanel { Children = { _banner, _offline, _screenReader, _screen } };
+        Content = new DockPanel { Children = { _banner, _updateBanner, _offline, _screenReader, _screen } };
 
         // Deliberately after the window exists: a fresh install has no models,
         // and the screen that fixes that is the first thing it should show.
@@ -245,6 +279,9 @@ public sealed class MainWindow : Window
             // window reconnects to the new daemon, which is the one that knows.
             var config = await _client.SendAsync(new Request { Verb = RequestVerb.Config });
             if (config?.Config is { } c) _screenReader.Show(c.ScreenReaderSteppedAside);
+
+            var cachedUpdate = await _client.SendAsync(new Request { Verb = RequestVerb.UpdateCheck, Text = "cached" });
+            if (cachedUpdate?.Update is { } u) _updateBanner.Show(u);
 
             // The check also runs on connect, because the window opens before
             // the daemon it just started is answering — and a fresh install is
@@ -274,6 +311,12 @@ public sealed class MainWindow : Window
             if (evt.Kind == SessionEventKind.UpdateStarting)
             {
                 Close();
+                return;
+            }
+
+            if (evt.Kind == SessionEventKind.UpdateAvailable)
+            {
+                _ = RefreshUpdateBannerAsync();
                 return;
             }
 
@@ -327,6 +370,12 @@ public sealed class MainWindow : Window
     {
         var config = await _client.SendAsync(new Request { Verb = RequestVerb.Config });
         if (config?.Config is { } c) _banner.Show(c.Install);
+    }
+
+    private async Task RefreshUpdateBannerAsync()
+    {
+        var cachedUpdate = await _client.SendAsync(new Request { Verb = RequestVerb.UpdateCheck, Text = "cached" });
+        if (cachedUpdate?.Update is { } u) _updateBanner.Show(u);
     }
 
     private async Task ShowFirstRunIfNeededAsync(ConfigPayload? existing = null)

@@ -48,6 +48,7 @@ public sealed class CtlArgs
     public bool AsJson { get; private set; }
     public bool WithText { get; private set; }
     public bool Force { get; private set; }
+    public bool DryRun { get; private set; }
     public bool AcceptLicence { get; private set; }
     public bool Marks { get; private set; }
     /// <summary><c>--text-stdin</c> or its alias <c>--stdin</c>.</summary>
@@ -135,6 +136,7 @@ public sealed class CtlArgs
                 case "--json": r.AsJson = true; break;
                 case "--text": r.WithText = true; break;
                 case "--force": r.Force = true; break;
+                case "--dry-run": r.DryRun = true; break;
                 case "--marks": r.Marks = true; break;
                 case "--yes" or "--accept-licence" or "--accept-license": r.AcceptLicence = true; break;
                 case "--text-stdin" or "--stdin": r.TextFromStdin = true; break;
@@ -249,6 +251,26 @@ public sealed class CtlArgs
             }
             verbWord = positional[0];
         }
+        else if (string.Equals(verbWord, "update", StringComparison.OrdinalIgnoreCase))
+        {
+            if (positional.Count < 2)
+                return Fail("update needs an action: `update check` or `update apply`");
+
+            string action = positional[1].ToLowerInvariant();
+            if (action == "check")
+                positional = ["updatecheck"];
+            else if (action == "apply")
+                positional = ["updateapply"];
+            else
+                return Fail($"unknown update action: {positional[1]} (check, apply)");
+
+            verbWord = positional[0];
+        }
+        else if (string.Equals(verbWord, "cleanup", StringComparison.OrdinalIgnoreCase))
+        {
+            positional[0] = "hygiene";
+            verbWord = "hygiene";
+        }
 
         if (!TryParseVerb(verbWord, out var verb))
             return Fail($"unknown verb: {verbWord}");
@@ -273,6 +295,9 @@ public sealed class CtlArgs
 
         if (r.DiagnosticsBundle && verb != RequestVerb.Diagnostics)
             return Fail("--bundle is for `diagnostics`");
+
+        if (r.DryRun && verb != RequestVerb.Hygiene)
+            return Fail("--dry-run is for `hygiene`");
 
         if (r.OutPath != "-" && r.OutPath.EndsWith(".aac", StringComparison.OrdinalIgnoreCase))
             return Fail("--out *.aac is not written: AAC is exported in an MP4 container, name it .m4a");
@@ -374,6 +399,9 @@ public sealed class CtlArgs
         if (word.Equals("rate", StringComparison.OrdinalIgnoreCase)) { verb = RequestVerb.Rate; return true; }
         if (word.Equals("shortcuts", StringComparison.OrdinalIgnoreCase)) { verb = RequestVerb.Shortcuts; return true; }
         if (word.Equals("shortcutsconfigure", StringComparison.OrdinalIgnoreCase)) { verb = RequestVerb.ShortcutsConfigure; return true; }
+        if (word.Equals("updatecheck", StringComparison.OrdinalIgnoreCase)) { verb = RequestVerb.UpdateCheck; return true; }
+        if (word.Equals("updateapply", StringComparison.OrdinalIgnoreCase)) { verb = RequestVerb.UpdateApply; return true; }
+        if (word.Equals("hygiene", StringComparison.OrdinalIgnoreCase)) { verb = RequestVerb.Hygiene; return true; }
 
         verb = default;
         return false;

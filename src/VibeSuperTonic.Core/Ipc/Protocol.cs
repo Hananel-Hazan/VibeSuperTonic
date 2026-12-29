@@ -1,7 +1,9 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using VibeSuperTonic.Core.Install;
 using VibeSuperTonic.Core.Session;
 using VibeSuperTonic.Core.Synthesis;
+using VibeSuperTonic.Core.Updates;
 
 namespace VibeSuperTonic.Core.Ipc;
 
@@ -257,6 +259,24 @@ public enum RequestVerb
     /// <c>keybindings.sh --set</c>) or toggle background autostart.
     /// </summary>
     ShortcutsConfigure,
+
+    /// <summary>
+    /// Check GitHub Releases for a newer VibeSuperTonic version. Returns cached
+    /// state within the configured interval unless <see cref="Request.Force"/> is set.
+    /// </summary>
+    UpdateCheck,
+
+    /// <summary>
+    /// Download, SHA-256 verify, and apply a newer AppImage release, streaming
+    /// <see cref="Response.UpdateProgress"/> replies before restarting cleanly.
+    /// </summary>
+    UpdateApply,
+
+    /// <summary>
+    /// Inspect or clean leftover caches, stale backups, temporary files, and old
+    /// update artifacts under the store (<see cref="Request.DryRun"/> previews).
+    /// </summary>
+    Hygiene,
 }
 
 /// <summary>
@@ -458,6 +478,9 @@ public sealed record Request
     /// thing it can enforce is that the client claims to have shown one.</para>
     /// </summary>
     public bool? AcceptLicence { get; init; }
+
+    /// <summary>Preview without modifying files (<see cref="RequestVerb.Hygiene"/>).</summary>
+    public bool? DryRun { get; init; }
 }
 
 /// <summary>
@@ -544,6 +567,15 @@ public sealed record Response
 
     /// <summary>Present on <see cref="RequestVerb.Shortcuts"/> and <see cref="RequestVerb.ShortcutsConfigure"/>.</summary>
     public ShortcutsPayload? Shortcuts { get; init; }
+
+    /// <summary>Present on <see cref="RequestVerb.UpdateCheck"/> and final <see cref="RequestVerb.UpdateApply"/>.</summary>
+    public UpdateCheckResult? Update { get; init; }
+
+    /// <summary>Present on intermediate streaming replies to <see cref="RequestVerb.UpdateApply"/>.</summary>
+    public UpdateProgress? UpdateProgress { get; init; }
+
+    /// <summary>Present on <see cref="RequestVerb.Hygiene"/>.</summary>
+    public HygieneReport? Hygiene { get; init; }
 
     public static Response Success()=> new() { Ok = true };
 
@@ -1069,6 +1101,11 @@ public static class Protocol
 [JsonSerializable(typeof(VibeSuperTonic.Core.Telemetry.SessionSnapshot))]
 [JsonSerializable(typeof(ShortcutsPayload))]
 [JsonSerializable(typeof(ShortcutBindingEntry))]
+[JsonSerializable(typeof(UpdateCheckResult))]
+[JsonSerializable(typeof(ReleaseAssetInfo))]
+[JsonSerializable(typeof(UpdateProgress))]
+[JsonSerializable(typeof(HygieneReport))]
+[JsonSerializable(typeof(HygieneItem))]
 public sealed partial class ProtocolJson : JsonSerializerContext
 {
 }

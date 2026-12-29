@@ -65,6 +65,7 @@ public static class SettingsSchema
     public const string MaxOptCacheMbKey = "MaxOptCacheMb";
     public const string PrecisionKey = "Precision";
     public const string CfgScaleKey = "CfgScale";
+    public const string UpdatesKey = "Updates";
 
     /// <summary>Valid values for <see cref="ShortcutsModeKey"/>.</summary>
     public static readonly string[] ShortcutsModes = ["auto", "portal", "desktop", "off"];
@@ -341,6 +342,69 @@ public sealed class TextCleanupOptions
     public TextCleanupOptions Clone()
     {
         var copy = (TextCleanupOptions)MemberwiseClone();
+        copy.Extra = Extra is null ? null : new Dictionary<string, JsonElement>(Extra);
+        return copy;
+    }
+}
+
+/// <summary>Valid values for <see cref="UpdateOptions.Mode"/>.</summary>
+public static class UpdateModes
+{
+    /// <summary>Never check in the background; manual checks only.</summary>
+    public const string Off = "off";
+
+    /// <summary>Check GitHub automatically on schedule and ask before updating (default).</summary>
+    public const string Notify = "notify";
+
+    /// <summary>
+    /// Check GitHub automatically and, for self-updatable installs (AppImage),
+    /// download, verify, apply, and restart when idle.
+    /// </summary>
+    public const string Auto = "auto";
+
+    public static readonly string[] All = [Off, Notify, Auto];
+
+    public static string Normalize(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return Notify;
+        string trimmed = raw.Trim().ToLowerInvariant();
+        return trimmed is Off or Notify or Auto ? trimmed : Notify;
+    }
+}
+
+/// <summary>
+/// Options under <c>settings.json → Updates</c> controlling GitHub release checks,
+/// update behaviour, and automatic post-update file hygiene.
+///
+/// <para>Carries <see cref="Extra"/> (<c>[JsonExtensionData]</c>) so unknown nested
+/// keys added by newer builds survive read/write cycles on older hosts.</para>
+/// </summary>
+public sealed class UpdateOptions
+{
+    public const int DefaultCheckIntervalHours = 24;
+    public const int MinCheckIntervalHours = 1;
+    public const int MaxCheckIntervalHours = 720;
+
+    public string Mode { get; set; } = UpdateModes.Notify;
+    public int CheckIntervalHours { get; set; } = DefaultCheckIntervalHours;
+    public bool IncludePrereleases { get; set; }
+    public bool AutoCleanupAfterUpdate { get; set; } = true;
+    public bool KeepRollbackBackup { get; set; }
+    public string? SkippedVersion { get; set; }
+    public string? Repository { get; set; }
+
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? Extra { get; set; }
+
+    public int EffectiveIntervalHours =>
+        Math.Clamp(CheckIntervalHours <= 0 ? DefaultCheckIntervalHours : CheckIntervalHours,
+            MinCheckIntervalHours, MaxCheckIntervalHours);
+
+    public string EffectiveMode => UpdateModes.Normalize(Mode);
+
+    public UpdateOptions Clone()
+    {
+        var copy = (UpdateOptions)MemberwiseClone();
         copy.Extra = Extra is null ? null : new Dictionary<string, JsonElement>(Extra);
         return copy;
     }

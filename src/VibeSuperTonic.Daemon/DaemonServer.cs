@@ -3,11 +3,13 @@ using System.Net.Sockets;
 using System.Text;
 using System.Threading.Channels;
 using VibeSuperTonic.Core.Audio;
+using VibeSuperTonic.Core.Install;
 using VibeSuperTonic.Core.Ipc;
 using VibeSuperTonic.Core.Session;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Telemetry;
 using VibeSuperTonic.Core.Text;
+using VibeSuperTonic.Core.Updates;
 using VibeSuperTonic.Daemon.Interop;
 
 namespace VibeSuperTonic.Daemon;
@@ -308,6 +310,21 @@ public sealed partial class DaemonServer : IDisposable
     /// <summary>Raised after <c>settings.json</c> or <c>pronunciations.json</c> is reloaded.</summary>
     public event Action? ConfigReloaded;
 
+    /// <summary>Raised when the background GitHub checker discovers a newer non-skipped release.</summary>
+    public event Action<UpdateCheckResult>? GitHubUpdateAvailable;
+
+    /// <summary>GitHub update checker, AppImage updater, and post-update store hygiene service.</summary>
+    internal AppUpdateService? UpdateService { get; set; }
+
+    /// <summary>Set right before shutdown when an AppImage self-update wants to relaunch the new daemon.</summary>
+    public string? PendingRestartAppImage { get; private set; }
+
+    /// <summary>True when the daemon is speaking, installing a voice, or benchmarking.</summary>
+    public bool IsBusyForUpdate =>
+        _session.State != SpeechState.Idle
+        || Volatile.Read(ref _installing) != 0
+        || Volatile.Read(ref _benchmarking) != 0;
+
     /// <summary>Current in-memory hotkey speed factor (1.0 when at step 0).</summary>
     internal double CurrentRateScale
     {
@@ -479,6 +496,7 @@ public sealed partial class DaemonServer : IDisposable
         _stopping = stopping;
         var serving = stopping.Token;
         _ = WatchForUpdateAsync(serving);
+        _ = WatchForGitHubUpdateAsync(serving);
 
         var activeClients = new ConcurrentDictionary<Task, byte>();
         int acceptFailures = 0;
@@ -800,6 +818,19 @@ public sealed partial class DaemonServer : IDisposable
                     continue;
                 }
 
+                if (request.Verb == RequestVerb.UpdateCheck)
+                {
+                    var reply = await UpdateCheckAsync(request, token);
+                    await WriteAsync(writer, reply);
+                    continue;
+                }
+
+                if (request.Verb == RequestVerb.UpdateApply)
+                {
+                    await UpdateApplyAsync(writer, request, token);
+                    continue;
+                }
+
                 await WriteAsync(writer, Handle(request));
             }
         }
@@ -937,6 +968,116 @@ public sealed partial class DaemonServer : IDisposable
         _ = Task.Delay(TimeSpan.FromSeconds(1)).ContinueWith(_ => RequestShutdown(), TaskScheduler.Default);
     }
 
+    private async Task WatchForGitHubUpdateAsync(CancellationToken token)
+    {
+        if (UpdateService is not { } svc) return;
+        Action<UpdateCheckResult> onAvailable = res =>
+        {
+            GitHubUpdateAvailable?.Invoke(res);
+            if (!string.IsNullOrWhiteSpace(res.LatestVersion))
+            {
+                OnSessionEvent(new SessionEvent
+                {
+                    Kind = SessionEventKind.UpdateAvailable,
+                    Message = res.LatestVersion,
+                });
+            }
+        };
+
+        svc.UpdateAvailable += onAvailable;
+        try { await svc.WatchLoopAsync(token).ConfigureAwait(false); }
+        finally { svc.UpdateAvailable -= onAvailable; }
+    }
+
+    private async Task<Response> UpdateCheckAsync(Request request, CancellationToken token)
+    {
+        RefreshConfig(force: false);
+        if (UpdateService is not { } svc)
+            return Response.Fail("update service is not active on this daemon");
+
+        if (string.Equals(request.Text, "cached", StringComparison.OrdinalIgnoreCase))
+        {
+            var cached = svc.CachedSnapshot();
+            if (cached is not null)
+                return new Response { Ok = true, Update = cached };
+            return new Response
+            {
+                Ok = true,
+                Update = new UpdateCheckResult(
+                    Ok: true,
+                    CurrentVersion: _options.Version,
+                    InstallKind: svc.Kind,
+                    ManagedExternally: svc.Kind is InstallKind.LinuxSnap or InstallKind.LinuxFlatpak,
+                    CanSelfUpdate: svc.Kind == InstallKind.LinuxAppImage,
+                    UpdateAvailable: false,
+                    Skipped: false,
+                    FromCache: true,
+                    StatusMessage: "Not checked yet."),
+            };
+        }
+
+        var result = await svc.CheckAsync(request.Force == true, token).ConfigureAwait(false);
+        return new Response
+        {
+            Ok = result.Ok,
+            Error = result.Ok ? null : result.Error,
+            Update = result,
+        };
+    }
+
+    private async Task UpdateApplyAsync(StreamWriter writer, Request request, CancellationToken token)
+    {
+        RefreshConfig(force: false);
+        if (UpdateService is not { } svc)
+        {
+            await WriteAsync(writer, Response.Fail("update service is not active on this daemon"));
+            return;
+        }
+
+        var gate = new object();
+        var progress = new Progress<UpdateProgress>(p =>
+            WriteLocked(writer, gate, new Response { Ok = true, UpdateProgress = p }));
+
+        var result = await svc.ApplyAppImageUpdateAsync(progress, request.Force == true, token).ConfigureAwait(false);
+        WriteLocked(writer, gate, new Response
+        {
+            Ok = result.Ok,
+            Error = result.Ok ? null : result.Error,
+            Update = result,
+            Notice = result.StatusMessage,
+        });
+    }
+
+    /// <summary>Schedule clean shutdown and detached relaunch of the updated AppImage daemon.</summary>
+    public void ScheduleAppImageRestart(string appImagePath)
+    {
+        PendingRestartAppImage = appImagePath;
+        _session.Stop();
+        OnSessionEvent(new SessionEvent { Kind = SessionEventKind.UpdateStarting });
+        _ = Task.Delay(TimeSpan.FromMilliseconds(600))
+            .ContinueWith(_ => RequestShutdown(), TaskScheduler.Default);
+    }
+
+    /// <summary>Apply a pending GitHub AppImage update from the tray menu or desktop notification.</summary>
+    public void ApplyGitHubUpdate()
+    {
+        if (UpdateService is not { } svc) return;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var res = await svc.ApplyAppImageUpdateAsync(progress: null, force: false, CancellationToken.None)
+                    .ConfigureAwait(false);
+                if (!res.Ok)
+                    Log($"update: apply failed: {res.Error}");
+            }
+            catch (Exception ex)
+            {
+                Log($"update: apply failed: {ex.GetType().Name}: {ex.Message}");
+            }
+        });
+    }
+
     /// <summary>A marker naming another revision was for a module that is gone by now.</summary>
     private static void ClearStaleUpdateMarker(string own)
     {
@@ -1037,6 +1178,18 @@ public sealed partial class DaemonServer : IDisposable
 
             case RequestVerb.VoiceRemove:
                 return VoiceRemove(request);
+
+            case RequestVerb.Hygiene:
+                RefreshConfig(force: false);
+                if (UpdateService is not { } hygieneSvc)
+                    return Response.Fail("hygiene service is not active on this daemon");
+                return new Response { Ok = true, Hygiene = hygieneSvc.RunHygiene(request.DryRun == true) };
+
+            case RequestVerb.UpdateCheck:
+                return Response.Fail("update check is asynchronous and must be sent over a connection");
+
+            case RequestVerb.UpdateApply:
+                return Response.Fail("update apply streams progress and must be sent over a connection");
 
             case RequestVerb.Render:
                 return Response.Fail("render streams audio and must be sent over a connection");

@@ -1,10 +1,15 @@
+using System.Text.Json.Nodes;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Threading;
 using VibeSuperTonic.Core.Diagnostics;
+using VibeSuperTonic.Core.Install;
 using VibeSuperTonic.Core.Ipc;
+using VibeSuperTonic.Core.Settings;
 using VibeSuperTonic.Core.Synthesis;
+using VibeSuperTonic.Core.Updates;
 
 namespace VibeSuperTonic.Ui;
 
@@ -214,15 +219,55 @@ public sealed class AboutTab : UserControl
     /// value: an About tab claiming "CUDA" while the machine is on battery would
     /// be wrong in exactly the way the provider work exists to prevent.</para>
     /// </summary>
-    public AboutTab()
+    private readonly DaemonClient? _client;
+    private readonly TextBlock _updateStatus = new() { TextWrapping = TextWrapping.Wrap };
+    private readonly TextBlock _hygieneStatus = new() { TextWrapping = TextWrapping.Wrap, Opacity = 0.85 };
+    private readonly Button _checkBtn = new() { Content = "Check for updates" };
+    private readonly Button _applyBtn = new() { Content = "Update & restart", IsVisible = false };
+    private readonly Button _releaseBtn = new() { Content = "Open release page", IsVisible = false };
+    private readonly Button _previewHygieneBtn = new() { Content = "Preview cleanup" };
+    private readonly Button _runHygieneBtn = new() { Content = "Clean up old files" };
+    private readonly ComboBox _modeBox = new() { MinWidth = 240 };
+    private readonly ComboBox _intervalBox = new() { MinWidth = 140 };
+    private readonly CheckBox _prereleaseBox = new() { Content = "Include pre-release builds" };
+    private readonly CheckBox _autoCleanBox = new() { Content = "Clean up leftover caches and backups automatically after updates" };
+    private readonly CheckBox _keepRollbackBox = new() { Content = "Keep previous AppImage backup after updating" };
+    private readonly TextBlock _saveNote = new() { Opacity = 0.75, TextWrapping = TextWrapping.Wrap };
+
+    private string? _settingsPath;
+    private UpdateCheckResult? _lastUpdate;
+    private bool _loadingOptions;
+
+    private static readonly (string Mode, string Label)[] ModeChoices =
+    [
+        (UpdateModes.Notify, "Check automatically and ask before updating"),
+        (UpdateModes.Auto, "Update automatically when idle (AppImage)"),
+        (UpdateModes.Off, "Off (manual checks only)"),
+    ];
+
+    private static readonly (int Hours, string Label)[] IntervalChoices =
+    [
+        (24, "Every day"),
+        (72, "Every 3 days"),
+        (168, "Every week"),
+    ];
+
+    public AboutTab(DaemonClient? client = null)
     {
+        _client = client;
         string version = AppVersion.Current();
 
-        Content = new ScrollViewer
+        var page = Ui.Page(
+            new TextBlock { Text = "VibeSuperTonic", FontSize = 20, FontWeight = FontWeight.SemiBold });
+
+        if (_client is not null)
         {
-            Content = Ui.Page(
-                new TextBlock { Text = "VibeSuperTonic", FontSize = 20, FontWeight = FontWeight.SemiBold },
-                Ui.Body($"""
+            page.Children.Add(BuildUpdatesAndMaintenanceSection());
+            page.Children.Add(new Separator());
+            AttachedToVisualTree += async (_, _) => await LoadUpdateSectionAsync();
+        }
+
+        page.Children.Add(Ui.Body($"""
                     Reads what you select, out loud, in a neural voice that runs entirely on
                     this machine. Nothing is sent anywhere.
 
@@ -266,7 +311,248 @@ public sealed class AboutTab : UserControl
                     RenikudPlus Hebrew G2P) — all shown to you before download in the Voices tab.
 
                     https://github.com/Hananel-Hazan/VibeSuperTonic
-                    """))
+                    """));
+
+        Content = new ScrollViewer { Content = page };
+    }
+
+    private Control BuildUpdatesAndMaintenanceSection()
+    {
+        foreach (var (_, label) in ModeChoices) _modeBox.Items.Add(label);
+        foreach (var (_, label) in IntervalChoices) _intervalBox.Items.Add(label);
+        _modeBox.SelectedIndex = 0;
+        _intervalBox.SelectedIndex = 0;
+        _autoCleanBox.IsChecked = true;
+
+        _checkBtn.Click += async (_, _) => await CheckNowAsync();
+        _applyBtn.Click += async (_, _) => await ApplyNowAsync();
+        _releaseBtn.Click += (_, _) =>
+        {
+            if (_lastUpdate?.ReleaseUrl is { Length: > 0 } url)
+                UpdateBanner.OpenExternalUrl(url);
         };
+        _previewHygieneBtn.Click += async (_, _) => await RunHygieneAsync(dryRun: true);
+        _runHygieneBtn.Click += async (_, _) => await RunHygieneAsync(dryRun: false);
+
+        _modeBox.SelectionChanged += async (_, _) => await SaveUpdateOptionsAsync();
+        _intervalBox.SelectionChanged += async (_, _) => await SaveUpdateOptionsAsync();
+        _prereleaseBox.IsCheckedChanged += async (_, _) => await SaveUpdateOptionsAsync();
+        _autoCleanBox.IsCheckedChanged += async (_, _) => await SaveUpdateOptionsAsync();
+        _keepRollbackBox.IsCheckedChanged += async (_, _) => await SaveUpdateOptionsAsync();
+
+        var updateButtons = new WrapPanel { Orientation = Orientation.Horizontal };
+        foreach (var b in new Control[] { _checkBtn, _applyBtn, _releaseBtn })
+        {
+            b.Margin = new Thickness(0, 0, 8, 4);
+            updateButtons.Children.Add(b);
+        }
+
+        var hygieneButtons = new WrapPanel { Orientation = Orientation.Horizontal };
+        foreach (var b in new Control[] { _previewHygieneBtn, _runHygieneBtn })
+        {
+            b.Margin = new Thickness(0, 0, 8, 4);
+            hygieneButtons.Children.Add(b);
+        }
+
+        var modeRow = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 8,
+            Children = { Ui.Label("Updates:"), _modeBox, Ui.Label("Frequency:"), _intervalBox },
+        };
+
+        return new Border
+        {
+            BorderBrush = new SolidColorBrush(Color.FromArgb(60, 128, 128, 128)),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(12),
+            Child = new StackPanel
+            {
+                Spacing = 8,
+                Children =
+                {
+                    new TextBlock { Text = "Updates & file hygiene", FontWeight = FontWeight.SemiBold, FontSize = 15 },
+                    _updateStatus,
+                    updateButtons,
+                    modeRow,
+                    _prereleaseBox,
+                    _autoCleanBox,
+                    _keepRollbackBox,
+                    _saveNote,
+                    new Separator(),
+                    new TextBlock { Text = "Storage cleanup", FontWeight = FontWeight.SemiBold },
+                    _hygieneStatus,
+                    hygieneButtons,
+                },
+            },
+        };
+    }
+
+    private async Task LoadUpdateSectionAsync()
+    {
+        if (_client is null) return;
+
+        var configResp = await _client.SendAsync(new Request { Verb = RequestVerb.Config });
+        if (configResp?.Config is { } cfg && !string.IsNullOrWhiteSpace(cfg.DataDir))
+        {
+            _settingsPath = Path.Combine(cfg.DataDir, "settings.json");
+            LoadUpdateOptionsFromFile(_settingsPath);
+        }
+
+        var cached = await _client.SendAsync(new Request { Verb = RequestVerb.UpdateCheck, Text = "cached" });
+        if (cached?.Update is { } u)
+            ApplyUpdateStatus(u);
+        else
+            _updateStatus.Text = "Connect to the daemon to check for updates.";
+    }
+
+    private void LoadUpdateOptionsFromFile(string path)
+    {
+        _loadingOptions = true;
+        try
+        {
+            var root = SettingsFile.Read(path);
+            var upd = root[SettingsSchema.UpdatesKey] as JsonObject;
+            string mode = UpdateModes.Normalize(upd?.String("Mode"));
+            int interval = (int)(upd?.Number("CheckIntervalHours") ?? UpdateOptions.DefaultCheckIntervalHours);
+            bool pre = upd?.Bool("IncludePrereleases") ?? false;
+            bool autoClean = upd?.Bool("AutoCleanupAfterUpdate") ?? true;
+            bool keepBak = upd?.Bool("KeepRollbackBackup") ?? false;
+
+            int modeIdx = Array.FindIndex(ModeChoices, c => c.Mode == mode);
+            _modeBox.SelectedIndex = modeIdx >= 0 ? modeIdx : 0;
+
+            int intIdx = Array.FindIndex(IntervalChoices, c => c.Hours == interval);
+            _intervalBox.SelectedIndex = intIdx >= 0 ? intIdx : 0;
+
+            _prereleaseBox.IsChecked = pre;
+            _autoCleanBox.IsChecked = autoClean;
+            _keepRollbackBox.IsChecked = keepBak;
+        }
+        catch { /* leave defaults */ }
+        finally { _loadingOptions = false; }
+    }
+
+    private async Task SaveUpdateOptionsAsync()
+    {
+        if (_loadingOptions || _client is null || string.IsNullOrWhiteSpace(_settingsPath)) return;
+
+        try
+        {
+            var root = SettingsFile.Read(_settingsPath);
+            var upd = root[SettingsSchema.UpdatesKey] as JsonObject ?? new JsonObject();
+            int mIdx = Math.Clamp(_modeBox.SelectedIndex, 0, ModeChoices.Length - 1);
+            int iIdx = Math.Clamp(_intervalBox.SelectedIndex, 0, IntervalChoices.Length - 1);
+
+            upd["Mode"] = ModeChoices[mIdx].Mode;
+            upd["CheckIntervalHours"] = IntervalChoices[iIdx].Hours;
+            upd["IncludePrereleases"] = _prereleaseBox.IsChecked == true;
+            upd["AutoCleanupAfterUpdate"] = _autoCleanBox.IsChecked != false;
+            upd["KeepRollbackBackup"] = _keepRollbackBox.IsChecked == true;
+            root[SettingsSchema.UpdatesKey] = upd;
+
+            SettingsFile.Write(_settingsPath, root);
+            await _client.SendAsync(new Request { Verb = RequestVerb.Reload });
+            _saveNote.Text = "Update preferences saved.";
+        }
+        catch (Exception ex)
+        {
+            _saveNote.Text = $"Could not save update preferences: {ex.Message}";
+        }
+    }
+
+    private async Task CheckNowAsync()
+    {
+        if (_client is null) return;
+        _checkBtn.IsEnabled = false;
+        _updateStatus.Text = "Checking GitHub for updates...";
+        try
+        {
+            var resp = await _client.SendAsync(new Request { Verb = RequestVerb.UpdateCheck, Force = true });
+            if (resp?.Update is { } u)
+                ApplyUpdateStatus(u);
+            else
+                _updateStatus.Text = resp?.Error ?? "Could not reach the daemon.";
+        }
+        finally { _checkBtn.IsEnabled = true; }
+    }
+
+    private async Task ApplyNowAsync()
+    {
+        if (_client is null) return;
+        _applyBtn.IsEnabled = false;
+        _checkBtn.IsEnabled = false;
+        _updateStatus.Text = "Starting update...";
+        try
+        {
+            var final = await _client.SendStreamingAsync(
+                new Request { Verb = RequestVerb.UpdateApply, AcceptLicence = true },
+                reply =>
+                {
+                    if (reply.UpdateProgress is { } p)
+                    {
+                        Dispatcher.UIThread.Post(() =>
+                        {
+                            _updateStatus.Text = !string.IsNullOrWhiteSpace(p.Message)
+                                ? p.Message
+                                : p.BytesTotal > 0
+                                    ? $"Downloading update: {p.BytesReceived / (1024.0 * 1024.0):F1} / {p.BytesTotal / (1024.0 * 1024.0):F1} MB"
+                                    : p.Stage;
+                        });
+                    }
+                });
+
+            if (final is null)
+                _updateStatus.Text = "Daemon restarted to complete the update.";
+            else if (!final.Ok)
+                _updateStatus.Text = $"Update failed: {final.Error}";
+            else
+                _updateStatus.Text = final.Update?.StatusMessage ?? final.Notice ?? "Updated.";
+        }
+        finally
+        {
+            _applyBtn.IsEnabled = true;
+            _checkBtn.IsEnabled = true;
+        }
+    }
+
+    private async Task RunHygieneAsync(bool dryRun)
+    {
+        if (_client is null) return;
+        _previewHygieneBtn.IsEnabled = false;
+        _runHygieneBtn.IsEnabled = false;
+        _hygieneStatus.Text = dryRun ? "Scanning store..." : "Cleaning leftover files...";
+        try
+        {
+            var resp = await _client.SendAsync(new Request { Verb = RequestVerb.Hygiene, DryRun = dryRun });
+            if (resp?.Hygiene is { } r)
+            {
+                string lines = r.Items.Count == 0
+                    ? r.Summary
+                    : r.Summary + "\n" + string.Join("\n", r.Items.Take(8).Select(i => $"• {Path.GetFileName(i.Path)} ({i.Reason})"))
+                      + (r.Items.Count > 8 ? $"\n• …and {r.Items.Count - 8} more" : "");
+                _hygieneStatus.Text = lines;
+            }
+            else
+            {
+                _hygieneStatus.Text = resp?.Error ?? "Could not run cleanup.";
+            }
+        }
+        finally
+        {
+            _previewHygieneBtn.IsEnabled = true;
+            _runHygieneBtn.IsEnabled = true;
+        }
+    }
+
+    private void ApplyUpdateStatus(UpdateCheckResult u)
+    {
+        _lastUpdate = u;
+        _updateStatus.Text = u.Ok
+            ? (u.StatusMessage ?? $"Running {u.CurrentVersion}.")
+            : $"Update check failed: {u.Error}";
+        _applyBtn.IsVisible = u.Ok && u.UpdateAvailable && u.CanSelfUpdate;
+        _releaseBtn.IsVisible = u.Ok && !string.IsNullOrWhiteSpace(u.ReleaseUrl);
     }
 }

@@ -64,12 +64,17 @@ public enum SessionEventKind
     WindowRequested,
 
     /// <summary>
-    /// The window should close, because the user chose to apply a snap update
-    /// and snapd applies it only once nothing of ours runs. Not a speech event;
-    /// it travels this channel for the same reason <see cref="WindowRequested"/>
-    /// does. The daemon exits a moment later.
+    /// The window should close, because the user chose to apply a snap or AppImage
+    /// update. Not a speech event; it travels this channel for the same reason
+    /// <see cref="WindowRequested"/> does. The daemon exits a moment later.
     /// </summary>
     UpdateStarting,
+
+    /// <summary>
+    /// A newer VibeSuperTonic release was discovered on GitHub. <c>Message</c>
+    /// carries the new version string so an open window can refresh its update banner.
+    /// </summary>
+    UpdateAvailable,
 }
 
 /// <summary>

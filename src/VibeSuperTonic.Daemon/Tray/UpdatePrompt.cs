@@ -26,16 +26,27 @@ internal sealed class UpdatePrompt : IDisposable
 
     private readonly Connection _connection;
     private readonly Action _updateNow;
+    private readonly Action? _githubUpdateNow;
+    private readonly Action? _openWindow;
     private readonly Action<string> _log;
     private readonly object _lock = new();
     private IDisposable? _subscription;
     private uint _id;
+    private bool _activeIsGitHub;
+    private bool _activeGitHubSelfUpdate;
     private bool _disposed;
 
-    public UpdatePrompt(Connection connection, Action updateNow, Action<string> log)
+    public UpdatePrompt(
+        Connection connection,
+        Action updateNow,
+        Action<string> log,
+        Action? githubUpdateNow = null,
+        Action? openWindow = null)
     {
         _connection = connection;
         _updateNow = updateNow;
+        _githubUpdateNow = githubUpdateNow;
+        _openWindow = openWindow;
         _log = log;
     }
 
@@ -49,7 +60,29 @@ internal sealed class UpdatePrompt : IDisposable
          "Choose Later to keep working: the tray menu keeps the option, and the system " +
          "applies the update by itself within 14 days.");
 
-    public async Task ShowAsync(int revision)
+    internal static (string Summary, string Body) GitHubText(string version, bool canSelfUpdate) =>
+        canSelfUpdate
+            ? ($"VibeSuperTonic {version} is available",
+               $"Version {version} is ready on GitHub. Choose Update now to download, verify, " +
+               "install, and restart VibeSuperTonic automatically, or Later to keep working.")
+            : ($"VibeSuperTonic {version} is available",
+               $"Version {version} is out on GitHub. Open the window to view release notes and download it.");
+
+    public Task ShowAsync(int revision)
+    {
+        var (summary, body) = Text(revision);
+        return ShowCoreAsync(summary, body, "Update now", isGitHub: false, canSelfUpdate: false);
+    }
+
+    public Task ShowGitHubAsync(string version, bool canSelfUpdate)
+    {
+        var (summary, body) = GitHubText(version, canSelfUpdate);
+        string actionLabel = canSelfUpdate ? "Update now" : "Open window";
+        return ShowCoreAsync(summary, body, actionLabel, isGitHub: true, canSelfUpdate: canSelfUpdate);
+    }
+
+    private async Task ShowCoreAsync(
+        string summary, string body, string primaryLabel, bool isGitHub, bool canSelfUpdate)
     {
         try
         {
@@ -79,17 +112,35 @@ internal sealed class UpdatePrompt : IDisposable
                     {
                         if (ex is not null) return;
                         uint answered;
+                        bool gh;
+                        bool selfUpd;
                         lock (_lock)
                         {
                             if (e.Id != _id || _id == 0) return;
                             answered = _id;
                             _id = 0;
+                            gh = _activeIsGitHub;
+                            selfUpd = _activeGitHubSelfUpdate;
                         }
                         // Closed by us, whichever button: Plasma keeps a notification
                         // on screen after an action unless the sender closes it.
                         _ = CloseAsync(answered);
-                        if (e.Action == ActionUpdate) _ = Task.Run(_updateNow);
-                        else _log("update: the user chose Later");
+                        if (e.Action == ActionUpdate)
+                        {
+                            if (gh)
+                            {
+                                Action? act = selfUpd ? _githubUpdateNow : _openWindow;
+                                if (act is not null) _ = Task.Run(act);
+                            }
+                            else
+                            {
+                                _ = Task.Run(_updateNow);
+                            }
+                        }
+                        else
+                        {
+                            _log("update: the user chose Later");
+                        }
                     },
                     flags: ObserverFlags.None,
                     emitOnCapturedContext: false).ConfigureAwait(false);
@@ -111,9 +162,11 @@ internal sealed class UpdatePrompt : IDisposable
             {
                 if (_disposed) return;
                 replaceId = _id;
+                _activeIsGitHub = isGitHub;
+                _activeGitHubSelfUpdate = canSelfUpdate;
             }
             uint newId = await _connection.CallMethodAsync(
-                Build(revision, replaceId),
+                Build(summary, body, primaryLabel, replaceId),
                 (Message m, object? _) => m.GetBodyReader().ReadUInt32()).ConfigureAwait(false);
             lock (_lock) _id = newId;
         }
@@ -126,9 +179,8 @@ internal sealed class UpdatePrompt : IDisposable
     }
 
     // MessageWriter is a ref struct; see TrayIcon for why this is a separate method.
-    private MessageBuffer Build(int revision, uint replaceId)
+    private MessageBuffer Build(string summary, string body, string primaryLabel, uint replaceId)
     {
-        var (summary, body) = Text(revision);
         using var writer = _connection.GetMessageWriter();
         writer.WriteMethodCallHeader(
             destination: Service,
@@ -141,7 +193,7 @@ internal sealed class UpdatePrompt : IDisposable
         writer.WriteString("audio-speakers");
         writer.WriteString(summary);
         writer.WriteString(body);
-        writer.WriteArray(new[] { ActionUpdate, "Update now", ActionLater, "Later" });
+        writer.WriteArray(new[] { ActionUpdate, primaryLabel, ActionLater, "Later" });
         // Not "resident": that hint keeps it on screen after a button is
         // pressed, which reads as the button not working.
         writer.WriteDictionary(new Dictionary<string, VariantValue>

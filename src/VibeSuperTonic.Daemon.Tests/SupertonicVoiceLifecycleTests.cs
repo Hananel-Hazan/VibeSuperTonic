@@ -271,13 +271,19 @@ public sealed class SupertonicVoiceLifecycleTests : IDisposable
             Assert.True(switcher.IsSessionLoaded);
             int sessionsBeforeRemove = builtSupertonicSessions;
 
-            // Plant .optcache entries for supertonic and piper to verify targeted purge on last voice removal.
+            // Plant .optcache entries for supertonic and piper, PLUS a legacy
+            // models/onnx-optimized/ keyed file, to verify complete purge on last voice removal.
             string optCache = OptCacheManager.CacheDirectoryFor(Models);
             Directory.CreateDirectory(optCache);
             string stCache = Path.Combine(optCache, "supertonic__vocoder.optimized-x64-0123456789abcdef.onnx");
             string piperCache = Path.Combine(optCache, "piper-en_US-lessac-medium__model.optimized-x64-0123456789abcdef.onnx");
             File.WriteAllText(stCache, "st-opt");
             File.WriteAllText(piperCache, "piper-opt");
+
+            string legacyOpt = Path.Combine(Models, "onnx-optimized");
+            Directory.CreateDirectory(legacyOpt);
+            string legacyKeyed = Path.Combine(legacyOpt, "vocoder.optimized-x64-ee176a6ad0a9c7f2.onnx");
+            File.WriteAllText(legacyKeyed, "legacy-st-opt");
 
             // 5. Removing non-last Supertonic voice keeps shared onnx/, warm session, and optcache!
             var rmM1 = server.Invoke(new Request { Verb = RequestVerb.VoiceRemove, Voice = "supertonic:M1" });
@@ -306,6 +312,8 @@ public sealed class SupertonicVoiceLifecycleTests : IDisposable
             Assert.False(switcher.IsSessionLoaded, "Removing last Supertonic style must unload resident Supertonic session.");
             Assert.True(builtSupertonicSessions > sessionsBeforeRemove);
             Assert.False(File.Exists(stCache), "Supertonic optcache must be purged when last style is removed.");
+            Assert.False(File.Exists(legacyKeyed), "Legacy models/onnx-optimized/ keyed graphs must be purged when last style is removed.");
+            Assert.False(Directory.Exists(legacyOpt), "Empty models/onnx-optimized/ directory must be removed.");
             Assert.True(File.Exists(piperCache), "Other engines' optcache must stay intact.");
 
             // 8. Voices now shows both F2 and M1 back under Available!

@@ -119,15 +119,46 @@ internal static class LinuxDataPaths
             : null;
     }
 
-    private static string? ReadAppImageFile()
+    private static string? ReadAppImageFile() => DetectAppImageFile(
+        Environment.GetEnvironmentVariable("APPIMAGE"),
+        Environment.GetEnvironmentVariable("APPDIR"),
+        BaseDir,
+        File.Exists);
+
+    /// <summary>
+    /// Validate <c>$APPIMAGE</c> against <c>$APPDIR</c> and <see cref="BaseDir"/>.
+    ///
+    /// <para>When another AppImage (for example an IDE or terminal host) spawns a
+    /// non-AppImage build of <c>vibesupertonicd</c>, the child inherits both
+    /// <c>$APPIMAGE</c> and <c>$APPDIR</c>. Checking that <paramref name="baseDir"/>
+    /// actually lives inside <paramref name="appDirEnv"/> (when set) prevents a
+    /// tarball or local dev binary from adopting another application's directory as
+    /// its store — the exact same containment rule <see cref="DetectSandbox"/> uses
+    /// for <c>$SNAP</c>.</para>
+    /// </summary>
+    public static string? DetectAppImageFile(
+        string? appImageEnv,
+        string? appDirEnv,
+        string baseDir,
+        Func<string, bool> fileExists)
     {
-        string? raw = Environment.GetEnvironmentVariable("APPIMAGE");
-        if (string.IsNullOrWhiteSpace(raw)) return null;
+        if (string.IsNullOrWhiteSpace(appImageEnv)) return null;
 
         try
         {
-            string full = Path.GetFullPath(raw.Trim());
-            return File.Exists(full) ? full : null;
+            string full = Path.GetFullPath(appImageEnv.Trim());
+            if (!fileExists(full)) return null;
+
+            if (!string.IsNullOrWhiteSpace(appDirEnv) && !string.IsNullOrWhiteSpace(baseDir))
+            {
+                string appDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(appDirEnv.Trim()));
+                string cleanBase = Path.TrimEndingDirectorySeparator(Path.GetFullPath(baseDir));
+                bool inside = string.Equals(cleanBase, appDir, StringComparison.Ordinal)
+                    || cleanBase.StartsWith(appDir + "/", StringComparison.Ordinal);
+                if (!inside) return null;
+            }
+
+            return full;
         }
         catch { return null; }
     }
