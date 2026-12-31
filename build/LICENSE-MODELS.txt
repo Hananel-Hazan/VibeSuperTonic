@@ -1,0 +1,44 @@
+VibeSuperTonic source code is MIT licensed. No neural voice models are bundled
+in this archive — all models download on demand and are verified against pinned
+SHA-256 hashes before use.
+
+See LICENSE.txt for VibeSuperTonic's MIT license, LICENSE-POLYG2P.txt for the
+Apache-2.0 polyg2p library, and the Voices tab inside the application for
+individual voice licences before downloading.
+
+1. Supertonic 3 (OpenRAIL-M)
+   Downloaded on demand from Hugging Face and distributed by Supertone, Inc.
+   under the OpenRAIL-M license:
+
+     https://huggingface.co/Supertone/supertonic-3
+
+   Verified against pinned SHA-256 hashes in models-manifest.json.
+
+2. Piper & Phonikud voices (per-voice licences + MIT diacritizer)
+   Downloaded on demand via piper-voices.json. Each voice carries its own
+   terms (most CC0 / permissive; a few NonCommercial), shown before download.
+   Hebrew Phonikud voices additionally download the MIT-licensed Phonikud ONNX
+   diacritizer (thewh1teagle/phonikud-onnx) on demand.
+
+3. Kokoro 82M (Apache-2.0 + Apache-2.0 / MIT lexicons)
+   Downloaded on demand via kokoro-voices.json (onnx-community/Kokoro-82M-v1.0-
+   ONNX-timestamped, Apache-2.0). Optional/CJK pronunciation lexicons download
+   on demand under Apache-2.0 (hexgrad/misaki) and MIT (mozillazg/pinyin-data,
+   phrase-pinyin-data, davidluzgouveia/kanji-data).
+
+4. Phonon 31M Streaming English (Apache-2.0)
+   Downloaded on demand via phonon-voices.json (onnx-community/phonon-31m-en-ONNX
+   and gradium/phonon-voices, Apache-2.0).
+
+5. BlueTTS V3 Multilingual & Voice Cloning (MIT + OpenRAIL-M vocoder + CC BY 4.0 voices)
+   Downloaded on demand via bluetts-voices.json (notmax123/BlueV3-onnx):
+     - Acoustic ONNX graphs (text_encoder, duration_predictor_style,
+       vector_estimator) and optional voice-cloning encoder
+       (reference_encoder.onnx): MIT
+     - Vocoder (vocoder.onnx, fine-tuned from Supertonic-3): BigScience OpenRAIL-M
+     - 15 built-in voice style files: CC BY 4.0 (LibriTTS-R)
+     - Permissive G2P data (polyg2p_data_nolex/): Apache-2.0 / BSD-2-Clause / MIT
+       (CC-BY-SA German/Italian lexicons are strictly excluded)
+     - Optional Hebrew G2P model (notmax123/RenikudPlus model_int8.onnx,
+       downloaded on demand only when Hebrew BlueTTS is installed): Apache-2.0
+       weights with CC BY 4.0 G2P attribution.

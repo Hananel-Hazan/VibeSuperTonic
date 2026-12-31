@@ -21,7 +21,8 @@ fresh() {
     rm -rf "$work/tree"
     mkdir -p "$work/tree"
     cp "$here/install-webgpu.sh" "$work/tree/install-webgpu.sh"
-    chmod 755 "$work/tree/install-webgpu.sh"
+    cp "$here/gpu-installer-common.sh" "$work/tree/gpu-installer-common.sh"
+    chmod 755 "$work/tree/install-webgpu.sh" "$work/tree/gpu-installer-common.sh"
 }
 
 expect_pass() {
@@ -66,6 +67,10 @@ expect_fail "the installer missing" "is not in the archive" \
     rm install-webgpu.sh
 expect_fail "the installer not executable" "not executable" \
     chmod 644 install-webgpu.sh
+expect_fail "gpu-installer-common.sh missing" "gpu-installer-common.sh is not in the archive" \
+    rm gpu-installer-common.sh
+expect_fail "gpu-installer-common.sh broken syntax" "gpu-installer-common.sh has invalid syntax" \
+    bash -c 'echo "if [" > gpu-installer-common.sh'
 # 3
 expect_fail "a native runtime older than the managed binding" "OLDER than the managed binding" \
     sed -i 's/^ORT_VERSION="1\.27\.0"/ORT_VERSION="1.21.0"/' install-webgpu.sh
@@ -100,9 +105,9 @@ expect_fail "the libvulkan refusal that does not say why" "did not say why" \
     sed -i 's/libvulkan\.so\.1 is not on this system/the thing is not on this system/; s/(libvulkan\.so\.1)//; /^ *echo .*libvulkan1 mesa/d; /^  echo "(mesa-vulkan/d' install-webgpu.sh
 # 7
 expect_fail "the hash comparison removed" "exited 0 for a download that is not the pinned wheel" \
-    sed -i 's/if \[ "\$actual" != "\$WHEEL_SHA256" \]; then/if false; then/' install-webgpu.sh
+    sed -i 's/if \[ "\$actual" != "\$expected" \]; then/if false; then/' gpu-installer-common.sh
 expect_fail "the hash mismatch that complains and installs anyway" "installed a pack from bytes that failed the hash" \
-    sed -i -e '/happens twice, do not work around it/{n;s/exit 1/:/}' -e '/^  rm -f "\$wheel"$/d' install-webgpu.sh
+    sed -i -e '/happens twice, do not work around it/{n;s/exit 1/:/}' -e '/^    rm -f "\$file"$/d' gpu-installer-common.sh
 
 if [[ $failures -eq 0 ]]; then
     echo "all clauses observed failing"

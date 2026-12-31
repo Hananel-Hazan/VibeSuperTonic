@@ -129,6 +129,11 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
+      - name: Check version sync and catalog validators
+        run: |
+          bash build/check-version-sync.sh
+          python3 -B build/test-catalog-check-lib.py
+
       - name: Build Linux solution
         run: dotnet build VibeSuperTonic.linux.slnx -c Release --nologo
 
@@ -204,12 +209,28 @@ jobs:
       # ExportRunner's real-ffmpeg test run against it rather than the runner's
       # system ffmpeg. The snap and flatpak jobs check the same binary again
       # inside the finished packages, under confinement. About three minutes.
-      - name: Build the store packages' ffmpeg, and see its checks fail
+      - name: Cache the store packages' ffmpeg
+        id: ffmpeg-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: build/ffmpeg-out
+          key: ffmpeg-${{ runner.os }}-${{ hashFiles('build/build-ffmpeg.sh') }}
+
+      - name: Build the store packages' ffmpeg (on cache miss)
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        run: bash build/build-ffmpeg.sh --fetch --work "$RUNNER_TEMP/ffmpeg-work" --out build/ffmpeg-out
+
+      - name: Check the store packages' ffmpeg, see its checks fail, and run ExportTests
+        env:
+          FFMPEG_CACHE_HIT: ${{ steps.ffmpeg-cache.outputs.cache-hit }}
         run: |
-          bash build/build-ffmpeg.sh --fetch --work "$RUNNER_TEMP/ffmpeg-work" --out "$RUNNER_TEMP/ffmpeg"
-          bash build/check-ffmpeg-bundle.sh "$RUNNER_TEMP/ffmpeg"
-          bash build/ffmpeg-bundle-sabotage.sh "$RUNNER_TEMP/ffmpeg" --rebuild "$RUNNER_TEMP/ffmpeg-work"
-          VST_FFMPEG="$RUNNER_TEMP/ffmpeg/ffmpeg" dotnet test src/VibeSuperTonic.Core.Tests -c Release --no-build --nologo \
+          bash build/check-ffmpeg-bundle.sh build/ffmpeg-out
+          if [[ "$FFMPEG_CACHE_HIT" == 'true' ]]; then
+            bash build/ffmpeg-bundle-sabotage.sh build/ffmpeg-out
+          else
+            bash build/ffmpeg-bundle-sabotage.sh build/ffmpeg-out --rebuild "$RUNNER_TEMP/ffmpeg-work"
+          fi
+          VST_FFMPEG="$PWD/build/ffmpeg-out/ffmpeg" dotnet test src/VibeSuperTonic.Core.Tests -c Release --no-build --nologo \
             --filter "FullyQualifiedName~ExportTests"
 
       # PublishAot only takes effect on `dotnet publish`, so the step above

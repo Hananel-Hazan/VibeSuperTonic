@@ -1,0 +1,8 @@
+# Canonical catalog & manifest table shipped in Linux and Windows archives.
+# Format: <filename>[:<python-validator-script>]
+# Blank lines and comments starting with # are ignored.
+models-manifest.json
+piper-voices.json:check-piper-catalog.py
+kokoro-voices.json:check-kokoro-catalog.py
+phonon-voices.json:check-phonon-catalog.py
+bluetts-voices.json:check-bluetts-catalog.py

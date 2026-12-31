@@ -3,24 +3,26 @@
 
     python3 build/check-bluetts-catalog.py bluetts-voices.json
 
-Verifies every security, integrity, and licensing invariant:
-  * Valid JSON object with pinned 40-char commit SHAs for both BlueV3-onnx and
-    RenikudPlus (zero floating main/master/HEAD URLs).
-  * Required shared packs (`bluetts-int8`, `bluetts-fp32`, `bluetts-hebrew`,
-    `bluetts-cloner`) with all core graphs, permissive `polyg2p_data/` files,
-    `renikud/model_int8.onnx`, and `reference_encoder.onnx`.
-  * ZERO CC-BY-SA contamination: explicitly rejects `de.lex`, `it.lex`,
-    `sefaria_pointed_lk.py`, `homograph_lk.py`, or any `cc-by-sa` licence string.
-  * Exactly 15 built-in 44.1 kHz voices, safe IDs, 64-hex SHA-256s, positive
-    byte sizes, HTTPS URLs, and clear OpenRAIL-M / CC-BY-4.0 licence disclosures.
+Verifies security, pin-integrity, zero CC-BY-SA contamination, and licences.
 """
-import json
-import re
+from __future__ import annotations
+
+from pathlib import Path
 import sys
 
-HEX64 = re.compile(r"^[0-9a-f]{64}$")
-HEX40 = re.compile(r"^[0-9a-f]{40}$")
-FLOATING_REFS = ("/resolve/main/", "/resolve/master/", "/resolve/HEAD/")
+sys.dont_write_bytecode = True
+
+_BUILD_DIR = str(Path(__file__).resolve().parent)
+if _BUILD_DIR not in sys.path:
+    sys.path.insert(0, _BUILD_DIR)
+
+from catalog_check_lib import (  # noqa: E402
+    HEX40,
+    check_file_entry,
+    emit_problems,
+    is_safe_segment,
+    load_catalog_json,
+)
 
 FORBIDDEN_CC_BY_SA_FILES = {
     "de.lex",
@@ -58,64 +60,32 @@ EXPECTED_VOICES = {
 }
 
 
-def is_safe_segment(value: str) -> bool:
-    return (
-        isinstance(value, str)
-        and bool(value)
-        and len(value) <= 128
-        and value == value.strip()
-        and not value.startswith(".")
-        and all(c.isalnum() or c in "_-." for c in value)
+def check_bluetts_file(
+    owner: str,
+    f: object,
+    problems: list[str],
+    *,
+    expected_name: str | None = None,
+    allow_subdir: bool = False,
+) -> str:
+    name = check_file_entry(
+        owner, f, problems, expected_name=expected_name, allow_subdir=allow_subdir
     )
-
-
-def is_safe_relpath(value: str) -> bool:
-    if not isinstance(value, str) or not value or value.startswith("/") or "\\" in value:
-        return False
-    parts = value.split("/")
-    return 1 <= len(parts) <= 3 and all(is_safe_segment(p) and p not in (".", "..") for p in parts)
-
-
-def check_file_entry(owner: str, f: dict, problems: list[str], expected_name: str | None = None, allow_subdir: bool = False) -> None:
     if not isinstance(f, dict):
-        problems.append(f"{owner}: file entry must be an object")
-        return
-
-    name = f.get("name") or "(no name)"
-    ok_name = is_safe_relpath(name) if allow_subdir else is_safe_segment(name)
-    if name == "(no name)" or not ok_name:
-        problems.append(f"{owner}/{name}: unsafe file name")
+        return name
 
     base = name.rsplit("/", 1)[-1].lower()
     if base in FORBIDDEN_CC_BY_SA_FILES:
-        problems.append(f"{owner}/{name}: forbidden CC-BY-SA file {base!r} must never appear in bluetts-voices.json")
-
-    if expected_name is not None and name != expected_name:
-        problems.append(f"{owner}/{name}: expected file name {expected_name!r}")
-
-    if not HEX64.match((f.get("sha256") or "").lower()):
-        problems.append(f"{owner}/{name}: missing or invalid sha256")
+        problems.append(
+            f"{owner}/{name}: forbidden CC-BY-SA file {base!r} must never appear in bluetts-voices.json"
+        )
 
     url = f.get("url") or ""
-    if not isinstance(url, str) or not url.startswith("https://"):
-        problems.append(f"{owner}/{name}: non-https url")
-    for ref in FLOATING_REFS:
-        if ref in url:
-            problems.append(f"{owner}/{name}: url points at floating {ref} instead of pinned commit")
-    if "/polyg2p_data/" in url and "/polyg2p_data_nolex/" not in url:
-        problems.append(f"{owner}/{name}: url must fetch from polyg2p_data_nolex/ (not CC-BY-SA polyg2p_data/)")
-
-    for mirror in f.get("mirrors") or []:
-        if not isinstance(mirror, str) or not mirror.startswith("https://"):
-            problems.append(f"{owner}/{name}: non-https mirror url {mirror!r}")
-        else:
-            for ref in FLOATING_REFS:
-                if ref in mirror:
-                    problems.append(f"{owner}/{name}: mirror points at floating {ref}")
-
-    size = f.get("bytes")
-    if not isinstance(size, int) or size <= 0:
-        problems.append(f"{owner}/{name}: invalid byte size {size!r}")
+    if isinstance(url, str) and "/polyg2p_data/" in url and "/polyg2p_data_nolex/" not in url:
+        problems.append(
+            f"{owner}/{name}: url must fetch from polyg2p_data_nolex/ (not CC-BY-SA polyg2p_data/)"
+        )
+    return name
 
 
 def main() -> int:
@@ -124,16 +94,9 @@ def main() -> int:
         return 2
 
     path = sys.argv[1]
-    try:
-        raw_text = open(path, encoding="utf-8").read()
-        doc = json.loads(raw_text)
-    except Exception as e:
-        sys.stderr.write(f"{path} is not readable JSON: {e}\n")
-        return 1
-
-    if not isinstance(doc, dict):
-        sys.stderr.write(f"{path}: root must be a JSON object\n")
-        return 1
+    doc, raw_text, rc = load_catalog_json(path)
+    if doc is None:
+        return rc
 
     problems: list[str] = []
 
@@ -168,15 +131,16 @@ def main() -> int:
         if not (lic.get("name") or "").strip():
             problems.append(f"sharedDependencies[{dep_id!r}]: states no licence")
         if dep_id in ("bluetts-int8", "bluetts-fp32") and "openrail" not in (lic.get("name") or "").lower():
-            problems.append(f"sharedDependencies[{dep_id!r}]: must disclose BigScience OpenRAIL-M vocoder licence")
+            problems.append(
+                f"sharedDependencies[{dep_id!r}]: must disclose BigScience OpenRAIL-M vocoder licence"
+            )
         dep_files = dep.get("files") or []
         if not isinstance(dep_files, list) or not dep_files:
             problems.append(f"sharedDependencies[{dep_id!r}]: lists no files")
             continue
-        seen_names = set()
+        seen_names: set[str] = set()
         for f in dep_files:
-            check_file_entry(f"shared:{dep_id}", f, problems, allow_subdir=True)
-            fname = f.get("name") if isinstance(f, dict) else ""
+            fname = check_bluetts_file(f"shared:{dep_id}", f, problems, allow_subdir=True)
             if fname in seen_names:
                 problems.append(f"sharedDependencies[{dep_id!r}]: duplicate file {fname!r}")
             seen_names.add(fname)
@@ -187,7 +151,10 @@ def main() -> int:
 
     voices = doc.get("voices") or []
     if not isinstance(voices, list) or len(voices) != len(EXPECTED_VOICES):
-        problems.append(f"expected {len(EXPECTED_VOICES)} built-in BlueTTS voices, found {len(voices) if isinstance(voices, list) else 0}")
+        problems.append(
+            f"expected {len(EXPECTED_VOICES)} built-in BlueTTS voices, "
+            f"found {len(voices) if isinstance(voices, list) else 0}"
+        )
 
     seen_ids: set[str] = set()
     for v in voices if isinstance(voices, list) else []:
@@ -218,20 +185,17 @@ def main() -> int:
 
         files = v.get("files") or []
         if not isinstance(files, list) or len(files) != 1:
-            problems.append(f"{vid}: expected exactly 1 .json voice file, got {len(files) if isinstance(files, list) else 0}")
+            problems.append(
+                f"{vid}: expected exactly 1 .json voice file, got {len(files) if isinstance(files, list) else 0}"
+            )
         else:
-            check_file_entry(vid, files[0], problems, expected_name=f"{vid}.json")
+            check_bluetts_file(vid, files[0], problems, expected_name=f"{vid}.json")
 
     missing_voices = sorted(EXPECTED_VOICES - seen_ids)
     if missing_voices:
         problems.append(f"missing built-in BlueTTS voices: {', '.join(missing_voices)}")
 
-    if problems:
-        sys.stderr.write(f"{path}: {len(problems)} problem(s)\n")
-        for p in problems[:40]:
-            sys.stderr.write(f"  {p}\n")
-        if len(problems) > 40:
-            sys.stderr.write(f"  ... and {len(problems) - 40} more\n")
+    if emit_problems(path, problems, limit=40):
         return 1
 
     print(

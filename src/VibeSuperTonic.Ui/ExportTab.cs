@@ -1,16 +1,11 @@
-using System.Text;
-using Avalonia;
-using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Templates;
-using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using VibeSuperTonic.Core.Export;
 using VibeSuperTonic.Core.Ipc;
 using VibeSuperTonic.Core.Session;
-using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Ui.ViewModels;
 using VibeSuperTonic.Ui.Views.Export;
 
@@ -90,15 +85,8 @@ public sealed class ExportTab : UserControl
         _bitrate.SelectedIndex = ExportFormats.Bitrates.ToList().IndexOf(ExportFormats.DefaultBitrateKbps);
         UpdateFormatNote();
 
-        AutomationProperties.SetName(_text, "Text to export");
-        AutomationProperties.SetName(_status, "Export status");
-        AutomationProperties.SetName(_export, "Export audio");
-        AutomationProperties.SetName(_cancel, "Cancel export");
-        AutomationProperties.SetName(_preview, "Preview audio");
-        AutomationProperties.SetName(_stopPreview, "Stop preview");
-        AutomationProperties.SetName(_load, "Load text file");
-        AutomationProperties.SetName(_useReader, "Use the last text read");
-        AutomationProperties.SetName(_read, "Read text aloud");
+        ExportFormatPanel.SetTabAutomationNames(
+            _text, _status, _export, _cancel, _preview, _stopPreview, _load, _useReader, _read);
 
         _voice.ItemsSource = new[] { ExportViewModel.DefaultVoiceLabel };
         _voice.SelectedIndex = 0;
@@ -114,11 +102,7 @@ public sealed class ExportTab : UserControl
         {
             if (_exporting) return;
             if (_reader.Document.Length > 0) _text.Text = _reader.Document;
-            else
-            {
-                _statusSeq++;
-                _status.Text = "Nothing has been read in this window yet.";
-            }
+            else { _statusSeq++; _status.Text = "Nothing has been read in this window yet."; }
         };
 
         _read.Click += async (_, _) =>
@@ -136,21 +120,9 @@ public sealed class ExportTab : UserControl
         _preview.Click += async (_, _) => await PreviewAsync();
         _stopPreview.Click += async (_, _) => await _client.SendAsync(new Request { Verb = RequestVerb.Stop });
 
-        var topButtons = WrapRow(_load, _useReader, _read);
-        var actionButtons = WrapRow(_export, _cancel, _preview, _stopPreview);
         var formatPanel = new ExportFormatPanel(_engineFilter, _voice, _format, _bitrateLabel, _bitrate, _formatNote, _splitChapters);
-
-        Content = new ScrollViewer
-        {
-            Content = Controls.Ui.Page(
-                topButtons,
-                _text,
-                formatPanel,
-                actionButtons,
-                _progress,
-                _status,
-                Controls.Ui.Label("Speed, volume and pronunciations come from the Tune and Pronunciations tabs, as they do when reading.")),
-        };
+        Content = ExportFormatPanel.BuildTabContent(
+            _load, _useReader, _read, _text, formatPanel, _export, _cancel, _preview, _stopPreview, _progress, _status);
 
         AttachedToVisualTree += async (_, _) =>
         {
@@ -159,17 +131,6 @@ public sealed class ExportTab : UserControl
             await RefreshAsync();
         };
         DetachedFromVisualTree += (_, _) => _reader.StateChanged -= OnReaderStateChanged;
-    }
-
-    private static WrapPanel WrapRow(params Control[] controls)
-    {
-        var wrap = new WrapPanel { Orientation = Orientation.Horizontal };
-        foreach (var c in controls)
-        {
-            c.Margin = new Thickness(0, 2, 8, 2);
-            wrap.Children.Add(c);
-        }
-        return wrap;
     }
 
     private void OnReaderStateChanged(SpeechState state)
@@ -208,10 +169,7 @@ public sealed class ExportTab : UserControl
             _engineFilter.ItemsSource = engines;
             _engineFilter.SelectedItem = prevFilter is not null && engines.Contains(prevFilter) ? prevFilter : engines[0];
         }
-        finally
-        {
-            _updatingVoices = false;
-        }
+        finally { _updatingVoices = false; }
 
         PopulateVoiceItems();
     }
@@ -253,10 +211,7 @@ public sealed class ExportTab : UserControl
             _format.ItemsSource = Enum.GetValues<ExportFormat>().ToList();
             _format.SelectedIndex = keep;
         }
-        finally
-        {
-            _updatingFormats = false;
-        }
+        finally { _updatingFormats = false; }
         UpdateFormatNote();
     }
 
@@ -271,8 +226,7 @@ public sealed class ExportTab : UserControl
             : ExportViewModel.DefaultVoiceLabel;
     }
 
-    private string FormatVoiceLabel(string? id) =>
-        ExportViewModel.FormatVoiceLabel(_voices, id);
+    private string FormatVoiceLabel(string? id) => ExportViewModel.FormatVoiceLabel(_voices, id);
 
     private ExportFormat ChosenFormat => _format.SelectedItem is ExportFormat f ? f : ExportFormat.Wav;
 
@@ -322,51 +276,21 @@ public sealed class ExportTab : UserControl
         int statusSeq = ++_statusSeq;
         try
         {
-            if (file.TryGetLocalPath() is { } localPath
-                && await SnapDocumentGrant.EnsureAccessibleAsync(localPath, write: false) is { } grantError)
-            {
-                if (seq == _loadSeq && statusSeq == _statusSeq && !_exporting)
-                {
-                    _statusSeq++;
-                    _status.Text = $"Could not read {file.Name}: {grantError}";
-                }
-                return;
-            }
+            var (text, statusMsg) = await ExportFormatPanel.ReadTextFileBoundedAsync(
+                file, MaxTextFileBytes, () => seq == _loadSeq && !_exporting);
             if (seq != _loadSeq || _exporting) return;
-            await using var stream = await file.OpenReadAsync();
-            if (seq != _loadSeq || _exporting) return;
-            if (stream.CanSeek && stream.Length > MaxTextFileBytes)
+
+            if (text is not null)
             {
-                if (statusSeq == _statusSeq)
-                {
-                    _statusSeq++;
-                    _status.Text = $"{file.Name} is larger than {MaxTextFileBytes / (1024 * 1024)} MB; split it first.";
-                }
-                return;
+                _text.Text = text;
+                _statusSeq++;
+                _status.Text = statusMsg;
             }
-            using var bounded = new BoundedReadStream(stream, MaxTextFileBytes);
-            using var reader = new StreamReader(bounded, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true);
-            var chunk = new char[65536];
-            var sb = new StringBuilder();
-            while (true)
+            else if (statusMsg is not null && statusSeq == _statusSeq)
             {
-                int n = await reader.ReadAsync(chunk, 0, chunk.Length);
-                if (seq != _loadSeq || _exporting) return;
-                if (bounded.Exceeded)
-                {
-                    if (statusSeq == _statusSeq)
-                    {
-                        _statusSeq++;
-                        _status.Text = $"{file.Name} is larger than {MaxTextFileBytes / (1024 * 1024)} MB; split it first.";
-                    }
-                    return;
-                }
-                if (n == 0) break;
-                sb.Append(chunk, 0, n);
+                _statusSeq++;
+                _status.Text = statusMsg;
             }
-            _text.Text = sb.ToString();
-            _statusSeq++;
-            _status.Text = $"Loaded {file.Name} ({sb.Length:N0} characters).";
         }
         catch (Exception ex)
         {
@@ -388,13 +312,7 @@ public sealed class ExportTab : UserControl
             _status.Text = "Nothing to preview — the text is empty.";
             return;
         }
-        if (text.Length > PreviewChars)
-        {
-            int cut = PreviewChars;
-            if (char.IsLowSurrogate(text[cut]) && char.IsHighSurrogate(text[cut - 1]))
-                cut--;
-            text = text[..cut];
-        }
+        text = ExportFormatPanel.TruncatePreviewText(text, PreviewChars);
 
         int statusSeq = ++_statusSeq;
         var reply = await _client.SendAsync(new Request
@@ -512,13 +430,7 @@ public sealed class ExportTab : UserControl
             busySet = true;
             int renderStatusSeq = ++_statusSeq;
             var ffmpeg = _ffmpeg;
-            var targetEntry = voice is not null
-                ? _voices.FirstOrDefault(v => string.Equals(v.Id, voice, StringComparison.OrdinalIgnoreCase))
-                  ?? _voices.FirstOrDefault(v => string.Equals(
-                      VoiceId.Parse(v.Id).WithSpeaker(null).ToString(),
-                      VoiceId.Parse(voice).WithSpeaker(null).ToString(),
-                      StringComparison.OrdinalIgnoreCase))
-                : _voices.FirstOrDefault(v => v.IsDefault);
+            var targetEntry = ExportFormatPanel.ResolveTargetVoiceEntry(_voices, voice);
             int fallbackRate = ResolveFallbackSampleRate(targetEntry, voice);
 
             ExportOutcome outcome = new(ExportStatus.Done, "");
@@ -526,11 +438,7 @@ public sealed class ExportTab : UserControl
 
             for (int ci = 0; ci < chapters.Count; ci++)
             {
-                if (_cancelRequested)
-                {
-                    outcome = new ExportOutcome(ExportStatus.Cancelled, "cancelled");
-                    break;
-                }
+                if (_cancelRequested) { outcome = new ExportOutcome(ExportStatus.Cancelled, "cancelled"); break; }
 
                 var chapter = chapters[ci];
                 string chapterPath = ChapterSplitter.BuildChapterPath(path, chapter.Index, chapters.Count);
@@ -581,10 +489,7 @@ public sealed class ExportTab : UserControl
                             }),
                             bitrateKbps: bitrate);
                     }
-                    finally
-                    {
-                        session.Dispose();
-                    }
+                    finally { session.Dispose(); }
                 });
 
                 if (outcome.Status != ExportStatus.Done) break;
@@ -592,32 +497,13 @@ public sealed class ExportTab : UserControl
             }
 
             _statusSeq++;
-            _status.Text = outcome.Status switch
-            {
-                ExportStatus.Done when writtenPaths.Count > 1 => $"Saved {writtenPaths.Count} chapters ({writtenPaths[0]} … {writtenPaths[^1]})",
-                ExportStatus.Done => $"Saved {path}",
-                ExportStatus.Cancelled => writtenPaths.Count > 0
-                    ? $"Cancelled after {writtenPaths.Count} chapter(s)."
-                    : "Cancelled. No file was written.",
-                _ => _busy.FromRefusal(outcome.Message) ?? $"Export failed: {outcome.Message}",
-            };
+            _status.Text = ExportFormatPanel.FormatOutcomeStatus(outcome, writtenPaths, path, _busy);
         }
-        catch (Exception ex)
-        {
-            _statusSeq++;
-            _status.Text = $"Export failed: {ex.Message}";
-        }
+        catch (Exception ex) { _statusSeq++; _status.Text = $"Export failed: {ex.Message}"; }
         finally
         {
-            if (busySet)
-            {
-                _session = null;
-                SetBusy(false);
-            }
-            else
-            {
-                _export.IsEnabled = true;
-            }
+            if (busySet) { _session = null; SetBusy(false); }
+            else _export.IsEnabled = true;
             _exporting = false;
         }
     }

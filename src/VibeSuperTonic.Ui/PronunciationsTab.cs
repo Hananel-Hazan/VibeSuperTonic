@@ -1,13 +1,7 @@
 using System.Collections.ObjectModel;
-using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
-using Avalonia;
-using Avalonia.Automation;
 using Avalonia.Controls;
-using Avalonia.Controls.Templates;
-using Avalonia.Layout;
-using Avalonia.Media;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using VibeSuperTonic.Core.Ipc;
@@ -27,6 +21,7 @@ public sealed class PronunciationsTab : UserControl
 {
     private const long MaxImportBytes = 2 * 1024 * 1024;
     private const int PreviewDebounceMs = 150;
+    private static readonly FilePickerFileType JsonType = new("Pronunciation rules") { Patterns = ["*.json"] };
 
     private readonly DaemonClient _client;
     private readonly PronunciationsViewModel _vm = new();
@@ -74,17 +69,14 @@ public sealed class PronunciationsTab : UserControl
     public PronunciationsTab(DaemonClient client)
     {
         _client = client;
-
         _previewDebounceTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(PreviewDebounceMs) };
-        _previewDebounceTimer.Tick += (_, _) =>
-        {
-            _previewDebounceTimer.Stop();
-            PreviewNow();
-        };
+        _previewDebounceTimer.Tick += (_, _) => { _previewDebounceTimer.Stop(); PreviewNow(); };
 
-        ConfigureEllipsisTemplate(_languageFilter);
-        ConfigureEllipsisTemplate(_ruleLanguage);
-        ConfigureEllipsisTemplate(_previewLanguage);
+        PronunciationsRuleEditor.ConfigureEllipsisTemplate(_languageFilter);
+        PronunciationsRuleEditor.ConfigureEllipsisTemplate(_ruleLanguage);
+        PronunciationsRuleEditor.ConfigureEllipsisTemplate(_previewLanguage);
+        PronunciationsRuleEditor.SetAutomationNames(
+            _list, _languageFilter, _match, _replace, _notes, _ruleLanguage, _sample, _previewLanguage);
 
         _list.ItemsSource = _listLabels;
         _list.SelectionChanged += (_, _) =>
@@ -103,42 +95,17 @@ public sealed class PronunciationsTab : UserControl
             ShowSelected();
         };
 
-        AutomationProperties.SetName(_list, "Pronunciation rules");
-        AutomationProperties.SetName(_languageFilter, "Filter rules by language");
-        AutomationProperties.SetName(_match, "Match: the text to replace");
-        AutomationProperties.SetName(_replace, "Replace with");
-        AutomationProperties.SetName(_notes, "Notes");
-        AutomationProperties.SetName(_ruleLanguage, "Rule language");
-        AutomationProperties.SetName(_sample, "Sample text to preview the rules on");
-        AutomationProperties.SetName(_previewLanguage, "Preview language");
-
         _languageFilter.ItemsSource = PronunciationsViewModel.BuildFilterRows();
         _languageFilter.SelectedIndex = 0;
-        _languageFilter.SelectionChanged += (_, _) =>
-        {
-            if (_loading) return;
-            WriteBack();
-            RebuildList(selectRule: _selectedIndex);
-        };
+        _languageFilter.SelectionChanged += (_, _) => { if (!_loading) { WriteBack(); RebuildList(selectRule: _selectedIndex); } };
 
         _ruleLanguage.ItemsSource = PronunciationsViewModel.BuildRuleLanguageRows();
         _ruleLanguage.SelectedIndex = 0;
-        _ruleLanguage.SelectionChanged += (_, _) =>
-        {
-            if (_loading) return;
-            WriteBack();
-            RefreshLabels();
-        };
+        _ruleLanguage.SelectionChanged += (_, _) => { if (!_loading) { WriteBack(); RefreshLabels(); } };
 
         _previewLanguage.ItemsSource = PronunciationsViewModel.BuildRuleLanguageRows();
         _previewLanguage.SelectedIndex = 0;
-        _previewLanguage.SelectionChanged += (_, _) =>
-        {
-            if (_loading) return;
-            // Language switch updates preview immediately without waiting for debounce.
-            _previewDebounceTimer.Stop();
-            PreviewNow();
-        };
+        _previewLanguage.SelectionChanged += (_, _) => { if (!_loading) { _previewDebounceTimer.Stop(); PreviewNow(); } };
 
         foreach (var box in new[] { _match, _replace, _notes })
         {
@@ -154,85 +121,24 @@ public sealed class PronunciationsTab : UserControl
         foreach (var check in new[] { _wholeWord, _caseSensitive, _ruleEnabled })
             check.IsCheckedChanged += (_, _) => { WriteBack(); RefreshLabels(); };
 
-        _enabledAll.IsCheckedChanged += (_, _) =>
-        {
-            if (_loading) return;
-            _edits.Edited();
-            _previewDirty = true;
-            SchedulePreviewDebounced();
-        };
-        _sample.TextChanged += (_, _) =>
-        {
-            if (_loading) return;
-            SchedulePreviewDebounced();
-        };
+        _enabledAll.IsCheckedChanged += (_, _) => { if (!_loading) { _edits.Edited(); _previewDirty = true; SchedulePreviewDebounced(); } };
+        _sample.TextChanged += (_, _) => { if (!_loading) SchedulePreviewDebounced(); };
 
-        var add = new Button { Content = "Add" };
-        add.Click += (_, _) => Add();
-        var remove = new Button { Content = "Remove" };
-        remove.Click += (_, _) => Remove();
-        var save = new Button { Content = "Save" };
-        save.Click += async (_, _) => await SaveAsync();
-        var revert = new Button { Content = "Revert" };
-        revert.Click += async (_, _) => await RefreshAsync(force: true);
-        var import = new Button { Content = "Import…" };
-        import.Click += async (_, _) => await ImportAsync();
-        var export = new Button { Content = "Export…" };
-        export.Click += async (_, _) => await ExportAsync();
-
-        var filterRow = WrapRow(
-            _enabledAll,
-            new TextBlock { Text = "Show:", VerticalAlignment = VerticalAlignment.Center },
-            _languageFilter);
-
-        var buttonRow = WrapRow(add, remove, save, revert, import, export);
-
-        var tryItRow = WrapRow(
-            new TextBlock { Text = "Try it", FontWeight = FontWeight.SemiBold, VerticalAlignment = VerticalAlignment.Center },
-            new TextBlock { Text = "Language:", VerticalAlignment = VerticalAlignment.Center, Opacity = 0.7 },
-            _previewLanguage);
+        var add = new Button { Content = "Add" }; add.Click += (_, _) => Add();
+        var remove = new Button { Content = "Remove" }; remove.Click += (_, _) => Remove();
+        var save = new Button { Content = "Save" }; save.Click += async (_, _) => await SaveAsync();
+        var revert = new Button { Content = "Revert" }; revert.Click += async (_, _) => await RefreshAsync(force: true);
+        var import = new Button { Content = "Import…" }; import.Click += async (_, _) => await ImportAsync();
+        var export = new Button { Content = "Export…" }; export.Click += async (_, _) => await ExportAsync();
 
         var ruleEditor = new PronunciationsRuleEditor(
             _match, _replace, _ruleLanguage, _notes, _ruleEnabled, _wholeWord, _caseSensitive);
-
-        Content = new ScrollViewer
-        {
-            Content = Controls.Ui.Page(
-                Controls.Ui.Label("Saved to data/pronunciations.json and applied from the next utterance, "
-                       + "never the one in flight."),
-                filterRow,
-                _list,
-                buttonRow,
-                ruleEditor,
-                _status,
-                new Separator(),
-                tryItRow,
-                _sample,
-                _preview),
-        };
+        Content = PronunciationsRuleEditor.BuildPageContent(
+            _enabledAll, _languageFilter, _list, ruleEditor, _status, _sample, _previewLanguage, _preview,
+            add, remove, save, revert, import, export);
 
         AttachedToVisualTree += async (_, _) => await RefreshAsync();
         DetachedFromVisualTree += (_, _) => _previewDebounceTimer.Stop();
-    }
-
-    private static void ConfigureEllipsisTemplate(ComboBox box)
-    {
-        box.ItemTemplate = new FuncDataTemplate<PickerRow>((r, _) => new TextBlock
-        {
-            Text = r?.Label ?? "",
-            TextTrimming = TextTrimming.CharacterEllipsis,
-        });
-    }
-
-    private static WrapPanel WrapRow(params Control[] controls)
-    {
-        var wrap = new WrapPanel { Orientation = Orientation.Horizontal };
-        foreach (var c in controls)
-        {
-            c.Margin = new Thickness(0, 2, 10, 2);
-            wrap.Children.Add(c);
-        }
-        return wrap;
     }
 
     public Task RefreshAsync() => RefreshAsync(force: false);
@@ -279,10 +185,7 @@ public sealed class PronunciationsTab : UserControl
             }
 
             JsonObject loaded;
-            try
-            {
-                loaded = await SettingsStore.ReadAsync(path, lease.Token);
-            }
+            try { loaded = await SettingsStore.ReadAsync(path, lease.Token); }
             catch (OperationCanceledException) { return; }
             catch (Exception ex)
             {
@@ -294,7 +197,6 @@ public sealed class PronunciationsTab : UserControl
                 _path = null;
                 return;
             }
-
             if (!_vm.Gate.IsCurrent(lease.Sequence)) return;
 
             _path = path;
@@ -319,32 +221,20 @@ public sealed class PronunciationsTab : UserControl
                     RebuildList(selectRule: _rules.Count > 0 ? 0 : -1);
                     _previewDirty = true;
                 }
-                finally
-                {
-                    _loading = false;
-                }
+                finally { _loading = false; }
             });
 
             if (force || statusSeq == _statusSeq)
             {
                 _statusSeq++;
-                _status.Text = filled
-                    ? $"{_rules.Count} rule{(_rules.Count == 1 ? "" : "s")} in {_path}"
-                      + (c is { DataDirWritable: false } ? " — this data directory is NOT writable, so a save will fail" : "")
-                    : $"{_rules.Count} rule{(_rules.Count == 1 ? "" : "s")}, and these are YOUR unsaved edits "
-                      + $"rather than what is in {_path}. Save keeps them; Revert discards them.";
+                _status.Text = PronunciationsIoHelper.FormatLoadedStatus(_rules.Count, _path, c, filled);
             }
 
             _previewDebounceTimer.Stop();
             PreviewNow();
         }
-        catch (OperationCanceledException)
-        {
-        }
-        finally
-        {
-            if (force) _vm.Gate.EndProtected(lease.Sequence);
-        }
+        catch (OperationCanceledException) { }
+        finally { if (force) _vm.Gate.EndProtected(lease.Sequence); }
     }
 
     private async Task SaveAsync()
@@ -353,12 +243,7 @@ public sealed class PronunciationsTab : UserControl
         RefreshLabels();
         var lease = _vm.Gate.Begin(protect: true);
         int statusSeq = ++_statusSeq;
-        if (_path is null)
-        {
-            _vm.Gate.EndProtected(lease.Sequence);
-            _status.Text = "nothing to save to.";
-            return;
-        }
+        if (_path is null) { _vm.Gate.EndProtected(lease.Sequence); _status.Text = "nothing to save to."; return; }
 
         bool enabledSnapshot = _enabledAll.IsChecked == true;
         var rulesSnapshot = _rules.Select(r => (JsonNode)r.DeepClone()).ToArray();
@@ -374,12 +259,7 @@ public sealed class PronunciationsTab : UserControl
                 return true;
             }, stampSchema: false);
         }
-        catch (Exception ex)
-        {
-            _vm.Gate.EndProtected(lease.Sequence);
-            _status.Text = $"could not write {_path}: {ex.Message}";
-            return;
-        }
+        catch (Exception ex) { _vm.Gate.EndProtected(lease.Sequence); _status.Text = $"could not write {_path}: {ex.Message}"; return; }
 
         _edits.Saved();
         try
@@ -389,20 +269,11 @@ public sealed class PronunciationsTab : UserControl
 
             var config = await _client.SendAsync(new Request { Verb = RequestVerb.Config }, lease.Token);
             if (!_vm.Gate.IsCurrent(lease.Sequence) || statusSeq != _statusSeq) return;
-            _status.Text = config?.Config is { } c
-                ? $"saved. The daemon loaded {c.RuleCount} rule{(c.RuleCount == 1 ? "" : "s")}, "
-                  + (c.RulesEnabled ? "applied." : "currently disabled.")
-                  + (c.Notes.Count > 0 ? " " + string.Join(" ", c.Notes) : "")
-                : "saved.";
+            _status.Text = PronunciationsIoHelper.FormatSavedStatus(config?.Config);
         }
         catch (OperationCanceledException) { }
-        finally
-        {
-            _vm.Gate.EndProtected(lease.Sequence);
-        }
+        finally { _vm.Gate.EndProtected(lease.Sequence); }
     }
-
-    private static readonly FilePickerFileType JsonType = new("Pronunciation rules") { Patterns = ["*.json"] };
 
     private async Task ExportAsync()
     {
@@ -428,8 +299,7 @@ public sealed class PronunciationsTab : UserControl
             if (localPath is not null
                 && await SnapDocumentGrant.EnsureAccessibleAsync(localPath, write: true) is { } grantError)
             {
-                if (statusSeq == _statusSeq)
-                    _status.Text = $"could not export to {display}: {grantError}";
+                if (statusSeq == _statusSeq) _status.Text = $"could not export to {display}: {grantError}";
                 return;
             }
             await using var stream = await openWrite();
@@ -437,8 +307,7 @@ public sealed class PronunciationsTab : UserControl
         }
         catch (Exception ex)
         {
-            if (statusSeq == _statusSeq)
-                _status.Text = $"could not export to {display}: {ex.Message}";
+            if (statusSeq == _statusSeq) _status.Text = $"could not export to {display}: {ex.Message}";
         }
     }
 
@@ -449,18 +318,9 @@ public sealed class PronunciationsTab : UserControl
     {
         WriteBack();
         RefreshLabels();
-        var toExport = RulesMatchingCurrentFilter().ToList();
-        int exportedCount = toExport.Count;
-        var root = new JsonObject
-        {
-            ["Enabled"] = JsonValue.Create(_enabledAll.IsChecked == true),
-            ["Rules"] = new JsonArray(toExport.Select(r => (JsonNode)r.DeepClone()).ToArray()),
-        };
-
-        if (stream.CanSeek) stream.SetLength(0);
-        await using var writer = new StreamWriter(stream, new UTF8Encoding(false), leaveOpen: true);
-        await writer.WriteAsync(root.ToJsonString(SettingsFile.Pretty) + "\n");
-        await writer.FlushAsync();
+        var (json, exportedCount) = PronunciationsIoHelper.BuildExportJson(
+            _enabledAll.IsChecked == true, RulesMatchingCurrentFilter());
+        await PronunciationsIoHelper.WriteExportStreamAsync(stream, json);
         if (statusSeq != _statusSeq) return;
         _status.Text = $"exported {exportedCount} rule{(exportedCount == 1 ? "" : "s")} to {displayName}";
     }
@@ -514,31 +374,14 @@ public sealed class PronunciationsTab : UserControl
 
     private async Task ImportFromStreamCoreAsync(Stream stream, string displayName, long seq)
     {
-        if (stream.CanSeek && stream.Length > MaxImportBytes)
+        var (text, error) = await PronunciationsIoHelper.ReadBoundedStreamTextAsync(
+            stream, displayName, MaxImportBytes, () => _vm.Gate.IsCurrent(seq));
+        if (error is not null)
         {
-            _status.Text = $"{displayName} could not be read: file is larger than {MaxImportBytes / (1024 * 1024)} MB.";
+            if (_vm.Gate.IsCurrent(seq)) _status.Text = error;
             return;
         }
-        using var bounded = new MemoryStream();
-        byte[] buffer = new byte[16 * 1024];
-        long total = 0;
-        int read;
-        while ((read = await stream.ReadAsync(buffer)) > 0)
-        {
-            total += read;
-            if (total > MaxImportBytes)
-            {
-                if (_vm.Gate.IsCurrent(seq))
-                    _status.Text = $"{displayName} could not be read: file is larger than {MaxImportBytes / (1024 * 1024)} MB.";
-                return;
-            }
-            bounded.Write(buffer, 0, read);
-        }
-        if (!_vm.Gate.IsCurrent(seq)) return;
-        bounded.Position = 0;
-        using var reader = new StreamReader(bounded, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
-        string text = await reader.ReadToEndAsync();
-        if (!_vm.Gate.IsCurrent(seq)) return;
+        if (text is null || !_vm.Gate.IsCurrent(seq)) return;
         ImportFromJsonText(text, displayName);
     }
 
@@ -563,21 +406,8 @@ public sealed class PronunciationsTab : UserControl
     {
         _vm.Gate.Begin();
         _statusSeq++;
-        JsonArray? incoming;
-        try
-        {
-            if (string.IsNullOrWhiteSpace(text))
-            {
-                _status.Text = $"{displayName} has no \"Rules\" list, so nothing was imported.";
-                return;
-            }
-            var parsed = JsonNode.Parse(text, documentOptions: SettingsFile.Lenient) as JsonObject
-                ?? throw new InvalidDataException($"{displayName} is not a JSON object.");
-            incoming = parsed["Rules"] as JsonArray;
-        }
-        catch (Exception ex) { _status.Text = $"{displayName} could not be read: {ex.Message}"; return; }
-
-        if (incoming is null) { _status.Text = $"{displayName} has no \"Rules\" list, so nothing was imported."; return; }
+        var (incoming, parseError) = PronunciationsIoHelper.ParseImportedRules(text, displayName);
+        if (incoming is null) { _status.Text = parseError; return; }
 
         WriteBack();
         RefreshLabels();
@@ -596,37 +426,11 @@ public sealed class PronunciationsTab : UserControl
             RebuildList(selectRule: _rules.Count - fresh.Count);
             PreviewNow();
         }
-        _status.Text = $"imported {fresh.Count} rule{(fresh.Count == 1 ? "" : "s")} from {displayName}"
-            + (bad > 0 ? $"; skipped {bad} invalid rule{(bad == 1 ? "" : "s")}" : "")
-            + (fresh.Count > 0 ? ". Not saved yet: Save keeps them, Revert drops them." : ".");
+        _status.Text = PronunciationsIoHelper.FormatImportStatus(fresh.Count, bad, displayName);
     }
 
-    private void EnsureLanguageOptionsForLoadedRules()
-    {
-        var extras = _rules
-            .Select(PronunciationRuleImport.SafeLanguage)
-            .Where(l => l.Length > 0)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
-
-        string curFilter = SelectedFilter();
-        var filterRows = PronunciationsViewModel.BuildFilterRows(extras);
-        _languageFilter.ItemsSource = filterRows;
-        _languageFilter.SelectedItem = filterRows.FirstOrDefault(r =>
-            string.Equals(r.Value, curFilter, StringComparison.OrdinalIgnoreCase)) ?? filterRows[0];
-
-        string curRuleLang = (_ruleLanguage.SelectedItem as PickerRow)?.Value ?? "";
-        var ruleRows = PronunciationsViewModel.BuildRuleLanguageRows(extras);
-        _ruleLanguage.ItemsSource = ruleRows;
-        _ruleLanguage.SelectedItem = ruleRows.FirstOrDefault(r =>
-            string.Equals(r.Value, curRuleLang, StringComparison.OrdinalIgnoreCase)) ?? ruleRows[0];
-
-        string curPreview = (_previewLanguage.SelectedItem as PickerRow)?.Value ?? "";
-        var previewRows = PronunciationsViewModel.BuildRuleLanguageRows(extras);
-        _previewLanguage.ItemsSource = previewRows;
-        _previewLanguage.SelectedItem = previewRows.FirstOrDefault(r =>
-            string.Equals(r.Value, curPreview, StringComparison.OrdinalIgnoreCase)) ?? previewRows[0];
-    }
+    private void EnsureLanguageOptionsForLoadedRules() =>
+        PronunciationsRuleEditor.EnsureLanguageOptions(_rules, _languageFilter, _ruleLanguage, _previewLanguage);
 
     private string SelectedFilter() => (_languageFilter.SelectedItem as PickerRow)?.Value ?? "";
 
@@ -637,14 +441,10 @@ public sealed class PronunciationsTab : UserControl
     }
 
     private int RuleIndexFromVisible(int visibleIndex) =>
-        visibleIndex >= 0 && visibleIndex < _visibleRuleIndices.Count
-            ? _visibleRuleIndices[visibleIndex]
-            : -1;
+        visibleIndex >= 0 && visibleIndex < _visibleRuleIndices.Count ? _visibleRuleIndices[visibleIndex] : -1;
 
     private int CurrentRuleIndex() =>
-        _selectedIndex >= 0 && _selectedIndex < _rules.Count
-            ? _selectedIndex
-            : RuleIndexFromVisible(_list.SelectedIndex);
+        _selectedIndex >= 0 && _selectedIndex < _rules.Count ? _selectedIndex : RuleIndexFromVisible(_list.SelectedIndex);
 
     private void Add()
     {
@@ -652,16 +452,11 @@ public sealed class PronunciationsTab : UserControl
         RefreshLabels();
         var newRule = new JsonObject
         {
-            ["Enabled"] = true,
-            ["Match"] = "",
-            ["Replace"] = "",
-            ["WholeWord"] = true,
-            ["CaseSensitive"] = true,
-            ["Notes"] = "",
+            ["Enabled"] = true, ["Match"] = "", ["Replace"] = "",
+            ["WholeWord"] = true, ["CaseSensitive"] = true, ["Notes"] = "",
         };
         string filter = SelectedFilter();
-        if (filter.Length > 0 && filter != "*")
-            newRule["Language"] = filter;
+        if (filter.Length > 0 && filter != "*") newRule["Language"] = filter;
 
         _rules.Add(newRule);
         _edits.Edited();
@@ -686,14 +481,12 @@ public sealed class PronunciationsTab : UserControl
 
     private void RefreshLabels()
     {
-        if (_rebuilding) return;
-        UpdateLabelAtRule(CurrentRuleIndex());
+        if (!_rebuilding) UpdateLabelAtRule(CurrentRuleIndex());
     }
 
     private void UpdateLabelAtRule(int ruleIdx)
     {
-        if (_rebuilding) return;
-        if (ruleIdx < 0 || ruleIdx >= _rules.Count) return;
+        if (_rebuilding || ruleIdx < 0 || ruleIdx >= _rules.Count) return;
         int visIdx = _visibleRuleIndices.IndexOf(ruleIdx);
         if (visIdx < 0 || visIdx >= _listLabels.Count) return;
         string label = PronunciationsViewModel.Describe(_rules[ruleIdx]);
@@ -707,10 +500,7 @@ public sealed class PronunciationsTab : UserControl
             if (_list.SelectedIndex != selectedVis) _list.SelectedIndex = selectedVis;
             _selectedIndex = RuleIndexFromVisible(_list.SelectedIndex);
         }
-        finally
-        {
-            _rebuilding = false;
-        }
+        finally { _rebuilding = false; }
     }
 
     private void RebuildList(int selectRule = -1, int selectVisibleFallback = -1)
@@ -719,103 +509,39 @@ public sealed class PronunciationsTab : UserControl
         _rebuilding = true;
         try
         {
-            _listLabels.Clear();
-            _visibleRuleIndices.Clear();
-            for (int i = 0; i < _rules.Count; i++)
-            {
-                if (!PronunciationsViewModel.MatchesFilter(_rules[i], filter)) continue;
-                _visibleRuleIndices.Add(i);
-                _listLabels.Add(PronunciationsViewModel.Describe(_rules[i]));
-            }
-
-            int targetVis = selectRule >= 0 ? _visibleRuleIndices.IndexOf(selectRule) : -1;
-            if (targetVis < 0 && selectVisibleFallback >= 0 && _visibleRuleIndices.Count > 0)
-                targetVis = Math.Min(selectVisibleFallback, _visibleRuleIndices.Count - 1);
-            if (targetVis < 0 && selectRule >= 0 && _visibleRuleIndices.Count > 0)
-                targetVis = 0;
-
-            _list.SelectedIndex = targetVis;
+            _list.SelectedIndex = PronunciationsRuleEditor.PopulateVisibleRules(
+                _rules, filter, _listLabels, _visibleRuleIndices, selectRule, selectVisibleFallback);
             _selectedIndex = RuleIndexFromVisible(_list.SelectedIndex);
         }
-        finally
-        {
-            _rebuilding = false;
-        }
+        finally { _rebuilding = false; }
         ShowSelected();
     }
 
     private void ShowSelected()
     {
         if (_rebuilding) return;
-
         int ruleIndex = RuleIndexFromVisible(_list.SelectedIndex);
-        bool has = ruleIndex >= 0 && ruleIndex < _rules.Count;
-
+        var rule = ruleIndex >= 0 && ruleIndex < _rules.Count ? _rules[ruleIndex] : null;
         _loading = true;
         try
         {
-            var rule = has ? _rules[ruleIndex] : null;
-            _match.Text = PronunciationRuleImport.SafeString(rule, "Match");
-            _replace.Text = PronunciationRuleImport.SafeString(rule, "Replace");
-            _notes.Text = PronunciationRuleImport.SafeString(rule, "Notes");
-            _ruleEnabled.IsChecked = PronunciationRuleImport.SafeBool(rule, "Enabled", true);
-            _wholeWord.IsChecked = PronunciationRuleImport.SafeBool(rule, "WholeWord", true);
-            _caseSensitive.IsChecked = PronunciationRuleImport.SafeBool(rule, "CaseSensitive", true);
-
-            string ruleLang = PronunciationRuleImport.SafeLanguage(rule);
-            if (_ruleLanguage.ItemsSource is IReadOnlyList<PickerRow> langRows)
-            {
-                _ruleLanguage.SelectedItem = langRows.FirstOrDefault(r =>
-                    string.Equals(r.Value, ruleLang, StringComparison.OrdinalIgnoreCase)) ?? langRows[0];
-            }
-
-            foreach (var control in new Control[] { _match, _replace, _notes, _ruleLanguage, _ruleEnabled, _wholeWord, _caseSensitive })
-                control.IsEnabled = has;
+            PronunciationsRuleEditor.ShowRule(
+                rule, _match, _replace, _notes, _ruleLanguage, _ruleEnabled, _wholeWord, _caseSensitive);
         }
-        finally
-        {
-            _loading = false;
-        }
+        finally { _loading = false; }
     }
 
     private void WriteBack(int? targetIndex = null)
     {
         if (_loading) return;
-
         int index = targetIndex ?? CurrentRuleIndex();
         if (index < 0 || index >= _rules.Count) return;
 
-        var rule = _rules[index];
-        string match = _match.Text ?? "";
-        string replace = _replace.Text ?? "";
-        string notes = _notes.Text ?? "";
-        string ruleLang = (_ruleLanguage.SelectedItem as PickerRow)?.Value ?? "";
-        bool enabled = _ruleEnabled.IsChecked != false;
-        bool wholeWord = _wholeWord.IsChecked != false;
-        bool caseSensitive = _caseSensitive.IsChecked != false;
-
-        bool speechFieldsChanged =
-            match != PronunciationRuleImport.SafeString(rule, "Match")
-            || replace != PronunciationRuleImport.SafeString(rule, "Replace")
-            || !string.Equals(ruleLang, PronunciationRuleImport.SafeLanguage(rule), StringComparison.OrdinalIgnoreCase)
-            || enabled != PronunciationRuleImport.SafeBool(rule, "Enabled", true)
-            || wholeWord != PronunciationRuleImport.SafeBool(rule, "WholeWord", true)
-            || caseSensitive != PronunciationRuleImport.SafeBool(rule, "CaseSensitive", true);
-        bool notesChanged = notes != PronunciationRuleImport.SafeString(rule, "Notes");
-
-        if (!speechFieldsChanged && !notesChanged)
-            return;
+        var (speechFieldsChanged, notesChanged) = PronunciationsRuleEditor.ApplyRuleEdits(
+            _rules[index], _match, _replace, _notes, _ruleLanguage, _ruleEnabled, _wholeWord, _caseSensitive);
+        if (!speechFieldsChanged && !notesChanged) return;
 
         _edits.Edited();
-        rule["Match"] = match;
-        rule["Replace"] = replace;
-        rule["Notes"] = notes;
-        if (ruleLang.Length == 0) rule.Remove("Language");
-        else rule["Language"] = ruleLang;
-        rule["Enabled"] = enabled;
-        rule["WholeWord"] = wholeWord;
-        rule["CaseSensitive"] = caseSensitive;
-
         if (speechFieldsChanged)
         {
             _previewDirty = true;
@@ -828,22 +554,8 @@ public sealed class PronunciationsTab : UserControl
         if (_previewDirty || _cachedPreviewConfig is null)
         {
             _previewDirty = false;
-            var config = new PronunciationsConfig
-            {
-                Enabled = _enabledAll.IsChecked == true,
-                Rules = [.. _rules.Select(PronunciationsViewModel.ToRule)],
-            };
-            _cachedPreviewConfig = config;
-            try
-            {
-                _cachedCompiledRules = config.Rules.Select(PronunciationsConfig.Compile).ToList();
-                _cachedCompileError = null;
-            }
-            catch (Exception ex)
-            {
-                _cachedCompiledRules = null;
-                _cachedCompileError = ex.Message;
-            }
+            (_cachedPreviewConfig, _cachedCompiledRules, _cachedCompileError) =
+                PronunciationsIoHelper.CompilePreview(_enabledAll.IsChecked == true, _rules);
         }
 
         if (_cachedCompileError is not null || _cachedCompiledRules is null || _cachedPreviewConfig is null)
@@ -859,9 +571,6 @@ public sealed class PronunciationsTab : UserControl
             _preview.Text = PronunciationsViewModel.ComputePreview(
                 _cachedPreviewConfig, _cachedCompiledRules, before, previewLang, _textCleanup);
         }
-        catch (Exception ex)
-        {
-            _preview.Text = $"cannot apply yet: {ex.Message}";
-        }
+        catch (Exception ex) { _preview.Text = $"cannot apply yet: {ex.Message}"; }
     }
 }

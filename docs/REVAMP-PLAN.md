@@ -251,7 +251,13 @@ The following runtime checks cannot execute on Linux and must be verified on Win
 
 ---
 
-### Phase 4 — God-Class Decomposition & Build / Packaging / CI Consolidation
+### Phase 4 — God-Class Decomposition & Build / Packaging / CI Consolidation — COMPLETED (2026-12-31)
+
+> **Status: COMPLETED (2026-12-31).**
+> - **Daemon decomposition (all files ≤ 585 LOC):** `EngineRegistry.cs` (510, preserving non-partial + zero `PiperCalibrationManager`/`_calibration` tokens) + `EngineSlotManager.cs` (577, unified `AcquireOrLoadSlot`) + `MemoryBudgetManager.cs` (526) + `EngineProviderContracts.cs`/`SupertonicEngineProvider.cs`/`PiperEngineProvider.cs`; `HostConfig.cs` (102) + `LinuxSettings.cs` + `SettingsStore.cs` (457) + `LanguageRouter.cs` (522); `DaemonServer.cs` (378) + `IpcListener.cs` + `EventBroadcaster.cs` + `UtteranceCoordinator.cs` + `RenderService.cs` + `VoiceCatalogService.cs` + `BenchmarkService.cs` + `DaemonStatusService.cs` (deleted `DaemonServer.Voices.cs` & `.Render.cs`).
+> - **`Ctl` modularization & `Ui` coordinator tightening:** `Ctl` (`Program.cs` 280, `DaemonClient.cs` 177 with `/dev/null` detached autostart & zero pipes, `StreamRunners.cs` 380, `Formatters.cs` 274, isolated `VibeSuperTonic.Ctl.Tests`); `Ui` coordinators (`TuneTab` 574, `PronunciationsTab` 576, `VoicesTab` 494, `ReaderTab` 496, `ExportTab` 542 — all ≤ 580 LOC while preserving `Ui.Tests` reflection seams).
+> - **Build, packaging & CI consolidation:** `<VstOrtVersion>1.22.1</VstOrtVersion>`, `Microsoft_AI_DirectML_SkipDebugLayerCopy` + `VstRemoveDirectMlDebug*` targets, `build/catalogs.txt`, platform-neutral `build/LICENSE-MODELS.txt`, `build/catalog_check_lib.py` + `sys.dont_write_bytecode = True` (0 `__pycache__`), `build/PeInspect.psm1`, `build/gpu-installer-common.sh`, `pack-appimage.sh` sourcing `check-composed-tree.sh`, hardened `pack-zip.ps1` (`-IncludeTestHarness`, clean publish dirs, no Supertonic pre-dirs) & read-only `check-zip-tree.ps1`, AUR `0.4.0` sync + `build/check-version-sync.sh`, `.github/workflows/build.yml` ffmpeg cache & `flathub.yml` manifest/catalog triggers.
+> - **Gate 1:** `3,354 / 3,354` Linux tests passed (`Core.Tests` 2,337, `Ctl.Tests` 12, `Daemon.Tests` 625, `SpeechD.Tests` 162, `Ui.Tests` 218), `0` warnings, `0` failures; `VibeSuperTonic.slnx` and `VibeSuperTonic.Engine x86` Release cross-builds passed with `0` warnings; `pack-tar.sh -v 0.4.0` (65M), `pack-appimage.sh -v 0.4.0` (60M), `smoke-test.sh`, `check-speechd-payload.sh`, `check-budgets.sh` (`vst-ctl` 7 ms, `vst-speechd` 6–7 ms), `openvino-pack-sabotage.sh`, `webgpu-pack-sabotage.sh`, `check-version-sync.sh`, and `test-catalog-check-lib.py` all PASS with zero `__pycache__`.
 
 **Goal:** Every file under ~400–600 lines with a single clear responsibility, zero drift across packaging scripts, and faster CI.
 
@@ -265,6 +271,13 @@ The following runtime checks cannot execute on Linux and must be verified on Win
    - Harden `pack-zip.ps1`: clean publish directories before `dotnet publish` (or publish to fresh `-o` staging), make `VibeSuperTonic.TestHarness` opt-in (`-IncludeTestHarness`), stop pre-creating Supertonic-only empty folders, and keep `check-zip-tree.ps1` read-only on `$staging`.
    - Extract shared `build/catalog_check_lib.py` (collapsing 4 catalog checkers), `build/PeInspect.psm1` (collapsing duplicated PE parsers), and a shared shell helper for the 3 Linux GPU installers.
    - Cache the store `ffmpeg` build in `.github/workflows/build.yml:207-213` keyed on `build/build-ffmpeg.sh` (~3 min saved per run) and add a CI version-sync check against `build/aur/PKGBUILD` and `build/winget/`.
+
+#### Windows-Only Runtime Verification Checklist (Phase 4)
+
+The following runtime checks cannot execute on Linux and must be verified on Windows / `windows-latest`:
+
+- [ ] Run PowerShell AST syntax & live packaging checks on Windows / `windows-latest`: `build/PeInspect.psm1`, `build/pack-zip.ps1` (both default without `-IncludeTestHarness` and with `-IncludeTestHarness`), `build/check-zip-tree.ps1` (verifying `$staging` stays strictly read-only, zero `DirectML.Debug.dll`/`.pdb`, zero `models\onnx` pre-dirs, platform-neutral `LICENSE-MODELS.txt`), and `build/build-polyg2p.ps1`.
+- [ ] Verify CI `.github/workflows/build.yml` ffmpeg cache restore & miss rebuild behavior and `windows-latest` Release ZIP (`0.4.0`).
 
 ---
 

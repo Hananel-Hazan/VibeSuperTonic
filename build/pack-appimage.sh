@@ -97,46 +97,14 @@ out="$root/dist/VibeSuperTonic-$version-x86_64.AppImage"
 # --------------------------------------------------------------- preconditions
 step "Checking the composed tree…"
 
-[[ -d "$staging" ]] || die "no composed tree at $staging.
-       Run build/pack-tar.sh first — this script packages what that one composed
-       and deliberately publishes nothing itself."
-
 for tool in mksquashfs curl sha256sum; do
     command -v "$tool" >/dev/null 2>&1 || die "$tool is required and was not found.
        squashfs-tools provides mksquashfs."
 done
 
-# ASSERTION 1, inherited and re-asked of THIS tree. pack-tar.sh asserts the four
-# binaries agree before it archives; asking again here is what catches the
-# sequence that actually happens — a tarball built yesterday, a rebuild since,
-# and an AppImage packaged from whatever is on disk now.
-for binary in vibesupertonicd vibesupertonic-ui vst-ctl vst-speechd; do
-    [[ -x "$staging/$binary" ]] || die "$binary is missing from $staging"
-    reported="$("$staging/$binary" --version 2>/dev/null | tr -d '[:space:]' || true)"
-    [[ "$reported" == "$version" ]] || die "$binary in the composed tree reports ${reported:-nothing}, not $version.
-       The tree is from another build. Re-run build/pack-tar.sh -v $version."
-done
-info "all four binaries report $version"
-
-# ASSERTIONS 2-4, re-asked for pennies. Each caught something real once, and the
-# cost of asking again is three tests against a directory that is already there.
-[[ ! -e "$staging/vst-ctl.dll" ]] || die "vst-ctl.dll is beside vst-ctl in the composed tree —
-       PublishAot did not take effect and this would ship a managed apphost."
-ctl_bytes=$(stat -c%s "$staging/vst-ctl")
-(( ctl_bytes > 1000000 )) || die "vst-ctl is $ctl_bytes bytes; a NativeAOT build is megabytes."
-
-# find | grep -c, not `-print -quit | grep -q .`: no early-exiting consumer
-# in a pipeline (CLAUDE.md, SIGPIPE rule). Both read to the end.
-if [[ -d "$staging/models" ]] && (( $(find "$staging/models" -type f | grep -c .) > 0 )); then
-    die "the composed tree contains model files. They download on first run behind
-       the OpenRAIL-M acceptance; shipping them would make that screen a lie."
-fi
-
-if (( $(find "$staging" -name 'libonnxruntime_providers_cuda.so' | grep -c .) > 0 )); then
-    die "libonnxruntime_providers_cuda.so is in the composed tree — 330 MB that must
-       not ship. See Directory.Build.targets."
-fi
-info "native vst-ctl, no models, no CUDA provider"
+# shellcheck source=check-composed-tree.sh
+source "$root/build/check-composed-tree.sh"
+vst_check_composed_tree "$staging" "$version"
 
 # ------------------------------------------------------------------- runtime
 step "Fetching the AppImage runtime…"

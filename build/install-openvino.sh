@@ -69,6 +69,14 @@ fi
 PACK_MEMBERS_REGEX='^onnxruntime/capi/(libonnxruntime\.so\.[0-9.]+|libonnxruntime_providers_(shared|openvino)\.so|libopenvino[A-Za-z_]*\.so(\.[0-9]+)?|libtbb[A-Za-z_]*\.so(\.[0-9]+)?)$'
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+common="$here/gpu-installer-common.sh"
+if [ ! -f "$common" ]; then
+  echo "missing helper script: $common" >&2
+  exit 1
+fi
+# shellcheck source=gpu-installer-common.sh
+source "$common"
+
 install_dir="$here"
 remove=0
 assume_yes=0
@@ -88,36 +96,7 @@ done
 # Its own directory, beside runtime/cuda. Removing the pack is removing this.
 pack_dir="$install_dir/runtime/openvino"
 
-# Same rule as install-gpu.sh: the daemon decides where the pack goes, and a
-# directory with no daemon in it is legitimate as long as it is recognisably ours.
-if [ ! -f "$install_dir/vibesupertonicd" ] && [ ! -d "$install_dir/models" ] && [ ! -d "$install_dir/data" ]; then
-  echo "$install_dir has no vibesupertonicd, models/ or data/ in it, so it is not" >&2
-  echo "an install or a store. Pass --dir <directory>." >&2
-  exit 2
-fi
-
-_vst_stop_daemon() {
-  # By /proc/<pid>/exe where that identifies it, otherwise by asking the client.
-  # Never pkill -f. The daemon holds the pack's libraries open while it runs.
-  for pid in $(pgrep -x vibesupertonicd 2>/dev/null || true); do
-    if [ "$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)" = "$install_dir/vibesupertonicd" ]; then
-      echo "stopping the running daemon (pid $pid) first"
-      "$install_dir/vst-ctl" shutdown --no-start >/dev/null 2>&1 || kill "$pid" 2>/dev/null || true
-      sleep 1
-      return 0
-    fi
-  done
-
-  for ctl in "$install_dir/vst-ctl" "$HOME/.local/bin/vst-ctl"; do
-    if [ -x "$ctl" ]; then
-      if "$ctl" shutdown --no-start >/dev/null 2>&1; then
-        echo "stopped the running daemon first"
-        sleep 1
-      fi
-      return 0
-    fi
-  done
-}
+_vst_validate_install_dir "$install_dir"
 
 # ---------------------------------------------------------------- removing
 
@@ -165,10 +144,7 @@ echo "  - ONNX Runtime $ORT_VERSION with the OpenVINO provider, OpenVINO 2025.1 
 echo "    (the onnxruntime-openvino wheel, from PyPI, pinned by SHA-256)"
 echo
 
-if [ "$assume_yes" != 1 ]; then
-  read -r -p "Continue? [y/N] " answer || answer=""   # EOF (no tty): a no, said out loud
-  case "$answer" in [yY]*) ;; *) echo "nothing was downloaded."; exit 0 ;; esac
-fi
+_vst_confirm_prompt "$assume_yes"
 
 # ---------------------------------------------------------------- fetching
 
@@ -179,38 +155,9 @@ trap 'rm -rf "$staging"' EXIT
 
 wheel="$staging/ort-openvino.whl"
 echo "==> onnxruntime-openvino $ORT_VERSION"
-if command -v curl >/dev/null 2>&1; then
-  curl -fL --progress-bar -o "$wheel" "$WHEEL_URL"
-else
-  wget -q --show-progress -O "$wheel" "$WHEEL_URL"
-fi
+_vst_download_file "$WHEEL_URL" "$wheel"
 
-# VERIFY BEFORE UNPACKING. sha256sum is coreutils; python3 is the fallback so
-# the check cannot be skipped on a machine missing one tool — a skipped
-# verification reports success.
-if command -v sha256sum >/dev/null 2>&1; then
-  actual=$(sha256sum "$wheel" | cut -d' ' -f1)
-elif command -v python3 >/dev/null 2>&1; then
-  actual=$(python3 -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$wheel")
-else
-  echo "neither sha256sum nor python3 is available to verify the download." >&2
-  exit 1
-fi
-
-if [ "$actual" != "$WHEEL_SHA256" ]; then
-  rm -f "$wheel"
-  echo >&2
-  echo "The OpenVINO package does not match its pinned hash." >&2
-  echo "  expected  $WHEEL_SHA256" >&2
-  echo "  got       $actual" >&2
-  echo >&2
-  echo "Nothing has been installed and the download has been deleted. These libraries" >&2
-  echo "are loaded into the speech daemon, so this is not something to install anyway." >&2
-  echo "A corrupted or truncated download is the likely cause — try again. If it" >&2
-  echo "happens twice, do not work around it." >&2
-  exit 1
-fi
-echo "    verified against the pinned SHA-256"
+_vst_verify_sha 256 "$wheel" "$WHEEL_SHA256" "OpenVINO"
 
 # python3's zipfile when there is one: it can select by pattern and rename the
 # runtime in one step; unzip would need the names spelled out.

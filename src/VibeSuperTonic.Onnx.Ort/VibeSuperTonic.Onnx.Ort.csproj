@@ -56,7 +56,7 @@
       engine's version so every provider tracks the same upstream; see the pin
       warning in VibeSuperTonic.Engine.csproj before changing it.
     -->
-    <PackageReference Include="Microsoft.ML.OnnxRuntime.Gpu.Linux" Version="1.22.1" />
+    <PackageReference Include="Microsoft.ML.OnnxRuntime.Gpu.Linux" Version="$(VstOrtVersion)" />
   </ItemGroup>
 
   <!--

@@ -49,15 +49,44 @@ for f in "$tree"/libopenvino* "$tree"/libtbb* "$tree"/libonnxruntime_providers_o
 done
 shopt -u nullglob
 
-# 2. The installer.
+# 2. The installer and shared GPU helper.
 if [[ ! -f "$script" ]]; then
     bad "install-openvino.sh is not in the archive"
     exit 1
 fi
 [[ -x "$script" ]] || bad "install-openvino.sh is not executable"
+if [[ ! -s "$tree/gpu-installer-common.sh" ]]; then
+    bad "gpu-installer-common.sh is not in the archive"
+elif ! bash -n "$tree/gpu-installer-common.sh" 2>/dev/null; then
+    bad "gpu-installer-common.sh has invalid syntax"
+fi
 
 # 3. Version agreement, major.minor.
-managed=$(awk -F'"' '/Microsoft.ML.OnnxRuntime.Gpu.Linux" Version=/ { print $4; exit }' "$csproj")
+_resolve_ort_version() {
+    local csproj_path="$1" raw props dir val=""
+    raw=$(awk -F'"' '/Microsoft\.ML\.OnnxRuntime\.(Gpu\.Linux|DirectML)" Version=/ { print $4; exit }' "$csproj_path")
+    if [[ "$raw" == '$(VstOrtVersion)' ]]; then
+        dir="$(cd "$(dirname "$csproj_path")" 2>/dev/null && pwd || true)"
+        props=""
+        while [[ -n "$dir" ]]; do
+            if [[ -f "$dir/Directory.Build.props" ]]; then
+                props="$dir/Directory.Build.props"
+                break
+            fi
+            [[ "$dir" == "/" ]] && break
+            dir="$(dirname "$dir")"
+        done
+        [[ -z "$props" && -f "$here/../Directory.Build.props" ]] && props="$here/../Directory.Build.props"
+        if [[ -n "$props" ]]; then
+            val=$(awk '/<VstOrtVersion>/ { sub(/.*<VstOrtVersion>/, ""); sub(/<\/VstOrtVersion>.*/, ""); gsub(/[[:space:]]/, ""); print; exit }' "$props")
+        fi
+        printf '%s' "$val"
+    else
+        printf '%s' "$raw"
+    fi
+}
+
+managed=$(_resolve_ort_version "$csproj")
 native=$(awk -F'"' '/^ORT_VERSION=/ { print $2; exit }' "$script")
 [[ -n "$managed" ]] || bad "could not read the managed ONNX Runtime version from $csproj"
 [[ -n "$native" ]] || bad "install-openvino.sh has no ORT_VERSION"

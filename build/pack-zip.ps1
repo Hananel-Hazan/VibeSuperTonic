@@ -14,9 +14,13 @@
     Directory.Build.props — the single source of truth shared with the Linux
     packer, so one number produces both artifacts. Pass explicitly for a release
     run, then update Directory.Build.props to match.
+.PARAMETER IncludeTestHarness
+    Also publish and stage VibeSuperTonic.TestHarness under tools\. Off by
+    default so release ZIPs carry only runtime binaries and licences.
 #>
 param(
-    [string]$Version
+    [string]$Version,
+    [switch]$IncludeTestHarness
 )
 
 $ErrorActionPreference = 'Stop'
@@ -69,6 +73,20 @@ if ($cargoToml -match 'rev\s*=\s*"([0-9a-f]{40})"') {
     throw "build\polyg2p-ffi\Cargo.toml has no pinned 40-hex polyg2p rev"
 }
 
+# Clean publish dirs before publishing so stale files never survive from a prior run.
+$publishDirs = @(
+    "$root\src\VibeSuperTonic.Engine\bin\Release\net10.0-windows\win-x64\publish",
+    "$root\src\VibeSuperTonic.Engine\bin\Release\net10.0-windows\win-x86\publish",
+    "$root\src\VibeSuperTonic.Launcher\bin\Release\net10.0-windows\win-x64\publish",
+    "$root\src\VibeSuperTonic.RenderHost\bin\Release\net10.0-windows\win-x64\publish"
+)
+if ($IncludeTestHarness) {
+    $publishDirs += "$root\src\VibeSuperTonic.TestHarness\bin\Release\net10.0-windows\win-x64\publish"
+}
+foreach ($pubDir in $publishDirs) {
+    if (Test-Path -LiteralPath $pubDir) { Remove-Item -Recurse -Force -LiteralPath $pubDir }
+}
+
 # ------------------------------------------------------------------ build
 Step "Publishing Engine (x64) framework-dependent…"
 & dotnet publish "$root\src\VibeSuperTonic.Engine\VibeSuperTonic.Engine.csproj" `
@@ -97,21 +115,16 @@ Step "Publishing RenderHost (x64) framework-dependent…"
     --nologo --verbosity minimal | Out-Null
 if ($LASTEXITCODE) { throw "RenderHost publish failed" }
 
-# TestHarness — the System.Speech suite that drives the engine through a real
-# SAPI client. Shipped because it is the ONLY way to verify the engine on a
-# machine that is not a dev box: Phase 1's exit criterion is "the TestHarness
-# passes unchanged on Windows", and until now it was not in the ZIP at all, so
-# nobody without the source could run it.
-#
-# Framework-dependent and multi-file, for the same reason RenderHost is: SAPI
-# loads the engine INTO this process, so ONNX Runtime ends up hosted here, and a
-# self-contained single-file host crashes it. A verification harness that does
-# not have the shape of an ordinary SAPI client is not verifying much anyway.
-Step "Publishing TestHarness (x64) framework-dependent…"
-& dotnet publish "$root\src\VibeSuperTonic.TestHarness\VibeSuperTonic.TestHarness.csproj" `
-    -c Release -r win-x64 --no-self-contained `
-    --nologo --verbosity minimal | Out-Null
-if ($LASTEXITCODE) { throw "TestHarness publish failed" }
+if ($IncludeTestHarness) {
+    # Verification harness (opt-in via -IncludeTestHarness). Run AFTER the
+    # voices are registered and the models have downloaded — it drives the real
+    # engine through System.Speech.
+    Step "Publishing TestHarness (x64) framework-dependent…"
+    & dotnet publish "$root\src\VibeSuperTonic.TestHarness\VibeSuperTonic.TestHarness.csproj" `
+        -c Release -r win-x64 --no-self-contained `
+        --nologo --verbosity minimal | Out-Null
+    if ($LASTEXITCODE) { throw "TestHarness publish failed" }
+}
 
 # ----------------------------------------------------------------- compose
 Step "Composing portable folder at $staging…"
@@ -119,10 +132,11 @@ if (Test-Path $staging) { Remove-Item -Recurse -Force $staging }
 New-Item -ItemType Directory -Path $staging | Out-Null
 New-Item -ItemType Directory -Path "$staging\engine\x64" | Out-Null
 New-Item -ItemType Directory -Path "$staging\engine\x86" | Out-Null
-New-Item -ItemType Directory -Path "$staging\models\onnx" | Out-Null
-New-Item -ItemType Directory -Path "$staging\models\voice_styles" | Out-Null
+New-Item -ItemType Directory -Path "$staging\models" | Out-Null
 New-Item -ItemType Directory -Path "$staging\render" | Out-Null
-New-Item -ItemType Directory -Path "$staging\tools" | Out-Null
+if ($IncludeTestHarness) {
+    New-Item -ItemType Directory -Path "$staging\tools" | Out-Null
+}
 
 Copy-Item "$root\src\VibeSuperTonic.Launcher\bin\Release\net10.0-windows\win-x64\publish\VibeSuperTonic.exe" `
     "$staging\VibeSuperTonic.exe"
@@ -137,17 +151,16 @@ Copy-Item -LiteralPath $polyg2pLic -Destination "$staging\LICENSE-POLYG2P.txt" -
 # Out-of-process render helper (Export tab spawns render\VibeSuperTonic.RenderHost.exe)
 Copy-Item "$root\src\VibeSuperTonic.RenderHost\bin\Release\net10.0-windows\win-x64\publish\*" `
     "$staging\render\" -Recurse
-# strip .pdb and DirectML.Debug.dll to keep ZIP small and release-only (#149)
+# strip .pdb to keep ZIP small and release-only (#149); DirectML.Debug.{dll,pdb}
+# are already excluded during build/publish by Directory.Build.props / .targets.
 Get-ChildItem "$staging\engine" -Filter *.pdb -Recurse | Remove-Item -Force
-Get-ChildItem "$staging\engine" -Filter DirectML.Debug.dll -Recurse | Remove-Item -Force
 Get-ChildItem "$staging\render" -Filter *.pdb -Recurse | Remove-Item -Force
 
-# Verification harness. Run it AFTER the voices are registered and the models
-# have downloaded — it drives the real engine through System.Speech.
-Copy-Item "$root\src\VibeSuperTonic.TestHarness\bin\Release\net10.0-windows\win-x64\publish\*" `
-    "$staging\tools\" -Recurse -Force
-Get-ChildItem "$staging\tools" -Filter *.pdb -Recurse | Remove-Item -Force
-@"
+if ($IncludeTestHarness) {
+    Copy-Item "$root\src\VibeSuperTonic.TestHarness\bin\Release\net10.0-windows\win-x64\publish\*" `
+        "$staging\tools\" -Recurse -Force
+    Get-ChildItem "$staging\tools" -Filter *.pdb -Recurse | Remove-Item -Force
+    @"
 VibeSuperTonic verification harness
 ===================================
 
@@ -188,21 +201,24 @@ engine is fine and the shared code is wrong.
 
 runs the longer concurrency and recovery suite instead.
 "@ | Out-File "$staging\tools\README.txt" -Encoding utf8
+}
 Copy-Item "$root\README.md" "$staging\README.md"
 Copy-Item "$root\LICENSE"   "$staging\LICENSE.txt"
 
-# Models manifest (paths + SHA-256 hashes the Control Panel verifies/repairs
-# against). Required: it used to be copied only if present, and a ZIP without it
-# is an install whose "Repair all" can never fetch a model (review item 53).
-if (-not (Test-Path "$root\models-manifest.json")) {
-    throw "models-manifest.json not found at $root — the Status tab fetches and verifies the models against it"
+# Models manifest and voice catalogs from canonical build/catalogs.txt.
+$catalogsFile = Join-Path $PSScriptRoot "catalogs.txt"
+if (-not (Test-Path -LiteralPath $catalogsFile)) { throw "build\catalogs.txt not found at $catalogsFile" }
+$catalogNames = Get-Content -LiteralPath $catalogsFile | ForEach-Object {
+    $line = ($_ -replace '#.*$', '').Trim()
+    if ($line) { ($line -split ':', 2)[0].Trim() }
 }
-Copy-Item "$root\models-manifest.json" "$staging\models-manifest.json"
-foreach ($cat in @("piper-voices.json", "kokoro-voices.json", "phonon-voices.json", "bluetts-voices.json")) {
-    if (-not (Test-Path "$root\$cat")) {
-        throw "$cat not found at $root — required for on-demand Phonikud/Kokoro/Phonon/BlueTTS voice downloads"
+if ($catalogNames.Count -eq 0) { throw "build\catalogs.txt listed no catalogs" }
+foreach ($cat in $catalogNames) {
+    $srcCat = Join-Path $root $cat
+    if (-not (Test-Path -LiteralPath $srcCat)) {
+        throw "$cat not found at $root — required for on-demand model/voice downloads"
     }
-    Copy-Item "$root\$cat" "$staging\$cat"
+    Copy-Item -LiteralPath $srcCat -Destination (Join-Path $staging $cat) -Force
 }
 
 # Benchmark sample text (Twenty Thousand Leagues excerpt — replaceable by user)
@@ -211,40 +227,10 @@ if (Test-Path "$root\samples") {
     Copy-Item "$root\samples\*" "$staging\samples\" -Recurse
 }
 
-# A pointer for users on what they're agreeing to when models download
-@"
-The VibeSuperTonic engine code is MIT licensed. No neural voice models are
-redistributed in this ZIP archive — all models download on demand and are
-verified against pinned SHA-256 hashes.
-
-1. Supertonic (OpenRAIL-M)
-   Downloaded by VibeSuperTonic.exe on first launch from Hugging Face under
-   Supertone, Inc.'s OpenRAIL-M license:
-
-     https://huggingface.co/Supertone/supertonic-3
-
-2. Kokoro 82M (Apache-2.0 + Apache-2.0/MIT lexicons)
-   Downloaded on demand via kokoro-voices.json (onnx-community/Kokoro-82M-v1.0-
-   ONNX-timestamped, Apache-2.0). Pronunciation lexicons download on demand
-   under Apache-2.0 (hexgrad/misaki) and MIT (mozillazg/pinyin-data,
-   phrase-pinyin-data, davidluzgouveia/kanji-data).
-
-3. Phonon 31M Streaming English (Apache-2.0)
-   Downloaded on demand via phonon-voices.json (onnx-community/phonon-31m-en-ONNX
-   and gradium/phonon-voices, Apache-2.0).
-
-4. BlueTTS V3 Multilingual & Voice Cloning (MIT + OpenRAIL-M vocoder + CC BY 4.0 voices)
-   Downloaded on demand via bluetts-voices.json (notmax123/BlueV3-onnx). Acoustic
-   ONNX graphs and optional reference_encoder.onnx are MIT; vocoder.onnx is
-   BigScience OpenRAIL-M; 15 built-in voices are CC BY 4.0; polyg2p_data_nolex is
-   Apache-2.0 / BSD-2-Clause / MIT; optional RenikudPlus Hebrew G2P (model_int8.onnx)
-   is Apache-2.0 with CC BY 4.0 attribution.
-
-5. Phonikud Hebrew (MIT diacritizer + per-voice dataset licence, pure C# — zero eSpeak)
-   Downloaded on demand via piper-voices.json. The Phonikud ONNX diacritizer is
-   MIT (thewh1teagle/phonikud-onnx); individual voice weights carry their dataset
-   licence (e.g. CC BY-NC 4.0 for he_IL-shaul-phonikud), shown before download.
-"@ | Out-File "$staging\LICENSE-MODELS.txt" -Encoding utf8
+# Canonical platform-neutral model licence disclosure (zero GPL/eSpeak claims)
+$licenseModelsSrc = Join-Path $PSScriptRoot "LICENSE-MODELS.txt"
+if (-not (Test-Path -LiteralPath $licenseModelsSrc)) { throw "build\LICENSE-MODELS.txt not found at $licenseModelsSrc" }
+Copy-Item -LiteralPath $licenseModelsSrc -Destination "$staging\LICENSE-MODELS.txt" -Force
 
 # Brief plain-text install instructions for users who don't read the README
 @"
@@ -332,7 +318,7 @@ See README.md for full documentation.
 # Before the archive exists, so a failed check leaves no ZIP behind. Each
 # assertion is explained, and was sabotaged once, in check-zip-tree.ps1.
 Step "Checking the composed tree…"
-& "$PSScriptRoot\check-zip-tree.ps1" -Tree $staging -Version $Version
+& "$PSScriptRoot\check-zip-tree.ps1" -Tree $staging -Version $Version -IncludeTestHarness:$IncludeTestHarness
 
 # ----------------------------------------------------------------- zip
 Step "Creating $zipPath…"

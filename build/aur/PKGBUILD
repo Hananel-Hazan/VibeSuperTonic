@@ -10,7 +10,7 @@
 # Screen reader: vibesupertonic speechd-install
 
 pkgname=vibesupertonic-appimage
-pkgver=0.3.2
+pkgver=0.4.0
 pkgrel=1
 pkgdesc="Private, offline text to speech (TTS): reads selected text aloud; also a Speech Dispatcher voice for Orca and other screen readers"
 arch=('x86_64')
@@ -35,14 +35,15 @@ source=("VibeSuperTonic-${pkgver}-x86_64.AppImage::${url}/releases/download/v${p
         "LICENSE-${pkgver}::${_raw}/LICENSE")
 noextract=("VibeSuperTonic-${pkgver}-x86_64.AppImage")
 # SHA-256 sums pinned for v${pkgver}: the first is the release AppImage
-# (dist/VibeSuperTonic-0.3.2-x86_64.AppImage, the file uploaded to the GitHub
-# release), the rest the repository files at the tag. Each release: update all
-# five and regenerate .SRCINFO (`makepkg --printsrcinfo > .SRCINFO`).
-sha256sums=('15f898c24808462c69e3522631470dd00fa51573e41f93fd1bbf2271a593387c'
+# (dist/VibeSuperTonic-0.4.0-x86_64.AppImage, the file uploaded to the GitHub
+# release — 0000... placeholder until the 0.4.0 AppImage is built & published),
+# the rest the repository files at the tag. Each release: update all five and
+# regenerate .SRCINFO (`makepkg --printsrcinfo > .SRCINFO`).
+sha256sums=('0000000000000000000000000000000000000000000000000000000000000000'
             '27e355f8a9ccf010e3ef32e312bb62618253063e5dd4251b7f1500eae92c474d'
-            '046d684d362060793f51d9f0556e111413264d6fee935ae4623fbec9e9f6bbd7'
+            'bde96da6da47b0ef374877c78d35eb8e2e7dd3e8ff97983c30f0e97f9d668907'
             '871cadfe48d6d62e8deeb1b49017db5e04e380e35617362608cd3dfd872e7959'
-            '4f403c0b8e3a6a6a35b4a1eeb53579b31d23eb5a08e8d7c914a4a1827ec912f6')
+            'fd91a98c3dc2d8d86004d069a1933c9f1196686c22646f482ca89b5e2305c719')
 
 package() {
     # One fixed path across upgrades, so the install check never reports the

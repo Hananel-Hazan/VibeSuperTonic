@@ -3,7 +3,12 @@ using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
+using VibeSuperTonic.Core.Ipc;
+using VibeSuperTonic.Core.Models;
+using VibeSuperTonic.Core.Settings;
 using VibeSuperTonic.Core.Synthesis;
+using VibeSuperTonic.Core.Synthesis.BlueTts;
+using VibeSuperTonic.Ui.Services;
 
 namespace VibeSuperTonic.Ui.Views.Voices;
 
@@ -152,5 +157,76 @@ internal static class BlueTtsCloneDialog
         };
 
         return dialog;
+    }
+
+    public static VoiceEntry BuildHebrewPackEntry() => new(
+        Id: "bluetts:hebrew",
+        Engine: EngineCapabilities.BlueTts.Key,
+        Name: "BlueTTS Hebrew G2P (RenikudPlus)",
+        Installed: false,
+        IsDefault: false,
+        LanguageCode: "he",
+        Language: "Hebrew",
+        SampleRate: BlueTtsAssets.SampleRate,
+        Bytes: 311_605_741,
+        Licence: "Apache-2.0 (model weights) / CC BY 4.0 (G2P attribution)",
+        LicenceClass: "apache",
+        LicenceUrl: "https://huggingface.co/notmax123/RenikudPlus",
+        EstimatedRamMb: BlueTtsAssets.RenikudEstimatedRamMb);
+
+    public static bool IsAllowedCloneName(VoicesPayload? payload, string bare)
+    {
+        if (!StorePath.IsSafeVoiceId(bare)) return false;
+        string lower = bare.Trim().ToLowerInvariant();
+        if (lower is "hebrew" or "renikud" or "cloner" or "reference_encoder"
+            or "fp32" or "int8" or "bluetts-hebrew" or "bluetts-cloner" or "bluetts-fp32" or "bluetts-int8")
+            return false;
+        if (payload is { } p)
+        {
+            foreach (var v in p.Available)
+                if (string.Equals(v.Engine, EngineCapabilities.BlueTts.Key, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(VoiceId.Parse(v.Id).Bare, bare, StringComparison.OrdinalIgnoreCase))
+                    return false;
+            foreach (var v in p.Installed)
+                if (string.Equals(v.Engine, EngineCapabilities.BlueTts.Key, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(VoiceId.Parse(v.Id).Bare, bare, StringComparison.OrdinalIgnoreCase)
+                    && !(v.Name ?? "").Contains("(cloned)", StringComparison.OrdinalIgnoreCase))
+                    return false;
+        }
+        return true;
+    }
+
+    public static void UpdateActionStrip(
+        VoicesPayload payload,
+        VoiceDownloadTracker tracker,
+        WrapPanel blueTtsActions,
+        Button installBlueTtsHebrew,
+        Button cloneBlueTtsVoice,
+        TextBlock blueTtsPackStatus)
+    {
+        bool hasBlueTtsInstalled = payload.Installed.Any(v =>
+            string.Equals(v.Engine, EngineCapabilities.BlueTts.Key, StringComparison.OrdinalIgnoreCase));
+        bool hasBlueTtsAvailable = payload.Available.Any(v =>
+            string.Equals(v.Engine, EngineCapabilities.BlueTts.Key, StringComparison.OrdinalIgnoreCase));
+        bool showBlueTtsActions = hasBlueTtsInstalled || hasBlueTtsAvailable
+                                  || payload.BlueTtsHebrewInstalled is not null
+                                  || payload.BlueTtsClonerInstalled is not null;
+        blueTtsActions.IsVisible = showBlueTtsActions;
+        if (!showBlueTtsActions) return;
+
+        bool heInstalled = payload.BlueTtsHebrewInstalled == true;
+        bool clonerInstalled = payload.BlueTtsClonerInstalled == true;
+        installBlueTtsHebrew.IsVisible = !heInstalled;
+        installBlueTtsHebrew.IsEnabled = !tracker.IsActive;
+        cloneBlueTtsVoice.IsEnabled = hasBlueTtsInstalled && !tracker.IsActive;
+        ToolTip.SetTip(cloneBlueTtsVoice, hasBlueTtsInstalled
+            ? "Create a local BlueTTS voice from a clean 8-10 s WAV clip"
+            : "Download any BlueTTS voice under AVAILABLE below first to enable voice cloning");
+        blueTtsPackStatus.Text = !hasBlueTtsInstalled
+            ? (heInstalled
+                ? "BlueTTS Hebrew add-on (RenikudPlus): installed · Download any BlueTTS voice below to use Hebrew or clone a voice."
+                : "BlueTTS Hebrew add-on (RenikudPlus): not installed · Download any BlueTTS voice below to use BlueTTS or clone a voice.")
+            : $"BlueTTS Hebrew (RenikudPlus): {(heInstalled ? "installed" : "not installed")} · "
+              + $"Voice cloner: {(clonerInstalled ? "ready" : "downloads ~129 MB on first clone")}";
     }
 }

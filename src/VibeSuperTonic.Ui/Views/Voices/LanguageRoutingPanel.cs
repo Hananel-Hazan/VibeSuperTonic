@@ -225,4 +225,58 @@ internal sealed class LanguageRoutingPanel : UserControl
             TextTrimming = TextTrimming.CharacterEllipsis,
         });
     }
+
+    public static async Task<string?> SaveRoutingAsync(string settingsPath, bool autoDetect, string cyrl, string hani)
+    {
+        try
+        {
+            await SettingsStore.UpdateAsync(settingsPath, root =>
+            {
+                root.Set(SettingsSchema.AutoDetectLanguageKey, JsonValue.Create(autoDetect));
+                var scripts = root[SettingsSchema.ScriptLanguagesKey] as JsonObject ?? new JsonObject();
+                if (cyrl.Length > 0) scripts["Cyrl"] = cyrl;
+                else scripts.Remove("Cyrl");
+                if (hani.Length > 0) scripts["Hani"] = hani;
+                else scripts.Remove("Hani");
+                root.Set(SettingsSchema.ScriptLanguagesKey, scripts.Count > 0 ? scripts : null);
+                return true;
+            });
+            return null;
+        }
+        catch (Exception ex) { return $"could not write {settingsPath}: {ex.Message}"; }
+    }
+
+    public static async Task<string?> AssignLanguageVoiceAsync(string settingsPath, string lang, string voice)
+    {
+        try
+        {
+            await SettingsStore.UpdateAsync(settingsPath, root =>
+            {
+                var map = root[SettingsSchema.LanguageVoicesKey] as JsonObject ?? new JsonObject();
+                map[lang] = voice;
+                root[SettingsSchema.LanguageVoicesKey] = map;
+                return true;
+            });
+            return null;
+        }
+        catch (Exception ex) { return $"could not write {settingsPath}: {ex.Message}"; }
+    }
+
+    public static async Task<string?> ClearLanguageVoiceAsync(string settingsPath, string langKey)
+    {
+        try
+        {
+            await SettingsStore.UpdateAsync(settingsPath, root =>
+            {
+                if (root[SettingsSchema.LanguageVoicesKey] is JsonObject map)
+                {
+                    map.Remove(langKey);
+                    root.Set(SettingsSchema.LanguageVoicesKey, map.Count > 0 ? map : null);
+                }
+                return true;
+            });
+            return null;
+        }
+        catch (Exception ex) { return $"could not write {settingsPath}: {ex.Message}"; }
+    }
 }

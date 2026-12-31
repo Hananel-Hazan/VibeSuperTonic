@@ -71,7 +71,22 @@ vst_check_composed_tree() {
 
     [[ -s "$staging/polyg2p/libpolyg2p.so" ]] || die "polyg2p/libpolyg2p.so is missing from the composed tree."
     [[ -s "$staging/LICENSE-POLYG2P.txt" ]] || die "LICENSE-POLYG2P.txt is missing from the composed tree."
-    [[ -s "$staging/bluetts-voices.json" ]] || die "bluetts-voices.json is missing from the composed tree."
+    [[ -s "$staging/LICENSE-MODELS.txt" ]] || die "LICENSE-MODELS.txt is missing from the composed tree."
+    [[ -s "$staging/gpu-installer-common.sh" ]] || die "gpu-installer-common.sh is missing from the composed tree."
+
+    local build_dir cat_line cat_name cat_count=0
+    build_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    [[ -f "$build_dir/catalogs.txt" ]] || die "build/catalogs.txt is missing at $build_dir/catalogs.txt"
+    while IFS= read -r cat_line; do
+        cat_line="${cat_line%%#*}"
+        cat_line="${cat_line%$'\r'}"
+        cat_line="$(printf '%s' "$cat_line" | tr -d '[:space:]')"
+        [[ -z "$cat_line" ]] && continue
+        cat_name="${cat_line%%:*}"
+        [[ -s "$staging/$cat_name" ]] || die "$cat_name is missing from the composed tree."
+        cat_count=$((cat_count + 1))
+    done < "$build_dir/catalogs.txt"
+    (( cat_count > 0 )) || die "build/catalogs.txt listed no catalogs"
 }
 
 # The store listing. Separate from the tree checks because only the store

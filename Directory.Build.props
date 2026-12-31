@@ -42,6 +42,26 @@
     <VstVersion>0.4.0</VstVersion>
 
     <!--
+      SINGLE SOURCE OF TRUTH FOR THE ONNX RUNTIME PIN.
+      Both VibeSuperTonic.Engine.csproj (DirectML, win-x64 + win-x86) and
+      VibeSuperTonic.Onnx.Ort.csproj (Gpu.Linux) reference $(VstOrtVersion), and
+      build/pack-tar.sh + check-openvino-pack.sh + check-webgpu-pack.sh read it.
+
+      PINNED AT 1.22.1 — DO NOT BUMP WITHOUT CHECKING win-x86.
+      ORT dropped the win-x86 native runtime from the NuGet package in 1.23.0
+      (upstream microsoft/onnxruntime#26985), which leaves 32-bit SAPI hosts
+      without onnxruntime.dll.
+    -->
+    <VstOrtVersion>1.22.1</VstOrtVersion>
+
+    <!--
+      Prevent Microsoft.AI.DirectML.targets (imported via nuget.g.targets) from
+      adding DirectML.Debug.{dll,pdb} to <Content> in ordinary builds and ZIP
+      publishes. Pass -p:VstKeepDirectMlDebugInBuild=true to retain them.
+    -->
+    <Microsoft_AI_DirectML_SkipDebugLayerCopy Condition="'$(VstKeepDirectMlDebugInBuild)' != 'true'">true</Microsoft_AI_DirectML_SkipDebugLayerCopy>
+
+    <!--
       And every assembly in the tree carries it. Set here rather than per-project
       as of 2026-08-19, which REVERSES the scoping decision the daemon's csproj
       used to state: the Linux binaries stamped VstVersion, the Windows ones did

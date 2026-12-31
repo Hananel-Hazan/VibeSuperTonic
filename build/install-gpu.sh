@@ -99,6 +99,14 @@ CUDA_WHEELS=(
 )
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+common="$here/gpu-installer-common.sh"
+if [ ! -f "$common" ]; then
+  echo "missing helper script: $common" >&2
+  exit 1
+fi
+# shellcheck source=gpu-installer-common.sh
+source "$common"
+
 install_dir="$here"
 remove=0
 assume_yes=0
@@ -118,56 +126,9 @@ done
 pack_dir="$install_dir/runtime/cuda"
 
 # INSIDE the pack, not beside libonnxruntime.so.
-#
-# It used to go in the install root, which for a tarball is the directory
-# holding libonnxruntime.so — so ORT found it through that library's own
-# RUNPATH. An AppImage has no writable directory there at all: the root is a
-# read-only squashfs mount at a path that changes every start. Putting the
-# provider in the pack works for both, because the daemon re-execs itself with
-# the pack on LD_LIBRARY_PATH before ORT is touched, and ORT dlopens this
-# library by bare name.
-#
-# It also means the whole 3.1 GB lives in one directory, which is what --remove
-# always wanted to be able to say.
 provider="$pack_dir/libonnxruntime_providers_cuda.so"
 
-# WHERE THE PACK GOES is the daemon's decision, not this script's: for a tarball
-# it is the install directory, for an AppImage it is the store beside the image.
-# AppRun passes it with --dir, having asked `vibesupertonicd --print-store`.
-# So a directory with no daemon binary in it is legitimate now, as long as it is
-# recognisably ours.
-if [ ! -f "$install_dir/vibesupertonicd" ] && [ ! -d "$install_dir/models" ] && [ ! -d "$install_dir/data" ]; then
-  echo "$install_dir has no vibesupertonicd, models/ or data/ in it, so it is not" >&2
-  echo "an install or a store. Pass --dir <directory>, or run the AppImage as:" >&2
-  echo "    ./VibeSuperTonic-<version>-x86_64.AppImage gpu-install" >&2
-  exit 2
-fi
-
-_vst_stop_daemon() {
-  # By /proc/<pid>/exe where that can identify it — a tarball daemon — and
-  # otherwise by asking the client, because an AppImage daemon's exe is a path
-  # inside a mount that this script has no way to predict. Never pkill -f: the
-  # port plan records a session where that matched nothing and an old daemon
-  # answered on behalf of the build under test.
-  for pid in $(pgrep -x vibesupertonicd 2>/dev/null || true); do
-    if [ "$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)" = "$install_dir/vibesupertonicd" ]; then
-      echo "stopping the running daemon (pid $pid) first"
-      "$install_dir/vst-ctl" shutdown --no-start >/dev/null 2>&1 || kill "$pid" 2>/dev/null || true
-      sleep 1
-      return 0
-    fi
-  done
-
-  for ctl in "$install_dir/vst-ctl" "$HOME/.local/bin/vst-ctl"; do
-    if [ -x "$ctl" ]; then
-      if "$ctl" shutdown --no-start >/dev/null 2>&1; then
-        echo "stopped the running daemon first"
-        sleep 1
-      fi
-      return 0
-    fi
-  done
-}
+_vst_validate_install_dir "$install_dir" "./VibeSuperTonic-<version>-x86_64.AppImage gpu-install"
 
 # ---------------------------------------------------------------- removing
 
@@ -241,10 +202,7 @@ echo "  - ONNX Runtime $ORT_VERSION CUDA provider (330 MB, from nuget.org)"
 echo "  - CUDA runtime, cuBLAS, cuFFT, cuRAND, NVRTC and cuDNN (from PyPI)"
 echo
 
-if [ "$assume_yes" != 1 ]; then
-  read -r -p "Continue? [y/N] " answer || answer=""   # EOF (no tty): a no, said out loud
-  case "$answer" in [yY]*) ;; *) echo "nothing was downloaded."; exit 0 ;; esac
-fi
+_vst_confirm_prompt "$assume_yes"
 
 # ---------------------------------------------------------------- fetching
 
@@ -257,37 +215,9 @@ echo
 echo "==> ONNX Runtime CUDA provider $ORT_VERSION"
 nupkg="$staging/ort.nupkg"
 url="https://www.nuget.org/api/v2/package/Microsoft.ML.OnnxRuntime.Gpu.Linux/$ORT_VERSION"
-if command -v curl >/dev/null 2>&1; then
-  curl -fL --progress-bar -o "$nupkg" "$url"
-else
-  wget -q --show-progress -O "$nupkg" "$url"
-fi
+_vst_download_file "$url" "$nupkg"
 
-# VERIFY BEFORE UNPACKING, not after installing. sha512sum is coreutils;
-# python3 is already a hard requirement of this script, so the fallback costs
-# nothing and keeps the check from being skipped on a machine that happens to be
-# missing one tool. A skipped verification is worse than none: it reports
-# success.
-if command -v sha512sum >/dev/null 2>&1; then
-  actual=$(sha512sum "$nupkg" | cut -d' ' -f1)
-else
-  actual=$(python3 -c 'import hashlib,sys;print(hashlib.sha512(open(sys.argv[1],"rb").read()).hexdigest())' "$nupkg")
-fi
-
-if [ "$actual" != "$ORT_SHA512" ]; then
-  rm -f "$nupkg"
-  echo >&2
-  echo "The ONNX Runtime package does not match its pinned hash." >&2
-  echo "  expected  $ORT_SHA512" >&2
-  echo "  got       $actual" >&2
-  echo >&2
-  echo "Nothing has been installed and the download has been deleted. This library" >&2
-  echo "is loaded into the speech daemon, so it is not something to install anyway." >&2
-  echo "A corrupted or truncated download is the likely cause — try again. If it" >&2
-  echo "happens twice, do not work around it." >&2
-  exit 1
-fi
-echo "    verified against the pinned SHA-512"
+_vst_verify_sha 512 "$nupkg" "$ORT_SHA512" "ONNX Runtime"
 
 inner="runtimes/linux-x64/native/libonnxruntime_providers_cuda.so"
 if command -v unzip >/dev/null 2>&1; then

@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using Avalonia;
-using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
@@ -8,7 +7,6 @@ using Avalonia.Input.Platform;
 using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
-using Avalonia.Media.TextFormatting;
 using Avalonia.Platform.Storage;
 using VibeSuperTonic.Core.Ipc;
 using VibeSuperTonic.Core.Session;
@@ -84,12 +82,6 @@ public sealed class ReaderTab : UserControl
         AddHandler(DragDrop.DragOverEvent, OnFileDragOver, RoutingStrategies.Tunnel | RoutingStrategies.Bubble);
         AddHandler(DragDrop.DropEvent, OnFileDrop, RoutingStrategies.Tunnel | RoutingStrategies.Bubble);
 
-        _text.Focusable = true;
-        AutomationProperties.SetName(_text, "Text being read");
-        AutomationProperties.SetName(_scroller, "Text being read, scrollable");
-        AutomationProperties.SetName(_pasteAndRead, "Paste from clipboard and read aloud");
-        AutomationProperties.SetName(_readClipboard, "Ask daemon to read system clipboard");
-        AutomationProperties.SetName(_progress, "Reading progress");
         _pasteAndRead.Click += async (_, _) => await PasteAndReadAsync();
         _readClipboard.Click += async (_, _) => await ReadClipboardViaDaemonAsync();
         _text.KeyDown += OnTextKeyDown;
@@ -97,45 +89,8 @@ public sealed class ReaderTab : UserControl
         _historyPanel = new ReaderHistoryPanel(_history);
         _historyPanel.EntryActivated += async text => await SpeakHistoryEntryAsync(text);
 
-        _pasteAndRead.Margin = new Thickness(0, 2, 6, 2);
-        _readClipboard.Margin = new Thickness(0, 2, 0, 2);
-        var clipButtons = new WrapPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Children = { _pasteAndRead, _readClipboard },
-        };
-        clipButtons.SetValue(DockPanel.DockProperty, Dock.Right);
-
-        _state.Margin = new Thickness(0, 2, 12, 2);
-        _progress.Margin = new Thickness(0, 2, 0, 2);
-        var stateWrap = new WrapPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Children = { _state, _progress },
-        };
-
-        var headerBar = new DockPanel { LastChildFill = true };
-        headerBar.Children.Add(clipButtons);
-        headerBar.Children.Add(stateWrap);
-
-        _historyPanel.SetValue(DockPanel.DockProperty, Dock.Bottom);
-
-        Content = new DockPanel
-        {
-            Background = Brushes.Transparent,
-            Margin = new Thickness(12),
-            Children =
-            {
-                new StackPanel
-                {
-                    [DockPanel.DockProperty] = Dock.Top,
-                    Spacing = 4,
-                    Children = { headerBar, _notice },
-                },
-                _historyPanel,
-                _scroller,
-            },
-        };
+        Content = ReaderHistoryPanel.BuildLayout(
+            _text, _scroller, _pasteAndRead, _readClipboard, _state, _progress, _notice, _historyPanel);
 
         Show(SpeechState.Idle);
     }
@@ -276,39 +231,11 @@ public sealed class ReaderTab : UserControl
         int noticeSeq = _noticeSeq;
         try
         {
-            if (file.TryGetLocalPath() is { } localPath)
-            {
-                string? grantErr = await SnapDocumentGrant.EnsureAccessibleAsync(localPath, write: false);
-                if (seq != _seekSeq || noticeSeq != _noticeSeq) return;
-                if (grantErr is not null)
-                {
-                    ShowNotice(grantErr);
-                    return;
-                }
-            }
-
-            await using var stream = await file.OpenReadAsync();
+            var (text, readErr) = await ReaderTextLayoutHelper.ReadDroppedFileAsync(
+                file, () => seq == _seekSeq && noticeSeq == _noticeSeq);
             if (seq != _seekSeq || noticeSeq != _noticeSeq) return;
-            if (stream.CanSeek && stream.Length > ReaderViewModel.MaxDroppedFileBytes)
-            {
-                ShowNotice("That file is larger than 2 MB; split it first.");
-                return;
-            }
-
-            string? text = await ReaderViewModel.ReadBoundedTextAsync(stream, ReaderViewModel.MaxDroppedFileBytes);
-            if (seq != _seekSeq || noticeSeq != _noticeSeq) return;
-            if (text is null)
-            {
-                ShowNotice("That file is larger than 2 MB; split it first.");
-                return;
-            }
-
-            text = text.Trim();
-            if (text.Length == 0)
-            {
-                ShowNotice("Nothing to read, the text is empty.");
-                return;
-            }
+            if (readErr is not null) { ShowNotice(readErr); return; }
+            if (text is null) return;
 
             string? err = await SpeakTextCoreAsync(text);
             if (seq != _seekSeq || noticeSeq != _noticeSeq) return;
@@ -384,24 +311,13 @@ public sealed class ReaderTab : UserControl
 
         ResliceForOffset(_offset);
 
-        int local = _offset - _sliceStart;
-        string sliceText = _text.Text ?? "";
-        int sliceLength = sliceText.Length;
-        int start = Math.Clamp(local, 0, sliceLength);
-        if (start > 0 && start < sliceLength
-            && char.IsLowSurrogate(sliceText[start])
-            && char.IsHighSurrogate(sliceText[start - 1]))
-        {
-            start--;
-        }
-        int minWidth = (start + 1 < sliceLength
-            && char.IsHighSurrogate(sliceText[start])
-            && char.IsLowSurrogate(sliceText[start + 1])) ? 2 : 1;
-        _text.SelectionStart = start;
-        _text.SelectionEnd = Math.Clamp(start + Math.Max(clampedLen, minWidth), 0, sliceLength);
-        _programmaticSelection = (_text.SelectionStart, _text.SelectionEnd);
+        var (selStart, selEnd) = ReaderTextLayoutHelper.ComputeSliceSelection(
+            _text.Text ?? "", _offset - _sliceStart, clampedLen);
+        _text.SelectionStart = selStart;
+        _text.SelectionEnd = selEnd;
+        _programmaticSelection = (selStart, selEnd);
 
-        BringIntoView(start);
+        BringIntoView(selStart);
         UpdateProgress();
     }
 
@@ -439,16 +355,7 @@ public sealed class ReaderTab : UserControl
     private void Show(SpeechState state)
     {
         _currentState = state;
-        _state.Text = state switch
-        {
-            SpeechState.Idle => "idle",
-            SpeechState.Preparing when _paused => "paused",
-            SpeechState.Speaking when _paused => "paused",
-            SpeechState.Preparing => "preparing…",
-            SpeechState.Speaking => "speaking",
-            SpeechState.Stopping => "stopping…",
-            _ => state.ToString().ToLowerInvariant(),
-        };
+        _state.Text = ReaderTextLayoutHelper.FormatStateLabel(state, _paused);
         UpdateProgress();
         StateChanged?.Invoke(state);
     }
@@ -542,141 +449,42 @@ public sealed class ReaderTab : UserControl
     private int ComputeNextCaretOffset(Key key, KeyModifiers modifiers)
     {
         bool ctrl = modifiers.HasFlag(KeyModifiers.Control);
-        if (!ctrl && key is Key.Up or Key.Down or Key.Home or Key.End && TryVisualLineMove(key, out int visualWhole))
+        if (!ctrl && key is Key.Up or Key.Down or Key.Home or Key.End
+            && ReaderTextLayoutHelper.TryVisualLineMove(_text, _scroller, _document, _sliceStart, _caretActive, key, out int visualWhole))
             return visualWhole;
         return ReaderNavigation.NextOffset(_document, _caretActive, key, modifiers, _isRtl);
-    }
-
-    private static int VisualLineMaxIndex(IReadOnlyList<TextLine> lines, int lineIndex, string sliceText)
-    {
-        var line = lines[lineIndex];
-        int end = line.NewLineLength == 0 && lineIndex + 1 < lines.Count
-            ? Math.Max(line.FirstTextSourceIndex, lines[lineIndex + 1].FirstTextSourceIndex - 1)
-            : line.FirstTextSourceIndex + Math.Max(0, line.Length - line.NewLineLength);
-
-        if (end > line.FirstTextSourceIndex && end < sliceText.Length
-            && char.IsLowSurrogate(sliceText[end])
-            && char.IsHighSurrogate(sliceText[end - 1]))
-        {
-            end--;
-        }
-        return end;
-    }
-
-    private bool TryVisualLineMove(Key key, out int wholeOffset)
-    {
-        wholeOffset = _caretActive;
-        string sliceText = _text.Text ?? "";
-        int sliceLen = sliceText.Length;
-        if (sliceLen == 0) return false;
-
-        if (_text.TextLayout.TextLines.Count == 0)
-        {
-            double width = _scroller.Viewport.Width > 0 ? _scroller.Viewport.Width : 800;
-            _text.Measure(new Size(width, double.PositiveInfinity));
-        }
-
-        var lines = _text.TextLayout.TextLines;
-        if (lines.Count == 0) return false;
-
-        int local = Math.Clamp(_caretActive - _sliceStart, 0, sliceLen);
-        int lineIndex = _text.TextLayout.GetLineIndexFromCharacterIndex(local, trailingEdge: false);
-        if (lineIndex < 0 || lineIndex >= lines.Count) return false;
-
-        switch (key)
-        {
-            case Key.Home:
-                wholeOffset = _sliceStart + lines[lineIndex].FirstTextSourceIndex;
-                return true;
-            case Key.End:
-                wholeOffset = _sliceStart + VisualLineMaxIndex(lines, lineIndex, sliceText);
-                return true;
-            case Key.Up:
-                if (lineIndex == 0) { if (_sliceStart > 0) return false; wholeOffset = 0; return true; }
-                return MoveToLine(lines, lineIndex, lineIndex - 1, local, sliceText, out wholeOffset);
-            case Key.Down:
-                if (lineIndex == lines.Count - 1) { if (_sliceStart + sliceLen < _document.Length) return false; wholeOffset = _document.Length; return true; }
-                return MoveToLine(lines, lineIndex, lineIndex + 1, local, sliceText, out wholeOffset);
-            default:
-                return false;
-        }
-    }
-
-    private bool MoveToLine(IReadOnlyList<TextLine> lines, int currentLine, int targetLine, int local, string sliceText, out int wholeOffset)
-    {
-        double x = lines[currentLine].GetDistanceFromCharacterHit(new CharacterHit(local));
-        var hit = lines[targetLine].GetCharacterHitFromDistance(x);
-        int targetLocal = Math.Clamp(
-            hit.FirstCharacterIndex + hit.TrailingLength,
-            lines[targetLine].FirstTextSourceIndex,
-            VisualLineMaxIndex(lines, targetLine, sliceText));
-        targetLocal = ReaderNavigation.SnapOffLowSurrogate(sliceText, targetLocal);
-        wholeOffset = _sliceStart + targetLocal;
-        return true;
     }
 
     private void ApplyCaretSelection()
     {
         ResliceForOffset(_caretActive);
         string sliceText = _text.Text ?? "";
-        int sliceLen = sliceText.Length;
-        int localAnchor = Math.Clamp(_caretAnchor - _sliceStart, 0, sliceLen);
-        int localActive = Math.Clamp(_caretActive - _sliceStart, 0, sliceLen);
-
-        if (_caretAnchor == _caretActive)
-        {
-            int start = ReaderNavigation.SnapOffLowSurrogate(sliceText, Math.Clamp(localActive, 0, Math.Max(0, sliceLen - 1)));
-            int width = (start + 1 < sliceLen
-                && char.IsHighSurrogate(sliceText[start])
-                && char.IsLowSurrogate(sliceText[start + 1])) ? 2 : 1;
-            _text.SelectionStart = start;
-            _text.SelectionEnd = Math.Min(start + width, sliceLen);
-        }
-        else
-        {
-            _text.SelectionStart = Math.Min(localAnchor, localActive);
-            _text.SelectionEnd = Math.Max(localAnchor, localActive);
-        }
-
-        _programmaticSelection = (_text.SelectionStart, _text.SelectionEnd);
-        BringIntoView(localActive);
+        var (selStart, selEnd) = ReaderTextLayoutHelper.ComputeCaretSelection(
+            sliceText, _caretAnchor, _caretActive, _sliceStart);
+        _text.SelectionStart = selStart;
+        _text.SelectionEnd = selEnd;
+        _programmaticSelection = (selStart, selEnd);
+        BringIntoView(Math.Clamp(_caretActive - _sliceStart, 0, sliceText.Length));
     }
 
     private async Task SpeakHistoryEntryAsync(string text)
     {
         int seq = ++_seekSeq;
         int noticeSeq = _noticeSeq;
-        var reply = await _client.SendAsync(new Request
-        {
-            Verb = RequestVerb.Seek,
-            Offset = 0,
-            Text = text,
-        });
+        var reply = await _client.SendAsync(new Request { Verb = RequestVerb.Seek, Offset = 0, Text = text });
         if (seq != _seekSeq || noticeSeq != _noticeSeq) return;
-        ShowNotice(reply is null ? "No daemon is running."
-            : reply.Ok ? null
-            : reply.Error ?? "The daemon refused to speak.");
+        ShowNotice(reply is null ? "No daemon is running." : reply.Ok ? null : reply.Error ?? "The daemon refused to speak.");
     }
 
     private async Task<string?> SpeakTextCoreAsync(string text, string? voice = null)
     {
-        var reply = await _client.SendAsync(new Request
-        {
-            Verb = RequestVerb.Seek,
-            Offset = 0,
-            Text = text,
-            Voice = voice,
-        });
-        return reply is null ? "No daemon is running."
-            : reply.Ok ? null
-            : reply.Error ?? "The daemon refused to speak.";
+        var reply = await _client.SendAsync(new Request { Verb = RequestVerb.Seek, Offset = 0, Text = text, Voice = voice });
+        return reply is null ? "No daemon is running." : reply.Ok ? null : reply.Error ?? "The daemon refused to speak.";
     }
 
     private void OnFileDragOver(object? sender, DragEventArgs e)
     {
-        e.DragEffects = e.DataTransfer.Contains(DataFormat.File)
-            ? DragDropEffects.Copy
-            : DragDropEffects.None;
+        e.DragEffects = e.DataTransfer.Contains(DataFormat.File) ? DragDropEffects.Copy : DragDropEffects.None;
         e.Handled = true;
     }
 

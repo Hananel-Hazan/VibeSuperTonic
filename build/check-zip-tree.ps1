@@ -32,51 +32,73 @@
 
 .PARAMETER Version
     The version the ZIP will be named after.
+.PARAMETER IncludeTestHarness
+    Verify tools\VibeSuperTonic.TestHarness.dll when set; forbid tools\ when unset.
 #>
 param(
     [Parameter(Mandatory)][string]$Tree,
-    [Parameter(Mandatory)][string]$Version
+    [Parameter(Mandatory)][string]$Version,
+    [switch]$IncludeTestHarness
 )
 
 $ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSScriptRoot 'PeInspect.psm1') -Force
 $failures = [System.Collections.Generic.List[string]]::new()
 function Fail([string]$why) { $failures.Add($why) }
 function Info([string]$msg) { Write-Host "    $msg" }
 
 if (-not (Test-Path -LiteralPath $Tree -PathType Container)) { throw "no composed tree at $Tree" }
 
-# --- 1. the manifest ----------------------------------------------------------
-$manifest = Join-Path $Tree 'models-manifest.json'
-if (-not (Test-Path -LiteralPath $manifest)) {
-    Fail "models-manifest.json is missing from the tree: the Status tab cannot fetch or verify the models"
-} else {
-    try {
-        $json = Get-Content -Raw -LiteralPath $manifest | ConvertFrom-Json
-        $entries = @($json.files)
-        if ($entries.Count -eq 0) { Fail "models-manifest.json lists no files" }
-        else { Info "manifest: $($entries.Count) files" }
-    } catch {
-        Fail "models-manifest.json does not parse: $($_.Exception.Message)"
-    }
+# --- 1. the manifest and voice catalogs ---------------------------------------
+$catalogsFile = Join-Path $PSScriptRoot 'catalogs.txt'
+if (-not (Test-Path -LiteralPath $catalogsFile)) {
+    throw "build\catalogs.txt not found at $catalogsFile"
 }
-
-foreach ($catName in @('piper-voices.json', 'kokoro-voices.json', 'phonon-voices.json', 'bluetts-voices.json')) {
-    $catPath = Join-Path $Tree $catName
-    if (-not (Test-Path -LiteralPath $catPath)) {
-        Fail "$catName is missing from the tree"
-    } else {
-        try {
-            $catJson = Get-Content -Raw -LiteralPath $catPath | ConvertFrom-Json
-            $catVoices = @($catJson.voices)
-            if ($catVoices.Count -eq 0) { Fail "$catName lists no voices" }
-            else { Info "${catName}: $($catVoices.Count) voices" }
-        } catch {
-            Fail "$catName does not parse: $($_.Exception.Message)"
+$catalogEntries = @(Get-Content -LiteralPath $catalogsFile | ForEach-Object {
+    $line = ($_ -replace '#.*$', '').Trim()
+    if ($line) {
+        $parts = $line -split ':', 2
+        [PSCustomObject]@{
+            FileName = $parts[0].Trim()
+            Validator = if ($parts.Count -gt 1) { $parts[1].Trim() } else { '' }
         }
+    }
+})
+if ($catalogEntries.Count -eq 0) {
+    Fail "build\catalogs.txt defines no catalog entries"
+}
+foreach ($entry in $catalogEntries) {
+    $catPath = Join-Path $Tree $entry.FileName
+    if (-not (Test-Path -LiteralPath $catPath)) {
+        Fail "$($entry.FileName) is missing from the tree"
+        continue
+    }
+    try {
+        $catJson = Get-Content -Raw -LiteralPath $catPath | ConvertFrom-Json
+        if (-not $entry.Validator) {
+            $files = @($catJson.files)
+            if ($files.Count -eq 0) { Fail "$($entry.FileName) lists no files" }
+            else { Info "manifest ($($entry.FileName)): $($files.Count) files" }
+        } else {
+            $voices = @($catJson.voices)
+            if ($voices.Count -eq 0) { Fail "$($entry.FileName) lists no voices" }
+            else { Info "$($entry.FileName): $($voices.Count) voices" }
+        }
+    } catch {
+        Fail "$($entry.FileName) does not parse: $($_.Exception.Message)"
     }
 }
 if (-not (Test-Path -LiteralPath (Join-Path $Tree 'LICENSE-POLYG2P.txt'))) {
     Fail "LICENSE-POLYG2P.txt is missing from the tree (Apache-2.0 NOTICE required beside polyg2p.dll)"
+}
+$licenseModelsPath = Join-Path $Tree 'LICENSE-MODELS.txt'
+if (-not (Test-Path -LiteralPath $licenseModelsPath)) {
+    Fail "LICENSE-MODELS.txt is missing from the tree"
+} else {
+    $licenseModelsText = Get-Content -Raw -LiteralPath $licenseModelsPath
+    if ($licenseModelsText -match '(?i)espeak|gpl') {
+        Fail "LICENSE-MODELS.txt must be platform-neutral with zero eSpeak/GPL references"
+    }
 }
 
 # --- 2. one version, read off the files in the box ----------------------------
@@ -94,45 +116,37 @@ $preDataFiles = @(Get-ChildItem -LiteralPath $dataDir -Recurse -File -ErrorActio
 if ($preDataFiles.Count -gt 0) {
     Fail "data\ holds $($preDataFiles.Count) file(s), first $($preDataFiles[0].FullName.Substring($Tree.Length + 1)): runtime logs/settings must not ship in the ZIP"
 }
-$hadDataDir = Test-Path -LiteralPath $dataDir
 $asked = "MISSING"
 if (Test-Path -LiteralPath $launcher) {
-    # Asked of the program, as pack-tar.sh asks its binaries: the file's resource
-    # and the program's own answer are different claims, and the user sees the
-    # second one in --version and the About tab.
-    #
-    # Through Process with stdout redirected, not '&': VibeSuperTonic.exe is a
-    # GUI-subsystem program, and '& exe --version 2>$null' measured as returning
-    # nothing at all — the same exe that answers 0.3.0 this way (review item 52).
-    $psi = [System.Diagnostics.ProcessStartInfo]::new($launcher, '--version')
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.CreateNoWindow = $true
-    $proc = [System.Diagnostics.Process]::Start($psi)
-    # Both streams read asynchronously, then a bounded wait. ReadToEnd() first
-    # waited for the process to exit, so the timeout could never fire and a
-    # launcher that hung hung the pack; and stderr, redirected and never read,
-    # could fill its pipe and block the child. Measured 2026-11-20 with a
-    # stand-in that never exits: still running after 90 s before this change.
-    $stdout = $proc.StandardOutput.ReadToEndAsync()
-    $stderr = $proc.StandardError.ReadToEndAsync()
-    if (-not $proc.WaitForExit(30000)) {
-        try { $proc.Kill() } catch { }
-        $asked = "DID NOT EXIT"
-    } else {
-        $proc.WaitForExit()     # lets the redirected streams finish
-        $asked = $stdout.Result.Trim()
-        if (-not $asked) {
-            $errText = $stderr.Result.Trim()
-            $asked = if ($errText) { "NO OUTPUT (exit $($proc.ExitCode)): $errText" } else { "NO OUTPUT (exit $($proc.ExitCode))" }
+    # Asked of the program from an isolated temp copy so $Tree stays strictly
+    # read-only (VibeSuperTonic.exe writes data\logs\launcher.log beside itself).
+    $probeDir = Join-Path ([System.IO.Path]::GetTempPath()) ("vst-zip-probe-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $probeDir -Force | Out-Null
+    try {
+        $probeExe = Join-Path $probeDir 'VibeSuperTonic.exe'
+        Copy-Item -LiteralPath $launcher -Destination $probeExe -Force
+        $psi = [System.Diagnostics.ProcessStartInfo]::new($probeExe, '--version')
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.CreateNoWindow = $true
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $stdout = $proc.StandardOutput.ReadToEndAsync()
+        $stderr = $proc.StandardError.ReadToEndAsync()
+        if (-not $proc.WaitForExit(30000)) {
+            try { $proc.Kill() } catch { }
+            $asked = "DID NOT EXIT"
+        } else {
+            $proc.WaitForExit()
+            $asked = $stdout.Result.Trim()
+            if (-not $asked) {
+                $errText = $stderr.Result.Trim()
+                $asked = if ($errText) { "NO OUTPUT (exit $($proc.ExitCode)): $errText" } else { "NO OUTPUT (exit $($proc.ExitCode))" }
+            }
         }
-    }
-    $proc.Dispose()
-    # Running VibeSuperTonic.exe --version creates data\logs\launcher.log inside $Tree;
-    # remove the probe-created data directory so the staged ZIP stays 100% clean.
-    if (-not $hadDataDir -and (Test-Path -LiteralPath $dataDir)) {
-        Remove-Item -LiteralPath $dataDir -Recurse -Force -ErrorAction SilentlyContinue
+        $proc.Dispose()
+    } finally {
+        Remove-Item -LiteralPath $probeDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 $versions = [ordered]@{
@@ -143,7 +157,12 @@ $versions = [ordered]@{
     'engine\x86\VibeSuperTonic.Windows.Common.dll' = ProductVersion (Join-Path $Tree 'engine\x86\VibeSuperTonic.Windows.Common.dll')
     'render\VibeSuperTonic.RenderHost.dll'          = ProductVersion (Join-Path $Tree 'render\VibeSuperTonic.RenderHost.dll')
     'render\VibeSuperTonic.Windows.Common.dll'      = ProductVersion (Join-Path $Tree 'render\VibeSuperTonic.Windows.Common.dll')
-    'tools\VibeSuperTonic.TestHarness.dll'         = ProductVersion (Join-Path $Tree 'tools\VibeSuperTonic.TestHarness.dll')
+}
+$toolsDir = Join-Path $Tree 'tools'
+if ($IncludeTestHarness) {
+    $versions['tools\VibeSuperTonic.TestHarness.dll'] = ProductVersion (Join-Path $Tree 'tools\VibeSuperTonic.TestHarness.dll')
+} elseif (Test-Path -LiteralPath $toolsDir) {
+    Fail "tools\ must not be present unless -IncludeTestHarness is set"
 }
 foreach ($k in $versions.Keys) {
     Info ("{0,-38} {1}" -f $k, $versions[$k])
@@ -153,77 +172,6 @@ foreach ($k in $versions.Keys) {
 }
 
 # --- 3. both engine bitnesses, complete ---------------------------------------
-function PeMachine([string]$path) {
-    $bytes = [System.IO.File]::ReadAllBytes($path)
-    if ($bytes.Length -lt 0x40) { return 0 }
-    if ([BitConverter]::ToUInt16($bytes, 0) -ne 0x5A4D) { return 0 } # MZ
-    $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
-    if ($peOffset -lt 0 -or ($peOffset + 6) -gt $bytes.Length) { return 0 }
-    if ([BitConverter]::ToUInt32($bytes, $peOffset) -ne 0x00004550) { return 0 } # PE\0\0
-    return [BitConverter]::ToUInt16($bytes, $peOffset + 4)
-}
-function PeExports([string]$path) {
-    $empty = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    $bytes = [System.IO.File]::ReadAllBytes($path)
-    if ($bytes.Length -lt 0x40 -or [BitConverter]::ToUInt16($bytes, 0) -ne 0x5A4D) { return ,$empty }
-    $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
-    if ($peOffset -lt 0 -or ($peOffset + 24) -gt $bytes.Length) { return ,$empty }
-    if ([BitConverter]::ToUInt32($bytes, $peOffset) -ne 0x00004550) { return ,$empty }
-    $numSections = [BitConverter]::ToUInt16($bytes, $peOffset + 6)
-    $optSize = [BitConverter]::ToUInt16($bytes, $peOffset + 20)
-    $optStart = $peOffset + 24
-    if ($optSize -lt 2 -or ($optStart + $optSize) -gt $bytes.Length) { return ,$empty }
-    $magic = [BitConverter]::ToUInt16($bytes, $optStart)
-    if ($magic -eq 0x20B) {
-        $numRvaOff = $optStart + 108
-        $exportDirOffset = $optStart + 112
-    } elseif ($magic -eq 0x10B) {
-        $numRvaOff = $optStart + 92
-        $exportDirOffset = $optStart + 96
-    } else { return ,$empty }
-    if (($exportDirOffset + 8) -gt ($optStart + $optSize) -or ($exportDirOffset + 8) -gt $bytes.Length) { return ,$empty }
-    if ([BitConverter]::ToUInt32($bytes, $numRvaOff) -lt 1) { return ,$empty }
-    $exportRva = [BitConverter]::ToUInt32($bytes, $exportDirOffset)
-    if ($exportRva -eq 0) { return ,$empty }
-    $sections = @()
-    $secStart = $optStart + $optSize
-    if (($secStart + ($numSections * 40)) -gt $bytes.Length) { return ,$empty }
-    for ($i = 0; $i -lt $numSections; $i++) {
-        $off = $secStart + ($i * 40)
-        $sections += [PSCustomObject]@{
-            VirtualSize = [BitConverter]::ToUInt32($bytes, $off + 8)
-            VirtualAddr = [BitConverter]::ToUInt32($bytes, $off + 12)
-            RawSize     = [BitConverter]::ToUInt32($bytes, $off + 16)
-            RawPtr      = [BitConverter]::ToUInt32($bytes, $off + 20)
-        }
-    }
-    function MapRva([uint32]$rva) {
-        foreach ($s in $sections) {
-            if ($rva -ge $s.VirtualAddr -and ($rva - $s.VirtualAddr) -lt $s.RawSize) {
-                $mapped = [int64]($rva - $s.VirtualAddr) + [int64]$s.RawPtr
-                if ($mapped -ge 0 -and $mapped -lt $bytes.Length) { return [int]$mapped }
-            }
-        }
-        return -1
-    }
-    $expOff = MapRva $exportRva
-    if ($expOff -lt 0 -or ($expOff + 40) -gt $bytes.Length) { return ,$empty }
-    $numNames = [BitConverter]::ToUInt32($bytes, $expOff + 24)
-    $namesOff = MapRva ([BitConverter]::ToUInt32($bytes, $expOff + 32))
-    if ($namesOff -lt 0) { return ,$empty }
-    $out = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    for ($i = 0; $i -lt $numNames; $i++) {
-        $entryOff = $namesOff + ($i * 4)
-        if ($entryOff -lt 0 -or ($entryOff + 4) -gt $bytes.Length) { break }
-        $nameOff = MapRva ([BitConverter]::ToUInt32($bytes, $entryOff))
-        if ($nameOff -lt 0) { continue }
-        $end = $nameOff
-        while ($end -lt $bytes.Length -and $bytes[$end] -ne 0) { $end++ }
-        [void]$out.Add([System.Text.Encoding]::ASCII.GetString($bytes, $nameOff, $end - $nameOff))
-    }
-    # Unary comma preserves HashSet[string] instead of PowerShell unrolling its elements.
-    return ,$out
-}
 $maxPolyg2pBytes = 4 * 1024 * 1024
 foreach ($arch in @(@{ Dir = 'x64'; Machine = 0x8664 }, @{ Dir = 'x86'; Machine = 0x014C })) {
     $dir = Join-Path $Tree "engine\$($arch.Dir)"
@@ -234,11 +182,15 @@ foreach ($arch in @(@{ Dir = 'x64'; Machine = 0x8664 }, @{ Dir = 'x86'; Machine 
     foreach ($native in 'onnxruntime.dll', 'polyg2p.dll') {
         $np = Join-Path $dir $native
         if (Test-Path -LiteralPath $np) {
-            $m = PeMachine $np
-            if ($m -ne $arch.Machine) {
-                Fail ("engine\{0}\{1} is machine 0x{2:X4}, expected 0x{3:X4}" -f $arch.Dir, $native, $m, $arch.Machine)
-            } else {
-                Info ("engine\{0}\{1} machine 0x{2:X4}" -f $arch.Dir, $native, $m)
+            try {
+                $pe = Get-PeInfo -Path $np
+                if ($pe.Machine -ne $arch.Machine) {
+                    Fail ("engine\{0}\{1} is machine 0x{2:X4}, expected 0x{3:X4}" -f $arch.Dir, $native, $pe.Machine, $arch.Machine)
+                } else {
+                    Info ("engine\{0}\{1} machine 0x{2:X4}" -f $arch.Dir, $native, $pe.Machine)
+                }
+            } catch {
+                Fail ("engine\{0}\{1} is not a valid PE image: {2}" -f $arch.Dir, $native, $_.Exception.Message)
             }
         }
     }
@@ -248,11 +200,15 @@ foreach ($arch in @(@{ Dir = 'x64'; Machine = 0x8664 }, @{ Dir = 'x86'; Machine 
         if ($pgLen -gt $maxPolyg2pBytes) {
             Fail ("engine\{0}\polyg2p.dll is {1:N2} MiB, over the 4 MiB budget" -f $arch.Dir, ($pgLen / 1MB))
         }
-        $syms = PeExports $pg
-        foreach ($sym in 'polyg2p_create', 'polyg2p_phonemize', 'polyg2p_free_string', 'polyg2p_destroy') {
-            if (-not $syms.Contains($sym)) {
-                Fail "engine\$($arch.Dir)\polyg2p.dll is missing C-ABI export '$sym'"
+        try {
+            $syms = (Get-PeInfo -Path $pg).Exports
+            foreach ($sym in 'polyg2p_create', 'polyg2p_phonemize', 'polyg2p_free_string', 'polyg2p_destroy') {
+                if (-not $syms.Contains($sym)) {
+                    Fail "engine\$($arch.Dir)\polyg2p.dll is missing C-ABI export '$sym'"
+                }
             }
+        } catch {
+            Fail ("engine\{0}\polyg2p.dll export check failed: {1}" -f $arch.Dir, $_.Exception.Message)
         }
     }
 }

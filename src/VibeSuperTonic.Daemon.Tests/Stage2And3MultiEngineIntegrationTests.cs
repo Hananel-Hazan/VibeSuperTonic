@@ -812,16 +812,26 @@ public sealed class Stage2And3MultiEngineIntegrationTests : IDisposable
         string flathubYml = File.ReadAllText(Path.Combine(repoRoot, ".github", "workflows", "flathub.yml"));
         Assert.Contains("kokoro-voices.json", flathubYml, StringComparison.Ordinal);
         Assert.Contains("phonon-voices.json", flathubYml, StringComparison.Ordinal);
+        Assert.Contains("catalogs.txt", flathubYml, StringComparison.Ordinal);
+        Assert.Contains("LICENSE-MODELS.txt", flathubYml, StringComparison.Ordinal);
+
+        string catalogsTxt = File.ReadAllText(Path.Combine(repoRoot, "build", "catalogs.txt"));
+        Assert.Contains("kokoro-voices.json", catalogsTxt, StringComparison.Ordinal);
+        Assert.Contains("phonon-voices.json", catalogsTxt, StringComparison.Ordinal);
+
+        string licenseModels = File.ReadAllText(Path.Combine(repoRoot, "build", "LICENSE-MODELS.txt"));
+        Assert.Contains("Kokoro", licenseModels, StringComparison.Ordinal);
+        Assert.Contains("Phonon", licenseModels, StringComparison.Ordinal);
+        Assert.Contains("Apache-2.0", licenseModels, StringComparison.Ordinal);
 
         string packZip = File.ReadAllText(Path.Combine(repoRoot, "build", "pack-zip.ps1"));
-        Assert.Contains("Kokoro", packZip, StringComparison.Ordinal);
-        Assert.Contains("Phonon", packZip, StringComparison.Ordinal);
-        Assert.Contains("Apache-2.0", packZip, StringComparison.Ordinal);
+        Assert.Contains("catalogs.txt", packZip, StringComparison.Ordinal);
+        Assert.Contains("LICENSE-MODELS.txt", packZip, StringComparison.Ordinal);
 
         string checkZip = File.ReadAllText(Path.Combine(repoRoot, "build", "check-zip-tree.ps1"));
         Assert.Contains(".onnx_data", checkZip, StringComparison.Ordinal);
-        Assert.Contains("kokoro-voices.json", checkZip, StringComparison.Ordinal);
-        Assert.Contains("phonon-voices.json", checkZip, StringComparison.Ordinal);
+        Assert.Contains("catalogs.txt", checkZip, StringComparison.Ordinal);
+        Assert.Contains("LICENSE-MODELS.txt", checkZip, StringComparison.Ordinal);
     }
 
     private static string FindRepoRoot()

@@ -106,4 +106,53 @@
     </ItemGroup>
   </Target>
 
+  <!--
+    DirectML.Debug.{dll,pdb} are ~2 MB of developer debug-layer binaries from
+    Microsoft.AI.DirectML that must not ship in Windows release builds or ZIPs
+    unless -p:VstKeepDirectMlDebugInBuild=true is explicitly passed. Kept
+    strictly separate from VstRemoveOptionalGpuProviders* above so CUDA/TensorRT
+    stripping is never bypassed.
+  -->
+  <Target Name="VstRemoveDirectMlDebugFromContent"
+          AfterTargets="AssignTargetPaths"
+          Condition="'$(VstKeepDirectMlDebugInBuild)' != 'true'">
+    <ItemGroup>
+      <Content
+        Remove="@(Content)"
+        Condition="'%(Filename)' == 'DirectML.Debug'" />
+      <ContentWithTargetPath
+        Remove="@(ContentWithTargetPath)"
+        Condition="'%(Filename)' == 'DirectML.Debug'" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="VstRemoveDirectMlDebugFromCopyLocal"
+          BeforeTargets="_CopyOutOfDateSourceItemsToOutputDirectory;CopyFilesToOutputDirectory"
+          Condition="'$(VstKeepDirectMlDebugInBuild)' != 'true'">
+    <ItemGroup>
+      <Content
+        Remove="@(Content)"
+        Condition="'%(Filename)' == 'DirectML.Debug'" />
+      <ContentWithTargetPath
+        Remove="@(ContentWithTargetPath)"
+        Condition="'%(Filename)' == 'DirectML.Debug'" />
+      <_SourceItemsToCopyToOutputDirectory
+        Remove="@(_SourceItemsToCopyToOutputDirectory)"
+        Condition="'%(Filename)' == 'DirectML.Debug'" />
+      <_SourceItemsToCopyToOutputDirectoryAlways
+        Remove="@(_SourceItemsToCopyToOutputDirectoryAlways)"
+        Condition="'%(Filename)' == 'DirectML.Debug'" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="VstRemoveDirectMlDebugFromPublish"
+          AfterTargets="ComputeResolvedFilesToPublishList"
+          Condition="'$(VstKeepDirectMlDebugInBuild)' != 'true'">
+    <ItemGroup>
+      <ResolvedFileToPublish
+        Remove="@(ResolvedFileToPublish)"
+        Condition="'%(Filename)' == 'DirectML.Debug'" />
+    </ItemGroup>
+  </Target>
+
 </Project>

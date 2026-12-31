@@ -21,7 +21,8 @@ fresh() {
     rm -rf "$work/tree"
     mkdir -p "$work/tree"
     cp "$here/install-openvino.sh" "$work/tree/install-openvino.sh"
-    chmod 755 "$work/tree/install-openvino.sh"
+    cp "$here/gpu-installer-common.sh" "$work/tree/gpu-installer-common.sh"
+    chmod 755 "$work/tree/install-openvino.sh" "$work/tree/gpu-installer-common.sh"
 }
 
 expect_pass() {
@@ -64,6 +65,10 @@ expect_fail "the installer missing" "is not in the archive" \
     rm install-openvino.sh
 expect_fail "the installer not executable" "not executable" \
     chmod 644 install-openvino.sh
+expect_fail "gpu-installer-common.sh missing" "gpu-installer-common.sh is not in the archive" \
+    rm gpu-installer-common.sh
+expect_fail "gpu-installer-common.sh broken syntax" "gpu-installer-common.sh has invalid syntax" \
+    bash -c 'echo "if [" > gpu-installer-common.sh'
 expect_fail "the native minor version drifting from the managed one" "A different minor version" \
     sed -i 's/^ORT_VERSION="1\.22\.0"/ORT_VERSION="1.23.0"/' install-openvino.sh
 expect_fail "the hash removed" "no usable WHEEL_SHA256" \
