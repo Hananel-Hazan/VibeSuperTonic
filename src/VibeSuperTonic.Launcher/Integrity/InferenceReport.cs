@@ -114,14 +114,13 @@ internal sealed class InferenceReport
 
         IReadOnlyList<string> stale = Array.Empty<string>();
         string? describeFailure = null;
-        if (stored is not null)
+        if (stored is not null && activeEngine == VoiceEngine.Supertonic)
         {
             try
             {
-                string benchVoice = activeEngine == VoiceEngine.Supertonic ? activeVoice.Bare : "M1";
                 var now = MachineFacts.Current(
                     MachineFacts.ModelsRoot, settings.TotalStep,
-                    benchVoice, settings.Language);
+                    activeVoice.Bare, settings.Language);
                 stale = stored.StalenessAgainst(now);
             }
             catch (Exception ex)
@@ -235,7 +234,8 @@ internal sealed class InferenceReport
         configured.Add(new("Provider", $"{providerText} ({providerWhy})"));
         configured.Add(new("Threads", $"{threadsText} ({reason})"));
         configured.Add(new("Inter-op threads", resolvedForVoice.OnnxInterOpThreads.ToString()));
-        configured.Add(new("Quality", $"TotalStep {resolvedForVoice.TotalStep} ({settings.Preset})"));
+        if (EngineCapabilities.For(activeEngine).SupportsDiffusionSteps)
+            configured.Add(new("Quality", $"TotalStep {resolvedForVoice.TotalStep} ({settings.Preset})"));
 
         if (useDml)
         {

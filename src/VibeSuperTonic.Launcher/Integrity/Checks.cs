@@ -37,7 +37,13 @@ internal sealed record CheckResult(
     /// or <c>"vcpp-x86"</c> across VC++ and 32-bit SAPI checks). Batch repair
     /// runs each non-null key at most once (#143).
     /// </summary>
-    string? RepairKey = null);
+    string? RepairKey = null,
+
+    /// <summary>
+    /// Optional explicit consent dialog message shown by the Status tab instead of
+    /// the default winget runtime prompt when <see cref="NeedsConsent"/> is true.
+    /// </summary>
+    string? ConsentPrompt = null);
 
 internal static class RepairPlanner
 {
@@ -201,6 +207,12 @@ internal static class Checks
                 $"not used — ONNX threads is set to {settings.OnnxThreads} by hand on the Advanced tab",
                 null, null, Group: InferenceGroup);
 
+        var registeredVoices = Voices.ForRegistration(Registration.DefaultBaseDir);
+        if (registeredVoices.Count == 0)
+            return new(title, CheckSeverity.Info, true,
+                "no voices installed yet — install a voice before benchmarking",
+                null, null, Group: InferenceGroup);
+
         BenchmarkProfile? stored = null;
         try { stored = BenchmarkStore.Load(DataPaths.BenchmarkFilePath); }
         catch { /* a damaged file is "no profile", never a broken Status tab */ }
@@ -216,7 +228,7 @@ internal static class Checks
         IReadOnlyList<string> stale;
         try
         {
-            var defaultVoice = Voices.ForRegistration(Registration.DefaultBaseDir)[0].QualifiedId;
+            var defaultVoice = registeredVoices[0].QualifiedId;
             var now = MachineFacts.Current(
                 MachineFacts.ModelsRoot, settings.TotalStep, defaultVoice, settings.Language);
             stale = stored.StalenessAgainst(now);
@@ -251,6 +263,13 @@ internal static class Checks
     /// </summary>
     private static async Task<bool> MeasureThisMachineAsync(IProgress<string>? log, CancellationToken ct)
     {
+        var registeredVoices = Voices.ForRegistration(Registration.DefaultBaseDir);
+        if (registeredVoices.Count == 0)
+        {
+            log?.Report("No voices are installed yet — install a voice from the Voices tab before benchmarking.");
+            return false;
+        }
+
         try
         {
             // The sweep writes a thread count into settings.json for EVERY SAPI
@@ -260,7 +279,7 @@ internal static class Checks
             // because the caller is an installer rather than a tab.
             using var restore = EngineSettingsRegistry.BeginTemporaryChange(log);
 
-            var benchVoice = Voices.ForRegistration(Registration.DefaultBaseDir)[0].QualifiedId;
+            var benchVoice = registeredVoices[0].QualifiedId;
             var outcome = await ThreadSweep.RunAsync(
                 benchVoice, includeGpu: true, force: false, log, onRow: null, ct);
 
@@ -599,7 +618,7 @@ internal static class Checks
             CheckSeverity.Error,
             ok,
             ok ? $"{manifest.Files.Count} files present" : $"no voices installed yet ({missing.Length} Supertonic files absent)",
-            "Open the Voices tab to install any engine (Apache-2.0/MIT), or run Repair to download Supertonic 3 (OpenRAIL-M).",
+            "Open the Voices tab to install Kokoro, Phonon, BlueTTS, or Phonikud Hebrew (Apache-2.0 / MIT), or confirm Repair to download Supertonic 3 (OpenRAIL-M).",
             Repair: async (log, ct) =>
             {
                 // Core has no way to ask Windows who holds a file, so the
@@ -608,7 +627,15 @@ internal static class Checks
                 var dl = new ModelDownloader(s.BaseDir, manifest, DescribeLockHolders);
                 return await dl.EnsureAllAsync(log, ct);
             },
-            RepairKey: "models");
+            NeedsConsent: !ok,
+            RepairKey: "models",
+            ConsentPrompt: ok
+                ? null
+                : "No voices are installed yet.\n\n" +
+                  "Repair can download the Supertonic 3 voice pack (~260 MB) distributed by Supertone, Inc. under the OpenRAIL-M licence " +
+                  $"({SupertonicVoiceInstaller.LicenceUrl}). Every file is verified with SHA-256.\n\n" +
+                  "If you prefer Apache-2.0 or MIT voices (Kokoro 82M, Phonon 31M, BlueTTS V3, or Phonikud Hebrew), click No and install from the Voices tab instead.\n\n" +
+                  "Download and install Supertonic 3 now?");
     }
 
     internal static CheckResult VoiceStylesCheck(Registration.State s)
@@ -616,6 +643,17 @@ internal static class Checks
         string modelsRoot = Path.Combine(s.BaseDir, "models");
         bool hasSupertonicOnnx = Voices.IsSupertonicModelInstalled(modelsRoot);
         var installedVoices = Voices.DiscoverInstalled(s.BaseDir);
+
+        if (!hasSupertonicOnnx && installedVoices.Count == 0)
+        {
+            return new(
+                "Installed voice assets",
+                CheckSeverity.Info,
+                Ok: true,
+                Detail: "no Supertonic model installed (install any voice engine from the Voices tab)",
+                FixHint: null,
+                Repair: null);
+        }
 
         if (!hasSupertonicOnnx && installedVoices.Count > 0)
         {
@@ -628,21 +666,17 @@ internal static class Checks
                 Repair: null);
         }
 
-        string dir = Path.Combine(modelsRoot, "voice_styles");
-        if (!Directory.Exists(dir))
-            return new("Voice style files", CheckSeverity.Error, false, $"directory missing: {dir}",
-                "Open the Voices tab to install voices, or run Repair.", null);
-        var present = new HashSet<string>(
-            Directory.GetFiles(dir, "*.json").Select(p => Path.GetFileNameWithoutExtension(p)),
-            StringComparer.OrdinalIgnoreCase);
-        var missing = Voices.All.Where(v => !present.Contains(v.Id)).Select(v => v.Id).ToArray();
-        bool ok = missing.Length == 0;
+        var installedStyles = new SupertonicVoiceInstaller(modelsRoot).Installed();
+        bool ok = installedStyles.Count > 0;
         return new(
             "Voice style files",
             CheckSeverity.Error,
             ok,
-            ok ? $"all {Voices.All.Length} Supertonic voices have style JSON" : $"missing: {string.Join(", ", missing)}",
-            null, null);
+            ok
+                ? $"{installedStyles.Count} Supertonic voice style(s) verified"
+                : $"no Supertonic voice style JSON files found under {Path.Combine(modelsRoot, SupertonicVoiceInstaller.StylesFolderName)}",
+            ok ? null : "Open the Voices tab to install a Supertonic voice style.",
+            null);
     }
 
     internal static CheckResult BlueTtsPolyg2pCheck(Registration.State s)

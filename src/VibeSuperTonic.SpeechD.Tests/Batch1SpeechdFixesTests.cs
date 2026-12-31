@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text;
+using VibeSuperTonic.Core.Models;
 using VibeSuperTonic.SpeechD;
 using Xunit;
 
@@ -13,6 +14,9 @@ public sealed class Batch1SpeechdFixesTests : IDisposable
     {
         Directory.CreateDirectory(Path.Combine(_root, "voice_styles"));
         File.WriteAllText(Path.Combine(_root, "voice_styles", "M1.json"), "{}");
+        Directory.CreateDirectory(Path.Combine(_root, "onnx"));
+        foreach (string file in SupertonicVoiceInstaller.RequiredOnnxFiles)
+            File.WriteAllText(Path.Combine(_root, "onnx", file), "{}");
     }
 
     public void Dispose()

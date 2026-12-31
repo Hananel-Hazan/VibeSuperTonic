@@ -200,8 +200,19 @@ internal sealed class MachineSweepPanel : UserControl
                 return;
             }
 
+            string? voiceId = VoiceId();
+            if (voiceId is null)
+            {
+                string storedMeasured = stored.MeasuredUtc.Length >= 10 ? stored.MeasuredUtc[..10] : stored.MeasuredUtc;
+                string storedPick = stored.Threads == CpuBudget.Auto ? "auto threads" : $"{stored.Threads} threads";
+                _current.Text =
+                    $"Stored profile: {stored.Provider.ToUpperInvariant()}, {storedPick} (benchmark {storedMeasured}). "
+                  + "No voices installed yet — install a voice from the Voices tab before measuring.";
+                return;
+            }
+
             var now = MachineFacts.Current(
-                MachineFacts.ModelsRoot, settings.TotalStep, VoiceId(), settings.Language);
+                MachineFacts.ModelsRoot, settings.TotalStep, voiceId, settings.Language);
             var stale = stored.StalenessAgainst(now);
 
             string measured = stored.MeasuredUtc.Length >= 10 ? stored.MeasuredUtc[..10] : stored.MeasuredUtc;
@@ -238,13 +249,23 @@ internal sealed class MachineSweepPanel : UserControl
         if (_voicePicker.Items.Count > 0) _voicePicker.SelectedIndex = idx;
     }
 
-    private string VoiceId() =>
+    private string? VoiceId() =>
         _voices.Count > 0 && _voicePicker.SelectedIndex >= 0 && _voicePicker.SelectedIndex < _voices.Count
             ? _voices[_voicePicker.SelectedIndex].QualifiedId
-            : "M1";
+            : null;
 
     private async Task RunAsync()
     {
+        string? voiceId = VoiceId();
+        if (voiceId is null)
+        {
+            _results.Items.Clear();
+            _log.Clear();
+            _progress.Text = "No voices installed.";
+            _notes.Text = "No voices are installed yet. Install a voice on the Voices tab before measuring this machine.";
+            return;
+        }
+
         _cts?.Cancel();
         _cts?.Dispose();
         _cts = new CancellationTokenSource();
@@ -283,7 +304,7 @@ internal sealed class MachineSweepPanel : UserControl
             restore = EngineSettingsRegistry.BeginTemporaryChange(log);
 
             var outcome = await ThreadSweep.RunAsync(
-                VoiceId(), _includeGpu.Checked, _force.Checked, log, onRow, ct);
+                voiceId, _includeGpu.Checked, _force.Checked, log, onRow, ct);
             if (IsDisposed || Disposing) return;
 
             var elapsed = DateTime.UtcNow - started;

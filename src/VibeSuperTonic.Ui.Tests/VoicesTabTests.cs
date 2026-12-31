@@ -1,7 +1,13 @@
+using System.Collections;
+using System.Text.Json.Nodes;
+using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
 using Avalonia.Media;
+using Avalonia.VisualTree;
 using VibeSuperTonic.Core.Ipc;
+using VibeSuperTonic.Core.Synthesis;
 
 namespace VibeSuperTonic.Ui.Tests;
 
@@ -297,7 +303,9 @@ public sealed class VoicesTabTests
         await TestHelpers.FlushAsync();
 
         coriIsDefault = true;
-        TestHelpers.Click(TestHelpers.FindButton(tab, "Use"));
+        var coriUseBtn = TestHelpers.Descendants<Button>(tab)
+            .Single(b => AutomationProperties.GetName(b) == "Use piper:en_GB-cori-high");
+        TestHelpers.Click(coriUseBtn);
         await TestHelpers.FlushAsync();
 
         var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
@@ -320,7 +328,7 @@ public sealed class VoicesTabTests
 
         Assert.Contains("will be used from the next utterance.", status.Text);
         var installed = TestHelpers.GetPrivateField<StackPanel>(tab, "_installed");
-        var coriRow = installed.Children.OfType<StackPanel>().First(r =>
+        var coriRow = installed.Children.OfType<Panel>().First(r =>
             r.Children.OfType<TextBlock>().Any(t => t.Text == "piper:en_GB-cori-high"));
         Assert.Equal("●", coriRow.Children.OfType<TextBlock>().First().Text);
     }
@@ -667,7 +675,8 @@ public sealed class VoicesTabTests
         await TestHelpers.FlushAsync();
 
         gateMode = 1;
-        TestHelpers.Click(TestHelpers.FindButton(tab, "Use"));
+        TestHelpers.Click(TestHelpers.Descendants<Button>(tab)
+            .Single(b => AutomationProperties.GetName(b) == "Use piper:en_GB-cori-high"));
         await TestHelpers.FlushAsync();
 
         gateMode = 2;
@@ -812,7 +821,7 @@ public sealed class VoicesTabTests
 
         // 1. Installed Supertonic row has a Remove button; clicking it sends VoiceRemove and moves F2 to Available.
         var installed = TestHelpers.GetPrivateField<StackPanel>(tab, "_installed");
-        var stRow = installed.Children.OfType<StackPanel>()
+        var stRow = installed.Children.OfType<Panel>()
             .Single(r => r.Children.OfType<TextBlock>().Any(t => t.Text == "supertonic:F2"));
         var removeBtn = TestHelpers.Descendants<Button>(stRow).Single(b => b.Content?.ToString() == "Remove");
         TestHelpers.Click(removeBtn);
@@ -838,7 +847,7 @@ public sealed class VoicesTabTests
         await TestHelpers.FlushAsync();
 
         // 3. Clicking Download on supertonic:F2 triggers licence confirmation (OpenRAIL-M) and sends VoiceInstall.
-        var availF2Row = available.Children.OfType<StackPanel>()
+        var availF2Row = available.Children.OfType<Panel>()
             .Single(r => r.Children.OfType<TextBlock>().Any(t => t.Text == "supertonic:F2"));
         var downloadBtn = TestHelpers.Descendants<Button>(availF2Row).Single(b => b.Content?.ToString() == "Download");
         TestHelpers.Click(downloadBtn);
@@ -849,5 +858,205 @@ public sealed class VoicesTabTests
         Assert.Equal("OpenRAIL-M", confirmedEntry.Licence);
         Assert.Contains(sent, r => r.Verb == RequestVerb.VoiceInstall && r.Voice == "supertonic:F2" && r.AcceptLicence == true);
         Assert.Contains(TestHelpers.Descendants<TextBlock>(installed), t => t.Text == "supertonic:F2");
+    }
+
+    [AvaloniaFact]
+    public async Task VoicesTab_renders_Use_button_on_single_speaker_installed_voices_and_updates_settings()
+    {
+        using var tmp = new TempDirectory();
+        string settingsPath = tmp.File("settings.json");
+        SettingsFile.Write(settingsPath, new JsonObject { ["VoiceId"] = "kokoro:af_heart" });
+
+        var recorded = new List<Request>();
+        var payload = new VoicesPayload(
+            [
+                TestHelpers.MakeVoice("supertonic:M1", "supertonic", "M1", isDefault: false, language: "en", sampleRate: 44100),
+                TestHelpers.MakeVoice("kokoro:af_heart", "kokoro", "af_heart", isDefault: true, languageCode: "en_US", language: "English (US)", sampleRate: 24000),
+            ],
+            [],
+            "/tmp/store");
+
+        var client = TestHelpers.CreateFakeClient(req => req.Verb switch
+        {
+            RequestVerb.Voices => new Response { Ok = true, Voices = payload },
+            RequestVerb.Config => new Response { Ok = true, Config = TestHelpers.MakeConfig(tmp.Path) },
+            _ => new Response { Ok = true },
+        }, recorded);
+
+        var tab = new VoicesTab(client);
+        using var window = TestHelpers.HostInWindow(tab);
+        await TestHelpers.FlushAsync();
+
+        var useM1 = TestHelpers.Descendants<Button>(tab)
+            .FirstOrDefault(b => AutomationProperties.GetName(b) == "Use supertonic:M1");
+        Assert.NotNull(useM1);
+        Assert.Contains(TestHelpers.Descendants<Button>(tab),
+            b => AutomationProperties.GetName(b) == "Use kokoro:af_heart");
+
+        TestHelpers.Click(useM1!);
+        await TestHelpers.FlushAsync();
+
+        var written = SettingsFile.Read(settingsPath);
+        Assert.Equal("supertonic:M1", written.String("VoiceId"));
+        Assert.Equal("M1", written.String("DefaultVoice"));
+        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        Assert.Contains("supertonic:M1 will be used from the next utterance.", status.Text);
+    }
+
+    [AvaloniaFact]
+    public async Task VoicesTab_worst_case_900x700_layout_keeps_every_button_inside_viewport()
+    {
+        using var tmp = new TempDirectory();
+        var installGate = new TaskCompletionSource<Response?>();
+        var speakerNames = Enumerable.Range(0, 109).Select(i => $"p{225 + i}").ToList();
+        var payload = new VoicesPayload(
+            [
+                TestHelpers.MakeVoice(
+                    "piper:en_GB-vctk_multi_speaker_long_id-medium",
+                    "piper",
+                    "vctk-medium",
+                    isDefault: true,
+                    languageCode: "en_GB",
+                    language: "English (UK)",
+                    quality: "medium",
+                    sampleRate: 22050,
+                    bytes: 65_000_000,
+                    licence: "MIT",
+                    licenceClass: "mit",
+                    speakers: 109,
+                    speakerNames: speakerNames),
+                TestHelpers.MakeVoice(
+                    "bluetts:he_default",
+                    "bluetts",
+                    "he_default",
+                    languageCode: "he_IL",
+                    language: "Hebrew / English",
+                    sampleRate: 44100),
+            ],
+            [
+                TestHelpers.MakeVoice(
+                    "piper:he_IL-shaul_extra_long_identifier-phonikud",
+                    "piper",
+                    "shaul-phonikud",
+                    installed: false,
+                    languageCode: "he_IL",
+                    language: "Hebrew",
+                    quality: "phonikud",
+                    sampleRate: 22050,
+                    bytes: 120_000_000,
+                    licence: "CC BY-NC 4.0",
+                    licenceClass: "nc"),
+            ],
+            "/tmp/store");
+
+        var client = TestHelpers.CreateAsyncFakeClient(
+            (req, _) => Task.FromResult<Response?>(req.Verb switch
+            {
+                RequestVerb.Voices => new Response { Ok = true, Voices = payload },
+                RequestVerb.Config => new Response { Ok = true, Config = TestHelpers.MakeConfig(tmp.Path) },
+                _ => new Response { Ok = true },
+            }),
+            (req, report, _) =>
+            {
+                if (req.Verb == RequestVerb.VoiceInstall)
+                {
+                    report(new Response
+                    {
+                        Ok = true,
+                        VoiceProgress = new VoiceProgress(req.Voice!, "model.onnx", 45_000_000, 120_000_000),
+                    });
+                    return installGate.Task;
+                }
+                return Task.FromResult<Response?>(new Response { Ok = true });
+            });
+
+        var tab = new VoicesTab(client)
+        {
+            ConfirmLicenceForTest = _ => Task.FromResult(true),
+        };
+        using var scope = TestHelpers.HostInWindow(tab, width: 900, height: 700);
+        await TestHelpers.FlushAsync();
+
+        var downloadBtn = TestHelpers.Descendants<Button>(tab)
+            .Single(b => AutomationProperties.GetName(b) == "Download piper:he_IL-shaul_extra_long_identifier-phonikud");
+        TestHelpers.Click(downloadBtn);
+        await TestHelpers.FlushAsync();
+
+        scope.Window.UpdateLayout();
+        TestHelpers.FlushUi();
+
+        var visibleButtons = TestHelpers.Descendants<Button>(tab)
+            .Where(b => b.IsVisible && b.IsEffectivelyVisible)
+            .ToList();
+        Assert.NotEmpty(visibleButtons);
+
+        foreach (var btn in visibleButtons)
+        {
+            Assert.True(btn.Bounds.Width > 0,
+                $"Button '{AutomationProperties.GetName(btn) ?? btn.Content}' collapsed to width {btn.Bounds.Width}.");
+            var rightEdge = btn.TranslatePoint(new Point(btn.Bounds.Width, 0), scope.Window);
+            Assert.True(rightEdge.HasValue, "Could not measure button position in window.");
+            Assert.True(rightEdge!.Value.X <= 900.0 + 0.5,
+                $"Button '{AutomationProperties.GetName(btn) ?? btn.Content}' clipped past 900px viewport (right={rightEdge.Value.X:F1}).");
+        }
+
+        installGate.SetResult(new Response { Ok = false, Error = "cancelled" });
+        await TestHelpers.FlushAsync();
+    }
+
+    [AvaloniaFact]
+    public async Task VoicesTab_LoadLanguageRoutingFromSettings_uses_VoiceId_For_engine_and_only_expands_ExpandsStylesAsVoices()
+    {
+        using var tmp = new TempDirectory();
+        File.WriteAllText(Path.Combine(tmp.Path, "settings.json"),
+            """{ "LanguageVoices": { "fr": "supertonic:F2", "he": "bluetts:noa" } }""");
+
+        var payload = new VoicesPayload(
+            [
+                TestHelpers.MakeVoice("supertonic:M1", "supertonic", "M1", isDefault: true, language: "en", sampleRate: 44100, speakers: 2, speakerNames: ["M1", "F2"]),
+                TestHelpers.MakeVoice("piper:en_GB-cori-high", "piper", "cori-high", languageCode: "en_GB", language: "en_GB", quality: "high", speakers: 2, speakerNames: ["Alice", "Bob"]),
+                TestHelpers.MakeVoice("kokoro:af_heart", "kokoro", "af_heart", languageCode: "en_US", language: "en_US", sampleRate: 24000),
+                TestHelpers.MakeVoice("bluetts:noa", "bluetts", "noa", languageCode: "he", language: "Hebrew", sampleRate: 44100),
+            ],
+            [],
+            "/tmp/store",
+            "rev-1",
+            null);
+
+        var client = TestHelpers.CreateFakeClient(req => req.Verb switch
+        {
+            RequestVerb.Voices => new Response { Ok = true, Voices = payload },
+            RequestVerb.Config => new Response { Ok = true, Config = TestHelpers.MakeConfig(tmp.Path) },
+            _ => new Response { Ok = true },
+        });
+
+        var tab = new VoicesTab(client);
+        using var window = TestHelpers.HostInWindow(tab);
+        await TestHelpers.FlushAsync();
+
+        var mapVoice = TestHelpers.GetPrivateField<ComboBox>(tab, "_mapVoice");
+        var values = ((IEnumerable)mapVoice.ItemsSource!)
+            .Cast<object>()
+            .Select(item => (string)item.GetType().GetProperty("Value")!.GetValue(item)!)
+            .ToList();
+
+        Assert.Equal(
+            ["supertonic:M1", "supertonic:F2", "piper:en_GB-cori-high", "kokoro:af_heart", "bluetts:noa"],
+            values);
+        Assert.DoesNotContain("supertonic:Alice", values);
+        Assert.DoesNotContain("supertonic:Bob", values);
+
+        var mappingsPanel = TestHelpers.GetPrivateField<StackPanel>(tab, "_languageMappings");
+        var mappingLabels = TestHelpers.Descendants<TextBlock>(mappingsPanel).Select(t => t.Text ?? "").ToList();
+        Assert.Contains(mappingLabels, s => s.Contains("fr") && s.Contains("supertonic:F2") && !s.Contains("not installed"));
+        Assert.Contains(mappingLabels, s => s.Contains("he") && s.Contains("bluetts:noa") && !s.Contains("not installed"));
+
+        // Verify VoiceId.For(desc.Engine, style) preserves non-Supertonic engine prefixes rather than hardcoding supertonic:.
+        foreach (var desc in EngineCapabilities.All.Where(d => d.Engine != VoiceEngine.Supertonic))
+        {
+            string expanded = VoiceId.For(desc.Engine, "style1").ToString();
+            Assert.StartsWith($"{desc.Key}:", expanded, StringComparison.Ordinal);
+            Assert.False(expanded.StartsWith("supertonic:", StringComparison.OrdinalIgnoreCase));
+        }
     }
 }

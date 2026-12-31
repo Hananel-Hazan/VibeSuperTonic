@@ -166,6 +166,18 @@ public sealed class Stage1PhonikudTests : IDisposable
         Assert.DoesNotContain("quick brown fox", PiperCalibrator.HebrewProbeText, StringComparison.OrdinalIgnoreCase);
     }
 
+    [Theory]
+    [InlineData("ru_RU")]
+    [InlineData("uk_UA")]
+    [InlineData("ar_JO")]
+    [InlineData("zh_CN")]
+    public void PiperCalibrator_ProbeTextForLanguage_returns_native_script_probe_for_non_English_languages(string languageCode)
+    {
+        string probe = PiperCalibrator.ProbeTextForLanguage(languageCode);
+        Assert.NotEqual(PiperCalibrator.ProbeText, probe);
+        Assert.Contains(probe, ch => ch > 0x7F);
+    }
+
     // --------------------------------------------------- PhonikudG2p rule engine
 
     [Theory]

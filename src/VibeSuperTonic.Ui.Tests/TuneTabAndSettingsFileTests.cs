@@ -1045,4 +1045,91 @@ public sealed class TuneTabAndSettingsFileTests
         var pron = SettingsFile.Read(pronPath);
         Assert.Null(pron["SchemaVersion"]);
     }
+
+    [AvaloniaFact]
+    public async Task TuneTab_AllVoices_scope_keeps_all_global_knobs_enabled_even_when_Piper_is_active()
+    {
+        using var tmp = new TempDirectory();
+        SettingsFile.Write(tmp.File("settings.json"), new JsonObject { ["VoiceId"] = "piper:en_US-lessac-medium" });
+
+        var piperOnly = new VoicesPayload(
+            [TestHelpers.MakeVoice("piper:en_US-lessac-medium", "piper", "lessac-medium", isDefault: true, languageCode: "en_US", language: "en_US", quality: "medium")],
+            [], "/tmp/store", null, null);
+
+        var client = TestHelpers.CreateFakeClient(req => req.Verb switch
+        {
+            RequestVerb.Config => new Response { Ok = true, Config = Config(tmp.Path) with { Voice = "piper:en_US-lessac-medium" } },
+            RequestVerb.Voices => new Response { Ok = true, Voices = piperOnly },
+            _ => new Response { Ok = true },
+        });
+
+        var tab = new TuneTab(client);
+        using var window = TestHelpers.HostInWindow(tab);
+        await TestHelpers.FlushAsync();
+
+        var scope = TestHelpers.GetPrivateField<ComboBox>(tab, "_scope");
+        Assert.Equal("All", (scope.SelectedItem as PickerRow)?.Value);
+
+        var fields = TestHelpers.GetPrivateField<Dictionary<string, TextBox>>(tab, "_fields");
+        var precision = TestHelpers.GetPrivateField<ComboBox>(tab, "_precision");
+
+        Assert.True(fields["Language"].IsEnabled);
+        Assert.True(fields["TotalStep"].IsEnabled);
+        Assert.True(fields["RateClampCeiling"].IsEnabled);
+        Assert.True(fields["CfgScale"].IsEnabled);
+        Assert.True(precision.IsEnabled);
+    }
+
+    [AvaloniaFact]
+    public async Task TuneTab_with_zero_installed_voices_does_not_display_supertonic_M1()
+    {
+        using var tmp = new TempDirectory();
+        SettingsFile.Write(tmp.File("settings.json"), new JsonObject());
+
+        var emptyVoices = new VoicesPayload([], [], "/tmp/store", null, null);
+        var client = TestHelpers.CreateFakeClient(req => req.Verb switch
+        {
+            RequestVerb.Config => new Response { Ok = true, Config = Config(tmp.Path) },
+            RequestVerb.Voices => new Response { Ok = true, Voices = emptyVoices },
+            _ => new Response { Ok = true },
+        });
+
+        var tab = new TuneTab(client);
+        using var window = TestHelpers.HostInWindow(tab);
+        await TestHelpers.FlushAsync();
+
+        var scope = TestHelpers.GetPrivateField<ComboBox>(tab, "_scope");
+        var scopeLabels = ((IReadOnlyList<PickerRow>)scope.ItemsSource!).Select(r => r.Label).ToList();
+        Assert.DoesNotContain(scopeLabels, l => l.Contains("M1", StringComparison.Ordinal));
+        Assert.DoesNotContain(scopeLabels, l => l.Contains("Supertonic", StringComparison.Ordinal));
+    }
+
+    [AvaloniaFact]
+    public async Task TuneTab_SaveAndTest_status_omits_steps_when_active_voice_has_no_diffusion_steps()
+    {
+        using var tmp = new TempDirectory();
+        SettingsFile.Write(tmp.File("settings.json"), new JsonObject { ["VoiceId"] = "piper:en_US-lessac-medium" });
+
+        var piperOnly = new VoicesPayload(
+            [TestHelpers.MakeVoice("piper:en_US-lessac-medium", "piper", "lessac-medium", isDefault: true, languageCode: "en_US", language: "en_US", quality: "medium")],
+            [], "/tmp/store", null, null);
+
+        var client = TestHelpers.CreateFakeClient(req => req.Verb switch
+        {
+            RequestVerb.Config => new Response { Ok = true, Config = Config(tmp.Path) with { Voice = "piper:en_US-lessac-medium" } },
+            RequestVerb.Voices => new Response { Ok = true, Voices = piperOnly },
+            _ => new Response { Ok = true },
+        });
+
+        var tab = new TuneTab(client);
+        using var window = TestHelpers.HostInWindow(tab);
+        await TestHelpers.FlushAsync();
+
+        TestHelpers.Click(TestHelpers.FindButton(tab, "Save & test"));
+        await TestHelpers.FlushAsync(6);
+
+        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        Assert.StartsWith("saved.", status.Text);
+        Assert.DoesNotContain("steps", status.Text!, StringComparison.OrdinalIgnoreCase);
+    }
 }

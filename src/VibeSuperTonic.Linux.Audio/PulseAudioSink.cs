@@ -30,6 +30,8 @@ namespace VibeSuperTonic.Linux.Audio;
 [SupportedOSPlatform("linux")]
 public sealed class PulseAudioSink : IAudioSink
 {
+    public const int DefaultPreBufMs = 30;
+
     /// <summary>
     /// Target buffer fill. The stop-latency knob: audio already inside libpulse
     /// when a flush arrives is dropped, but audio the kernel has taken is gone
@@ -85,15 +87,7 @@ public sealed class PulseAudioSink : IAudioSink
             Channels = 1,
         };
 
-        long tLengthBytes = Math.Clamp((long)sampleRate * targetBufferMs / 1000L * sizeof(short), sizeof(short), uint.MaxValue - 1);
-        var attr = new PulseNative.BufferAttr
-        {
-            MaxLength = PulseNative.Default,
-            TLength = (uint)tLengthBytes,
-            PreBuf = PulseNative.Default,
-            MinReq = PulseNative.Default,
-            FragSize = PulseNative.Default,
-        };
+        var attr = BuildBufferAttr(sampleRate, targetBufferMs);
 
         int error = 0;
         _handle = PulseNative.pa_simple_new(
@@ -110,6 +104,26 @@ public sealed class PulseAudioSink : IAudioSink
         if (_handle == IntPtr.Zero)
             throw new InvalidOperationException(
                 $"could not open a PulseAudio playback stream: {PulseNative.Describe(error)}");
+    }
+
+    internal static PulseNative.BufferAttr BuildBufferAttr(int sampleRate, int targetBufferMs)
+    {
+        long tLengthBytes = Math.Clamp((long)sampleRate * targetBufferMs / 1000L * sizeof(short), sizeof(short), uint.MaxValue - 1);
+        long preBufBytes = Math.Clamp((long)sampleRate * Math.Min(DefaultPreBufMs, targetBufferMs) / 1000L * sizeof(short), sizeof(short), tLengthBytes);
+        return new PulseNative.BufferAttr
+        {
+            MaxLength = PulseNative.Default,
+            TLength = (uint)tLengthBytes,
+            PreBuf = (uint)preBufBytes,
+            MinReq = PulseNative.Default,
+            FragSize = PulseNative.Default,
+        };
+    }
+
+    public static (uint PreBuf, uint TLength, uint DefaultSentinel) InspectBufferAttr(int sampleRate, int targetBufferMs)
+    {
+        var attr = BuildBufferAttr(sampleRate, targetBufferMs);
+        return (attr.PreBuf, attr.TLength, PulseNative.Default);
     }
 
     public int SampleRate { get; }

@@ -1,4 +1,5 @@
 using System.Text;
+using VibeSuperTonic.Core.Models;
 using VibeSuperTonic.SpeechD;
 using Xunit;
 
@@ -31,8 +32,19 @@ public class VoiceSelectionTests
 
         string stylesDir = Path.Combine(root, "models", "voice_styles");
         Directory.CreateDirectory(stylesDir);
+        bool anyStyle = false;
         foreach (string style in styles)
+        {
+            anyStyle = true;
             File.WriteAllText(Path.Combine(stylesDir, style + ".json"), "{}");
+        }
+        if (anyStyle)
+        {
+            string onnxDir = Path.Combine(root, "models", "onnx");
+            Directory.CreateDirectory(onnxDir);
+            foreach (string file in SupertonicVoiceInstaller.RequiredOnnxFiles)
+                File.WriteAllText(Path.Combine(onnxDir, file), "{}");
+        }
 
         // BOTH FILES OR NEITHER is the store's own rule for what counts as an
         // installed Piper voice, so a fixture that wrote one would be testing a

@@ -102,6 +102,8 @@ internal static class WindowsEngineManager
     private static int _supertonicInFlight;
     private static long _lastSupertonicUsedTicks;
     private static long _lastIdleSweepTicks;
+    private static readonly List<EngineSlot> _retiredInFlight = [];
+    private static bool _x86DrainInProgress;
 
     public const int DefaultIdleUnloadSeconds = 300;
 
@@ -223,17 +225,15 @@ internal static class WindowsEngineManager
             if (engine == VoiceEngine.Supertonic)
             {
                 var adapter = GetSupertonicAdapter(parsed.Bare);
-                Interlocked.Increment(ref _supertonicInFlight);
-                Volatile.Write(ref _lastSupertonicUsedTicks, Environment.TickCount64);
+                PrepareSupertonicLoad(adapter, resolved, CancellationToken.None);
                 try
                 {
-                    PrepareSupertonicLoad(adapter, resolved, CancellationToken.None);
                     adapter.PreloadAsync().GetAwaiter().GetResult();
                     Volatile.Write(ref _lastSupertonicUsedTicks, Environment.TickCount64);
                 }
                 finally
                 {
-                    Interlocked.Decrement(ref _supertonicInFlight);
+                    ReleaseSupertonicInFlight();
                 }
                 return;
             }
@@ -279,13 +279,12 @@ internal static class WindowsEngineManager
             var adapter = GetSupertonicAdapter(parsed.Bare);
             int totalStep = Math.Max(1, resolved.TotalStep);
             float silenceSec = Math.Clamp(resolved.SynthesisSilenceSec, 0f, 2f);
-            // Increment in-flight and refresh timestamp BEFORE PrepareSupertonicLoad so the
-            // 1 Hz idle-unload heartbeat cannot evict a freshly loaded session before Synthesize runs.
-            Interlocked.Increment(ref _supertonicInFlight);
-            Volatile.Write(ref _lastSupertonicUsedTicks, Environment.TickCount64);
+            // On 32-bit x86, PrepareSupertonicLoad acquires _x86LoadGate FIRST and only
+            // increments _supertonicInFlight under _slotsLock after eviction/load finishes,
+            // preventing AB-BA deadlock with EvictForIncoming (_x86LoadGate -> _slotsLock).
+            PrepareSupertonicLoad(adapter, resolved, ct);
             try
             {
-                PrepareSupertonicLoad(adapter, resolved, ct);
                 short[] pcm = adapter.Synthesize(text, totalStep, synthSpeed, ct, lang, silenceSec);
                 Volatile.Write(ref _lastSupertonicUsedTicks, Environment.TickCount64);
                 // Read cached sample rate instead of adapter.SampleRate so a concurrent
@@ -294,7 +293,7 @@ internal static class WindowsEngineManager
             }
             finally
             {
-                Interlocked.Decrement(ref _supertonicInFlight);
+                ReleaseSupertonicInFlight();
             }
         }
 
@@ -691,6 +690,7 @@ internal static class WindowsEngineManager
                 if (Volatile.Read(ref _resetGeneration) != resetGenAtStart)
                 {
                     created.Retired = true;
+                    _retiredInFlight.Add(created);
                 }
                 else
                 {
@@ -701,6 +701,10 @@ internal static class WindowsEngineManager
                         {
                             toDispose ??= [];
                             CollectSlotDisposalLocked(superseded, toDispose);
+                        }
+                        else if (!_retiredInFlight.Contains(superseded))
+                        {
+                            _retiredInFlight.Add(superseded);
                         }
                     }
                     _slots[slotKey] = created;
@@ -724,21 +728,44 @@ internal static class WindowsEngineManager
 
     private static void PrepareSupertonicLoad(SupertonicAdapter adapter, EngineSettings resolved, CancellationToken ct)
     {
-        if (SupertonicAdapter.IsSessionLoaded) return;
         if (Environment.Is64BitProcess)
         {
-            EvictBeforeLoadingSupertonicIfNeeded(resolved);
+            lock (_slotsLock)
+            {
+                Volatile.Write(ref _supertonicInFlight, _supertonicInFlight + 1);
+                Volatile.Write(ref _lastSupertonicUsedTicks, Environment.TickCount64);
+            }
+            try
+            {
+                if (!SupertonicAdapter.IsSessionLoaded)
+                    EvictBeforeLoadingSupertonicIfNeeded(resolved);
+            }
+            catch
+            {
+                ReleaseSupertonicInFlight();
+                throw;
+            }
             return;
         }
 
-        // 32-bit x86: serialize with _x86LoadGate so every other resident engine
-        // is synchronously disposed before Supertonic maps its weights.
+        // 32-bit x86: serialize with _x86LoadGate FIRST (never hold _supertonicInFlight > 0
+        // while waiting on _x86LoadGate) so every other resident engine drains and disposes
+        // synchronously before Supertonic maps its weights.
         _x86LoadGate.Wait(ct);
         try
         {
-            if (SupertonicAdapter.IsSessionLoaded) return;
-            EvictBeforeLoadingSupertonicIfNeeded(resolved);
-            adapter.EnsureLoadedSync();
+            Volatile.Write(ref _lastSupertonicUsedTicks, Environment.TickCount64);
+            if (!SupertonicAdapter.IsSessionLoaded)
+            {
+                EvictBeforeLoadingSupertonicIfNeeded(resolved);
+                Volatile.Write(ref _lastSupertonicUsedTicks, Environment.TickCount64);
+                adapter.EnsureLoadedSync();
+            }
+            lock (_slotsLock)
+            {
+                Volatile.Write(ref _supertonicInFlight, _supertonicInFlight + 1);
+                Volatile.Write(ref _lastSupertonicUsedTicks, Environment.TickCount64);
+            }
         }
         finally
         {
@@ -746,22 +773,52 @@ internal static class WindowsEngineManager
         }
     }
 
+    private static void ReleaseSupertonicInFlight()
+    {
+        lock (_slotsLock)
+        {
+            if (_supertonicInFlight > 0)
+                Volatile.Write(ref _supertonicInFlight, _supertonicInFlight - 1);
+            if (_supertonicInFlight == 0)
+                Monitor.PulseAll(_slotsLock);
+        }
+    }
+
     private static void ReleaseSlot(EngineSlot slot)
     {
         List<IDisposable>? toDispose = null;
+        bool deferDisposalToEvictor = false;
         lock (_slotsLock)
         {
             if (slot.InFlight > 0) slot.InFlight--;
             slot.LastUsedTicks = Environment.TickCount64;
-            if (slot.Retired && slot.InFlight == 0)
+            if (slot.InFlight == 0)
             {
-                if (_slots.TryGetValue(slot.SlotKey, out var current) && ReferenceEquals(current, slot))
-                    _slots.Remove(slot.SlotKey);
-                toDispose = [];
-                CollectSlotDisposalLocked(slot, toDispose);
+                if (slot.Retired)
+                {
+                    if (_slots.TryGetValue(slot.SlotKey, out var current) && ReferenceEquals(current, slot))
+                        _slots.Remove(slot.SlotKey);
+                    if (_x86DrainInProgress)
+                    {
+                        deferDisposalToEvictor = true;
+                    }
+                    else
+                    {
+                        _retiredInFlight.Remove(slot);
+                        toDispose = [];
+                        CollectSlotDisposalLocked(slot, toDispose);
+                    }
+                }
+                Monitor.PulseAll(_slotsLock);
             }
         }
-        DisposeOffLock(toDispose);
+        if (!deferDisposalToEvictor)
+        {
+            if (!Environment.Is64BitProcess)
+                DisposeSync(toDispose);
+            else
+                DisposeOffLock(toDispose);
+        }
     }
 
     private static void RetireSlot(EngineSlot slot)
@@ -774,11 +831,19 @@ internal static class WindowsEngineManager
                 _slots.Remove(slot.SlotKey);
             if (slot.InFlight == 0)
             {
+                _retiredInFlight.Remove(slot);
                 toDispose = [];
                 CollectSlotDisposalLocked(slot, toDispose);
             }
+            else if (!_retiredInFlight.Contains(slot))
+            {
+                _retiredInFlight.Add(slot);
+            }
         }
-        DisposeOffLock(toDispose);
+        if (!Environment.Is64BitProcess)
+            DisposeSync(toDispose);
+        else
+            DisposeOffLock(toDispose);
     }
 
     /// <summary>
@@ -794,8 +859,10 @@ internal static class WindowsEngineManager
         int budgetMb = EffectiveMemoryBudgetMb(resolved);
         var toDispose = new List<IDisposable>();
         bool unloadSupertonic = false;
-        bool unloadPhonikud = false;
-        bool unloadRenikud = false;
+        PhonikudPhonemizer? pk = null;
+        RenikudPlusPhonemizer? rk = null;
+        KokoroCompositePhonemizer? kp = null;
+        LazyPolyg2pPhonemizer? pg = null;
 
         lock (_slotsLock)
         {
@@ -811,14 +878,55 @@ internal static class WindowsEngineManager
                     _slots.Remove(kv.Key);
                     if (slot.InFlight == 0)
                         CollectSlotDisposalLocked(slot, toDispose);
+                    else if (!_retiredInFlight.Contains(slot))
+                        _retiredInFlight.Add(slot);
+                }
+
+                // Wait for every retired slot and any in-flight Supertonic synthesis to finish
+                // BEFORE releasing _slotsLock and synchronously disposing/unloading native weights.
+                _x86DrainInProgress = true;
+                try
+                {
+                    while (true)
+                    {
+                        bool anyPending = false;
+                        for (int i = _retiredInFlight.Count - 1; i >= 0; i--)
+                        {
+                            var retired = _retiredInFlight[i];
+                            if (retired.InFlight == 0)
+                            {
+                                _retiredInFlight.RemoveAt(i);
+                                CollectSlotDisposalLocked(retired, toDispose);
+                            }
+                            else
+                            {
+                                anyPending = true;
+                            }
+                        }
+
+                        bool supertonicBusy = incomingEngine != VoiceEngine.Supertonic
+                            && Volatile.Read(ref _supertonicInFlight) > 0;
+                        if (!anyPending && !supertonicBusy)
+                            break;
+
+                        Monitor.Wait(_slotsLock);
+                    }
+                }
+                finally
+                {
+                    _x86DrainInProgress = false;
                 }
 
                 if (incomingEngine != VoiceEngine.Supertonic && SupertonicAdapter.IsSessionLoaded)
                     unloadSupertonic = true;
                 if (incomingEngine != VoiceEngine.Piper && _phonikud?.IsLoaded == true)
-                    unloadPhonikud = true;
+                    pk = _phonikud;
                 if (incomingEngine != VoiceEngine.BlueTts && _renikud?.IsLoaded == true)
-                    unloadRenikud = true;
+                    rk = _renikud;
+                if (incomingEngine != VoiceEngine.Kokoro)
+                    kp = _kokoroPhonemizer;
+                if (incomingEngine != VoiceEngine.BlueTts)
+                    pg = _polyg2p;
             }
             else
             {
@@ -844,7 +952,7 @@ internal static class WindowsEngineManager
                         && incomingEngine != VoiceEngine.Piper
                         && _phonikud?.IsLoaded == true)
                     {
-                        unloadPhonikud = true;
+                        pk = _phonikud;
                         residentMb -= _phonikud.ResidentRamMb;
                     }
 
@@ -852,7 +960,7 @@ internal static class WindowsEngineManager
                         && incomingEngine != VoiceEngine.BlueTts
                         && _renikud?.IsLoaded == true)
                     {
-                        unloadRenikud = true;
+                        rk = _renikud;
                         residentMb -= _renikud.ResidentRamMb;
                     }
 
@@ -866,8 +974,9 @@ internal static class WindowsEngineManager
             }
         }
 
-        // On 32-bit x86, synchronously release evicted native sessions BEFORE loading
-        // the incoming engine so two engines never overlap in the 2 GB VA space.
+        // On 32-bit x86, synchronously release evicted native sessions and auxiliary
+        // phonemizers BEFORE loading the incoming engine so two engines never overlap
+        // in the 2 GB VA space.
         if (is32Bit)
         {
             DisposeSync(toDispose);
@@ -878,8 +987,10 @@ internal static class WindowsEngineManager
             DisposeOffLock(toDispose);
             if (unloadSupertonic) SupertonicAdapter.UnloadShared();
         }
-        if (unloadPhonikud) { try { _phonikud?.TryUnloadWhenIdle(); } catch { } }
-        if (unloadRenikud) { try { _renikud?.TryUnloadWhenIdle(); } catch { } }
+        if (pk is not null) { try { pk.TryUnloadWhenIdle(); } catch { } }
+        if (rk is not null) { try { rk.TryUnloadWhenIdle(); } catch { } }
+        if (kp is not null) { try { kp.Invalidate(); } catch { } }
+        if (pg is not null) { try { pg.Invalidate(); } catch { } }
     }
 
     private static void EvictBeforeLoadingSupertonicIfNeeded(EngineSettings resolved)
@@ -902,6 +1013,8 @@ internal static class WindowsEngineManager
                 _slots.Remove(kv.Key);
                 if (slot.InFlight == 0)
                     CollectSlotDisposalLocked(slot, toDispose);
+                else if (!_retiredInFlight.Contains(slot))
+                    _retiredInFlight.Add(slot);
             }
             pk = _phonikud;
             rk = _renikud;
@@ -1481,6 +1594,8 @@ internal static class WindowsEngineManager
             _slots.Remove(kv.Key);
             if (slot.InFlight == 0)
                 CollectSlotDisposalLocked(slot, toDispose);
+            else if (!_retiredInFlight.Contains(slot))
+                _retiredInFlight.Add(slot);
         }
     }
 

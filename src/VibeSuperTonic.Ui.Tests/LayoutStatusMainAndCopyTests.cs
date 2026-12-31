@@ -449,4 +449,44 @@ public sealed class LayoutStatusMainAndCopyTests
         Assert.False(banner.IsVisible);
         window.Close();
     }
+
+    [AvaloniaFact]
+    public void EngineOfflineBar_stops_startTimer_when_detached_from_visual_tree()
+    {
+        var bar = new EngineOfflineBar(() => null);
+        bar.Show(true);
+        using (var scope = TestHelpers.HostInWindow(bar))
+        {
+            TestHelpers.Click(TestHelpers.FindButton(bar, "Start it now"));
+            TestHelpers.FlushUi();
+            var timer = TestHelpers.GetPrivateField<Avalonia.Threading.DispatcherTimer?>(bar, "_startTimer");
+            Assert.NotNull(timer);
+            Assert.True(timer!.IsEnabled);
+        }
+
+        // HostInWindow.Dispose() closed the window and detached the bar.
+        var afterDetach = TestHelpers.GetPrivateField<Avalonia.Threading.DispatcherTimer?>(bar, "_startTimer");
+        Assert.Null(afterDetach);
+    }
+
+    [AvaloniaFact]
+    public void MainWindow_stops_and_clears_openFallbackTimer_on_Closed()
+    {
+        var client = TestHelpers.CreateFakeClient(_ => new Response { Ok = true });
+        var window = new MainWindow(client);
+        window.Show();
+
+        var field = typeof(MainWindow).GetField("_openFallbackTimer",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        Assert.NotNull(field);
+
+        var beforeClose = field!.GetValue(window) as Avalonia.Threading.DispatcherTimer;
+        Assert.NotNull(beforeClose);
+        Assert.True(beforeClose!.IsEnabled);
+
+        window.Close();
+        Assert.False(beforeClose.IsEnabled);
+        var afterClose = field.GetValue(window) as Avalonia.Threading.DispatcherTimer;
+        Assert.Null(afterClose);
+    }
 }

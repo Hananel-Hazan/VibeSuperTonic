@@ -348,6 +348,17 @@ internal sealed class ExportTab : UserControl
         var v = SelectedVoice();
         bool steps = v is null || EngineCapabilities.For(v.Engine).SupportsDiffusionSteps;
         _totalStep.Enabled = steps;
+
+        bool gpuEligible = true;
+        if (v is not null)
+        {
+            var settings = EngineSettingsRegistry.Load().ResolveFor(v.QualifiedId);
+            string prec = EngineCapabilities.For(v.Engine).ResolvePrecision(settings.Precision);
+            gpuEligible = EngineExecutionPolicy.IsGpuEligible(v.Engine, prec, ExecutionProviders.DirectMl);
+        }
+        _forceDml.Enabled = gpuEligible;
+        if (!gpuEligible)
+            _forceDml.Checked = false;
     }
 
     private static List<string> MissingModelFiles(Voice voice)
@@ -418,7 +429,15 @@ internal sealed class ExportTab : UserControl
     /// </summary>
     private bool BlockedByMissingModels(string title)
     {
-        var voice = SelectedVoice() ?? Voices.All[0];
+        var voice = SelectedVoice();
+        if (voice is null)
+        {
+            MessageBox.Show(this,
+                "No voices are installed yet. Install a voice on the Voices tab first.",
+                title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            _status.Text = "No voices installed — synthesis blocked.";
+            return true;
+        }
         var missing = MissingModelFiles(voice);
         if (missing.Count == 0) return false;
 
@@ -562,7 +581,8 @@ internal sealed class ExportTab : UserControl
 
     private ExportRequest BuildRequest(string text, string outPath, int? previewSec)
     {
-        string voiceId = (SelectedVoice() ?? Voices.All[0]).QualifiedId;
+        string voiceId = SelectedVoice()?.QualifiedId
+            ?? throw new InvalidOperationException("No voice selected.");
         return new ExportRequest
         {
             Text = text,

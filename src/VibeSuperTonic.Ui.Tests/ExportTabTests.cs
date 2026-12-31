@@ -913,4 +913,51 @@ public sealed class ExportTabTests
         Assert.True(File.Exists(outPath));
         Assert.True(new FileInfo(outPath).Length > RenderWav.HeaderBytes);
     }
+
+    [AvaloniaFact]
+    public async Task ExportTab_unsubscribes_Reader_StateChanged_when_detached_from_visual_tree()
+    {
+        var client = TestHelpers.CreateFakeClient(_ => new Response { Ok = true });
+        var reader = new ReaderTab(client);
+        var tab = new ExportTab(client, reader);
+
+        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        using (var scope = TestHelpers.HostInWindow(tab))
+        {
+            await TestHelpers.FlushAsync();
+            // Put reader into Speaking and attempt Export so ExportBusyGate.Waiting becomes true.
+            reader.Apply(new VibeSuperTonic.Core.Session.SessionEvent
+            {
+                Kind = VibeSuperTonic.Core.Session.SessionEventKind.StateChanged,
+                State = VibeSuperTonic.Core.Session.SpeechState.Speaking,
+            });
+            TestHelpers.GetPrivateField<TextBox>(tab, "_text").Text = "Busy text";
+            await tab.ExportAsync();
+        }
+
+        // After closing/detaching ExportTab, set a marker status and raise Idle on ReaderTab;
+        // if ExportTab unsubscribed properly, _status.Text must NOT change to ReadyMessage.
+        status.Text = "detached-marker";
+        reader.Apply(new VibeSuperTonic.Core.Session.SessionEvent
+        {
+            Kind = VibeSuperTonic.Core.Session.SessionEventKind.StateChanged,
+            State = VibeSuperTonic.Core.Session.SpeechState.Idle,
+        });
+        Assert.Equal("detached-marker", status.Text);
+
+        var evtDelegate = typeof(ReaderTab)
+            .GetField("StateChanged", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+            ?.GetValue(reader) as Delegate;
+        Assert.Null(evtDelegate);
+    }
+
+    [Fact]
+    public void ExportTab_ResolveFallbackSampleRate_uses_targetEntry_engine_rate_for_Kokoro_when_SampleRate_is_null()
+    {
+        var kokoroDefault = TestHelpers.MakeVoice(
+            "kokoro:af_heart", "kokoro", "af_heart", isDefault: true, sampleRate: null);
+        Assert.Equal(24000, ExportTab.ResolveFallbackSampleRate(kokoroDefault));
+        Assert.Equal(24000, ExportTab.ResolveFallbackSampleRate(null, "kokoro:af_heart"));
+        Assert.Equal(44100, ExportTab.ResolveFallbackSampleRate(null, voice: null));
+    }
 }

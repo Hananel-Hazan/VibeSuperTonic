@@ -137,7 +137,7 @@ internal sealed class UpdateBanner : Border
 
         try
         {
-            Process.Start(new ProcessStartInfo("xdg-open")
+            using var proc = Process.Start(new ProcessStartInfo("xdg-open")
             {
                 ArgumentList = { uri.AbsoluteUri },
                 UseShellExecute = false,

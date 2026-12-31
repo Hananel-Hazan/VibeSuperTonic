@@ -210,7 +210,7 @@ public sealed class PronunciationsTab : UserControl
                     Spacing = 8,
                     Children = { add, remove, save, revert, import, export },
                 },
-                Field("Match", _match, "Always a regular expression; Whole word wraps it in word boundaries."),
+                Field("Match", _match, "Literal text match (special characters are matched literally, not as regular expressions); Whole word matches at word boundaries."),
                 Field("Replace with", _replace, "What the model should say instead."),
                 Field("Language", _ruleLanguage, "All languages by default, or limit this rule to one language."),
                 Field("Notes", _notes, "For you, not for the model."),

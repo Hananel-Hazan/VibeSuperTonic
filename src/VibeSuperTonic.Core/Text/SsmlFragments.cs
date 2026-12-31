@@ -1,5 +1,4 @@
 using System.Globalization;
-using VibeSuperTonic.Core.Synthesis;
 
 namespace VibeSuperTonic.Core.Text;
 
@@ -24,10 +23,10 @@ public enum SsmlFragmentKind
 /// </summary>
 /// <param name="Text">Text fragments only: the decoded, whitespace-collapsed words.</param>
 /// <param name="Lang">
-/// Text fragments only: the Supertonic language code <c>xml:lang</c> resolved to,
-/// or null when the fragment carries none <b>or one Supertonic does not speak</b>
-/// — which is exactly what <c>SupertonicLanguages.FromLcid</c> returns on Windows,
-/// where null means "use the configured language".
+/// Text fragments only: the normalized lowercase BCP-47 primary language subtag
+/// (2–3 ASCII letters, e.g. <c>"en"</c>, <c>"de"</c>, <c>"he"</c>, <c>"zh"</c>)
+/// <c>xml:lang</c> resolved to, or null when the fragment carries none or an
+/// empty/invalid tag — where null means "use the configured language".
 /// </param>
 /// <param name="RateAdj">
 /// Text fragments only: SAPI's −10…+10 per-fragment rate adjustment
@@ -232,6 +231,27 @@ public static class SsmlDocument
         return ms >= int.MaxValue ? int.MaxValue : (int)Math.Round(ms);
     }
 
+    /// <summary>
+    /// Extract and normalize the BCP-47 primary language subtag from an <c>xml:lang</c>
+    /// attribute (e.g. <c>"he-IL"</c> → <c>"he"</c>, <c>"pt_BR"</c> → <c>"pt"</c>,
+    /// <c>"cmn"</c> → <c>"cmn"</c>). Empty, whitespace, or non-alphabetic tags return
+    /// <c>null</c> so an explicit <c>xml:lang=""</c> or invalid tag clears any
+    /// inherited parent language.
+    /// </summary>
+    internal static string? NormalizeXmlLang(string? tag)
+    {
+        if (string.IsNullOrWhiteSpace(tag)) return null;
+        string trimmed = tag.Trim();
+        int sep = trimmed.IndexOfAny(['-', '_']);
+        string primary = sep >= 0 ? trimmed[..sep] : trimmed;
+        if (primary.Length is < 2 or > 3) return null;
+        foreach (char c in primary)
+        {
+            if (!char.IsAsciiLetter(c)) return null;
+        }
+        return primary.ToLowerInvariant();
+    }
+
     // -------------------------------------------------------------- parser
 
     private sealed class Frame
@@ -381,12 +401,11 @@ public static class SsmlDocument
             var parent = Top;
             var frame = new Frame { Name = name, Lang = parent.Lang, Adj = parent.Adj, Silent = parent.Silent };
 
-            // xml:lang wins for its own subtree, and an unsupported language
-            // CLEARS the inherited one rather than keeping it: that is what a
-            // fragment tagged with an LCID Supertonic lacks does on Windows
-            // (FromLcid returns null, the configured language applies).
+            // xml:lang wins for its own subtree, and an empty or invalid tag
+            // CLEARS the inherited one rather than keeping it so an explicit
+            // xml:lang="" falls back to the configured language.
             if (attrs.TryGetValue("xml:lang", out string? lang))
-                frame.Lang = SupertonicLanguages.FromTag(lang);
+                frame.Lang = NormalizeXmlLang(lang);
 
             switch (name)
             {

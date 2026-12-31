@@ -249,24 +249,14 @@ internal static class Voices
 
     /// <summary>
     /// Voices to register in Windows SAPI 5 + OneCore and offer in Tune/Export/Benchmark:
-    /// all currently installed voices across all engines, falling back to the 10 Supertonic
-    /// voices on a fresh install before any model weights have been downloaded.
+    /// all currently installed voices across all engines (empty when no voice weights
+    /// are installed, so 0-voice installs never register dead Supertonic tokens).
     /// </summary>
-    public static IReadOnlyList<Voice> ForRegistration(string baseDir)
-    {
-        var installed = DiscoverInstalled(baseDir);
-        return installed.Count > 0 ? installed : All;
-    }
+    public static IReadOnlyList<Voice> ForRegistration(string baseDir) =>
+        DiscoverInstalled(baseDir);
 
-    public static bool IsSupertonicModelInstalled(string modelsRoot)
-    {
-        string onnxDir = Path.Combine(modelsRoot, "onnx");
-        return File.Exists(Path.Combine(onnxDir, "tts.json"))
-            && File.Exists(Path.Combine(onnxDir, "text_encoder.onnx"))
-            && File.Exists(Path.Combine(onnxDir, "duration_predictor.onnx"))
-            && File.Exists(Path.Combine(onnxDir, "vector_estimator.onnx"))
-            && File.Exists(Path.Combine(onnxDir, "vocoder.onnx"));
-    }
+    public static bool IsSupertonicModelInstalled(string modelsRoot) =>
+        SupertonicVoiceInstaller.IsModelInstalled(modelsRoot);
 
     public static bool HasAnyInstalledEngine(string baseDir) =>
         DiscoverInstalled(baseDir).Count > 0;

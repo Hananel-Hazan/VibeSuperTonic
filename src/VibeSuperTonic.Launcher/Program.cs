@@ -289,16 +289,21 @@ internal static class Program
         return string.Join(' ', safe);
     }
 
-    private static string DefaultInstalledVoiceId()
+    private static string? DefaultInstalledVoiceId()
     {
         var voices = Voices.ForRegistration(DataPaths.BaseDir);
-        return voices.Count > 0 ? voices[0].QualifiedId : "M1";
+        return voices.Count > 0 ? voices[0].QualifiedId : null;
     }
 
     private static async Task<int> RunBenchAsync(LauncherCliArgs cli)
     {
         int wordCap = cli.Words ?? 500;
-        string voiceId = cli.Voice ?? DefaultInstalledVoiceId();
+        string? voiceId = cli.Voice ?? DefaultInstalledVoiceId();
+        if (voiceId is null)
+        {
+            Console.Error.WriteLine("No voices are installed yet. Install a voice from the Voices tab (or pass --voice <id>) before running --bench.");
+            return 1;
+        }
         string text = cli.Text ?? LoadSampleText();
         var presets = new[] { QualityPreset.Draft, QualityPreset.Balanced, QualityPreset.Quality, QualityPreset.HiFi };
 
@@ -330,7 +335,12 @@ internal static class Program
     /// </summary>
     private static async Task<int> RunSweepAsync(LauncherCliArgs cli)
     {
-        string voiceId = cli.Voice ?? DefaultInstalledVoiceId();
+        string? voiceId = cli.Voice ?? DefaultInstalledVoiceId();
+        if (voiceId is null)
+        {
+            Console.Error.WriteLine("No voices are installed yet. Install a voice from the Voices tab (or pass --voice <id>) before running --sweep.");
+            return 1;
+        }
         bool includeGpu = !cli.NoGpu;
         bool force = cli.Force;
 

@@ -447,9 +447,10 @@ public sealed class TuneTab : UserControl
         _reset.Click += (_, _) =>
         {
             var (engine, voiceKey) = ScopeNames();
+            string engineLabel = EngineCapabilities.TryGet(engine, out var engineDesc) ? engineDesc.DisplayName : engine;
             _resetQuestion.Text = SettingsReset.Describe(
                 ScopeKind(),
-                EngineCapabilities.For(engine).DisplayName,
+                engineLabel,
                 ShortVoiceName(voiceKey));
             _resetConfirm.IsVisible = true;
         };
@@ -880,7 +881,10 @@ public sealed class TuneTab : UserControl
         // Where the cascade should stand for the voice in force — which also
         // turns a settings file still holding a bare "M4" into supertonic:M4,
         // rather than offering the same voice twice under two spellings.
-        _at = VoicePicker.Locate(_installedVoices, inForce);
+        // When zero voices are installed, stay blank instead of synthesizing supertonic:M1.
+        _at = _installedVoices.Count == 0
+            ? new("", "", "", null)
+            : VoicePicker.Locate(_installedVoices, inForce);
         _voiceTouched = false;
 
         _loading = true;
@@ -897,7 +901,7 @@ public sealed class TuneTab : UserControl
     }
 
     /// <summary>Where the cascade currently stands. Rebuilt from the daemon's list.</summary>
-    private VoiceSelection _at = new("supertonic", "", "", null);
+    private VoiceSelection _at = new("", "", "", null);
 
     /// <summary>
     /// Whether the user has touched the voice ON THIS TAB.
@@ -983,17 +987,21 @@ public sealed class TuneTab : UserControl
     private void RebuildScopes()
     {
         var (engine, voiceKey) = ScopeNames();
-        string engineLabel = EngineCapabilities.For(engine).DisplayName;
 
         // The NAME the voice picker is showing, not the settings file's key for
         // it. "Only piper:en_GB-cori-high" is what the file needs to say and not
-        // what a person choosing a scope needs to read.
+        // what a person choosing a scope needs to read. When zero voices are
+        // installed, only offer "All voices".
         var rows = new List<PickerRow>
         {
             new(nameof(SettingsScopeKind.All), "All voices"),
-            new(nameof(SettingsScopeKind.Engine), $"All {engineLabel} voices"),
-            new(nameof(SettingsScopeKind.Voice), $"Only {ShortVoiceName(voiceKey)}"),
         };
+        if (!string.IsNullOrWhiteSpace(engine) && !string.IsNullOrWhiteSpace(voiceKey))
+        {
+            string engineLabel = EngineCapabilities.For(engine).DisplayName;
+            rows.Add(new(nameof(SettingsScopeKind.Engine), $"All {engineLabel} voices"));
+            rows.Add(new(nameof(SettingsScopeKind.Voice), $"Only {ShortVoiceName(voiceKey)}"));
+        }
 
         _loading = true;
         try
@@ -1030,9 +1038,12 @@ public sealed class TuneTab : UserControl
 
     private (string Engine, string Voice) ScopeNames()
     {
+        string engine = Selected(_engine) ?? _at.Engine;
         string voice = Selected(_voice) ?? _at.Voice;
-        var id = VoiceId.Parse(voice.Length > 0 ? voice : "supertonic:M1");
-        return (Selected(_engine) ?? _at.Engine, SettingsScope.KeyFor(id));
+        if (string.IsNullOrWhiteSpace(voice))
+            return (engine, "");
+        var id = VoiceId.Parse(voice);
+        return (engine, SettingsScope.KeyFor(id));
     }
 
     /// <summary>
@@ -1061,8 +1072,12 @@ public sealed class TuneTab : UserControl
         // screen, so neither is a surprise.
         _state.Scoped(kind, engine, voiceKey);
         ShowFields();
+        ApplyEngineRules();
 
-        bool has = SettingsScope.Has(_file, kind, engine, voiceKey);
+        bool has = kind != SettingsScopeKind.All
+            && !string.IsNullOrEmpty(engine)
+            && (kind != SettingsScopeKind.Voice || !string.IsNullOrEmpty(voiceKey))
+            && SettingsScope.Has(_file, kind, engine, voiceKey);
         _clearScope.IsVisible = kind != SettingsScopeKind.All;
         _clearScope.IsEnabled = has;
 
@@ -1090,7 +1105,9 @@ public sealed class TuneTab : UserControl
         // does not inherit, so a scope holds what somebody meant by it. This note
         // stays because a hand-edited file can still shadow anything, and because
         // a deliberate override IS a reason a global edit will not be heard.
-        var shadowed = SettingsScope.Shadowed(_file, engine, voiceKey);
+        IReadOnlyList<string> shadowed = !string.IsNullOrEmpty(engine) && !string.IsNullOrEmpty(voiceKey)
+            ? SettingsScope.Shadowed(_file, engine, voiceKey)
+            : [];
         _scopeNote.Text = shadowed.Count == 0
             ? "The values every voice starts from."
             : $"The values every voice starts from — but {voiceKey} does not take all of them: "
@@ -1155,11 +1172,15 @@ public sealed class TuneTab : UserControl
         if (_settingsPath is null) return;
 
         var (engine, voiceKey) = ScopeNames();
+        var kind = ScopeKind();
+        if (kind != SettingsScopeKind.All && (string.IsNullOrEmpty(engine) || (kind == SettingsScopeKind.Voice && string.IsNullOrEmpty(voiceKey))))
+            return;
+
         JsonObject root;
         try { root = SettingsFile.Read(_settingsPath); }
         catch (Exception ex) { _status.Text = $"could not re-read the file: {ex.Message}"; return; }
 
-        SettingsScope.Clear(root, ScopeKind(), engine, voiceKey);
+        SettingsScope.Clear(root, kind, engine, voiceKey);
         try { SettingsFile.Write(_settingsPath, root); }
         catch (Exception ex) { _status.Text = $"could not write {_settingsPath}: {ex.Message}"; return; }
 
@@ -1197,6 +1218,8 @@ public sealed class TuneTab : UserControl
 
         var (engine, voiceKey) = ScopeNames();
         var kind = ScopeKind();
+        if (kind != SettingsScopeKind.All && (string.IsNullOrEmpty(engine) || (kind == SettingsScopeKind.Voice && string.IsNullOrEmpty(voiceKey))))
+            return;
 
         JsonObject root;
         try { root = SettingsFile.Read(_settingsPath); }
@@ -1292,10 +1315,34 @@ public sealed class TuneTab : UserControl
     /// </summary>
     private void ApplyEngineRules()
     {
+        if (ScopeKind() == SettingsScopeKind.All)
+        {
+            _fields["Language"].IsEnabled = true;
+            _fields["TotalStep"].IsEnabled = true;
+            _fields["RateClampCeiling"].IsEnabled = true;
+            _fields["CfgScale"].IsEnabled = true;
+            _precision.IsEnabled = true;
+            _engineNote.Text =
+                "\"All voices\" edits shared global defaults across engines. "
+                + "Choose an engine or voice scope above to see and edit only what that engine supports.";
+            return;
+        }
+
         string? selected = Selected(_voice);
         string engineKey = Selected(_engine)
-            ?? (selected is not null ? EngineCapabilities.KeyFor(VoiceId.Parse(selected).Engine) : _at.Engine);
-        var desc = EngineCapabilities.For(engineKey);
+            ?? (selected is not null && VoiceId.TryParse(selected, out var parsedVoice) && parsedVoice.Engine != VoiceEngine.Unspecified
+                ? EngineCapabilities.KeyFor(parsedVoice.Engine)
+                : _at.Engine);
+        if (!EngineCapabilities.TryGet(engineKey, out var desc))
+        {
+            _fields["Language"].IsEnabled = true;
+            _fields["TotalStep"].IsEnabled = true;
+            _fields["RateClampCeiling"].IsEnabled = true;
+            _fields["CfgScale"].IsEnabled = true;
+            _precision.IsEnabled = true;
+            _engineNote.Text = "";
+            return;
+        }
 
         _fields["Language"].IsEnabled = desc.SupportsPerUtteranceLanguage;
         _fields["TotalStep"].IsEnabled = desc.SupportsDiffusionSteps;
@@ -1586,12 +1633,49 @@ public sealed class TuneTab : UserControl
         await RefreshCoreAsync(
             force: false,
             formatStatus: after =>
-                $"saved. In force now: voice {after.Voice}/{after.Language}, "
-                + $"{after.TotalStep} steps, chunks {after.MinChunkChars}–{after.MaxChunkChars}, "
-                + $"{after.InterChunkSilenceMs} ms between them."
-                + (after.Notes.Count > 0 ? " " + string.Join(" ", after.Notes) : ""),
+            {
+                string stepsPart = ResolveEngineDescriptor(after.Voice).SupportsDiffusionSteps
+                    ? $"{after.TotalStep} steps, "
+                    : "";
+                return $"saved. In force now: voice {after.Voice}/{after.Language}, "
+                       + $"{stepsPart}chunks {after.MinChunkChars}–{after.MaxChunkChars}, "
+                       + $"{after.InterChunkSilenceMs} ms between them."
+                       + (after.Notes.Count > 0 ? " " + string.Join(" ", after.Notes) : "");
+            },
             fallbackStatusOnNoDaemon: "saved.");
         return _refreshSeq == beforeRefreshSeq + 1;
+    }
+
+    private EngineDescriptor ResolveEngineDescriptor(string? voiceId)
+    {
+        if (!string.IsNullOrWhiteSpace(voiceId))
+        {
+            var exact = _installedVoices.FirstOrDefault(v =>
+                string.Equals(v.Id, voiceId, StringComparison.OrdinalIgnoreCase));
+            if (exact is not null && EngineCapabilities.TryGet(exact.Engine, out var exactDesc))
+                return exactDesc;
+
+            if (VoiceId.TryParse(voiceId, out var parsed))
+            {
+                string noSpeaker = parsed.WithSpeaker(null).ToString();
+                var byVoice = _installedVoices.FirstOrDefault(v =>
+                {
+                    var vd = EngineCapabilities.For(v.Engine);
+                    if (vd.ExpandsStylesAsVoices
+                        && (v.SpeakerNames ?? []).Any(s => string.Equals(s, parsed.Bare, StringComparison.OrdinalIgnoreCase)))
+                        return true;
+                    if (parsed.Engine != VoiceEngine.Unspecified)
+                        return string.Equals(VoiceId.Parse(v.Id).WithSpeaker(null).ToString(), noSpeaker, StringComparison.OrdinalIgnoreCase);
+                    return string.Equals(VoiceId.Parse(v.Id).Bare, parsed.Bare, StringComparison.OrdinalIgnoreCase);
+                });
+                if (byVoice is not null && EngineCapabilities.TryGet(byVoice.Engine, out var byVoiceDesc))
+                    return byVoiceDesc;
+
+                if (parsed.Engine != VoiceEngine.Unspecified)
+                    return EngineCapabilities.For(parsed.Engine);
+            }
+        }
+        return EngineCapabilities.Supertonic;
     }
 
     /// <summary>

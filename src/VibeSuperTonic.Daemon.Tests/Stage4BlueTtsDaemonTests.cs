@@ -915,4 +915,84 @@ public sealed class Stage4BlueTtsDaemonTests : IDisposable
         public void Drain() { }
         public void Dispose() { }
     }
+
+    [Fact]
+    public async Task DaemonServer_VoiceClone_uses_auxiliaryCpuThreads_instead_of_Supertonic_Execution_Threads()
+    {
+        InstallFakeBlueTtsCore(includeInt8: true, includeCloner: true);
+        var cfg = new HostConfig(Data, Models);
+        cfg.Reload(force: true);
+
+        // Create a valid 1.5s 16kHz mono PCM WAV file.
+        string wavPath = Path.Combine(_root, "ref.wav");
+        using (var fs = File.Create(wavPath))
+        {
+            RenderWav.WriteHeader(fs, 16000, 1);
+            fs.Write(new byte[16000 * 2 * 3 / 2]);
+        }
+
+        Environment.SetEnvironmentVariable("XDG_RUNTIME_DIR", _socketDir);
+
+        // Supertonic switcher intentionally reports Threads == 2 while auxiliaryCpuThreads returns 4.
+        var supertonicDecision = new ExecutionDecision(2, ExecutionProviders.Cpu, "test", FromProfile: false);
+        using var switcher = new ProviderSwitchingSynthesizer(
+            cfg, supertonicDecision, new DummySynth(44100), (_, _) => new DummySynth(44100),
+            gpuUnavailable: "none", () => SpeechStateProbe.Idle, _ => { });
+        using var session = new SpeechSession(switcher, new RecordingSink(44100), new SpeechSessionOptions(PrimeMs: 0));
+        using var server = new DaemonServer(
+            new DaemonOptions(Version: "test"),
+            cfg,
+            switcher,
+            session,
+            providerSwitch: switcher,
+            auxiliaryCpuThreads: () => 4);
+
+        int capturedThreads = -1;
+        server.VoiceCloneRunner = (modelsRoot, wav, bare, provider, intraOpThreads, _) =>
+        {
+            capturedThreads = intraOpThreads;
+            string outPath = BlueTtsAssets.VoicePathFor(modelsRoot, bare);
+            Directory.CreateDirectory(Path.GetDirectoryName(outPath)!);
+            File.WriteAllText(outPath, "{}");
+            return new BlueTtsVoiceCloner.CloneResult(bare, outPath, 1.5, 16000);
+        };
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        server.Bind();
+        var run = server.RunAsync(cts.Token);
+        try
+        {
+            using var client = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+            await client.ConnectAsync(new UnixDomainSocketEndPoint(Protocol.SocketPath()), cts.Token);
+            await using var ns = new NetworkStream(client, ownsSocket: false);
+            using var reader = new StreamReader(ns, Encoding.UTF8);
+            await using var writer = new StreamWriter(ns, new UTF8Encoding(false)) { AutoFlush = true };
+
+            await writer.WriteLineAsync(Protocol.Encode(new Request
+            {
+                Verb = RequestVerb.VoiceClone,
+                Voice = "cloned_aux_test",
+                Text = wavPath,
+                AcceptLicence = true,
+            }));
+
+            Response? final = null;
+            while (await reader.ReadLineAsync(cts.Token) is { } line)
+            {
+                var r = Protocol.TryDecode<Response>(line);
+                if (r?.VoiceProgress is not null) continue;
+                final = r;
+                break;
+            }
+
+            Assert.NotNull(final);
+            Assert.True(final!.Ok, final.Error);
+            Assert.Equal(4, capturedThreads);
+        }
+        finally
+        {
+            cts.Cancel();
+            try { await run; } catch { }
+        }
+    }
 }

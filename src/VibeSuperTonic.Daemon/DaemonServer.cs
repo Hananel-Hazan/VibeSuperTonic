@@ -93,6 +93,7 @@ public sealed partial class DaemonServer : IDisposable
     /// answer "nothing moved" no matter what.</para>
     /// </summary>
     private readonly VibeSuperTonic.Core.Install.InstallCheck? _installCheck;
+    private readonly Func<int>? _auxiliaryCpuThreads;
 
     /// <summary>
     /// What this daemon has measured about its own speech, for
@@ -204,7 +205,8 @@ public sealed partial class DaemonServer : IDisposable
         ProviderSwitchingSynthesizer? providerSwitch = null,
         EngineRegistry? engines = null,
         VibeSuperTonic.Core.Install.InstallCheck? installCheck = null,
-        DiagnosticsTracker? diagnostics = null)
+        DiagnosticsTracker? diagnostics = null,
+        Func<int>? auxiliaryCpuThreads = null)
     {
         _diagnostics = diagnostics ?? new DiagnosticsTracker();
         _options = options;
@@ -217,6 +219,7 @@ public sealed partial class DaemonServer : IDisposable
         _switch = providerSwitch;
         _engines = engines;
         _installCheck = installCheck;
+        _auxiliaryCpuThreads = auxiliaryCpuThreads;
 
         _session.Emitted += OnSessionEvent;
     }
@@ -1035,7 +1038,7 @@ public sealed partial class DaemonServer : IDisposable
         }
 
         var gate = new object();
-        var progress = new Progress<UpdateProgress>(p =>
+        var progress = new InlineProgress<UpdateProgress>(p =>
             WriteLocked(writer, gate, new Response { Ok = true, UpdateProgress = p }));
 
         var result = await svc.ApplyAppImageUpdateAsync(progress, request.Force == true, token).ConfigureAwait(false);

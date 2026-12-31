@@ -669,7 +669,8 @@ DaemonLog.Write($"selection source: {(useWayland ? "wayland (ext-data-control-v1
 using var server = serverRef = new DaemonServer(
     options, config, engines, session,
     selectionSource, sink,
-    synthesizerFor, switcher, engines, installCheck, diagnostics);
+    synthesizerFor, switcher, engines, installCheck, diagnostics,
+    auxiliaryCpuThreads: () => executionCoordinator.AuxiliaryCpuThreads);
 
 using var earconGate = new SemaphoreSlim(1, 1);
 server.EarconPlayer = kind => _ = Task.Run(() =>
@@ -783,7 +784,7 @@ var updateService = new AppUpdateService(
     modelsRoot: modelsRoot,
     currentVersion: version,
     getOptions: () => config.Settings.Updates ?? new UpdateOptions(),
-    isGpuHealthy: () => gpuUnavailable is null,
+    isGpuHealthy: () => executionCoordinator.IsGpuHealthy,
     getConfiguredProvider: () => config.Settings.Provider,
     isBusy: () => server.IsBusyForUpdate,
     log: DaemonLog.Write,
@@ -794,8 +795,6 @@ _ = Task.Run(() =>
     try { updateService.RunStartupHygieneIfNeeded(installCheck); }
     catch (Exception ex) { DaemonLog.Write($"hygiene: startup check failed: {ex.Message}"); }
 });
-
-await tray.StartAsync();
 
 // MPRIS2 media-player controls for headphones and desktop media widgets.
 // Active-only bus-name lifecycle: claims org.mpris.MediaPlayer2.vibesupertonic
@@ -809,7 +808,6 @@ using var mpris = new MprisController(
     DaemonLog.Write);
 session.Emitted += mpris.OnSessionEvent;
 server.ConfigReloaded += mpris.OnConfigChanged;
-await mpris.StartAsync();
 
 // GlobalShortcuts portal (v1/v2) + background autostart (Background portal / XDG .desktop).
 var background = new PortalBackground(DaemonLog.Write, dataDir: dataDir);
@@ -821,7 +819,6 @@ using var shortcuts = new PortalShortcuts(
 server.ShortcutsStatus = shortcuts.Snapshot;
 server.ShortcutsConfigureHandler = shortcuts.ConfigureAsync;
 server.ConfigReloaded += shortcuts.OnConfigChanged;
-await shortcuts.StartAsync();
 
 int exitCode = 0;
 Task backgroundPreload = Task.CompletedTask;
@@ -850,7 +847,13 @@ try
         });
     }
 
-    await server.RunAsync(lifetime.Token);
+    await RunServerWithBackgroundDesktopAsync(
+        server,
+        lifetime.Token,
+        DaemonLog.Write,
+        ct => tray.StartAsync(ct),
+        ct => mpris.StartAsync(ct),
+        ct => shortcuts.StartAsync(ct));
 }
 catch (IOException ex)
 {
@@ -886,9 +889,57 @@ finally
     foreach (var registration in signals) registration.Dispose();
 
     switcher?.FlushUsage();
+    executionCoordinator.FlushUsage();
 }
 
 return exitCode;
+}
+
+internal partial class Program
+{
+    internal static Task RunServerWithBackgroundDesktopAsync(
+        DaemonServer server,
+        CancellationToken lifetimeToken,
+        params Func<CancellationToken, Task>[] desktopStarters) =>
+        RunServerWithBackgroundDesktopAsync(server, lifetimeToken, DaemonLog.Write, desktopStarters);
+
+    internal static async Task RunServerWithBackgroundDesktopAsync(
+        DaemonServer server,
+        CancellationToken lifetimeToken,
+        Action<string>? log,
+        params Func<CancellationToken, Task>[] desktopStarters)
+    {
+        using var desktopCts = CancellationTokenSource.CreateLinkedTokenSource(lifetimeToken);
+        var runTask = server.RunAsync(lifetimeToken);
+
+        Task desktopTask = desktopStarters.Length == 0
+            ? Task.CompletedTask
+            : Task.WhenAll(desktopStarters.Select(starter => Task.Run(async () =>
+            {
+                try
+                {
+                    await starter(desktopCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (desktopCts.IsCancellationRequested)
+                {
+                }
+                catch (Exception ex)
+                {
+                    log?.Invoke($"desktop startup failed: {ex.GetType().Name}: {ex.Message}");
+                }
+            })));
+
+        try
+        {
+            await runTask.ConfigureAwait(false);
+        }
+        finally
+        {
+            try { desktopCts.Cancel(); } catch { /* already cancelled */ }
+            try { await desktopTask.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); }
+            catch { /* going away */ }
+        }
+    }
 }
 
 /// <summary>

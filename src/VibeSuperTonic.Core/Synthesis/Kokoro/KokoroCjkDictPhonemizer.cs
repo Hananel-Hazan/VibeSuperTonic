@@ -36,6 +36,8 @@ public sealed class KokoroCjkDictPhonemizer : IKokoroPhonemizer
 
     private readonly string? _lexiconsDir;
     private readonly object _gate = new();
+    private readonly SemaphoreSlim _zhLoadGate = new(1, 1);
+    private readonly SemaphoreSlim _jaLoadGate = new(1, 1);
 
     private Dictionary<int, string>? _zhCharPinyin;
     private Dictionary<string, string[]>? _zhPhrasePinyin;
@@ -594,46 +596,67 @@ public sealed class KokoroCjkDictPhonemizer : IKokoroPhonemizer
                 return (_zhCharPinyin, _zhPhrasePinyin, _zhMaxPhraseLen);
         }
 
-        Dictionary<int, string>? charMap = null;
-        Dictionary<string, string[]>? phraseMap = null;
-        int maxPhrase = 0;
-
+        _zhLoadGate.Wait();
         try
         {
-            string charPath = Path.Combine(_lexiconsDir, ZhPinyinFileName);
-            if (File.Exists(charPath))
+            (hasRequired, stamp) = ProbeZhFiles();
+            if (!hasRequired)
             {
-                charMap = LoadZhPinyinFile(charPath);
-                string phrasePath = Path.Combine(_lexiconsDir, ZhPhrasesFileName);
-                if (File.Exists(phrasePath))
+                ClearChineseCache();
+                return (null, null, 0);
+            }
+
+            lock (_gate)
+            {
+                if (_zhLoadedStamp == stamp)
+                    return (_zhCharPinyin, _zhPhrasePinyin, _zhMaxPhraseLen);
+            }
+
+            Dictionary<int, string>? charMap = null;
+            Dictionary<string, string[]>? phraseMap = null;
+            int maxPhrase = 0;
+
+            try
+            {
+                string charPath = Path.Combine(_lexiconsDir, ZhPinyinFileName);
+                if (File.Exists(charPath))
                 {
-                    phraseMap = LoadZhPhrasesFile(phrasePath, out maxPhrase);
+                    charMap = LoadZhPinyinFile(charPath);
+                    string phrasePath = Path.Combine(_lexiconsDir, ZhPhrasesFileName);
+                    if (File.Exists(phrasePath))
+                    {
+                        phraseMap = LoadZhPhrasesFile(phrasePath, out maxPhrase);
+                    }
                 }
             }
-        }
-        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
-        {
-            ClearChineseCache();
-            return (null, null, 0);
-        }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                ClearChineseCache();
+                return (null, null, 0);
+            }
 
-        lock (_gate)
+            lock (_gate)
+            {
+                if (charMap is null)
+                {
+                    _zhCharPinyin = null;
+                    _zhPhrasePinyin = null;
+                    _zhMaxPhraseLen = 0;
+                    _zhLoadedStamp = null;
+                }
+                else
+                {
+                    _zhCharPinyin = charMap;
+                    _zhPhrasePinyin = phraseMap;
+                    _zhMaxPhraseLen = maxPhrase;
+                    _zhLoadedStamp = stamp;
+                }
+                return (_zhCharPinyin, _zhPhrasePinyin, _zhMaxPhraseLen);
+            }
+        }
+        finally
         {
-            if (charMap is null)
-            {
-                _zhCharPinyin = null;
-                _zhPhrasePinyin = null;
-                _zhMaxPhraseLen = 0;
-                _zhLoadedStamp = null;
-            }
-            else
-            {
-                _zhCharPinyin = charMap;
-                _zhPhrasePinyin = phraseMap;
-                _zhMaxPhraseLen = maxPhrase;
-                _zhLoadedStamp = stamp;
-            }
-            return (_zhCharPinyin, _zhPhrasePinyin, _zhMaxPhraseLen);
+            _zhLoadGate.Release();
         }
     }
 
@@ -1009,43 +1032,64 @@ public sealed class KokoroCjkDictPhonemizer : IKokoroPhonemizer
                 return (_jaKanjiReadings, _jaWordReadings, _jaMaxWordLen);
         }
 
-        Dictionary<char, (string On, string Kun)>? kanjiMap = null;
-        Dictionary<string, string>? wordMap = null;
-        int maxWord = 0;
-
+        _jaLoadGate.Wait();
         try
         {
-            string kanjiPath = Path.Combine(_lexiconsDir, JaKanjiFileName);
-            if (File.Exists(kanjiPath))
-                kanjiMap = LoadJaKanjiJson(kanjiPath);
-
-            string readingsPath = Path.Combine(_lexiconsDir, JaReadingsFileName);
-            if (File.Exists(readingsPath))
-                wordMap = LoadJaReadingsTsv(readingsPath, out maxWord);
-        }
-        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
-        {
-            ClearJapaneseCache();
-            return (null, null, 0);
-        }
-
-        lock (_gate)
-        {
-            if (kanjiMap is null && wordMap is null)
+            (hasRequired, stamp) = ProbeJaFiles();
+            if (!hasRequired)
             {
-                _jaKanjiReadings = null;
-                _jaWordReadings = null;
-                _jaMaxWordLen = 0;
-                _jaLoadedStamp = null;
+                ClearJapaneseCache();
+                return (null, null, 0);
             }
-            else
+
+            lock (_gate)
             {
-                _jaKanjiReadings = kanjiMap;
-                _jaWordReadings = wordMap;
-                _jaMaxWordLen = maxWord;
-                _jaLoadedStamp = stamp;
+                if (_jaLoadedStamp == stamp)
+                    return (_jaKanjiReadings, _jaWordReadings, _jaMaxWordLen);
             }
-            return (_jaKanjiReadings, _jaWordReadings, _jaMaxWordLen);
+
+            Dictionary<char, (string On, string Kun)>? kanjiMap = null;
+            Dictionary<string, string>? wordMap = null;
+            int maxWord = 0;
+
+            try
+            {
+                string kanjiPath = Path.Combine(_lexiconsDir, JaKanjiFileName);
+                if (File.Exists(kanjiPath))
+                    kanjiMap = LoadJaKanjiJson(kanjiPath);
+
+                string readingsPath = Path.Combine(_lexiconsDir, JaReadingsFileName);
+                if (File.Exists(readingsPath))
+                    wordMap = LoadJaReadingsTsv(readingsPath, out maxWord);
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                ClearJapaneseCache();
+                return (null, null, 0);
+            }
+
+            lock (_gate)
+            {
+                if (kanjiMap is null && wordMap is null)
+                {
+                    _jaKanjiReadings = null;
+                    _jaWordReadings = null;
+                    _jaMaxWordLen = 0;
+                    _jaLoadedStamp = null;
+                }
+                else
+                {
+                    _jaKanjiReadings = kanjiMap;
+                    _jaWordReadings = wordMap;
+                    _jaMaxWordLen = maxWord;
+                    _jaLoadedStamp = stamp;
+                }
+                return (_jaKanjiReadings, _jaWordReadings, _jaMaxWordLen);
+            }
+        }
+        finally
+        {
+            _jaLoadGate.Release();
         }
     }
 

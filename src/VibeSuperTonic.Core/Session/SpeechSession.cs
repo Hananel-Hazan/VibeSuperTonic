@@ -576,7 +576,7 @@ public sealed class SpeechSession : IDisposable
                         Start: 0,
                         Length: activeText.Length,
                         Synthesis: synthesisOptions,
-                        Language: options.Language ?? (synthesisOptions as SupertonicOptions)?.Language,
+                        Language: options.Language ?? synthesisOptions.EffectiveLanguage,
                         StretchFactor: options.StretchFactor,
                         PitchSemitones: options.PitchSemitones,
                         VolumeScale: options.VolumeScale,
@@ -599,7 +599,7 @@ public sealed class SpeechSession : IDisposable
                 if (runLen == 0 && activeText.Length > 0) continue;
 
                 string slice = activeText.Substring(runStart, runLen);
-                string? activeLang = run.Language ?? (run.Synthesis as SupertonicOptions)?.Language;
+                string? activeLang = run.Language ?? run.Synthesis.EffectiveLanguage;
                 string spoken = SynthTextPipeline.Prepare(
                     slice, options.Pronunciations, options.CompiledPronunciations, out var pipelineMap, activeLang, options.TextCleanup);
 
@@ -904,13 +904,7 @@ public sealed class SpeechSession : IDisposable
                     if (streamChunkIndex != item.Index)
                     {
                         streamChunkIndex = item.Index;
-                        double modelSpeed = current.Run.Synthesis switch
-                        {
-                            SupertonicOptions st => st.Speed,
-                            KokoroOptions kk => kk.Speed,
-                            BlueTtsOptions bt => bt.Speed,
-                            _ => 1.0,
-                        };
+                        double modelSpeed = current.Run.Synthesis.EffectiveEngineSpeed;
                         double effSpeed = current.Run.StretchFactor * Math.Max(0.25, modelSpeed);
                         streamPlanner = new StreamingBoundaryPlanner(
                             current.Text,

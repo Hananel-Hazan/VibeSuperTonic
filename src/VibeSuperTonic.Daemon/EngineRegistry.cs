@@ -2787,6 +2787,9 @@ public class EngineRegistry : IStreamingSynthesizer
     {
         ArgumentNullException.ThrowIfNull(options);
         VoiceEngine target = EngineForOptions(options);
+        string? precision = target != VoiceEngine.Supertonic
+            ? _precisionForVoice(VoiceIdForOptions(options, target).ToString())
+            : null;
 
         ISynthesizer? synthToProbe = null;
         bool pinnedForProbe = false;
@@ -2804,7 +2807,7 @@ public class EngineRegistry : IStreamingSynthesizer
             else if (_providers.TryGetValue(target, out var provider))
             {
                 var vid = VoiceIdForOptions(options, target);
-                string slotKey = provider.SlotKey(vid, _precisionForVoice(vid.ToString()));
+                string slotKey = provider.SlotKey(vid, precision);
                 if (_slots.TryGetValue(slotKey, out var slot))
                 {
                     synthToProbe = slot.Synth;
@@ -3014,6 +3017,11 @@ public class EngineRegistry : IStreamingSynthesizer
                         await Task.Run(() => switcher.Warmup(step.Text, stOpts, token), token)
                             .ConfigureAwait(false);
                     }
+                    else if (current is EngineGpuFallbackSynthesizer fallback)
+                    {
+                        await Task.Run(() => fallback.Warmup(step.Text, step.Options, token), token)
+                            .ConfigureAwait(false);
+                    }
                     else
                     {
                         await Task.Run(() => _ = current.SynthesizeDetailed(step.Text, step.Options, token), token)
@@ -3091,12 +3099,15 @@ public class EngineRegistry : IStreamingSynthesizer
             catch { }
         }
 
+        // Drain background preloads, calibrations, and off-gate disposals BEFORE disposing
+        // resident slots so in-flight background work never touches a disposed session.
+        bool drained = _backgroundWork.Drain(BackgroundDisposeDrainTimeout);
+
         foreach (var synth in release)
         {
             try { synth.Dispose(); } catch { /* going away either way */ }
         }
 
-        bool drained = _backgroundWork.Drain(BackgroundDisposeDrainTimeout);
         if (drained)
         {
             try { _disposeCts.Dispose(); } catch { }

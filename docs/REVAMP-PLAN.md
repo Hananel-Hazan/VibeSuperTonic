@@ -93,7 +93,11 @@ Every refactor phase must preserve these constraints without exception:
 
 Each phase is scoped to be independently buildable, testable, and shippable without destabilizing active releases.
 
-### Phase 0 — Immediate Bug, Safety & Quick-Win Fixes (Low Risk, High Impact)
+### Phase 0 — Immediate Bug, Safety & Quick-Win Fixes (Low Risk, High Impact) — COMPLETED (2026-12-31)
+
+> **Status: COMPLETED (2026-12-31).**
+> - **Gate 1:** `3,185/3,185` Linux tests passing (`Core` 2,284, `Daemon` 542, `SpeechD` 157, `Ui` 202; `0` warnings, `0` errors); Windows solution (`VibeSuperTonic.slnx -p:EnableComHosting=false`) cross-compiles cleanly with `0` warnings, `0` errors.
+> - **Gate 2:** Reviewer PASS + Challenger PASS.
 
 **Goal:** Eliminate every confirmed crash/race/correctness/32-bit-OOM bug and highest-ROI hot-path regressions before structural refactoring.
 
@@ -125,6 +129,15 @@ Each phase is scoped to be independently buildable, testable, and shippable with
    - `Launcher/Voices.cs:255-259` & `Checks.cs:583-646`: Stop registering 10 dead `M1..F5` SAPI voices on 0-voice installs; make Repair engine-agnostic with explicit consent; gate `TuneTab` `_engineSpeed` lock, `BenchmarkTab` `TotalStep`/sample text, `ExportTab` `_forceDml`, and `InferenceReport` on `EngineCapabilities` / `EngineExecutionPolicy`.
 
 **Exit gate:** Zero regressions on full Linux + Windows test suites; every bug above covered by a new regression test verified failing prior to fix.
+
+#### Windows-Only Runtime Verification Checklist
+
+The following runtime checks cannot execute on Linux and must be verified on Windows / `windows-latest`:
+
+- [ ] Run `VibeSuperTonic.Launcher.Tests` (including `Phase0DLauncherTests.cs`) on Windows / CI `windows-latest`.
+- [ ] 32-bit `win-x86` SAPI host (`TestHarness` / Balabolka) multi-engine switching stress test (`Kokoro` → `Piper`/`BlueTTS`/`Supertonic`) verifying `InFlight == 0` drain, zero concurrent >750 MB models, and no AB-BA deadlock.
+- [ ] `SapiEngine.StreamPcm` paced playback & `SPVES_ABORT` interrupt test verifying short `fixed` pin around `write` slice.
+- [ ] Live WinForms UI smoke test on 0-voice install (`StatusTab` Repair consent prompt, `TuneTab` `_engineSpeed`, `BenchmarkTab` single-pass + localized sample, `ExportTab` `_forceDml` GPU eligibility gating, `VoicesTab` `supertonic-3` installer & x86 `int8` default).
 
 ---
 

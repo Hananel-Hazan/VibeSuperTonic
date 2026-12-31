@@ -86,6 +86,48 @@ public sealed class StoreHygieneAndUpdatesTests : IDisposable
     }
 
     [Fact]
+    public void StoreHygiene_cleans_orphan_bluetts_renikud_and_cloner_optcache_when_packs_absent_and_preserves_when_present()
+    {
+        string dataDir = Path.Combine(_root, "data-bt");
+        string modelsDir = Path.Combine(_root, "models-bt");
+        string optCacheDir = Path.Combine(modelsDir, ".optcache");
+        string blueDir = Path.Combine(modelsDir, "bluetts");
+        Directory.CreateDirectory(dataDir);
+        Directory.CreateDirectory(optCacheDir);
+        Directory.CreateDirectory(Path.Combine(blueDir, "voices"));
+
+        // Seed active BlueTTS voice + core files WITHOUT renikud/model_int8.onnx or reference_encoder.onnx.
+        File.WriteAllText(Path.Combine(blueDir, "voices", "v1.json"), "{}");
+        foreach (string f in new[] { "duration_predictor_style.onnx", "text_encoder.onnx", "vector_estimator.int8.onnx", "vocoder.onnx", "tts.json", "vocab.json" })
+            File.WriteAllText(Path.Combine(blueDir, f), "{}");
+
+        string coreCache = Path.Combine(optCacheDir, "bluetts-int8__vocoder.optimized-x64-1.onnx");
+        string renikudCache = Path.Combine(optCacheDir, "bluetts-renikud__model_int8.optimized-x64-1.onnx");
+        string clonerCache = Path.Combine(optCacheDir, "bluetts-cloner__reference_encoder.optimized-x64-1.onnx");
+        foreach (string p in new[] { coreCache, renikudCache, clonerCache })
+            File.WriteAllBytes(p, new byte[256]);
+
+        var missingRun = StoreHygiene.Run(new StoreHygieneOptions(dataDir, modelsDir, DryRun: false));
+        Assert.True(File.Exists(coreCache));
+        Assert.False(File.Exists(renikudCache), "bluetts-renikud optcache should be deleted when renikud/model_int8.onnx is absent.");
+        Assert.False(File.Exists(clonerCache), "bluetts-cloner optcache should be deleted when reference_encoder.onnx is absent.");
+        Assert.Equal(2, missingRun.Items.Count(i => i.Category == "orphan-optcache"));
+
+        // Positive case: when renikud/model_int8.onnx and reference_encoder.onnx exist, both caches are preserved.
+        Directory.CreateDirectory(Path.Combine(blueDir, "renikud"));
+        File.WriteAllBytes(Path.Combine(blueDir, "renikud", "model_int8.onnx"), new byte[64]);
+        File.WriteAllBytes(Path.Combine(blueDir, "reference_encoder.onnx"), new byte[64]);
+        File.WriteAllBytes(renikudCache, new byte[256]);
+        File.WriteAllBytes(clonerCache, new byte[256]);
+
+        var presentRun = StoreHygiene.Run(new StoreHygieneOptions(dataDir, modelsDir, DryRun: false));
+        Assert.True(File.Exists(coreCache));
+        Assert.True(File.Exists(renikudCache));
+        Assert.True(File.Exists(clonerCache));
+        Assert.DoesNotContain(presentRun.Items, i => i.Category == "orphan-optcache");
+    }
+
+    [Fact]
     public void StoreHygiene_caps_settings_backups_cleans_old_logs_temps_and_stale_gpu_guard()
     {
         DateTime now = new(2026, 12, 29, 12, 0, 0, DateTimeKind.Utc);

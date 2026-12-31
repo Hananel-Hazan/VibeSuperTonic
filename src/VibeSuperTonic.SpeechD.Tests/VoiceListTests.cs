@@ -1,3 +1,4 @@
+using VibeSuperTonic.Core.Models;
 using VibeSuperTonic.SpeechD;
 using Xunit;
 
@@ -325,5 +326,32 @@ public class VoiceListTests
     public void An_unrecognised_symbolic_name_is_not_a_voice_request(string symbolic)
     {
         Assert.Null(VoiceList.ParseSymbolic(symbolic));
+    }
+
+    [Fact]
+    public void InstalledVoices_requires_Supertonic_onnx_files_before_listing_Supertonic_voices_and_invalidates_cache()
+    {
+        string modelsRoot = Path.Combine(Path.GetTempPath(), $"vst-sd-onnx-{Guid.NewGuid():N}");
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(modelsRoot, "voice_styles"));
+            File.WriteAllText(Path.Combine(modelsRoot, "voice_styles", "M1.json"), "{}");
+
+            var scanner = new InstalledVoices(modelsRoot);
+            var withoutOnnx = scanner.Read();
+            Assert.DoesNotContain(withoutOnnx, v => v.RenderVoice.StartsWith("supertonic:", StringComparison.Ordinal));
+
+            string onnxDir = Path.Combine(modelsRoot, "onnx");
+            Directory.CreateDirectory(onnxDir);
+            foreach (string file in SupertonicVoiceInstaller.RequiredOnnxFiles)
+                File.WriteAllText(Path.Combine(onnxDir, file), "{}");
+
+            var withOnnx = scanner.Read();
+            Assert.Contains(withOnnx, v => v.RenderVoice == "supertonic:M1");
+        }
+        finally
+        {
+            try { Directory.Delete(modelsRoot, recursive: true); } catch { }
+        }
     }
 }

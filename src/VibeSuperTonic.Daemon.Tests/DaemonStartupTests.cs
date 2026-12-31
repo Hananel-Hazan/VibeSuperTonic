@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Sockets;
 using VibeSuperTonic.Core.Audio;
 using VibeSuperTonic.Core.Ipc;
@@ -5,6 +6,7 @@ using VibeSuperTonic.Core.Session;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Synthesis.Piper;
 using VibeSuperTonic.Daemon;
+using VibeSuperTonic.Daemon.Tray;
 using Xunit;
 
 namespace VibeSuperTonic.Daemon.Tests;
@@ -28,6 +30,7 @@ public sealed class DaemonStartupTests : IDisposable
     private readonly string _root = Path.Combine("/tmp", $"vst-start-{Guid.NewGuid():N}"[..24]);
     private readonly string? _runtimeWas = Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR");
     private readonly string? _tmpWas = Environment.GetEnvironmentVariable("TMPDIR");
+    private readonly string? _dbusWas = Environment.GetEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS");
     private DaemonServer? _server;
 
     private string Data => Path.Combine(_root, "data");
@@ -44,6 +47,7 @@ public sealed class DaemonStartupTests : IDisposable
         _server?.Dispose();
         Environment.SetEnvironmentVariable("XDG_RUNTIME_DIR", _runtimeWas);
         Environment.SetEnvironmentVariable("TMPDIR", _tmpWas);
+        Environment.SetEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS", _dbusWas);
         // A test leaves a directory at 0500; put it back so it can be deleted.
         foreach (string dir in Directory.Exists(_root) ? Directory.GetDirectories(_root) : [])
             try { File.SetUnixFileMode(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute); }
@@ -325,6 +329,106 @@ public sealed class DaemonStartupTests : IDisposable
 
         var ex = Assert.Throws<IOException>(() => _server.Bind());
         Assert.Contains(locked, ex.Message);
+    }
+
+    [Fact]
+    public async Task Program_RunServerWithBackgroundDesktopAsync_accepts_IPC_while_desktop_startup_blocks_and_cancels_cleanly()
+    {
+        Environment.SetEnvironmentVariable("XDG_RUNTIME_DIR", _root);
+        var config = Loaded();
+        var synth = new FakePiper(22050);
+        _server = new DaemonServer(new DaemonOptions(Version: "0.4.0"), config, synth, new SpeechSession(synth, new NoDevice()));
+        _server.Bind();
+
+        var desktopStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var desktopCancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var desktopBlocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var lifetime = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var runnerTask = Program.RunServerWithBackgroundDesktopAsync(
+            _server,
+            lifetime.Token,
+            async ct =>
+            {
+                desktopStarted.TrySetResult();
+                try
+                {
+                    await desktopBlocked.Task.WaitAsync(ct);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    desktopCancelled.TrySetResult();
+                    throw;
+                }
+            });
+
+        await desktopStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // While desktop starter is blocked (simulating 10s D-Bus portal hang), IPC Status responds immediately!
+        using (var client = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified))
+        {
+            await client.ConnectAsync(new UnixDomainSocketEndPoint(Protocol.SocketPath()), lifetime.Token);
+            await using var ns = new NetworkStream(client, ownsSocket: false);
+            using var reader = new StreamReader(ns, System.Text.Encoding.UTF8);
+            await using var writer = new StreamWriter(ns, new System.Text.UTF8Encoding(false)) { AutoFlush = true };
+            await writer.WriteLineAsync(Protocol.Encode(new Request { Verb = RequestVerb.Status }));
+            string? line = await reader.ReadLineAsync(lifetime.Token);
+            var resp = Protocol.TryDecode<Response>(line!);
+            Assert.True(resp?.Ok);
+        }
+
+        // Cancelling lifetime fires desktop starter's CancellationToken and drains cleanly.
+        lifetime.Cancel();
+        await desktopCancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await runnerTask.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task TrayIcon_and_MprisController_Dispose_cancels_StartAsync_cleanly_without_error_status()
+    {
+        using var mprisListener = new TcpListener(IPAddress.Loopback, 0);
+        mprisListener.Start();
+        int mprisPort = ((IPEndPoint)mprisListener.LocalEndpoint).Port;
+        string mprisAddress = $"tcp:host=127.0.0.1,port={mprisPort}";
+
+        using var mpris = new MprisController(
+            _ => Response.Success(),
+            () => { },
+            () => true,
+            () => false,
+            () => 1.0,
+            _ => { },
+            busAddress: mprisAddress);
+
+        var acceptMpris = mprisListener.AcceptSocketAsync();
+        var mprisStart = mpris.StartAsync();
+        using (var acceptedMpris = await acceptMpris.WaitAsync(TimeSpan.FromSeconds(5)))
+        {
+            mpris.Dispose();
+            await mprisStart.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        Assert.DoesNotContain("TaskCanceledException", mpris.Status, StringComparison.Ordinal);
+        Assert.DoesNotContain("ObjectDisposedException", mpris.Status, StringComparison.Ordinal);
+        Assert.DoesNotContain("mpris unavailable", mpris.Status, StringComparison.Ordinal);
+
+        using var trayListener = new TcpListener(IPAddress.Loopback, 0);
+        trayListener.Start();
+        int trayPort = ((IPEndPoint)trayListener.LocalEndpoint).Port;
+        Environment.SetEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS", $"tcp:host=127.0.0.1,port={trayPort}");
+
+        using var tray = new TrayIcon(_ => Response.Success(), () => false, _ => { });
+        var acceptTray = trayListener.AcceptSocketAsync();
+        var trayStart = tray.StartAsync();
+        using (var acceptedTray = await acceptTray.WaitAsync(TimeSpan.FromSeconds(5)))
+        {
+            tray.Dispose();
+            await trayStart.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        Assert.DoesNotContain("TaskCanceledException", tray.Status, StringComparison.Ordinal);
+        Assert.DoesNotContain("ObjectDisposedException", tray.Status, StringComparison.Ordinal);
+        Assert.DoesNotContain("no tray icon:", tray.Status, StringComparison.Ordinal);
     }
 }
 

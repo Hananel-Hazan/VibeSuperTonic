@@ -92,6 +92,27 @@ internal sealed class InstalledVoices
         var phonon = new List<string>();
         var blueTts = new List<string>();
 
+        bool supertonicModelOk = SupertonicVoiceInstaller.IsModelInstalled(_modelsRoot);
+        try
+        {
+            var onnxDir = new DirectoryInfo(Path.Combine(_modelsRoot, SupertonicVoiceInstaller.OnnxFolderName));
+            if (onnxDir.Exists)
+            {
+                entries.Add(("onnx:", onnxDir.LastWriteTimeUtc.Ticks, 0));
+                foreach (string req in SupertonicVoiceInstaller.RequiredOnnxFiles)
+                {
+                    try
+                    {
+                        var fi = new FileInfo(Path.Combine(onnxDir.FullName, req));
+                        if (fi.Exists)
+                            entries.Add(("onnx:" + req, fi.LastWriteTimeUtc.Ticks, fi.Length));
+                    }
+                    catch { /* vanished mid-scan */ }
+                }
+            }
+        }
+        catch { /* unreadable onnx directory */ }
+
         try
         {
             var stylesDir = new DirectoryInfo(Path.Combine(_modelsRoot, SupertonicVoiceStore.StylesFolderName));
@@ -104,7 +125,8 @@ internal sealed class InstalledVoices
                     {
                         entries.Add(("style:" + f.Name, f.LastWriteTimeUtc.Ticks, f.Length));
                         string stem = Path.GetFileNameWithoutExtension(f.Name);
-                        if (!string.IsNullOrEmpty(stem)) styles.Add(stem);
+                        if (supertonicModelOk && !string.IsNullOrEmpty(stem))
+                            styles.Add(stem);
                     }
                     catch { /* vanished mid-scan */ }
                 }

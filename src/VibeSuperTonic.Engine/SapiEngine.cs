@@ -1237,10 +1237,8 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
         int totalBytes = Math.Min(sampleCount, pcm.Length) * sizeof(short);
         int lookaheadBytes = Math.Max(ChunkBytes, (bytesPerSecond * LookaheadMs) / 1000);
         int offset = 0;
-        var handle = GCHandle.Alloc(pcm, GCHandleType.Pinned);
         try
         {
-            IntPtr basePtr = handle.AddrOfPinnedObject();
             while (offset < totalBytes)
             {
                 if ((getActions(sitePtr) & SapiConstants.SPVES_ABORT) != 0)
@@ -1250,7 +1248,13 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
                 }
                 uint toWrite = (uint)Math.Min(ChunkBytes, totalBytes - offset);
                 uint written;
-                int hr = write(sitePtr, basePtr + offset, toWrite, &written);
+                int hr;
+                // Pin pcm only across the synchronous COM Write call so GC can compact
+                // the managed heap freely during the 50 ms pacing sleep slices.
+                fixed (short* pSamples = pcm)
+                {
+                    hr = write(sitePtr, (IntPtr)((byte*)pSamples + offset), toWrite, &written);
+                }
                 if (hr < 0) { Trace("Speak", $"Write hr=0x{hr:X8}"); return hr; }
                 long nowMs = Environment.TickCount64;
                 if (_firstWriteTickMs == 0) _firstWriteTickMs = nowMs;
@@ -1287,7 +1291,6 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
         }
         finally
         {
-            handle.Free();
             bytesWritten = (ulong)offset;
             Trace("Speak", $"wrote {offset} of {totalBytes} bytes");
         }

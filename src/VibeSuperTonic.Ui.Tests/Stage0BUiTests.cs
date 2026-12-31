@@ -172,16 +172,16 @@ public sealed class Stage0BUiTests
         Assert.Contains(texts, t => t.Contains("MB RAM", StringComparison.Ordinal));
 
         // Remove button present for Kokoro, Piper, and Supertonic!
-        var kokoroRow = installed.Children.OfType<StackPanel>()
+        var kokoroRow = installed.Children.OfType<Panel>()
             .Single(r => r.Children.OfType<TextBlock>().Any(t => t.Text == "kokoro:af_heart"));
         Assert.Contains(TestHelpers.Descendants<Button>(kokoroRow), b => b.Content?.ToString() == "Remove");
 
-        var stRow = installed.Children.OfType<StackPanel>()
+        var stRow = installed.Children.OfType<Panel>()
             .Single(r => r.Children.OfType<TextBlock>().Any(t => t.Text == "supertonic:M1"));
         Assert.Contains(TestHelpers.Descendants<Button>(stRow), b => b.Content?.ToString() == "Remove");
 
         // Sampling the Hebrew Piper voice sends Hebrew text, NOT English!
-        var hebRow = installed.Children.OfType<StackPanel>()
+        var hebRow = installed.Children.OfType<Panel>()
             .Single(r => r.Children.OfType<TextBlock>().Any(t => t.Text == "piper:he_IL-shaul-medium"));
         var sampleBtn = TestHelpers.Descendants<Button>(hebRow).Single(b => b.Content?.ToString() == "Sample");
         sampleBtn.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
@@ -194,7 +194,7 @@ public sealed class Stage0BUiTests
         var engineFilter = TestHelpers.GetPrivateField<ComboBox>(tab, "_engineFilter");
         engineFilter.SelectedItem = "kokoro";
         await TestHelpers.FlushAsync();
-        Assert.Single(installed.Children.OfType<StackPanel>());
+        Assert.Single(installed.Children.OfType<Panel>());
     }
 
     // ----------------------------------------- TuneTab capability-driven knobs
@@ -226,8 +226,12 @@ public sealed class Stage0BUiTests
 
         var fields = TestHelpers.GetPrivateField<Dictionary<string, TextBox>>(tab, "_fields");
         var precision = TestHelpers.GetPrivateField<ComboBox>(tab, "_precision");
+        var scope = TestHelpers.GetPrivateField<ComboBox>(tab, "_scope");
 
-        // BlueTTS: supports CfgScale, Precision, TotalStep, Language; does NOT support RateClampCeiling!
+        // Under Engine scope ("All BlueTTS voices"): supports CfgScale, Precision, TotalStep, Language; does NOT support RateClampCeiling!
+        scope.SelectedItem = ((IReadOnlyList<PickerRow>)scope.ItemsSource!).Single(r => r.Value == "Engine");
+        await TestHelpers.FlushAsync();
+
         Assert.True(fields["CfgScale"].IsEnabled);
         Assert.True(precision.IsEnabled);
         Assert.True(fields["TotalStep"].IsEnabled);
@@ -287,6 +291,7 @@ public sealed class Stage0BUiTests
         var body = TestHelpers.GetPrivateField<TextBlock>(tab, "_body");
         Assert.Contains("(kokoro, int8)", body.Text!);
         Assert.DoesNotContain("/ en", body.Text!);
+        Assert.DoesNotContain("steps", body.Text!, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("~220 / 1500 MB budget", body.Text!);
         Assert.Contains("kokoro:int8", body.Text!);
     }
@@ -371,6 +376,10 @@ public sealed class Stage0BUiTests
 
         var tab = new TuneTab(client);
         using var window = TestHelpers.HostInWindow(tab);
+        await TestHelpers.FlushAsync();
+
+        var scope = TestHelpers.GetPrivateField<ComboBox>(tab, "_scope");
+        scope.SelectedItem = ((IReadOnlyList<PickerRow>)scope.ItemsSource!).Single(r => r.Value == "Engine");
         await TestHelpers.FlushAsync();
 
         var fields = TestHelpers.GetPrivateField<Dictionary<string, TextBox>>(tab, "_fields");

@@ -2189,4 +2189,16 @@ public sealed class PronunciationsTabTests
         protected override void Dispose(bool disposing) { }
         public override ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
+
+    [AvaloniaFact]
+    public void PronunciationsTab_match_hint_explains_literal_matching_instead_of_false_regex_claim()
+    {
+        var client = TestHelpers.CreateFakeClient(_ => new Response { Ok = true });
+        var tab = new PronunciationsTab(client);
+        using var window = TestHelpers.HostInWindow(tab);
+
+        string allText = string.Join("\n", TestHelpers.Descendants<TextBlock>(tab).Select(t => t.Text ?? ""));
+        Assert.DoesNotContain("Always a regular expression", allText, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Literal text match", allText, StringComparison.Ordinal);
+    }
 }

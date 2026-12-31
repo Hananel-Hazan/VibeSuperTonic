@@ -2,6 +2,8 @@ using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
+using VibeSuperTonic.Core.Synthesis;
+using VibeSuperTonic.Core.Synthesis.BlueTts;
 
 namespace VibeSuperTonic.Core.Settings;
 
@@ -223,6 +225,18 @@ public static class SettingsSchema
         bool gTrimLead = global.TrimLeadingSilence ?? false;
         if ((pv.TrimLeadingSilence ?? gTrimLead) != gTrimLead) return false;
 
+        string gPrec = string.IsNullOrWhiteSpace(global.Precision)
+            ? EngineCapabilities.PrecisionAuto
+            : global.Precision.Trim();
+        string pvPrec = string.IsNullOrWhiteSpace(pv.Precision)
+            ? gPrec
+            : pv.Precision.Trim();
+        if (!string.Equals(pvPrec, gPrec, StringComparison.OrdinalIgnoreCase)) return false;
+
+        float gCfg = global.CfgScale ?? BlueTtsAssets.DefaultCfgScale;
+        float pvCfg = pv.CfgScale ?? gCfg;
+        if (Math.Abs(pvCfg - gCfg) > 0.0001f) return false;
+
         return pv.TotalStep == global.TotalStep
             && Math.Abs(pv.EngineSpeed - global.EngineSpeed) <= 0.0001f
             && Math.Abs(pv.DspRate - global.DspRate) <= 0.0001f
@@ -429,6 +443,8 @@ public interface IWindowsMigratableVoiceOverride
     float? PitchSemitones { get; set; }
     bool? TrimChunkEdges { get; set; }
     bool? TrimLeadingSilence { get; set; }
+    string? Precision { get; set; }
+    float? CfgScale { get; set; }
     Dictionary<string, JsonElement>? Extra { get; set; }
 }
 
@@ -451,6 +467,8 @@ public interface IWindowsMigratableSettings
     float? PitchSemitones { get; set; }
     bool? TrimChunkEdges { get; set; }
     bool? TrimLeadingSilence { get; set; }
+    string? Precision { get; set; }
+    float? CfgScale { get; set; }
     bool UseDirectML { get; set; }
     int SchemaVersion { get; set; }
     IEnumerable<IWindowsMigratableVoiceOverride> VoiceOverrides { get; }

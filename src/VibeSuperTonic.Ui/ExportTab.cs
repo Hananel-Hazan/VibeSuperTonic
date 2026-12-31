@@ -7,6 +7,7 @@ using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using VibeSuperTonic.Core.Export;
 using VibeSuperTonic.Core.Ipc;
+using VibeSuperTonic.Core.Session;
 using VibeSuperTonic.Core.Synthesis;
 
 namespace VibeSuperTonic.Ui;
@@ -100,14 +101,6 @@ public sealed class ExportTab : UserControl
     {
         _client = client;
         _reader = reader;
-        _reader.StateChanged += state =>
-        {
-            if (_busy.OnState(state) is { } ready && !_exporting)
-            {
-                _statusSeq++;
-                _status.Text = ready;
-            }
-        };
 
         _format.ItemsSource = Enum.GetValues<ExportFormat>().ToList();
         _format.ItemTemplate = new Avalonia.Controls.Templates.FuncDataTemplate<ExportFormat>(
@@ -197,7 +190,22 @@ public sealed class ExportTab : UserControl
                 Ui.Label("Speed, volume and pronunciations come from the Tune and Pronunciations tabs, as they do when reading.")),
         };
 
-        AttachedToVisualTree += async (_, _) => await RefreshAsync();
+        AttachedToVisualTree += async (_, _) =>
+        {
+            _reader.StateChanged -= OnReaderStateChanged;
+            _reader.StateChanged += OnReaderStateChanged;
+            await RefreshAsync();
+        };
+        DetachedFromVisualTree += (_, _) => _reader.StateChanged -= OnReaderStateChanged;
+    }
+
+    private void OnReaderStateChanged(SpeechState state)
+    {
+        if (_busy.OnState(state) is { } ready && !_exporting)
+        {
+            _statusSeq++;
+            _status.Text = ready;
+        }
     }
 
     // -------------------------------------------------------------- the machine
@@ -652,9 +660,14 @@ public sealed class ExportTab : UserControl
             busySet = true;
             int renderStatusSeq = ++_statusSeq;
             var ffmpeg = _ffmpeg;
-            var targetEntry = _voices.FirstOrDefault(v => v.Id == voice) ?? _voices.FirstOrDefault(v => v.IsDefault);
-            int fallbackRate = targetEntry?.SampleRate
-                ?? EngineCapabilities.For(voice is not null ? VoiceId.Parse(voice).Engine : VoiceEngine.Supertonic).DefaultSampleRate;
+            var targetEntry = voice is not null
+                ? _voices.FirstOrDefault(v => string.Equals(v.Id, voice, StringComparison.OrdinalIgnoreCase))
+                  ?? _voices.FirstOrDefault(v => string.Equals(
+                      VoiceId.Parse(v.Id).WithSpeaker(null).ToString(),
+                      VoiceId.Parse(voice).WithSpeaker(null).ToString(),
+                      StringComparison.OrdinalIgnoreCase))
+                : _voices.FirstOrDefault(v => v.IsDefault);
+            int fallbackRate = ResolveFallbackSampleRate(targetEntry, voice);
 
             ExportOutcome outcome = new(ExportStatus.Done, "");
             var writtenPaths = new List<string>(chapters.Count);
@@ -782,5 +795,18 @@ public sealed class ExportTab : UserControl
         _bitrate.IsEnabled = !busy;
         _splitChapters.IsEnabled = !busy;
         _progress.IsVisible = busy;
+    }
+
+    internal static int ResolveFallbackSampleRate(VoiceEntry? targetEntry) =>
+        ResolveFallbackSampleRate(targetEntry, voice: null);
+
+    internal static int ResolveFallbackSampleRate(VoiceEntry? targetEntry, string? voice)
+    {
+        if (targetEntry?.SampleRate is { } rate and > 0)
+            return rate;
+        if (targetEntry is not null)
+            return EngineCapabilities.For(targetEntry.Engine).DefaultSampleRate;
+        return EngineCapabilities.For(
+            voice is not null ? VoiceId.Parse(voice).Engine : VoiceEngine.Supertonic).DefaultSampleRate;
     }
 }

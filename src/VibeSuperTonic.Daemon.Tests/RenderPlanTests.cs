@@ -1,5 +1,10 @@
+using System.Net.Sockets;
+using System.Text;
+using VibeSuperTonic.Core.Audio;
 using VibeSuperTonic.Core.Ipc;
+using VibeSuperTonic.Core.Session;
 using VibeSuperTonic.Core.Synthesis;
+using VibeSuperTonic.Core.Synthesis.BlueTts;
 using VibeSuperTonic.Core.Text;
 using VibeSuperTonic.Daemon;
 using Xunit;
@@ -70,6 +75,29 @@ public class RenderPlanTests : IDisposable
         // the fallback, and still loses to xml:lang.
         var withRequest = Plan(config, ssml, new Request { Verb = RequestVerb.Render, Language = "fr" });
         Assert.Equal(["fr", "de", "fr"], withRequest.Select(LanguageOf).ToArray());
+    }
+
+    [Fact]
+    public void PlanRender_preserves_Hebrew_xml_lang_when_targeting_BlueTTS()
+    {
+        string modelsRoot = Path.Combine(_root, "models");
+        string blueDir = BlueTtsAssets.DirectoryFor(modelsRoot);
+        string voicesDir = BlueTtsAssets.VoicesDirectoryFor(modelsRoot);
+        Directory.CreateDirectory(voicesDir);
+        foreach (string f in BlueTtsAssets.SharedCoreFiles)
+            File.WriteAllText(Path.Combine(blueDir, f), "{}");
+        File.WriteAllBytes(Path.Combine(blueDir, BlueTtsAssets.VectorEstimatorInt8FileName), [1, 2, 3]);
+        File.WriteAllText(Path.Combine(voicesDir, "he_default.json"), "{}");
+
+        var config = Loaded();
+        var steps = Plan(
+            config,
+            "<speak><voice xml:lang=\"he-IL\">שלום</voice></speak>",
+            new Request { Verb = RequestVerb.Render, Voice = "bluetts:he_default" });
+
+        var step = Assert.Single(steps);
+        var opts = Assert.IsType<BlueTtsOptions>(step.Plan.Synthesis);
+        Assert.Equal("he", opts.Language);
     }
 
     // ----------------------------------------------------------------- rate
@@ -190,5 +218,108 @@ public class RenderPlanTests : IDisposable
         Assert.True(steps.Count > 1, "forty sentences should not be one chunk");
         Assert.All(steps, s => Assert.Equal(steps[0].Plan.StretchFactor, s.Plan.StretchFactor));
         Assert.DoesNotContain(steps, s => string.IsNullOrWhiteSpace(s.Text));
+    }
+}
+
+[Collection(ProcessEnvironmentCollection.Name)]
+public sealed class RenderChunkingTests : IDisposable
+{
+    private readonly string _root = Path.Combine("/tmp", $"vst-rchunk-{Guid.NewGuid():N}"[..24]);
+    private readonly string? _runtimeWas = Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR");
+
+    public RenderChunkingTests()
+    {
+        Directory.CreateDirectory(Path.Combine(_root, "data"));
+        Directory.CreateDirectory(Path.Combine(_root, "models"));
+    }
+
+    public void Dispose()
+    {
+        Environment.SetEnvironmentVariable("XDG_RUNTIME_DIR", _runtimeWas);
+        try { Directory.Delete(_root, recursive: true); } catch { }
+    }
+
+    [Fact]
+    public async Task DaemonServer_Render_chunks_large_pcm_into_8192_sample_replies_below_LOH()
+    {
+        Environment.SetEnvironmentVariable("XDG_RUNTIME_DIR", _root);
+
+        var config = new HostConfig(Path.Combine(_root, "data"), Path.Combine(_root, "models"));
+        config.Reload(force: true);
+
+        const int totalSamples = 24_576; // > 16,384 samples -> must emit >= 3 chunks of <= 8,192 samples
+        var synth = new FixedSamplesSynth(44100, totalSamples);
+        using var engines = new EngineRegistry(
+            synth, config.PiperVoices, _ => new FixedSamplesSynth(22050, 100),
+            () => SpeechStateProbe.Idle, _ => { }, startIdleTimer: false);
+        using var session = new SpeechSession(engines, new NullAudioSink(44100), new SpeechSessionOptions(PrimeMs: 0));
+        using var server = new DaemonServer(new DaemonOptions(), config, engines, session, engines: engines);
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        server.Bind();
+        var run = server.RunAsync(cts.Token);
+
+        var sampleCounts = new List<int>();
+        using (var client = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified))
+        {
+            await client.ConnectAsync(new UnixDomainSocketEndPoint(Protocol.SocketPath()), cts.Token);
+            await using var ns = new NetworkStream(client, ownsSocket: false);
+            using var reader = new StreamReader(ns, Encoding.UTF8);
+            await using var writer = new StreamWriter(ns, new UTF8Encoding(false)) { AutoFlush = true };
+
+            await writer.WriteLineAsync(Protocol.Encode(new Request
+            {
+                Verb = RequestVerb.Render,
+                Text = "Chunk size check.",
+                Voice = "supertonic:M1",
+            }));
+
+            while (await reader.ReadLineAsync(cts.Token) is { } line)
+            {
+                var r = Protocol.TryDecode<Response>(line);
+                if (r?.Ok == false) Assert.Fail($"Render failed: {r.Error}");
+                if (r?.Audio is { } audio)
+                {
+                    if (!string.IsNullOrEmpty(audio.Pcm))
+                    {
+                        int samples = Convert.FromBase64String(audio.Pcm).Length / sizeof(short);
+                        sampleCounts.Add(samples);
+                    }
+                    if (audio.Final) break;
+                }
+            }
+        }
+
+        cts.Cancel();
+        try { await run; } catch (OperationCanceledException) { }
+
+        Assert.Equal(totalSamples, sampleCounts.Sum());
+        Assert.All(sampleCounts, count => Assert.True(count <= 8192,
+            $"AudioChunk exceeded 8192 samples ({count}), risking LOH allocation for base64."));
+    }
+
+    private sealed class FixedSamplesSynth(int sampleRate, int sampleCount) : ISynthesizer
+    {
+        public int SampleRate => sampleRate;
+        public short[] Synthesize(string text, SynthesisOptions options, CancellationToken ct = default)
+        {
+            var pcm = new short[sampleCount];
+            Array.Fill(pcm, (short)1000);
+            return pcm;
+        }
+        public Task PreloadAsync(CancellationToken ct = default) => Task.CompletedTask;
+        public void Dispose() { }
+    }
+
+    private sealed class NullAudioSink(int rate) : IAudioSink
+    {
+        public int SampleRate => rate;
+        public long WrittenFrames => 0;
+        public long LatencyUsec => 0;
+        public void Write(ReadOnlySpan<short> pcm) { }
+        public void Flush() { }
+        public void RequestFlush() { }
+        public void Drain() { }
+        public void Dispose() { }
     }
 }

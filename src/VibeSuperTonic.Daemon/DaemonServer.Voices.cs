@@ -1366,13 +1366,14 @@ public sealed partial class DaemonServer
             }
 
             log.Report($"Extracting BlueTTS voice style for {qualifiedId} from {Path.GetFileName(wavPath)}…");
-            int threads = Execution.Threads;
+            int threads = ResolveVoiceCloneThreads();
+            var cloneRunner = VoiceCloneRunner ?? BlueTtsVoiceCloner.CloneFromWav;
             var cloned = await Task.Run(
-                () => BlueTtsVoiceCloner.CloneFromWav(
+                () => cloneRunner(
                     _config.ModelsRoot, wavPath, bare,
-                    provider: ExecutionProviders.Cpu,
-                    intraOpThreads: threads,
-                    cancellationToken: token),
+                    ExecutionProviders.Cpu,
+                    threads,
+                    token),
                 token);
 
             _engines?.InvalidateStores();
@@ -1406,6 +1407,17 @@ public sealed partial class DaemonServer
         {
             Interlocked.Exchange(ref _installing, 0);
         }
+    }
+
+    internal Func<string, string, string, string, int, CancellationToken, BlueTtsVoiceCloner.CloneResult>? VoiceCloneRunner { get; set; }
+
+    internal int ResolveVoiceCloneThreads()
+    {
+        if (_auxiliaryCpuThreads is { } getThreads)
+            return Math.Max(1, getThreads());
+        int maxCpuPercent;
+        lock (_configGate) maxCpuPercent = _config.Settings.MaxCpuPercent;
+        return Math.Max(1, CpuBudget.NonSupertonicIntraOpThreads(maxCpuPercent, Environment.ProcessorCount));
     }
 
     private static InlineProgress<string> CreateInstallLogProgress(

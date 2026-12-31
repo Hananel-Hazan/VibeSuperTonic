@@ -51,6 +51,7 @@ public sealed class MainWindow : Window
     private string? _daemonVersion;
     private int _verbSeq;
     private bool _connected;
+    private DispatcherTimer? _openFallbackTimer;
 
     /// <summary>The window's normal content, set aside while the first-run screen is up.</summary>
     private readonly Control _shell;
@@ -131,11 +132,14 @@ public sealed class MainWindow : Window
         // shows nothing, which is far worse than the flicker it was hiding.
         Opened += (_, _) =>
         {
-            var timer = new Avalonia.Threading.DispatcherTimer
+            if (Opacity >= 1) return;
+            StopOpenFallbackTimer();
+            var timer = new DispatcherTimer
             {
                 Interval = TimeSpan.FromSeconds(1),
             };
-            timer.Tick += (_, _) => { timer.Stop(); Opacity = 1; };
+            timer.Tick += OnOpenFallbackTick;
+            _openFallbackTimer = timer;
             timer.Start();
         };
 
@@ -347,11 +351,26 @@ public sealed class MainWindow : Window
         client.ConnectedChanged += onConnectedChanged;
         Closed += (_, _) =>
         {
+            StopOpenFallbackTimer();
             _client.SetWindowFocused(false);
             client.Snapshotted -= onSnapshotted;
             client.Received -= onReceived;
             client.ConnectedChanged -= onConnectedChanged;
         };
+    }
+
+    private void OnOpenFallbackTick(object? sender, EventArgs e)
+    {
+        StopOpenFallbackTimer();
+        Opacity = 1;
+    }
+
+    private void StopOpenFallbackTimer()
+    {
+        if (_openFallbackTimer is null) return;
+        _openFallbackTimer.Tick -= OnOpenFallbackTick;
+        _openFallbackTimer.Stop();
+        _openFallbackTimer = null;
     }
 
     /// <summary>

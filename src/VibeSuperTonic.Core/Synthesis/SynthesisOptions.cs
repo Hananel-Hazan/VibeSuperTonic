@@ -61,6 +61,18 @@ public abstract record SynthesisOptions
     public float SilenceSeconds { get; init; }
 
     /// <summary>
+    /// Effective per-utterance language tag carried by these options, or <c>null</c>
+    /// for engines whose language is baked into the voice model (e.g. Piper, Phonon).
+    /// </summary>
+    public virtual string? EffectiveLanguage => null;
+
+    /// <summary>
+    /// Native model-side speed factor corresponding to these options (<c>1.0</c>
+    /// when speed is handled entirely via DSP stretch or defaults).
+    /// </summary>
+    public virtual double EffectiveEngineSpeed => 1.0;
+
+    /// <summary>
     /// This options object as <typeparamref name="T"/>, or a sentence naming
     /// both types. Every backend's first line, and it exists so that all of them
     /// fail the same way: a mis-routed utterance is a wiring bug in the host, and
@@ -87,7 +99,11 @@ public sealed record SupertonicOptions(
     int TotalStep = 8,
     float Speed = 1.05f,
     float SilenceSeconds = 0.3f)
-    : SynthesisOptions(VoiceId, SilenceSeconds);
+    : SynthesisOptions(VoiceId, SilenceSeconds)
+{
+    public override string? EffectiveLanguage => Language;
+    public override double EffectiveEngineSpeed => Speed;
+}
 
 /// <summary>
 /// Piper's three inference scales, plus the speaker on a multi-speaker voice.
@@ -119,7 +135,11 @@ public sealed record PiperOptions(
     float NoiseW = 0.8f,
     int SpeakerId = 0,
     float SilenceSeconds = 0.3f)
-    : SynthesisOptions(VoiceId, SilenceSeconds);
+    : SynthesisOptions(VoiceId, SilenceSeconds)
+{
+    public override double EffectiveEngineSpeed =>
+        float.IsFinite(LengthScale) && LengthScale > 0f ? 1.0 / LengthScale : 1.0;
+}
 
 /// <summary>
 /// Per-utterance options for Kokoro 82M (timestamped, 24 kHz, Apache 2.0).
@@ -133,7 +153,11 @@ public sealed record KokoroOptions(
     string Language = "en-us",
     float Speed = 1.0f,
     float SilenceSeconds = 0.3f)
-    : SynthesisOptions(VoiceId, SilenceSeconds);
+    : SynthesisOptions(VoiceId, SilenceSeconds)
+{
+    public override string? EffectiveLanguage => Language;
+    public override double EffectiveEngineSpeed => Speed;
+}
 
 /// <summary>
 /// Per-utterance options for Phonon 31M (streaming English TTS, 24 kHz, Apache 2.0).
@@ -155,7 +179,10 @@ public sealed record PhononOptions(
     float EosThreshold = 4.0f,
     int? Seed = null,
     float SilenceSeconds = 0.3f)
-    : SynthesisOptions(VoiceId, SilenceSeconds);
+    : SynthesisOptions(VoiceId, SilenceSeconds)
+{
+    public override double EffectiveEngineSpeed => 1.0;
+}
 
 /// <summary>
 /// Per-utterance options for BlueTTS V3 (multilingual EN/HE/ES/IT/DE/RU/YI, 44.1 kHz, MIT + Apache 2.0).
@@ -180,4 +207,8 @@ public sealed record BlueTtsOptions(
     bool AllowInlineCodeSwitch = false,
     float SilenceSeconds = 0.1f,
     int? Seed = null)
-    : SynthesisOptions(VoiceId, SilenceSeconds);
+    : SynthesisOptions(VoiceId, SilenceSeconds)
+{
+    public override string? EffectiveLanguage => Language;
+    public override double EffectiveEngineSpeed => Speed;
+}

@@ -212,91 +212,103 @@ internal sealed class PortalShortcuts : IDisposable
         return false;
     }
 
-    public async Task StartAsync() => await SyncAsync().ConfigureAwait(false);
+    public async Task StartAsync(CancellationToken ct = default) => await SyncAsync(ct).ConfigureAwait(false);
 
     public void OnConfigChanged() => _ = SyncAsync();
 
-    public async Task SyncAsync()
+    public async Task SyncAsync(CancellationToken ct = default)
     {
-        if (_disposed) return;
-
-        try { await _syncGate.WaitAsync(_stopping.Token).ConfigureAwait(false); }
-        catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException) { return; }
-
-        try
+        CancellationTokenSource? syncCts;
+        lock (_lock)
         {
-            var sandbox = _sandbox();
-            bool sandboxed = sandbox is not null;
-            bool hasDesktop = !sandboxed && HasDesktopBindings(_homeDir());
-            string mode = NormalizeMode(_getMode());
+            if (_disposed || ct.IsCancellationRequested) return;
+            syncCts = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token, ct);
+        }
 
-            // Only probe D-Bus when the portal could actually be chosen; when
-            // mode is off/desktop (or auto with existing desktop bindings) skip
-            // opening a throwaway bus connection. Also reuse the cached version
-            // if a portal session is already live.
-            bool mayUsePortal = mode == "portal" || (mode == "auto" && (sandboxed || !hasDesktop));
-            int portalVer;
-            if (!mayUsePortal)
+        using (syncCts)
+        {
+            CancellationToken token = syncCts.Token;
+            try { await _syncGate.WaitAsync(token).ConfigureAwait(false); }
+            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException) { return; }
+
+            try
             {
-                lock (_lock) portalVer = _portalVersion;
-            }
-            else
-            {
-                bool hasLiveSession;
-                lock (_lock)
+                var sandbox = _sandbox();
+                bool sandboxed = sandbox is not null;
+                bool hasDesktop = !sandboxed && HasDesktopBindings(_homeDir());
+                string mode = NormalizeMode(_getMode());
+
+                // Only probe D-Bus when the portal could actually be chosen; when
+                // mode is off/desktop (or auto with existing desktop bindings) skip
+                // opening a throwaway bus connection. Also reuse the cached version
+                // if a portal session is already live.
+                bool mayUsePortal = mode == "portal" || (mode == "auto" && (sandboxed || !hasDesktop));
+                int portalVer;
+                if (!mayUsePortal)
                 {
-                    hasLiveSession = _connection is not null && _sessionHandle is not null && _portalVersion >= 1;
-                    portalVer = _portalVersion;
+                    lock (_lock) portalVer = _portalVersion;
                 }
-                if (!hasLiveSession)
-                    portalVer = await ProbePortalVersionAsync().ConfigureAwait(false);
-            }
-
-            var decided = DecideBackend(mode, portalVer, hasDesktop, sandboxed);
-
-            lock (_lock)
-            {
-                if (_disposed) return;
-                _portalVersion = portalVer;
-                _activeBackend = decided;
-            }
-
-            if (decided != ShortcutsBackend.Portal)
-            {
-                ClosePortalSession();
-                lock (_lock)
+                else
                 {
-                    _lastSyncError = null;
-                    _statusNote = decided switch
+                    bool hasLiveSession;
+                    lock (_lock)
                     {
-                        ShortcutsBackend.Off => "Global shortcuts in the daemon are off (ShortcutsMode=off).",
-                        ShortcutsBackend.Unavailable => "ShortcutsMode=portal was requested, but org.freedesktop.portal.GlobalShortcuts is not available on this desktop.",
-                        ShortcutsBackend.Desktop when hasDesktop => "Using existing desktop shortcuts (keybindings.sh); portal registration skipped to avoid double-firing.",
-                        _ => "Using desktop shortcuts (keybindings.sh / sandbox-setup.sh).",
-                    };
+                        hasLiveSession = _connection is not null && _sessionHandle is not null && _portalVersion >= 1;
+                        portalVer = _portalVersion;
+                    }
+                    if (!hasLiveSession)
+                        portalVer = await ProbePortalVersionAsync(token).ConfigureAwait(false);
                 }
-                return;
-            }
 
-            await EnsurePortalSessionAsync(sandboxed).ConfigureAwait(false);
-            lock (_lock) _lastSyncError = null;
-        }
-        catch (Exception ex) when (!_disposed)
-        {
-            string errMsg = $"{ex.GetType().Name}: {ex.Message}";
-            bool shouldLog;
-            lock (_lock)
-            {
-                shouldLog = !string.Equals(_lastSyncError, errMsg, StringComparison.Ordinal);
-                _lastSyncError = errMsg;
-                _statusNote = $"GlobalShortcuts portal setup failed: {ex.Message}";
+                var decided = DecideBackend(mode, portalVer, hasDesktop, sandboxed);
+
+                lock (_lock)
+                {
+                    if (_disposed || token.IsCancellationRequested) return;
+                    _portalVersion = portalVer;
+                    _activeBackend = decided;
+                }
+
+                if (decided != ShortcutsBackend.Portal)
+                {
+                    ClosePortalSession();
+                    lock (_lock)
+                    {
+                        _lastSyncError = null;
+                        _statusNote = decided switch
+                        {
+                            ShortcutsBackend.Off => "Global shortcuts in the daemon are off (ShortcutsMode=off).",
+                            ShortcutsBackend.Unavailable => "ShortcutsMode=portal was requested, but org.freedesktop.portal.GlobalShortcuts is not available on this desktop.",
+                            ShortcutsBackend.Desktop when hasDesktop => "Using existing desktop shortcuts (keybindings.sh); portal registration skipped to avoid double-firing.",
+                            _ => "Using desktop shortcuts (keybindings.sh / sandbox-setup.sh).",
+                        };
+                    }
+                    return;
+                }
+
+                await EnsurePortalSessionAsync(sandboxed, token).ConfigureAwait(false);
+                lock (_lock) _lastSyncError = null;
             }
-            if (shouldLog)
-                _log($"shortcuts: sync failed: {errMsg}");
-        }
-        finally
-        {
-            try { _syncGate.Release(); } catch (ObjectDisposedException) { }
+            catch (OperationCanceledException) when (token.IsCancellationRequested || _disposed)
+            {
+            }
+            catch (Exception ex) when (!_disposed)
+            {
+                string errMsg = $"{ex.GetType().Name}: {ex.Message}";
+                bool shouldLog;
+                lock (_lock)
+                {
+                    shouldLog = !string.Equals(_lastSyncError, errMsg, StringComparison.Ordinal);
+                    _lastSyncError = errMsg;
+                    _statusNote = $"GlobalShortcuts portal setup failed: {ex.Message}";
+                }
+                if (shouldLog)
+                    _log($"shortcuts: sync failed: {errMsg}");
+            }
+            finally
+            {
+                try { _syncGate.Release(); } catch (ObjectDisposedException) { }
+            }
         }
     }
 
@@ -543,7 +555,7 @@ internal sealed class PortalShortcuts : IDisposable
         }
     }
 
-    private async Task<int> ProbePortalVersionAsync()
+    private async Task<int> ProbePortalVersionAsync(CancellationToken ct = default)
     {
         string? address = _busAddressOverride ?? Environment.GetEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS");
         if (string.IsNullOrEmpty(address)) return 0;
@@ -551,7 +563,9 @@ internal sealed class PortalShortcuts : IDisposable
         try
         {
             using var conn = new Connection(address);
-            await conn.ConnectAsync().ConfigureAwait(false);
+            var connectTask = conn.ConnectAsync().AsTask();
+            _ = connectTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            await connectTask.WaitAsync(ct).ConfigureAwait(false);
 
             MessageBuffer Build()
             {
@@ -562,12 +576,18 @@ internal sealed class PortalShortcuts : IDisposable
                 return w.CreateMessage();
             }
 
-            uint version = await conn.CallMethodAsync(Build(), (Message m, object? _) =>
+            var callTask = conn.CallMethodAsync(Build(), (Message m, object? _) =>
             {
                 var v = m.GetBodyReader().ReadVariantValue();
                 return v.Type == VariantValueType.UInt32 ? v.GetUInt32() : 0u;
-            }).ConfigureAwait(false);
+            });
+            _ = callTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            uint version = await callTask.WaitAsync(ct).ConfigureAwait(false);
             return (int)version;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
         }
         catch
         {
@@ -575,7 +595,7 @@ internal sealed class PortalShortcuts : IDisposable
         }
     }
 
-    private async Task EnsurePortalSessionAsync(bool sandboxed)
+    private async Task EnsurePortalSessionAsync(bool sandboxed, CancellationToken ct = default)
     {
         lock (_lock)
         {
@@ -592,14 +612,18 @@ internal sealed class PortalShortcuts : IDisposable
         try
         {
             conn = new Connection(address);
-            await conn.ConnectAsync().ConfigureAwait(false);
+            var connectTask = conn.ConnectAsync().AsTask();
+            _ = connectTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            await connectTask.WaitAsync(ct).ConfigureAwait(false);
 
             // Unsandboxed apps on xdg-desktop-portal >= 1.20 must register their AppId first.
             if (!sandboxed)
             {
                 try
                 {
-                    await conn.CallMethodAsync(BuildHostRegister(conn)).ConfigureAwait(false);
+                    var regTask = conn.CallMethodAsync(BuildHostRegister(conn));
+                    _ = regTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                    await regTask.WaitAsync(ct).ConfigureAwait(false);
                 }
                 catch (DBusException)
                 {
@@ -611,13 +635,14 @@ internal sealed class PortalShortcuts : IDisposable
             var created = await PortalRequestAsync(
                 conn, "CreateSession",
                 token => BuildCreateSession(conn, token, sessionToken),
-                TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+                TimeSpan.FromSeconds(10),
+                ct).ConfigureAwait(false);
 
             if (!created.TryGetValue("session_handle", out var handleVal))
                 throw new InvalidOperationException("CreateSession returned no session_handle.");
             string session = handleVal.GetString();
 
-            activatedSub = await conn.AddMatchAsync(
+            var actTask = conn.AddMatchAsync(
                 new MatchRule
                 {
                     Type = MessageType.Signal,
@@ -638,9 +663,11 @@ internal sealed class PortalShortcuts : IDisposable
                     OnShortcutActivated(evt.ShortcutId);
                 },
                 flags: ObserverFlags.None,
-                emitOnCapturedContext: false).ConfigureAwait(false);
+                emitOnCapturedContext: false).AsTask();
+            _ = actTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            activatedSub = await actTask.WaitAsync(ct).ConfigureAwait(false);
 
-            changedSub = await conn.AddMatchAsync(
+            var chgTask = conn.AddMatchAsync(
                 new MatchRule
                 {
                     Type = MessageType.Signal,
@@ -666,9 +693,11 @@ internal sealed class PortalShortcuts : IDisposable
                     }
                 },
                 flags: ObserverFlags.None,
-                emitOnCapturedContext: false).ConfigureAwait(false);
+                emitOnCapturedContext: false).AsTask();
+            _ = chgTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            changedSub = await chgTask.WaitAsync(ct).ConfigureAwait(false);
 
-            await RefreshPortalListAsync(conn, session).ConfigureAwait(false);
+            await RefreshPortalListAsync(conn, session, ct).ConfigureAwait(false);
 
             bool needsBind;
             lock (_lock) needsBind = _activeTriggers.Count < ShortcutActions.All.Count;
@@ -677,13 +706,14 @@ internal sealed class PortalShortcuts : IDisposable
                 var bound = await PortalRequestAsync(
                     conn, "BindShortcuts",
                     token => BuildBindShortcuts(conn, session, token),
-                    TimeSpan.FromSeconds(15)).ConfigureAwait(false);
+                    TimeSpan.FromSeconds(15),
+                    ct).ConfigureAwait(false);
                 ApplyShortcutsVariant(bound);
             }
 
             lock (_lock)
             {
-                if (_disposed) return;
+                if (_disposed || ct.IsCancellationRequested) return;
                 _connection = conn;
                 _sessionHandle = session;
                 _activatedSub = activatedSub;
@@ -720,12 +750,13 @@ internal sealed class PortalShortcuts : IDisposable
         });
     }
 
-    private async Task RefreshPortalListAsync(Connection conn, string session)
+    private async Task RefreshPortalListAsync(Connection conn, string session, CancellationToken ct = default)
     {
         var listed = await PortalRequestAsync(
             conn, "ListShortcuts",
             token => BuildListShortcuts(conn, session, token),
-            TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+            TimeSpan.FromSeconds(10),
+            ct).ConfigureAwait(false);
         ApplyShortcutsVariant(listed);
     }
 
@@ -784,10 +815,12 @@ internal sealed class PortalShortcuts : IDisposable
 
     private async Task<Dictionary<string, VariantValue>> PortalRequestAsync(
         Connection connection, string member,
-        Func<string, MessageBuffer> build, TimeSpan patience)
+        Func<string, MessageBuffer> build, TimeSpan patience,
+        CancellationToken ct = default)
     {
+        CancellationToken token = ct.CanBeCanceled ? ct : _stopping.Token;
         var (code, results) = await PortalDbus.RequestAsync(
-            connection, "vstgs", member, build, patience, _stopping.Token).ConfigureAwait(false);
+            connection, "vstgs", member, build, patience, token).ConfigureAwait(false);
         if (code != 0)
             throw new InvalidOperationException($"{member}: portal returned code {code}");
         return results;

@@ -114,7 +114,7 @@ internal sealed class TrayIcon : IDisposable
         private set { lock (_stateLock) _status = value; }
     }
 
-    public async Task StartAsync()
+    public async Task StartAsync(CancellationToken ct = default)
     {
         string? address = Environment.GetEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS");
         if (string.IsNullOrEmpty(address))
@@ -125,88 +125,113 @@ internal sealed class TrayIcon : IDisposable
             return;
         }
 
+        CancellationTokenSource? startCts;
+        CancellationToken stopToken;
+        lock (_stateLock)
+        {
+            if (_disposed || ct.IsCancellationRequested)
+                return;
+            stopToken = _stopping.Token;
+            startCts = CancellationTokenSource.CreateLinkedTokenSource(stopToken, ct);
+        }
+
         Connection? connection = null;
         try
         {
-            connection = new Connection(address);
-            await connection.ConnectAsync().ConfigureAwait(false);
-
-            // A well-known name of the shape the specification suggests. Hosts
-            // accept the unique name too, but some log a complaint about it, and
-            // the pid in the name is the thing you want when two daemons are
-            // somehow running.
-            string busName = $"org.kde.StatusNotifierItem-{Environment.ProcessId}-1";
-            try
+            using (startCts)
             {
-                await PortalDbus.RequestNameAsync(connection, busName).ConfigureAwait(false);
-            }
-            catch (DBusException ex) when (connection.UniqueName is { Length: > 0 } unique)
-            {
-                // A Flatpak may not own names it was not granted, and its proxy
-                // refuses with ServiceUnknown. The specification accepts the
-                // unique name, and KDE's watcher takes any name on the bus.
-                _log($"tray: cannot own {busName} ({ex.ErrorName}); registering as {unique}");
-                busName = unique;
-            }
+                CancellationToken token = startCts.Token;
+                connection = new Connection(address);
+                var connectTask = connection.ConnectAsync().AsTask();
+                _ = connectTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                await connectTask.WaitAsync(token).ConfigureAwait(false);
 
-            var menu = new TrayMenu(Rows(), _log);
-            connection.AddMethodHandler(new StatusNotifierItem(
-                view: SnapshotView,
-                activate: () => _ = Task.Run(OpenWindow),
-                secondaryActivate: () => Invoke(RequestVerb.Toggle),
-                log: _log));
-            connection.AddMethodHandler(menu);
+                // A well-known name of the shape the specification suggests. Hosts
+                // accept the unique name too, but some log a complaint about it, and
+                // the pid in the name is the thing you want when two daemons are
+                // somehow running.
+                string busName = $"org.kde.StatusNotifierItem-{Environment.ProcessId}-1";
+                try
+                {
+                    var reqTask = PortalDbus.RequestNameAsync(connection, busName);
+                    _ = reqTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                    await reqTask.WaitAsync(token).ConfigureAwait(false);
+                }
+                catch (DBusException ex) when (connection.UniqueName is { Length: > 0 } unique)
+                {
+                    // A Flatpak may not own names it was not granted, and its proxy
+                    // refuses with ServiceUnknown. The specification accepts the
+                    // unique name, and KDE's watcher takes any name on the bus.
+                    _log($"tray: cannot own {busName} ({ex.ErrorName}); registering as {unique}");
+                    busName = unique;
+                }
 
-            string? watcher = await RegisterAsync(connection, busName).ConfigureAwait(false);
-            if (watcher is null)
-            {
-                connection.Dispose();
-                connection = null;
-                Status = "no tray icon: nothing on the session bus implements "
-                       + $"{WellKnownKde} or {WellKnownX}";
-                _log(Status);
-                return;
-            }
+                var menu = new TrayMenu(Rows(), _log);
+                connection.AddMethodHandler(new StatusNotifierItem(
+                    view: SnapshotView,
+                    activate: () => _ = Task.Run(OpenWindow),
+                    secondaryActivate: () => Invoke(RequestVerb.Toggle),
+                    log: _log));
+                connection.AddMethodHandler(menu);
 
-            string? owner = await PortalDbus.OwnerOfAsync(connection, watcher).ConfigureAwait(false);
-            CancellationTokenSource watcherStopping;
-            lock (_stateLock)
-            {
-                if (_disposed)
+                string? watcher = await RegisterAsync(connection, busName, token).ConfigureAwait(false);
+                if (watcher is null)
                 {
                     connection.Dispose();
                     connection = null;
+                    Status = "no tray icon: nothing on the session bus implements "
+                           + $"{WellKnownKde} or {WellKnownX}";
+                    _log(Status);
                     return;
                 }
-                _connection = connection;
-                _menu = menu;
-                _watcher = watcher;
-                _busName = busName;
-                _watcherOwner = owner;
-                _status = $"registered with {watcher} as {busName}";
-                watcherStopping = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token);
-                _watcherStopping = watcherStopping;
-            }
 
-            var liveConn = connection;
-            connection = null;
-            _log($"tray icon {Status}");
-            _ = Task.Run(() => FollowWatcherAsync(liveConn, watcherStopping.Token));
+                var ownerTask = PortalDbus.OwnerOfAsync(connection, watcher);
+                _ = ownerTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                string? owner = await ownerTask.WaitAsync(token).ConfigureAwait(false);
 
-            // Stop FollowWatcherAsync first (#137) so a dead bus does not poll
-            // every 15 s forever or overwrite LostBusStatus.
-            _ = liveConn.DisconnectedAsync().ContinueWith(t =>
-            {
-                try { watcherStopping.Cancel(); } catch (ObjectDisposedException) { }
-                bool disposed;
-                lock (_stateLock) disposed = _disposed;
-                if (!disposed)
+                CancellationTokenSource watcherStopping;
+                lock (_stateLock)
                 {
-                    string lost = LostBusStatus(t);
-                    Status = lost;
-                    _log(lost);
+                    if (_disposed || token.IsCancellationRequested)
+                    {
+                        connection.Dispose();
+                        connection = null;
+                        return;
+                    }
+                    _connection = connection;
+                    _menu = menu;
+                    _watcher = watcher;
+                    _busName = busName;
+                    _watcherOwner = owner;
+                    _status = $"registered with {watcher} as {busName}";
+                    watcherStopping = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token);
+                    _watcherStopping = watcherStopping;
                 }
-            }, TaskScheduler.Default);
+
+                var liveConn = connection;
+                connection = null;
+                _log($"tray icon {Status}");
+                _ = Task.Run(() => FollowWatcherAsync(liveConn, watcherStopping.Token));
+
+                // Stop FollowWatcherAsync first (#137) so a dead bus does not poll
+                // every 15 s forever or overwrite LostBusStatus.
+                _ = liveConn.DisconnectedAsync().ContinueWith(t =>
+                {
+                    try { watcherStopping.Cancel(); } catch (ObjectDisposedException) { }
+                    bool disposed;
+                    lock (_stateLock) disposed = _disposed;
+                    if (!disposed)
+                    {
+                        string lost = LostBusStatus(t);
+                        Status = lost;
+                        _log(lost);
+                    }
+                }, TaskScheduler.Default);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested || stopToken.IsCancellationRequested)
+        {
+            connection?.Dispose();
         }
         catch (Exception ex)
         {
@@ -737,10 +762,11 @@ internal sealed class TrayIcon : IDisposable
     /// every other desktop publishes, so it is tried first and the XApp name is
     /// the fallback rather than the assumption.
     /// </summary>
-    private async Task<string?> RegisterAsync(Connection connection, string busName)
+    private async Task<string?> RegisterAsync(Connection connection, string busName, CancellationToken token = default)
     {
         foreach (string watcher in new[] { WellKnownKde, WellKnownX })
         {
+            token.ThrowIfCancellationRequested();
             MessageBuffer Build()
             {
                 using var writer = connection.GetMessageWriter();
@@ -756,7 +782,9 @@ internal sealed class TrayIcon : IDisposable
 
             try
             {
-                await connection.CallMethodAsync(Build()).ConfigureAwait(false);
+                var callTask = connection.CallMethodAsync(Build());
+                _ = callTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                await callTask.WaitAsync(token).ConfigureAwait(false);
                 return watcher;
             }
             catch (DBusException)

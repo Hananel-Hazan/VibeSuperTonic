@@ -214,12 +214,14 @@ internal sealed class StatusTab : UserControl
     private bool ConfirmConsent(CheckResult r) =>
         MessageBox.Show(
             this,
-            $"{r.Title}: {r.Detail}\n\n" +
-            "VibeSuperTonic can install this for you using winget. It will ask for " +
-            "administrator rights, and it installs the runtime machine-wide — not " +
-            "just for this program.\n\n" +
-            $"{r.FixHint}\n\n" +
-            "Install it now?",
+            !string.IsNullOrWhiteSpace(r.ConsentPrompt)
+                ? r.ConsentPrompt
+                : $"{r.Title}: {r.Detail}\n\n" +
+                  "VibeSuperTonic can install this for you using winget. It will ask for " +
+                  "administrator rights, and it installs the runtime machine-wide — not " +
+                  "just for this program.\n\n" +
+                  $"{r.FixHint}\n\n" +
+                  "Install it now?",
             $"Install {r.Title}?",
             MessageBoxButtons.YesNo,
             MessageBoxIcon.Question) == DialogResult.Yes;

@@ -1,4 +1,5 @@
 using System.Windows.Forms;
+using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Launcher.Bench;
 
 namespace VibeSuperTonic.Launcher.Ui;
@@ -16,6 +17,8 @@ internal sealed class BenchmarkTab : UserControl
     private readonly TextBox _log;
     private IReadOnlyList<Voice> _voices = Array.Empty<Voice>();
     private CancellationTokenSource? _cts;
+    private bool _textEditedByUser;
+    private bool _suppressTextChanged;
 
     public BenchmarkTab()
     {
@@ -33,6 +36,7 @@ internal sealed class BenchmarkTab : UserControl
 
         top.Controls.Add(new Label { Text = "Voice:", AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(8, 8, 4, 0) }, 2, 0);
         _voicePicker = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 260 };
+        _voicePicker.SelectedIndexChanged += (_, _) => OnSelectedVoiceChanged();
         top.Controls.Add(_voicePicker, 3, 0);
 
         top.Controls.Add(new Label { Text = "Presets:", AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(8, 8, 4, 0) }, 0, 1);
@@ -85,6 +89,10 @@ internal sealed class BenchmarkTab : UserControl
             ScrollBars = ScrollBars.Vertical,
             Font = new Font(FontFamily.GenericSerif, 9.5f),
             Text = LoadSampleText(),
+        };
+        _text.TextChanged += (_, _) =>
+        {
+            if (!_suppressTextChanged) _textEditedByUser = true;
         };
 
         _results = new ListView { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, GridLines = true };
@@ -161,10 +169,44 @@ internal sealed class BenchmarkTab : UserControl
             }
         }
         if (_voicePicker.Items.Count > 0) _voicePicker.SelectedIndex = idx;
+        OnSelectedVoiceChanged();
+    }
+
+    private Voice? SelectedVoice() =>
+        _voices.Count > 0 && _voicePicker.SelectedIndex >= 0 && _voicePicker.SelectedIndex < _voices.Count
+            ? _voices[_voicePicker.SelectedIndex]
+            : null;
+
+    private void OnSelectedVoiceChanged()
+    {
+        var selected = SelectedVoice();
+        bool supportsSteps = selected is null || EngineCapabilities.For(selected.Engine).SupportsDiffusionSteps;
+        _presetPicker.Enabled = supportsSteps;
+
+        if (!_textEditedByUser && selected is not null)
+        {
+            string? primary = VoiceSampleText.NormalizePrimary(selected.PrimaryIsoCode);
+            string sample = primary is null or "en"
+                ? LoadSampleText()
+                : VoiceSampleText.ForLanguage(selected.PrimaryIsoCode, tuneTest: false);
+            _suppressTextChanged = true;
+            try { _text.Text = sample; }
+            finally { _suppressTextChanged = false; }
+        }
     }
 
     private async Task RunAsync()
     {
+        var selected = SelectedVoice();
+        if (selected is null)
+        {
+            _results.Items.Clear();
+            _log.Clear();
+            _progressLabel.Text = "No voices installed — install a voice from the Voices tab first.";
+            _log.AppendText("No voices installed yet. Open the Voices tab to install a voice before running benchmarks." + Environment.NewLine);
+            return;
+        }
+
         _cts?.Cancel();
         _cts?.Dispose();
         _cts = new CancellationTokenSource();
@@ -175,16 +217,22 @@ internal sealed class BenchmarkTab : UserControl
         _run.Enabled = false;
         _stop.Enabled = true;
 
-        string voiceId = _voices.Count > 0 && _voicePicker.SelectedIndex >= 0 && _voicePicker.SelectedIndex < _voices.Count
-            ? _voices[_voicePicker.SelectedIndex].QualifiedId
-            : Voices.All[0].Id;
+        string voiceId = selected.QualifiedId;
         int wordCap = _wordCount.SelectedItem is int w ? w : 500;
         string text = _text.Text;
 
+        bool supportsSteps = EngineCapabilities.For(selected.Engine).SupportsDiffusionSteps;
         var presets = new List<QualityPreset>();
-        for (int i = 0; i < _presetPicker.Items.Count; i++)
-            if (_presetPicker.GetItemChecked(i))
-                presets.Add(Enum.Parse<QualityPreset>((string)_presetPicker.Items[i]));
+        if (!supportsSteps)
+        {
+            presets.Add(QualityPreset.Balanced);
+        }
+        else
+        {
+            for (int i = 0; i < _presetPicker.Items.Count; i++)
+                if (_presetPicker.GetItemChecked(i))
+                    presets.Add(Enum.Parse<QualityPreset>((string)_presetPicker.Items[i]));
+        }
 
         var progress = new Progress<string>(msg =>
         {

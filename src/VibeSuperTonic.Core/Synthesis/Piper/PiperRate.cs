@@ -275,7 +275,19 @@ public static class PiperCalibrator
     {
         if (isPhonikud) return HebrewProbeText;
         string? primary = VoiceSampleText.NormalizePrimary(languageCode);
-        return primary is "he" or "iw" ? HebrewProbeText : ProbeText;
+        if (primary is "he" or "iw") return HebrewProbeText;
+        if (primary is null or "en") return ProbeText;
+
+        string sample = VoiceSampleText.ForLanguage(languageCode, tuneTest: false);
+        if (string.Equals(sample, VoiceSampleText.DefaultSample, StringComparison.Ordinal))
+            return ProbeText;
+
+        string second = VoiceSampleText.ForLanguage(languageCode, tuneTest: true);
+        if (!string.IsNullOrWhiteSpace(second)
+            && !string.Equals(second, VoiceSampleText.DefaultTuneTest, StringComparison.Ordinal))
+            return $"{sample} {second}";
+
+        return sample;
     }
 
     /// <summary>

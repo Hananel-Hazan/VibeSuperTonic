@@ -27,9 +27,11 @@ public sealed class EngineExecutionCoordinator
 
     private readonly ConcurrentDictionary<VoiceEngine, string> _engineGpuFallbacks = new();
     private readonly object _profileGate = new();
+    private readonly object _usageGate = new();
     private BenchmarkProfile? _cachedRawProfile;
     private long _profileMtime = long.MinValue;
     private bool _profileLoadedOnce;
+    private UsageRecorder? _usage;
 
     public EngineExecutionCoordinator(
         HostConfig config,
@@ -77,6 +79,28 @@ public sealed class EngineExecutionCoordinator
     /// <summary>Whether <paramref name="engine"/> has latched GPU off for the remainder of this process.</summary>
     public bool IsEngineGpuLatchedOff(VoiceEngine engine) =>
         _engineGpuFallbacks.ContainsKey(engine);
+
+    /// <summary>
+    /// True while both the Supertonic GPU path (if active) and every non-Supertonic
+    /// engine slot have no startup unavailability or runtime GPU fallback latch.
+    /// </summary>
+    public bool IsGpuHealthy =>
+        (_supertonicSwitcher is not null ? _supertonicSwitcher.GpuUnavailable : _startupGpuUnavailable) is null
+        && _engineGpuFallbacks.IsEmpty;
+
+    /// <summary>Write any buffered non-Supertonic render timings to <c>usage-stats.json</c>.</summary>
+    public void FlushUsage()
+    {
+        UsageRecorder? usage;
+        lock (_usageGate) usage = _usage;
+        usage?.Flush();
+    }
+
+    private UsageRecorder GetUsageRecorder()
+    {
+        lock (_usageGate)
+            return _usage ??= new UsageRecorder(LinuxDataPaths.UsageStatsFile(_config.DataDir), _log);
+    }
 
     /// <summary>Resolve the current <see cref="ExecutionDecision"/> for <paramref name="engine"/> at <paramref name="precision"/>.</summary>
     public ExecutionDecision Decide(VoiceEngine engine, string? precision = null)
@@ -151,7 +175,8 @@ public sealed class EngineExecutionCoordinator
             },
             onGpuLatchedOff: reason => LatchEngineGpuOff(engine, reason),
             onGpuUnlatched: () => UnlatchEngineGpu(engine),
-            log: _log);
+            log: _log,
+            usage: GetUsageRecorder());
     }
 
     private (BenchmarkProfile? Profile, BenchmarkMachine? Machine) LoadProfileAndMachine(

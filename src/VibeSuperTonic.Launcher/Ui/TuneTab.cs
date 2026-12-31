@@ -136,7 +136,7 @@ internal sealed class TuneTab : UserControl
         (_totalStep, _totalStepLabel) = AddSliderRow(body, row++, "Diffusion steps (CPU)", 2, 24, 6, helpText:
             "Denoising iterations per chunk (Supertonic 3 and BlueTTS V3). Ignored by Piper, Kokoro, and Phonon.");
         (_engineSpeed, _engineSpeedLabel) = AddSliderRow(body, row++, "Engine speed (model)", 100, 100, 100, helpText:
-            "Locked at 1.0x for Supertonic to avoid trailing-phoneme truncation. Speed adjustments go cleanly through DSP rate.");
+            "Model speaking speed (0.50x – 2.00x) for Kokoro, Piper, and BlueTTS; locked at 1.00x for Supertonic, Phonon, and Global.");
         _engineSpeed.Enabled = false;
         (_dspRate, _dspRateLabel) = AddSliderRow(body, row++, "DSP rate (post)", 50, 200, 100, helpText:
             "Pitch-preserving time-stretch applied after synthesis (0.5x – 2.0x). Works across all engines.");
@@ -332,6 +332,33 @@ internal sealed class TuneTab : UserControl
                 target = s.PerEngine.TryGetValue(ek, out var ov) ? ov.Over(s) : s.Clone();
             }
 
+            // Capability-driven enabling when scoped to a specific engine or voice.
+            // Update _engineSpeed range & enabled BEFORE assigning _engineSpeed.Value
+            // so saved non-1.0 speeds (e.g. 1.25x on Kokoro/Piper) are not clamped to 100.
+            bool isGlobal = scope.EngineScope is null && scope.VoiceScope is null;
+            var caps = scope.EngineScope is { } eng ? EngineCapabilities.For(eng) : null;
+            bool stepsEnabled = isGlobal || (caps?.SupportsDiffusionSteps ?? true);
+            bool engineSpeedEnabled = !isGlobal && caps is not null
+                && caps.SpeedMode is EngineSpeedMode.NativeSpeed or EngineSpeedMode.CalibratedLengthScale;
+            bool precisionEnabled = isGlobal || (caps?.SupportsPrecisionOverride ?? false);
+            bool cfgEnabled = isGlobal || (caps?.SupportsCfgScale ?? false);
+            bool langEnabled = isGlobal || (caps?.SupportsPerUtteranceLanguage ?? false);
+
+            if (engineSpeedEnabled)
+            {
+                _engineSpeed.Minimum = 50;
+                _engineSpeed.Maximum = 200;
+                _engineSpeed.TickFrequency = 10;
+                _engineSpeed.Enabled = true;
+            }
+            else
+            {
+                _engineSpeed.Minimum = 100;
+                _engineSpeed.Maximum = 100;
+                _engineSpeed.TickFrequency = 1;
+                _engineSpeed.Enabled = false;
+            }
+
             _totalStep.Value   = Math.Clamp(target.TotalStep, _totalStep.Minimum, _totalStep.Maximum);
             _engineSpeed.Value = Math.Clamp((int)Math.Round(target.EngineSpeed * 100), _engineSpeed.Minimum, _engineSpeed.Maximum);
             _dspRate.Value     = Math.Clamp((int)Math.Round(target.DspRate * 100), _dspRate.Minimum, _dspRate.Maximum);
@@ -382,14 +409,6 @@ internal sealed class TuneTab : UserControl
                 case QualityPreset.HiFi:     _rHiFi.Checked     = true; break;
                 default:                     _rCustom.Checked   = true; break;
             }
-
-            // Capability-driven enabling when scoped to a specific engine or voice.
-            bool isGlobal = scope.EngineScope is null && scope.VoiceScope is null;
-            var caps = scope.EngineScope is { } eng ? EngineCapabilities.For(eng) : null;
-            bool stepsEnabled = isGlobal || (caps?.SupportsDiffusionSteps ?? true);
-            bool precisionEnabled = isGlobal || (caps?.SupportsPrecisionOverride ?? false);
-            bool cfgEnabled = isGlobal || (caps?.SupportsCfgScale ?? false);
-            bool langEnabled = isGlobal || (caps?.SupportsPerUtteranceLanguage ?? false);
 
             _rDraft.Enabled = _rBalanced.Enabled = _rQuality.Enabled = _rHiFi.Enabled = _rCustom.Enabled = stepsEnabled;
             _totalStep.Enabled = stepsEnabled;
@@ -494,9 +513,14 @@ internal sealed class TuneTab : UserControl
             Voice? chosen = scope.VoiceScope;
             if (chosen is null && scope.EngineScope is { } eng)
                 chosen = _voices.FirstOrDefault(v => v.Engine == eng);
-            chosen ??= _voices.Count > 0
-                ? _voices[Math.Clamp(_defaultVoice.SelectedIndex, 0, _voices.Count - 1)]
-                : Voices.All[0];
+            if (chosen is null && _voices.Count > 0)
+                chosen = _voices[Math.Clamp(_defaultVoice.SelectedIndex, 0, _voices.Count - 1)];
+            if (chosen is null)
+            {
+                MessageBox.Show(this, "No voices are installed yet. Install a voice on the Voices tab first.",
+                    "Test voice", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
 
             string phrase = VoiceSampleText.ForLanguage(chosen.PrimaryIsoCode, tuneTest: true);
             await Task.Run(() => RenderHostProcess.Speak(chosen.QualifiedId, phrase, null, CancellationToken.None));

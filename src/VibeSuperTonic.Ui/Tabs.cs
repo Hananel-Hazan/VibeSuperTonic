@@ -110,6 +110,10 @@ public sealed class StatusTab : UserControl
               + (s.LoadedEngines is { Count: > 0 } loaded ? $" ({string.Join(", ", loaded)})" : "")
             : "";
 
+        string stepsLine = EngineCapabilities.For(s.Engine).SupportsDiffusionSteps
+            ? $"\nsteps       {c.TotalStep}"
+            : "";
+
         _body.Text = $"""
             daemon      {s.Version}, {s.State}{(s.Paused ? " (paused)" : "")}
             model       {(s.ModelLoaded ? "loaded" : "not loaded yet")}
@@ -125,8 +129,7 @@ public sealed class StatusTab : UserControl
             settings    {(c.SettingsFound ? "found" : "not found — defaults in use")}
             rules       {c.RuleCount} loaded, {(c.RulesEnabled ? "applied" : "disabled")}
 
-            chunking    {c.MinChunkChars}–{c.MaxChunkChars} chars, {c.InterChunkSilenceMs} ms between chunks
-            steps       {c.TotalStep}
+            chunking    {c.MinChunkChars}–{c.MaxChunkChars} chars, {c.InterChunkSilenceMs} ms between chunks{stepsLine}
 
             acknowledge → painted   {Latency()}
             {string.Join("\n", c.Notes.Select(n => "note        " + n))}

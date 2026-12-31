@@ -62,6 +62,8 @@ internal sealed class EngineOfflineBar : Border
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, Children = { _start } };
         buttons.SetValue(DockPanel.DockProperty, Dock.Right);
         Child = new DockPanel { Children = { buttons, _message } };
+
+        DetachedFromVisualTree += (_, _) => StopTimer();
     }
 
     internal void Show(bool offline)

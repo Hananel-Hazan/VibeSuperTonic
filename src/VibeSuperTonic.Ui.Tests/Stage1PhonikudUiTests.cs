@@ -83,7 +83,7 @@ public sealed class Stage1PhonikudUiTests
         Assert.DoesNotContain(availTexts, t => t == "piper:en_US-lessac-medium");
         Assert.Contains(availTexts, t => t.Contains("NON-COMMERCIAL use only", StringComparison.Ordinal));
 
-        var shaulRow = installed.Children.OfType<StackPanel>()
+        var shaulRow = installed.Children.OfType<Panel>()
             .Single(r => r.Children.OfType<TextBlock>().Any(t => t.Text == "piper:he_IL-shaul-phonikud"));
         var sampleBtn = TestHelpers.Descendants<Button>(shaulRow).Single(b => b.Content?.ToString() == "Sample");
         sampleBtn.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));

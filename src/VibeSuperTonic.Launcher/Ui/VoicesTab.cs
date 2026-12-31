@@ -189,24 +189,56 @@ internal sealed class VoicesTab : UserControl
         var rows = new List<CatalogRow>();
 
         // 1. Supertonic 3 (10 styles)
-        bool stModelOk = Voices.IsSupertonicModelInstalled(modelsRoot);
-        string stylesDir = Path.Combine(modelsRoot, "voice_styles");
-        foreach (var v in Voices.All)
+        var stInstaller = new SupertonicVoiceInstaller(modelsRoot);
+        bool stModelOk = stInstaller.IsModelInstalled();
+        var stCatalog = SupertonicVoiceInstaller.CatalogVoices(_supertonicManifest);
+        if (stCatalog.Count > 0)
         {
-            bool installed = stModelOk && File.Exists(Path.Combine(stylesDir, v.Id + ".json"));
-            rows.Add(new CatalogRow(
-                VoiceEngine.Supertonic,
-                v.Id,
-                v.Id,
-                $"{v.DisplayName} ({v.Gender})",
-                "31 languages (multilingual)",
-                "en",
-                "OpenRAIL-M",
-                "https://huggingface.co/Supertone/supertonic-2",
-                LicenceRestrictive: true,
-                stModelOk ? "44.1 kHz · shared pack installed" : "44.1 kHz · ~260 MB pack",
-                installed,
-                v));
+            foreach (var sv in stCatalog)
+            {
+                bool installed = stInstaller.IsInstalled(sv.Id);
+                long estBytes = stInstaller.EstimatedDownloadBytes(_supertonicManifest!, sv);
+                string size = installed
+                    ? "44.1 kHz · installed"
+                    : (stModelOk
+                        ? $"44.1 kHz · ~{Math.Max(1, estBytes / 1024)} KB style"
+                        : $"44.1 kHz · ~{Math.Max(1, estBytes / (1024 * 1024))} MB pack");
+                var legacy = Voices.All.FirstOrDefault(v => string.Equals(v.Id, sv.Id, StringComparison.OrdinalIgnoreCase));
+                string display = legacy is not null ? $"{legacy.DisplayName} ({legacy.Gender})" : $"VibeSuperTonic {sv.Name}";
+                rows.Add(new CatalogRow(
+                    VoiceEngine.Supertonic,
+                    sv.Id,
+                    sv.Id,
+                    display,
+                    "31 languages (multilingual)",
+                    "en",
+                    SupertonicVoiceInstaller.LicenceName,
+                    SupertonicVoiceInstaller.LicenceUrl,
+                    LicenceRestrictive: true,
+                    size,
+                    installed,
+                    sv));
+            }
+        }
+        else
+        {
+            foreach (var v in Voices.All)
+            {
+                bool installed = stInstaller.IsInstalled(v.Id);
+                rows.Add(new CatalogRow(
+                    VoiceEngine.Supertonic,
+                    v.Id,
+                    v.Id,
+                    $"{v.DisplayName} ({v.Gender})",
+                    "31 languages (multilingual)",
+                    "en",
+                    SupertonicVoiceInstaller.LicenceName,
+                    SupertonicVoiceInstaller.LicenceUrl,
+                    LicenceRestrictive: true,
+                    stModelOk ? "44.1 kHz · shared pack installed" : "44.1 kHz · ~260 MB pack",
+                    installed,
+                    null));
+            }
         }
 
         // 2. Phonikud-Piper Hebrew (pure C#, zero espeak-ng)
@@ -233,14 +265,17 @@ internal sealed class VoicesTab : UserControl
             }
         }
 
+        bool x86ComHostExists = File.Exists(Registration.X86ComHostPathFor(baseDir));
+        string? configuredPrecision = null;
+        try { configuredPrecision = EngineSettingsRegistry.Load().Precision; } catch { }
+
         // 3. Kokoro 82M (pure-C# Misaki EN + CJK ZH/JA)
         var kokoroInstaller = new KokoroVoiceInstaller(modelsRoot);
         bool kokoroModelOk = KokoroAssets.HasModelOnDisk(modelsRoot);
         if (_kokoroCatalog is not null)
         {
-            string defaultPrec = Environment.Is64BitProcess
-                ? EngineCapabilities.PrecisionFp32
-                : EngineCapabilities.PrecisionInt8;
+            string defaultPrec = EngineCapabilities.Kokoro.ResolvePrecision(
+                DefaultPrecisionForHost(x86ComHostExists, configuredPrecision));
             foreach (var kv in _kokoroCatalog.Voices)
             {
                 bool installed = kokoroInstaller.IsInstalled(kv.Id);
@@ -423,9 +458,8 @@ internal sealed class VoicesTab : UserControl
 
         string baseDir = DataPaths.BaseDir;
         string modelsRoot = Path.Combine(baseDir, "models");
-        string preferredPrecision = Environment.Is64BitProcess
-            ? (EngineSettingsRegistry.Load().Precision ?? EngineCapabilities.PrecisionAuto)
-            : EngineCapabilities.PrecisionInt8;
+        bool x86ComHostExists = File.Exists(Registration.X86ComHostPathFor(baseDir));
+        string preferredPrecision = DefaultPrecisionForHost(x86ComHostExists, EngineSettingsRegistry.Load().Precision);
 
         await RunBusyAsync($"Installing {row.DisplayName}…", async (log, bytes, ct) =>
         {
@@ -439,8 +473,19 @@ internal sealed class VoicesTab : UserControl
                         log.Report("models-manifest.json not found beside the application.");
                         return;
                     }
-                    var dl = new ModelDownloader(baseDir, _supertonicManifest, DescribeLockHolders);
-                    ok = await dl.EnsureAllAsync(log, bytes, ct);
+                    var catalogVoice = row.SourceItem as SupertonicCatalogVoice
+                        ?? SupertonicVoiceInstaller.FindVoice(_supertonicManifest, row.BareId);
+                    if (catalogVoice is null)
+                    {
+                        log.Report($"Voice '{row.BareId}' not found in models-manifest.json.");
+                        return;
+                    }
+                    var installer = new SupertonicVoiceInstaller(
+                        modelsRoot,
+                        m => new ModelDownloader(modelsRoot, m, DescribeLockHolders, maxConcurrency: 1));
+                    var res = await installer.InstallAsync(catalogVoice, _supertonicManifest, log, bytes, ct);
+                    log.Report(res.Message);
+                    ok = res.Ok;
                     break;
                 }
                 case VoiceEngine.Piper:
@@ -525,26 +570,8 @@ internal sealed class VoicesTab : UserControl
                     switch (row.Engine)
                     {
                         case VoiceEngine.Supertonic:
-                        {
-                            string stylesDir = Path.Combine(modelsRoot, "voice_styles");
-                            string? stylePath = StorePath.Under(stylesDir, row.BareId + ".json");
-                            if (stylePath is null)
-                                throw new InvalidOperationException($"Refusing unsafe voice id '{row.BareId}'.");
-                            bool isLastStyle = Directory.Exists(stylesDir)
-                                && !Directory.EnumerateFiles(stylesDir, "*.json")
-                                    .Any(p => !string.Equals(Path.GetFullPath(p), Path.GetFullPath(stylePath), StringComparison.OrdinalIgnoreCase));
-                            // Delete shared ONNX weights BEFORE deleting the last style file so a
-                            // locked ONNX file leaves the voice visible/removable on retry instead
-                            // of stranding orphaned weights.
-                            if (isLastStyle)
-                            {
-                                string onnxDir = Path.Combine(modelsRoot, "onnx");
-                                if (Directory.Exists(onnxDir)) Directory.Delete(onnxDir, recursive: true);
-                            }
-                            if (File.Exists(stylePath)) File.Delete(stylePath);
-                            log.Report($"Removed Supertonic voice {row.BareId}.");
+                            log.Report(new SupertonicVoiceInstaller(modelsRoot).Remove(row.BareId).Message);
                             break;
-                        }
                         case VoiceEngine.Piper:
                             log.Report(new PiperVoiceInstaller(modelsRoot).Remove(row.BareId).Message);
                             break;
@@ -653,6 +680,26 @@ internal sealed class VoicesTab : UserControl
                 UpdateButtonStates();
             }
         }
+    }
+
+    /// <summary>
+    /// Resolve the default model precision on Windows. The Launcher runs as win-x64,
+    /// so <see cref="Environment.Is64BitProcess"/> is always true even when the package
+    /// ships an x86 COM host for 32-bit SAPI clients. When <paramref name="x86ComHostExists"/>
+    /// is true and <paramref name="configuredPrecision"/> is auto/unset, default to INT8 so
+    /// 32-bit SAPI hosts stay well below their virtual-address limit.
+    /// </summary>
+    internal static string DefaultPrecisionForHost(bool x86ComHostExists, string? configuredPrecision)
+    {
+        if (!string.IsNullOrWhiteSpace(configuredPrecision))
+        {
+            string norm = configuredPrecision.Trim().ToLowerInvariant();
+            if (norm == EngineCapabilities.PrecisionInt8) return EngineCapabilities.PrecisionInt8;
+            if (norm == EngineCapabilities.PrecisionFp32) return EngineCapabilities.PrecisionFp32;
+        }
+        return x86ComHostExists
+            ? EngineCapabilities.PrecisionInt8
+            : EngineCapabilities.PrecisionAuto;
     }
 
     private static string? DescribeLockHolders(string path)

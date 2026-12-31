@@ -60,7 +60,7 @@ public sealed class Stage4BlueTtsUiTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var actions = TestHelpers.GetPrivateField<StackPanel>(tab, "_blueTtsActions");
+        var actions = TestHelpers.GetPrivateField<Panel>(tab, "_blueTtsActions");
         Assert.True(actions.IsVisible);
 
         // 1. Click "Install BlueTTS Hebrew (RenikudPlus, 297 MB)"

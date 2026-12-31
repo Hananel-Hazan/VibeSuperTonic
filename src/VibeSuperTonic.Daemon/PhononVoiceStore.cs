@@ -230,14 +230,10 @@ public sealed class PhononVoiceStore
         {
             h = Mix(h, 1);
             h = Mix(h, Directory.GetLastWriteTimeUtc(_voicesDir).Ticks);
-            // Fast O(1)-stat check: fold directory mtime + filename list hash (no per-file stat syscalls).
-            int count = 0;
-            foreach (string file in Directory.EnumerateFiles(_voicesDir, "*.bin", SearchOption.TopDirectoryOnly))
-            {
-                count++;
-                h = Mix(h, StringComparer.Ordinal.GetHashCode(Path.GetFileName(file)));
-            }
-            h = Mix(h, count);
+            // Fast O(1)-stat check: fold directory mtime + order-independent filename hashes (no per-file stat syscalls).
+            h = Mix(h, FoldFileNameHashes(
+                Directory.EnumerateFiles(_voicesDir, "*.bin", SearchOption.TopDirectoryOnly)
+                    .Select(static file => Path.GetFileName(file))));
         }
         else
         {
@@ -245,6 +241,23 @@ public sealed class PhononVoiceStore
         }
 
         return h;
+    }
+
+    internal static long FoldFileNameHashes(IEnumerable<string> names)
+    {
+        long xor = 0, sum = 0;
+        int count = 0;
+        foreach (string name in names)
+        {
+            count++;
+            long fh = StringComparer.Ordinal.GetHashCode(name);
+            xor ^= fh;
+            sum = unchecked(sum + fh);
+        }
+        long h = 17;
+        h = Mix(h, count);
+        h = Mix(h, xor);
+        return Mix(h, sum);
     }
 
     private static long MixFile(long hash, string path)

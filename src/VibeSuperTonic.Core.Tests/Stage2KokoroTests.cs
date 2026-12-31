@@ -448,6 +448,21 @@ public sealed class Stage2KokoroTests : IDisposable
         Assert.Throws<InvalidOperationException>(() => dict.Phonemize("Hello", "en-gb"));
     }
 
+    [Fact]
+    public void KokoroDict_British_ly_inflection_uses_gbDict_and_valid_vocab()
+    {
+        var dict = new KokoroDictPhonemizer(
+            usDict: null,
+            gbDict: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["smooth"] = "smuːð",
+            });
+
+        var res = dict.Phonemize("smoothly", "en-gb");
+        Assert.Equal("smuːðli", res.Phonemes);
+        Assert.All(res.Phonemes, c => Assert.True(KokoroVocab.IsPhonemeSymbol(c), $"Unexpected symbol '{c}'"));
+    }
+
     // ---------------- Shipped kokoro-voices.json, Hostile Catalog & Hardened Installer
 
     [Fact]
@@ -844,6 +859,81 @@ public sealed class Stage2KokoroTests : IDisposable
         Assert.True(installer.IsInstalled("af_heart", "int8"));
         Assert.True(File.Exists(KokoroAssets.ModelPathFor(modelsRoot, "int8")));
         Assert.False(installer.IsInstalled("am_michael", "int8"));
+    }
+
+    [Fact]
+    public async Task KokoroDictPhonemizers_deduplicate_concurrent_first_load_under_8_threads()
+    {
+        string enDir = Path.Combine(_root, "concurrent-en-lex");
+        Directory.CreateDirectory(enDir);
+        string usPath = Path.Combine(enDir, KokoroDictPhonemizer.UsGoldFileName);
+        var enSb = new StringBuilder("{\n");
+        for (int i = 0; i < 20_000; i++)
+        {
+            if (i > 0) enSb.Append(",\n");
+            enSb.Append($"  \"word{i:D5}\": \"wˈɜɹd\"");
+        }
+        enSb.Append("\n}");
+        File.WriteAllText(usPath, enSb.ToString(), Encoding.UTF8);
+
+        // Baseline single-load allocation for English dict.
+        var baselineEn = new KokoroDictPhonemizer(enDir);
+        long enBeforeSingle = GC.GetAllocatedBytesForCurrentThread();
+        var singleEnRes = baselineEn.Phonemize("word00001", "en-us");
+        long enSingleBytes = Math.Max(1, GC.GetAllocatedBytesForCurrentThread() - enBeforeSingle);
+        Assert.Contains("wˈɜɹd", singleEnRes.Phonemes);
+
+        // 8-thread concurrent first load on a fresh KokoroDictPhonemizer must stay < 2.2x single-load bytes.
+        var concurrentEn = new KokoroDictPhonemizer(enDir);
+        using var enBarrier = new ManualResetEventSlim(false);
+        long enTotalThreadBytes = 0;
+        var enTasks = Enumerable.Range(0, 8).Select(_ => Task.Run(() =>
+        {
+            enBarrier.Wait();
+            long b = GC.GetAllocatedBytesForCurrentThread();
+            var r = concurrentEn.Phonemize("word00001", "en-us");
+            long a = GC.GetAllocatedBytesForCurrentThread();
+            Interlocked.Add(ref enTotalThreadBytes, a - b);
+            Assert.Contains("wˈɜɹd", r.Phonemes);
+        })).ToArray();
+        await Task.Delay(20);
+        enBarrier.Set();
+        await Task.WhenAll(enTasks);
+        Assert.True(enTotalThreadBytes < enSingleBytes * 2.2,
+            $"KokoroDictPhonemizer concurrent 8-thread load allocated {enTotalThreadBytes} bytes vs single-load {enSingleBytes} bytes ({enTotalThreadBytes / (double)enSingleBytes:F2}x).");
+
+        // CJK dict (~20,000 entries in zh_pinyin.txt).
+        string cjkDir = Path.Combine(_root, "concurrent-cjk-lex");
+        Directory.CreateDirectory(cjkDir);
+        var zhSb = new StringBuilder();
+        zhSb.Append("U+4F60: nǐ  # 你\n");
+        for (int i = 0; i < 20_000; i++)
+            zhSb.Append($"U+{0x10000 + i:X5}: nǐ  # synthetic\n");
+        File.WriteAllText(Path.Combine(cjkDir, KokoroCjkDictPhonemizer.ZhPinyinFileName), zhSb.ToString(), Encoding.UTF8);
+
+        var baselineCjk = new KokoroCjkDictPhonemizer(cjkDir);
+        long cjkBeforeSingle = GC.GetAllocatedBytesForCurrentThread();
+        var singleCjkRes = baselineCjk.Phonemize("你", "zh");
+        long cjkSingleBytes = Math.Max(1, GC.GetAllocatedBytesForCurrentThread() - cjkBeforeSingle);
+        Assert.Contains("ni↓", singleCjkRes.Phonemes);
+
+        var concurrentCjk = new KokoroCjkDictPhonemizer(cjkDir);
+        using var cjkBarrier = new ManualResetEventSlim(false);
+        long cjkTotalThreadBytes = 0;
+        var cjkTasks = Enumerable.Range(0, 8).Select(_ => Task.Run(() =>
+        {
+            cjkBarrier.Wait();
+            long b = GC.GetAllocatedBytesForCurrentThread();
+            var r = concurrentCjk.Phonemize("你", "zh");
+            long a = GC.GetAllocatedBytesForCurrentThread();
+            Interlocked.Add(ref cjkTotalThreadBytes, a - b);
+            Assert.Contains("ni↓", r.Phonemes);
+        })).ToArray();
+        await Task.Delay(20);
+        cjkBarrier.Set();
+        await Task.WhenAll(cjkTasks);
+        Assert.True(cjkTotalThreadBytes < cjkSingleBytes * 2.2,
+            $"KokoroCjkDictPhonemizer concurrent 8-thread load allocated {cjkTotalThreadBytes} bytes vs single-load {cjkSingleBytes} bytes ({cjkTotalThreadBytes / (double)cjkSingleBytes:F2}x).");
     }
 
     // --------------------------------------------------------- Test Helpers

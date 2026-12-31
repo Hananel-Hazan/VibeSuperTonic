@@ -174,6 +174,8 @@ public static class StoreHygiene
             || File.Exists(Path.Combine(modelsRoot, KokoroAssets.StoreFolderName, "voices.bin"));
         bool hasPhonon = HasAnyVoicesIn(PhononAssets.VoicesDirectoryFor(modelsRoot), ["*.bin", "*.json"]);
         bool hasBlueTts = HasAnyVoicesIn(BlueTtsAssets.VoicesDirectoryFor(modelsRoot), ["*.json", "*.bin"]);
+        bool hasBlueTtsHebrew = BlueTtsAssets.HasHebrewPack(modelsRoot);
+        bool hasBlueTtsCloner = BlueTtsAssets.HasReferenceEncoder(modelsRoot);
         var piperInstaller = new PiperVoiceInstaller(modelsRoot);
         var installedPiper = new HashSet<string>(piperInstaller.Installed(), StringComparer.OrdinalIgnoreCase);
         bool hasPhonikudVoice = piperInstaller.HasAnyInstalledPhonikudVoice();
@@ -204,7 +206,15 @@ public static class StoreHygiene
 
                 string owner = name[..sep];
                 string? orphanReason = CheckOrphanOwner(
-                    owner, hasSupertonic, hasKokoro, hasPhonon, hasBlueTts, installedPiper, hasPhonikudVoice);
+                    owner,
+                    hasSupertonic,
+                    hasKokoro,
+                    hasPhonon,
+                    hasBlueTts,
+                    hasBlueTtsHebrew,
+                    hasBlueTtsCloner,
+                    installedPiper,
+                    hasPhonikudVoice);
                 if (orphanReason is not null)
                     TryCleanFile(file, "orphan-optcache", orphanReason, dryRun, items);
             }
@@ -219,6 +229,8 @@ public static class StoreHygiene
         bool hasKokoro,
         bool hasPhonon,
         bool hasBlueTts,
+        bool hasBlueTtsHebrew,
+        bool hasBlueTtsCloner,
         IReadOnlySet<string> installedPiperVoices,
         bool hasPhonikudVoice)
     {
@@ -232,6 +244,12 @@ public static class StoreHygiene
         if (string.Equals(ownerTag, "phonon", StringComparison.OrdinalIgnoreCase)
             || ownerTag.StartsWith("phonon-", StringComparison.OrdinalIgnoreCase))
             return hasPhonon ? null : "cached graph for removed Phonon engine";
+
+        if (string.Equals(ownerTag, "bluetts-renikud", StringComparison.OrdinalIgnoreCase))
+            return hasBlueTts && hasBlueTtsHebrew ? null : "cached graph for removed BlueTTS Hebrew (RenikudPlus) pack";
+
+        if (string.Equals(ownerTag, "bluetts-cloner", StringComparison.OrdinalIgnoreCase))
+            return hasBlueTts && hasBlueTtsCloner ? null : "cached graph for removed BlueTTS voice cloner pack";
 
         if (string.Equals(ownerTag, "bluetts", StringComparison.OrdinalIgnoreCase)
             || ownerTag.StartsWith("bluetts-", StringComparison.OrdinalIgnoreCase))

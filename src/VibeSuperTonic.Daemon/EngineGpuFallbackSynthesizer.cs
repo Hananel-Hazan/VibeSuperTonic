@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using VibeSuperTonic.Core.Synthesis;
 
@@ -42,9 +43,13 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
     private readonly int _interOpThreads;
 
     private readonly object _gate = new();
+    private readonly SemaphoreSlim _rebuildGate = new(1, 1);
     private readonly BackgroundWorkTracker _backgroundDisposals = new();
+    private readonly UsageRecorder? _usage;
+    private readonly List<ISynthesizer> _retired = [];
     private ISynthesizer _current;
     private ExecutionDecision _decision;
+    private int _activeCalls;
     private bool _disposed;
 
     internal TimeSpan DisposeDrainTimeout { get; set; } = BackgroundWorkTracker.DefaultDrainTimeout;
@@ -58,6 +63,21 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
         Action<string> onGpuLatchedOff,
         Action onGpuUnlatched,
         Action<string> log)
+        : this(engineLabel, initialDecision, interOpThreads, build, cpuFallbackDecision,
+            onGpuLatchedOff, onGpuUnlatched, log, usage: null)
+    {
+    }
+
+    internal EngineGpuFallbackSynthesizer(
+        string engineLabel,
+        ExecutionDecision initialDecision,
+        int interOpThreads,
+        Func<string, int, int, ISynthesizer> build,
+        Func<ExecutionDecision> cpuFallbackDecision,
+        Action<string> onGpuLatchedOff,
+        Action onGpuUnlatched,
+        Action<string> log,
+        UsageRecorder? usage = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(engineLabel);
         ArgumentNullException.ThrowIfNull(initialDecision);
@@ -74,6 +94,7 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
         _onGpuLatchedOff = onGpuLatchedOff;
         _onGpuUnlatched = onGpuUnlatched;
         _log = log;
+        _usage = usage;
 
         _decision = initialDecision;
         try
@@ -114,7 +135,7 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
         get { lock (_gate) return _current; }
     }
 
-    public int SampleRate => WithGpuFallback(static s => s.SampleRate, CancellationToken.None);
+    public int SampleRate => WithGpuFallback(static (s, _) => s.SampleRate, CancellationToken.None);
 
     public short[] Synthesize(
         string text, SynthesisOptions options, CancellationToken cancellationToken = default) =>
@@ -122,13 +143,62 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
 
     public SynthesisResult SynthesizeDetailed(
         string text, SynthesisOptions options, CancellationToken cancellationToken = default) =>
-        WithGpuFallback(s => s.SynthesizeDetailed(text, options, cancellationToken), cancellationToken);
+        SynthesizeDetailedCore(text, options, recordUsage: true, cancellationToken);
+
+    /// <summary>
+    /// Run a minimal synthetic warmup inference through <see cref="WithGpuFallback{T}"/>
+    /// (so GPU kernel JIT and any broken-GPU CPU fallback happen before the first hotkey press)
+    /// without recording cold warmup timings into <c>usage-stats.json</c>.
+    /// </summary>
+    internal void Warmup(
+        string text, SynthesisOptions options, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        _ = SynthesizeDetailedCore(text, options, recordUsage: false, cancellationToken);
+    }
+
+    private SynthesisResult SynthesizeDetailedCore(
+        string text, SynthesisOptions options, bool recordUsage, CancellationToken cancellationToken)
+    {
+        long started = recordUsage ? Stopwatch.GetTimestamp() : 0;
+        bool fellBack = false;
+        ExecutionDecision? usedDecision = null;
+
+        var result = WithGpuFallback(
+            (s, dec) =>
+            {
+                usedDecision = dec;
+                return s.SynthesizeDetailed(text, options, cancellationToken);
+            },
+            cancellationToken,
+            onFallback: () => fellBack = true);
+
+        if (recordUsage && !fellBack && !cancellationToken.IsCancellationRequested && usedDecision is not null
+            && result.SampleRate > 0 && result.Pcm.Length > 0)
+        {
+            Record(Stopwatch.GetElapsedTime(started), result.Pcm.Length, result.SampleRate, usedDecision);
+        }
+
+        return result;
+    }
 
     public bool CanStream(SynthesisOptions options)
     {
         ISynthesizer current;
-        lock (_gate) current = _current;
-        return current is IStreamingSynthesizer s && s.CanStream(options);
+        lock (_gate)
+        {
+            if (_disposed) return false;
+            _activeCalls++;
+            current = _current;
+        }
+        try
+        {
+            return current is IStreamingSynthesizer s && s.CanStream(options);
+        }
+        finally
+        {
+            EndActiveCall();
+        }
     }
 
     public async IAsyncEnumerable<StreamingAudioBlock> SynthesizeStreamAsync(
@@ -136,248 +206,333 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
         SynthesisOptions options,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        ISynthesizer current;
-        string provider;
-        lock (_gate)
-        {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            current = _current;
-            provider = _decision.Provider;
-        }
+        BeginActiveCall(out ISynthesizer current, out ExecutionDecision activeDecision);
+        string provider = activeDecision.Provider;
 
-        bool fellBack = false;
-        Type? gpuFailureType = null;
-        bool retriedReplacement = false;
-
-        while (true)
+        try
         {
-            if (current is not IStreamingSynthesizer streaming || !streaming.CanStream(options))
+            bool fellBack = false;
+            Type? gpuFailureType = null;
+            bool retriedReplacement = false;
+
+            while (true)
             {
-                SynthesisResult result;
-                if (!fellBack)
+                if (current is not IStreamingSynthesizer streaming || !streaming.CanStream(options))
                 {
-                    result = SynthesizeDetailed(text, options, cancellationToken);
+                    SynthesisResult result;
+                    if (!fellBack)
+                    {
+                        result = SynthesizeDetailed(text, options, cancellationToken);
+                    }
+                    else
+                    {
+                        try
+                        {
+                            result = current.SynthesizeDetailed(text, options, cancellationToken);
+                        }
+                        catch (Exception again) when (again.GetType() == gpuFailureType)
+                        {
+                            UnlatchFalseGpuFailure(again);
+                            throw;
+                        }
+                    }
+                    yield return new StreamingAudioBlock(result.Pcm, result.SampleRate, IsFinal: true, result.WordTimings);
+                    yield break;
                 }
-                else
+
+                long started = Stopwatch.GetTimestamp();
+                long totalSamples = 0;
+                int rate = 0;
+                bool yieldedAny = false;
+                bool shouldRetry = false;
+                IAsyncEnumerator<StreamingAudioBlock>? enumerator = null;
+
+                try
                 {
                     try
                     {
-                        result = current.SynthesizeDetailed(text, options, cancellationToken);
+                        enumerator = streaming.SynthesizeStreamAsync(text, options, cancellationToken)
+                            .GetAsyncEnumerator(cancellationToken);
                     }
-                    catch (Exception again) when (again.GetType() == gpuFailureType)
+                    catch (ObjectDisposedException) when (!retriedReplacement && TryGetReplacement(current, out var repl, out var newDec))
+                    {
+                        current = repl;
+                        activeDecision = newDec;
+                        provider = newDec.Provider;
+                        retriedReplacement = true;
+                        shouldRetry = true;
+                    }
+                    catch (Exception ex) when (
+                        !fellBack
+                        && provider != ExecutionProviders.Cpu
+                        && ex is not OperationCanceledException
+                        && !cancellationToken.IsCancellationRequested
+                        && ProviderSwitchingSynthesizer.CouldBeTheProvider(ex))
+                    {
+                        var cpu = FallBackToCpu(ex, provider, out var cpuDecision);
+                        if (cpu is null) throw;
+                        fellBack = true;
+                        gpuFailureType = ex.GetType();
+                        current = cpu;
+                        if (cpuDecision is not null) activeDecision = cpuDecision;
+                        provider = ExecutionProviders.Cpu;
+                        shouldRetry = true;
+                    }
+                    catch (Exception again) when (fellBack && again.GetType() == gpuFailureType)
                     {
                         UnlatchFalseGpuFailure(again);
                         throw;
                     }
+
+                    if (shouldRetry) continue;
+
+                    while (true)
+                    {
+                        bool hasNext;
+                        try
+                        {
+                            hasNext = await enumerator!.MoveNextAsync().ConfigureAwait(false);
+                        }
+                        catch (ObjectDisposedException) when (
+                            !yieldedAny && !retriedReplacement && TryGetReplacement(current, out var repl, out var newDec))
+                        {
+                            current = repl;
+                            activeDecision = newDec;
+                            provider = newDec.Provider;
+                            retriedReplacement = true;
+                            shouldRetry = true;
+                            break;
+                        }
+                        catch (Exception ex) when (
+                            !yieldedAny
+                            && !fellBack
+                            && provider != ExecutionProviders.Cpu
+                            && ex is not OperationCanceledException
+                            && !cancellationToken.IsCancellationRequested
+                            && ProviderSwitchingSynthesizer.CouldBeTheProvider(ex))
+                        {
+                            var cpu = FallBackToCpu(ex, provider, out var cpuDecision);
+                            if (cpu is null) throw;
+                            fellBack = true;
+                            gpuFailureType = ex.GetType();
+                            current = cpu;
+                            if (cpuDecision is not null) activeDecision = cpuDecision;
+                            provider = ExecutionProviders.Cpu;
+                            shouldRetry = true;
+                            break;
+                        }
+                        catch (Exception ex) when (
+                            yieldedAny
+                            && !fellBack
+                            && provider != ExecutionProviders.Cpu
+                            && ex is not OperationCanceledException
+                            && !cancellationToken.IsCancellationRequested
+                            && ProviderSwitchingSynthesizer.CouldBeTheProvider(ex))
+                        {
+                            // Already yielded audio for this utterance: do NOT replay from the
+                            // beginning (no double audio), but still latch GPU off and swap the
+                            // resident synthesizer to CPU so subsequent utterances recover cleanly.
+                            _ = FallBackToCpu(ex, provider, out _);
+                            throw;
+                        }
+                        catch (Exception again) when (!yieldedAny && fellBack && again.GetType() == gpuFailureType)
+                        {
+                            UnlatchFalseGpuFailure(again);
+                            throw;
+                        }
+
+                        if (!hasNext) break;
+                        var block = enumerator!.Current;
+                        yieldedAny = true;
+                        if (block.SampleRate > 0) rate = block.SampleRate;
+                        totalSamples += block.Pcm.Length;
+                        yield return block;
+                    }
                 }
-                yield return new StreamingAudioBlock(result.Pcm, result.SampleRate, IsFinal: true, result.WordTimings);
+                finally
+                {
+                    if (enumerator is not null)
+                    {
+                        try { await enumerator.DisposeAsync().ConfigureAwait(false); }
+                        catch (OperationCanceledException) { }
+                    }
+                }
+
+                if (shouldRetry) continue;
+
+                if (!fellBack && !cancellationToken.IsCancellationRequested && totalSamples > 0 && rate > 0)
+                {
+                    Record(
+                        Stopwatch.GetElapsedTime(started),
+                        (int)Math.Min(totalSamples, int.MaxValue),
+                        rate,
+                        activeDecision);
+                }
                 yield break;
             }
+        }
+        finally
+        {
+            EndActiveCall();
+        }
+    }
 
-            bool yieldedAny = false;
-            bool shouldRetry = false;
-            IAsyncEnumerator<StreamingAudioBlock>? enumerator = null;
+    public async Task PreloadAsync(CancellationToken cancellationToken = default)
+    {
+        BeginActiveCall(out ISynthesizer current, out ExecutionDecision decision);
+        string provider = decision.Provider;
 
-            try
+        try
+        {
+            bool retriedReplacement = false;
+            while (true)
             {
                 try
                 {
-                    enumerator = streaming.SynthesizeStreamAsync(text, options, cancellationToken)
-                        .GetAsyncEnumerator(cancellationToken);
+                    await current.PreloadAsync(cancellationToken).ConfigureAwait(false);
+                    return;
                 }
                 catch (ObjectDisposedException) when (!retriedReplacement && TryGetReplacement(current, out var repl, out var newDec))
                 {
                     current = repl;
                     provider = newDec.Provider;
                     retriedReplacement = true;
-                    shouldRetry = true;
                 }
                 catch (Exception ex) when (
-                    !fellBack
-                    && provider != ExecutionProviders.Cpu
+                    provider != ExecutionProviders.Cpu
                     && ex is not OperationCanceledException
                     && !cancellationToken.IsCancellationRequested
                     && ProviderSwitchingSynthesizer.CouldBeTheProvider(ex))
                 {
-                    var cpu = FallBackToCpu(ex, provider);
+                    var cpu = FallBackToCpu(ex, provider, out _);
                     if (cpu is null) throw;
-                    fellBack = true;
-                    gpuFailureType = ex.GetType();
-                    current = cpu;
-                    provider = ExecutionProviders.Cpu;
-                    shouldRetry = true;
-                }
-                catch (Exception again) when (fellBack && again.GetType() == gpuFailureType)
-                {
-                    UnlatchFalseGpuFailure(again);
-                    throw;
-                }
-
-                if (shouldRetry) continue;
-
-                while (true)
-                {
-                    bool hasNext;
                     try
                     {
-                        hasNext = await enumerator!.MoveNextAsync().ConfigureAwait(false);
+                        await cpu.PreloadAsync(cancellationToken).ConfigureAwait(false);
+                        return;
                     }
-                    catch (ObjectDisposedException) when (
-                        !yieldedAny && !retriedReplacement && TryGetReplacement(current, out var repl, out var newDec))
-                    {
-                        current = repl;
-                        provider = newDec.Provider;
-                        retriedReplacement = true;
-                        shouldRetry = true;
-                        break;
-                    }
-                    catch (Exception ex) when (
-                        !yieldedAny
-                        && !fellBack
-                        && provider != ExecutionProviders.Cpu
-                        && ex is not OperationCanceledException
-                        && !cancellationToken.IsCancellationRequested
-                        && ProviderSwitchingSynthesizer.CouldBeTheProvider(ex))
-                    {
-                        var cpu = FallBackToCpu(ex, provider);
-                        if (cpu is null) throw;
-                        fellBack = true;
-                        gpuFailureType = ex.GetType();
-                        current = cpu;
-                        provider = ExecutionProviders.Cpu;
-                        shouldRetry = true;
-                        break;
-                    }
-                    catch (Exception ex) when (
-                        yieldedAny
-                        && !fellBack
-                        && provider != ExecutionProviders.Cpu
-                        && ex is not OperationCanceledException
-                        && !cancellationToken.IsCancellationRequested
-                        && ProviderSwitchingSynthesizer.CouldBeTheProvider(ex))
-                    {
-                        // Already yielded audio for this utterance: do NOT replay from the
-                        // beginning (no double audio), but still latch GPU off and swap the
-                        // resident synthesizer to CPU so subsequent utterances recover cleanly.
-                        _ = FallBackToCpu(ex, provider);
-                        throw;
-                    }
-                    catch (Exception again) when (!yieldedAny && fellBack && again.GetType() == gpuFailureType)
+                    catch (Exception again) when (again.GetType() == ex.GetType())
                     {
                         UnlatchFalseGpuFailure(again);
                         throw;
                     }
-
-                    if (!hasNext) break;
-                    yieldedAny = true;
-                    yield return enumerator!.Current;
                 }
             }
-            finally
-            {
-                if (enumerator is not null)
-                {
-                    try { await enumerator.DisposeAsync().ConfigureAwait(false); }
-                    catch (OperationCanceledException) { }
-                }
-            }
-
-            if (!shouldRetry)
-                yield break;
+        }
+        finally
+        {
+            EndActiveCall();
         }
     }
 
-    public async Task PreloadAsync(CancellationToken cancellationToken = default)
+    private T WithGpuFallback<T>(
+        Func<ISynthesizer, ExecutionDecision, T> call,
+        CancellationToken cancellationToken,
+        Action? onFallback = null)
     {
-        ISynthesizer current;
-        string provider;
+        BeginActiveCall(out ISynthesizer current, out ExecutionDecision decision);
+        string provider = decision.Provider;
+
+        try
+        {
+            bool retriedReplacement = false;
+            while (true)
+            {
+                try
+                {
+                    return call(current, decision);
+                }
+                catch (ObjectDisposedException) when (!retriedReplacement && TryGetReplacement(current, out var repl, out var newDec))
+                {
+                    current = repl;
+                    decision = newDec;
+                    provider = newDec.Provider;
+                    retriedReplacement = true;
+                }
+                catch (Exception ex) when (
+                    provider != ExecutionProviders.Cpu
+                    && ex is not OperationCanceledException
+                    && !cancellationToken.IsCancellationRequested
+                    && ProviderSwitchingSynthesizer.CouldBeTheProvider(ex))
+                {
+                    var cpu = FallBackToCpu(ex, provider, out var cpuDecision);
+                    if (cpu is null) throw;
+                    onFallback?.Invoke();
+
+                    try
+                    {
+                        return call(cpu, cpuDecision ?? decision);
+                    }
+                    catch (Exception again) when (again.GetType() == ex.GetType())
+                    {
+                        UnlatchFalseGpuFailure(again);
+                        throw;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            EndActiveCall();
+        }
+    }
+
+    private void BeginActiveCall(out ISynthesizer current, out ExecutionDecision decision)
+    {
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            _activeCalls++;
             current = _current;
-            provider = _decision.Provider;
+            decision = _decision;
         }
+    }
 
-        bool retriedReplacement = false;
-        while (true)
+    private void EndActiveCall()
+    {
+        lock (_gate)
         {
-            try
+            _activeCalls--;
+            if (_activeCalls == 0)
             {
-                await current.PreloadAsync(cancellationToken).ConfigureAwait(false);
-                return;
-            }
-            catch (ObjectDisposedException) when (!retriedReplacement && TryGetReplacement(current, out var repl, out var newDec))
-            {
-                current = repl;
-                provider = newDec.Provider;
-                retriedReplacement = true;
-            }
-            catch (Exception ex) when (
-                provider != ExecutionProviders.Cpu
-                && ex is not OperationCanceledException
-                && !cancellationToken.IsCancellationRequested
-                && ProviderSwitchingSynthesizer.CouldBeTheProvider(ex))
-            {
-                var cpu = FallBackToCpu(ex, provider);
-                if (cpu is null) throw;
-                try
+                if (_retired.Count > 0)
                 {
-                    await cpu.PreloadAsync(cancellationToken).ConfigureAwait(false);
-                    return;
+                    var toDispose = _retired.ToArray();
+                    _retired.Clear();
+                    foreach (var old in toDispose)
+                        TrackDisposeLocked(old, "retired GPU session");
                 }
-                catch (Exception again) when (again.GetType() == ex.GetType())
-                {
-                    UnlatchFalseGpuFailure(again);
-                    throw;
-                }
+                Monitor.PulseAll(_gate);
             }
         }
     }
 
-    private T WithGpuFallback<T>(Func<ISynthesizer, T> call, CancellationToken cancellationToken)
+    private void Record(TimeSpan wall, int samples, int sampleRate, ExecutionDecision decision)
     {
-        ISynthesizer current;
-        string provider;
-        lock (_gate)
+        if (_usage is null) return;
+        try
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            current = _current;
-            provider = _decision.Provider;
-        }
+            double audioSeconds = samples / (double)sampleRate;
+            if (audioSeconds <= 0) return;
 
-        bool retriedReplacement = false;
-        while (true)
+            _usage.Add(decision.Provider, decision.Threads, wall.TotalSeconds / audioSeconds);
+        }
+        catch
         {
-            try
-            {
-                return call(current);
-            }
-            catch (ObjectDisposedException) when (!retriedReplacement && TryGetReplacement(current, out var repl, out var newDec))
-            {
-                current = repl;
-                provider = newDec.Provider;
-                retriedReplacement = true;
-            }
-            catch (Exception ex) when (
-                provider != ExecutionProviders.Cpu
-                && ex is not OperationCanceledException
-                && !cancellationToken.IsCancellationRequested
-                && ProviderSwitchingSynthesizer.CouldBeTheProvider(ex))
-            {
-                var cpu = FallBackToCpu(ex, provider);
-                if (cpu is null) throw;
-
-                try
-                {
-                    return call(cpu);
-                }
-                catch (Exception again) when (again.GetType() == ex.GetType())
-                {
-                    UnlatchFalseGpuFailure(again);
-                    throw;
-                }
-            }
+            // Bookkeeping must never fail an utterance that has already produced audio.
         }
+    }
+
+    /// <summary>Write any buffered timings to <c>usage-stats.json</c>.</summary>
+    public void FlushUsage() => _usage?.Flush();
+
+    private void TrackDisposeLocked(ISynthesizer doomed, string what)
+    {
+        _backgroundDisposals.Track(() =>
+        {
+            try { doomed.Dispose(); }
+            catch (Exception ex) { _log($"inference ({_engineLabel}): releasing {what} failed: {ex.Message}"); }
+        });
     }
 
     private bool TryGetReplacement(ISynthesizer captured, out ISynthesizer replacement, out ExecutionDecision decision)
@@ -396,27 +551,54 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
         }
     }
 
-    private ISynthesizer? FallBackToCpu(Exception cause, string failedProvider)
+    private ISynthesizer? FallBackToCpu(Exception cause, string failedProvider, out ExecutionDecision? builtDecision)
     {
-        ISynthesizer? old = null;
-        ISynthesizer built;
-        ExecutionDecision previous;
-        ExecutionDecision next;
-
+        builtDecision = null;
         lock (_gate)
         {
             if (_disposed) return null;
-            if (_decision.Provider == ExecutionProviders.Cpu) return _current;
+            if (_decision.Provider == ExecutionProviders.Cpu)
+            {
+                builtDecision = _decision;
+                return _current;
+            }
+        }
 
-            string summary = ProviderSwitchingSynthesizer.Summarize(cause);
-            _onGpuLatchedOff(summary);
-            previous = _decision;
-            next = _cpuFallbackDecision();
+        bool enteredRebuild = false;
+        try
+        {
+            _rebuildGate.Wait();
+            enteredRebuild = true;
+        }
+        catch (ObjectDisposedException)
+        {
+            return null;
+        }
+
+        try
+        {
+            ExecutionDecision previous;
+            ExecutionDecision next;
+            lock (_gate)
+            {
+                if (_disposed) return null;
+                if (_decision.Provider == ExecutionProviders.Cpu)
+                {
+                    builtDecision = _decision;
+                    return _current;
+                }
+
+                string summary = ProviderSwitchingSynthesizer.Summarize(cause);
+                _onGpuLatchedOff(summary);
+                previous = _decision;
+                next = _cpuFallbackDecision();
+            }
 
             _log($"inference ({_engineLabel}): {ExecutionProviders.Display(failedProvider)} failed in use " +
                  $"({cause.GetType().Name}: {cause.Message.Split('\n')[0].Trim()}); " +
                  $"falling back to {next.Describe()}");
 
+            ISynthesizer built;
             try
             {
                 built = _build(ExecutionProviders.Cpu, next.Threads, _interOpThreads);
@@ -437,25 +619,50 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
                 return null;
             }
 
-            old = _current;
-            _current = built;
-            _decision = next;
-
-            // Track inside _gate so a concurrent Dispose() cannot return before the
-            // failed GPU session's native teardown finishes.
-            if (old is not null)
+            bool disposedDuringBuild = false;
+            lock (_gate)
             {
-                ISynthesizer doomed = old;
-                _backgroundDisposals.Track(() =>
+                if (_disposed)
                 {
-                    try { doomed.Dispose(); }
-                    catch (Exception ex) { _log($"inference ({_engineLabel}): releasing failed GPU session failed: {ex.Message}"); }
-                });
+                    disposedDuringBuild = true;
+                }
+                else
+                {
+                    ISynthesizer old = _current;
+                    _current = built;
+                    _decision = next;
+                    builtDecision = next;
+
+                    // Retire while any active call (including the current caller's
+                    // stream enumerator disposal in finally) is still in flight;
+                    // EndActiveCall() disposes it once the last active call exits.
+                    if (old is not null)
+                    {
+                        if (_activeCalls >= 1)
+                            _retired.Add(old);
+                        else
+                            TrackDisposeLocked(old, "failed GPU session");
+                    }
+                }
+            }
+
+            if (disposedDuringBuild)
+            {
+                try { built.Dispose(); }
+                catch (Exception ex) { _log($"inference ({_engineLabel}): releasing unused CPU fallback session failed: {ex.Message}"); }
+                return null;
+            }
+
+            _log($"inference ({_engineLabel}): {previous.Describe()} -> {next.Describe()}");
+            return built;
+        }
+        finally
+        {
+            if (enteredRebuild)
+            {
+                try { _rebuildGate.Release(); } catch (ObjectDisposedException) { }
             }
         }
-
-        _log($"inference ({_engineLabel}): {previous.Describe()} -> {next.Describe()}");
-        return built;
     }
 
     private void UnlatchFalseGpuFailure(Exception proof)
@@ -478,13 +685,39 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
     public void Dispose()
     {
         ISynthesizer current;
+        List<ISynthesizer> retired;
         lock (_gate)
         {
             if (_disposed) return;
             _disposed = true;
+
+            if (_activeCalls > 0)
+            {
+                long deadline = Environment.TickCount64 + (long)Math.Max(0, DisposeDrainTimeout.TotalMilliseconds);
+                while (_activeCalls > 0)
+                {
+                    int remaining = (int)Math.Max(0, deadline - Environment.TickCount64);
+                    if (remaining == 0 || !Monitor.Wait(_gate, remaining))
+                        break;
+                }
+            }
+
             current = _current;
+            retired = [.. _retired];
+            _retired.Clear();
+        }
+
+        FlushUsage();
+
+        foreach (var old in retired)
+        {
+            try { old.Dispose(); } catch { }
         }
         try { current.Dispose(); }
-        finally { _backgroundDisposals.Drain(DisposeDrainTimeout); }
+        finally
+        {
+            _backgroundDisposals.Drain(DisposeDrainTimeout);
+            _rebuildGate.Dispose();
+        }
     }
 }

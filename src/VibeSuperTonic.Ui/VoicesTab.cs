@@ -73,7 +73,7 @@ public sealed class VoicesTab : UserControl
     private readonly ComboBox _mapLanguage = new() { Width = 210 };
     private readonly ComboBox _mapVoice = new() { Width = 250 };
     private readonly StackPanel _languageMappings = new() { Spacing = 4 };
-    private readonly StackPanel _blueTtsActions = new() { Orientation = Orientation.Horizontal, Spacing = 8, IsVisible = false };
+    private readonly WrapPanel _blueTtsActions = new() { Orientation = Orientation.Horizontal, IsVisible = false };
     private readonly Button _installBlueTtsHebrew = new() { Content = "Install BlueTTS Hebrew (RenikudPlus, 297 MB)" };
     private readonly Button _cloneBlueTtsVoice = new() { Content = "Clone Voice (BlueTTS)…" };
     private readonly TextBlock _blueTtsPackStatus = Ui.Label("");
@@ -113,6 +113,10 @@ public sealed class VoicesTab : UserControl
 
         _installBlueTtsHebrew.Click += async (_, _) => await InstallBlueTtsHebrewAsync();
         _cloneBlueTtsVoice.Click += async (_, _) => await CloneBlueTtsVoiceAsync();
+        _installBlueTtsHebrew.Margin = new Thickness(0, 0, 8, 4);
+        _cloneBlueTtsVoice.Margin = new Thickness(0, 0, 8, 4);
+        _blueTtsPackStatus.Margin = new Thickness(0, 4, 0, 4);
+        _blueTtsPackStatus.MaxWidth = 820;
         _blueTtsActions.Children.Add(_installBlueTtsHebrew);
         _blueTtsActions.Children.Add(_cloneBlueTtsVoice);
         _blueTtsActions.Children.Add(_blueTtsPackStatus);
@@ -157,6 +161,21 @@ public sealed class VoicesTab : UserControl
         refresh.SetValue(DockPanel.DockProperty, Dock.Left);
         refresh.Margin = new Thickness(0, 0, 8, 0);
 
+        var cyrlLabel = new TextBlock { Text = "Cyrillic:", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 4) };
+        var haniLabel = new TextBlock { Text = "CJK Han:", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 8, 4) };
+        _cyrlLanguage.Margin = new Thickness(0, 0, 8, 4);
+        _haniLanguage.Margin = new Thickness(0, 0, 8, 4);
+        _mapLanguage.Margin = new Thickness(0, 0, 8, 4);
+        _mapVoice.Margin = new Thickness(0, 0, 8, 4);
+        assignVoice.Margin = new Thickness(0, 0, 8, 4);
+
+        var availableHeading = Heading("AVAILABLE");
+        availableHeading.Margin = new Thickness(0, 0, 8, 4);
+        _search.Margin = new Thickness(0, 0, 8, 4);
+        _engineFilter.Margin = new Thickness(0, 0, 8, 4);
+        _language.Margin = new Thickness(0, 0, 8, 4);
+        _quality.Margin = new Thickness(0, 0, 8, 4);
+
         Content = new ScrollViewer
         {
             Content = Ui.Page(
@@ -176,22 +195,20 @@ public sealed class VoicesTab : UserControl
                         Heading("LANGUAGE VOICES"),
                         Ui.Label("Route each script in multilingual text to its own installed voice (saved to data/settings.json)."),
                         _autoDetectLanguage,
-                        new StackPanel
+                        new WrapPanel
                         {
                             Orientation = Orientation.Horizontal,
-                            Spacing = 8,
                             Children =
                             {
-                                new TextBlock { Text = "Cyrillic:", VerticalAlignment = VerticalAlignment.Center },
+                                cyrlLabel,
                                 _cyrlLanguage,
-                                new TextBlock { Text = "CJK Han:", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) },
+                                haniLabel,
                                 _haniLanguage,
                             },
                         },
-                        new StackPanel
+                        new WrapPanel
                         {
                             Orientation = Orientation.Horizontal,
-                            Spacing = 8,
                             Children =
                             {
                                 _mapLanguage,
@@ -202,14 +219,13 @@ public sealed class VoicesTab : UserControl
                         _languageMappings,
                     },
                 },
-                new StackPanel
+                new WrapPanel
                 {
                     Orientation = Orientation.Horizontal,
-                    Spacing = 8,
                     Margin = new Thickness(0, 12, 0, 0),
                     Children =
                     {
-                        Heading("AVAILABLE"),
+                        availableHeading,
                         _search,
                         _engineFilter,
                         _language,
@@ -576,25 +592,43 @@ public sealed class VoicesTab : UserControl
         // is audible and would otherwise have no name.
         if (v.Calibrated == false) bits.Add("not yet calibrated");
 
-        var row = new StackPanel
+        var bullet = new TextBlock
         {
-            Orientation = Orientation.Horizontal,
-            Spacing = 8,
-            Children =
+            Text = v.IsDefault ? "●" : "○",
+            Width = 14,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 8, 0),
+            [AutomationProperties.NameProperty] = v.IsDefault ? "default voice" : "not the default voice",
+        };
+        var idCell = Cell(v.Id, v.IsDefault ? FontWeight.Bold : FontWeight.Normal);
+        idCell.Margin = new Thickness(0, 0, 8, 0);
+        var detailsCell = Cell(string.Join(" · ", bits), opacity: 0.7, wrap: true);
+        detailsCell.Margin = new Thickness(0, 0, 8, 0);
+
+        var row = new Grid
+        {
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            ColumnDefinitions =
             {
-                new TextBlock
-                {
-                    Text = v.IsDefault ? "●" : "○",
-                    Width = 14,
-                    VerticalAlignment = VerticalAlignment.Center,
-                    [AutomationProperties.NameProperty] = v.IsDefault ? "default voice" : "not the default voice",
-                },
-                Column(v.Id, IdWidth - 22, v.IsDefault ? FontWeight.Bold : FontWeight.Normal),
-                Column(string.Join(" · ", bits), InstalledDetailsWidth, opacity: 0.7),
+                new ColumnDefinition(GridLength.Auto),
+                new ColumnDefinition(2, GridUnitType.Star) { MinWidth = 140 },
+                new ColumnDefinition(3, GridUnitType.Star),
+                new ColumnDefinition(GridLength.Auto),
             },
         };
+        Grid.SetColumn(bullet, 0);
+        Grid.SetColumn(idCell, 1);
+        Grid.SetColumn(detailsCell, 2);
+        row.Children.Add(bullet);
+        row.Children.Add(idCell);
+        row.Children.Add(detailsCell);
 
-        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        var buttons = new WrapPanel
+        {
+            Orientation = Orientation.Horizontal,
+            MaxWidth = 400,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
 
         // A voice holding more than one speaker needs somewhere to choose, and
         // this is it — en_GB-vctk-medium has 109. The choice rides in the id as a
@@ -611,7 +645,13 @@ public sealed class VoicesTab : UserControl
                 // from its config and no names. Numbers still let it be used.
                 : Enumerable.Range(0, v.Speakers.Value).Select(i => i.ToString()).ToList();
 
-            speakers = new ComboBox { ItemsSource = names, Width = 160 };
+            speakers = new ComboBox
+            {
+                ItemsSource = names,
+                Width = 160,
+                Margin = new Thickness(0, 0, 6, 2),
+                VerticalAlignment = VerticalAlignment.Center,
+            };
             AutomationProperties.SetName(speakers, $"Speaker for {v.Id}");
             speakers.SelectedIndex = VibeSuperTonic.Core.Synthesis.VoicePicker.SpeakerIndex(v);
             buttons.Children.Add(speakers);
@@ -625,22 +665,22 @@ public sealed class VoicesTab : UserControl
                 .WithSpeaker(speakers.SelectedIndex >= 0 ? speakers.SelectedIndex : null)
                 .ToString();
 
-        // ONLY WHERE THERE IS A SPEAKER TO CARRY. Which voice speaks is chosen
-        // in the Tune tab, in one place, with the engine and language above it;
-        // a second Use button on every row was the same decision offered twice
-        // and the two could disagree. What Tune has no answer for is a voice
-        // with 904 speakers you want to AUDITION before adopting — Sample is
-        // here, next to the dropdown — so Use survives exactly where it says
-        // something Tune's picker cannot: this voice, with this speaker.
-        if (speakers is not null)
+        var use = new Button
         {
-            var use = new Button { Content = "Use" };
-            AutomationProperties.SetName(use, $"Use {v.Id}");
-            use.Click += async (_, _) => await UseAsync(Chosen());
-            buttons.Children.Add(use);
-        }
+            Content = "Use",
+            Margin = new Thickness(0, 0, 6, 2),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        AutomationProperties.SetName(use, $"Use {v.Id}");
+        use.Click += async (_, _) => await UseAsync(Chosen());
+        buttons.Children.Add(use);
 
-        var sample = new Button { Content = "Sample" };
+        var sample = new Button
+        {
+            Content = "Sample",
+            Margin = new Thickness(0, 0, 6, 2),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
         AutomationProperties.SetName(sample, $"Sample {v.Id}");
         sample.Click += async (_, _) =>
         {
@@ -660,11 +700,17 @@ public sealed class VoicesTab : UserControl
         };
         buttons.Children.Add(sample);
 
-        var remove = new Button { Content = "Remove" };
+        var remove = new Button
+        {
+            Content = "Remove",
+            Margin = new Thickness(0, 0, 0, 2),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
         AutomationProperties.SetName(remove, $"Remove {v.Id}");
         remove.Click += async (_, _) => await RemoveAsync(v);
         buttons.Children.Add(remove);
 
+        Grid.SetColumn(buttons, 3);
         row.Children.Add(buttons);
         return row;
     }
@@ -676,7 +722,9 @@ public sealed class VoicesTab : UserControl
             // The class, not the URL: a Creative Commons URL ran past the window's
             // edge. The URL is on hover, and in full in the download dialog.
             Text = v.LicenceClass == "nc" ? "NON-COMMERCIAL use only" : v.Licence ?? "",
+            TextWrapping = TextWrapping.Wrap,
             VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 0, 2),
             Opacity = 0.7,
         };
         // Only assign Foreground for non-commercial warnings; setting null in Avalonia 11
@@ -684,11 +732,25 @@ public sealed class VoicesTab : UserControl
         if (v.LicenceClass == "nc") licence.Foreground = Brushes.OrangeRed;
         if (!string.IsNullOrEmpty(v.Licence)) ToolTip.SetTip(licence, v.Licence);
 
-        var progress = new ProgressBar { Width = 160, Minimum = 0, Maximum = 1, IsVisible = false };
+        var progress = new ProgressBar
+        {
+            Width = 160,
+            Minimum = 0,
+            Maximum = 1,
+            IsVisible = false,
+            Margin = new Thickness(0, 0, 8, 2),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
         AutomationProperties.SetName(progress, $"Download progress for {v.Id}");
         var progressText = Ui.Label("");
+        progressText.Margin = new Thickness(0, 0, 8, 2);
 
-        var install = new Button { Content = "Download" };
+        var install = new Button
+        {
+            Content = "Download",
+            Margin = new Thickness(0, 0, 8, 2),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
         AutomationProperties.SetName(install, $"Download {v.Id}");
         install.Click += async (_, _) => await InstallAsync(v);
 
@@ -702,11 +764,11 @@ public sealed class VoicesTab : UserControl
             _activeRow = (v.Id, install, progress, progressText);
         }
 
-        // FIXED COLUMNS, and the button before the licence. The licence text runs
+        // Responsive star-sized columns, and the button before the licence. The licence text runs
         // from nothing to a full Creative Commons URL, so with it in front every
         // Download landed somewhere different, which is the first thing the
-        // store screenshot showed (2026-09-26). The id and the details are
-        // trimmed to their column, with the whole text on hover.
+        // store screenshot showed (2026-09-26). The id is trimmed with an ellipsis
+        // and the full text stays on hover.
         var detailBits = new List<string>();
         var availDesc = EngineCapabilities.For(v.Engine);
         if (!string.IsNullOrWhiteSpace(v.Quality)) detailBits.Add(v.Quality);
@@ -715,38 +777,47 @@ public sealed class VoicesTab : UserControl
         int availRam = v.EstimatedRamMb ?? availDesc.EstimatedRamMb();
         if (availRam > 0) detailBits.Add($"~{availRam} MB RAM");
         var details = string.Join(" · ", detailBits);
-        return new StackPanel
+
+        var idCell = Cell(v.Id);
+        idCell.Margin = new Thickness(0, 0, 8, 0);
+        var detailsCell = Cell(details, opacity: 0.7, wrap: true);
+        detailsCell.Margin = new Thickness(0, 0, 8, 0);
+        var actions = new WrapPanel
         {
             Orientation = Orientation.Horizontal,
-            Spacing = 8,
-            Children =
+            VerticalAlignment = VerticalAlignment.Center,
+            Children = { install, progress, progressText, licence },
+        };
+
+        var row = new Grid
+        {
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            ColumnDefinitions =
             {
-                Column(v.Id, IdWidth),
-                Column(details, DetailsWidth, opacity: 0.7),
-                install,
-                progress,
-                progressText,
-                licence,
+                new ColumnDefinition(2, GridUnitType.Star) { MinWidth = 140 },
+                new ColumnDefinition(2, GridUnitType.Star),
+                new ColumnDefinition(3, GridUnitType.Star),
             },
         };
+        Grid.SetColumn(idCell, 0);
+        Grid.SetColumn(detailsCell, 1);
+        Grid.SetColumn(actions, 2);
+        row.Children.Add(idCell);
+        row.Children.Add(detailsCell);
+        row.Children.Add(actions);
+        return row;
     }
 
-    // The row's columns. The ● and its spacing make up the 22 an installed row's
-    // id gives back, so the two lists' columns start at the same x.
-    private const double IdWidth = 300;
-    private const double DetailsWidth = 210;
-    private const double InstalledDetailsWidth = 420;
-
-    /// <summary>One fixed-width cell: trimmed with an ellipsis, the whole text on hover.</summary>
-    private static TextBlock Column(string text, double width, FontWeight weight = FontWeight.Normal, double opacity = 1)
+    /// <summary>One responsive cell: either wrapped or trimmed with an ellipsis, the whole text on hover.</summary>
+    private static TextBlock Cell(string text, FontWeight weight = FontWeight.Normal, double opacity = 1, bool wrap = false)
     {
         var cell = new TextBlock
         {
             Text = text,
-            Width = width,
             FontWeight = weight,
             Opacity = opacity,
-            TextTrimming = TextTrimming.CharacterEllipsis,
+            TextWrapping = wrap ? TextWrapping.Wrap : TextWrapping.NoWrap,
+            TextTrimming = wrap ? TextTrimming.None : TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center,
         };
         ToolTip.SetTip(cell, text);
@@ -829,7 +900,7 @@ public sealed class VoicesTab : UserControl
                 {
                     foreach (string style in styles)
                     {
-                        string qualified = VoiceId.ForSupertonic(style).ToString();
+                        string qualified = VoiceId.For(EngineCapabilities.For(entry.Engine).Engine, style).ToString();
                         voiceRows.Add(new PickerRow(qualified, qualified));
                         installedBareSet.Add(qualified);
                     }
@@ -899,16 +970,22 @@ public sealed class VoicesTab : UserControl
                 string label = present
                     ? $"{langKey}  →  {voiceVal}"
                     : $"{langKey}  →  {voiceVal}  (not installed — falls back to default voice)";
-                _languageMappings.Children.Add(new StackPanel
+                var mappingText = Cell(label, opacity: present ? 0.9 : 0.7, wrap: true);
+                mappingText.Margin = new Thickness(0, 0, 8, 0);
+                var mappingRow = new Grid
                 {
-                    Orientation = Orientation.Horizontal,
-                    Spacing = 8,
-                    Children =
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    ColumnDefinitions =
                     {
-                        Column(label, IdWidth + DetailsWidth, opacity: present ? 0.9 : 0.7),
-                        clearBtn,
+                        new ColumnDefinition(1, GridUnitType.Star),
+                        new ColumnDefinition(GridLength.Auto),
                     },
-                });
+                };
+                Grid.SetColumn(mappingText, 0);
+                Grid.SetColumn(clearBtn, 1);
+                mappingRow.Children.Add(mappingText);
+                mappingRow.Children.Add(clearBtn);
+                _languageMappings.Children.Add(mappingRow);
             }
         }
     }

@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using VibeSuperTonic.Core.Audio;
 using VibeSuperTonic.Core.Ipc;
 using VibeSuperTonic.Core.Session;
+using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Text;
 
 namespace VibeSuperTonic.Daemon;
@@ -31,11 +32,11 @@ public sealed partial class DaemonServer
     ///
     /// <para><c>StreamReader.ReadLineAsync</c> has no length cap in either
     /// direction, so "one line per utterance" would be unbounded memory chosen
-    /// by whoever is sending the text. 32k samples is 0.74 s at 44.1 kHz and
-    /// 1.5 s at 22.05 kHz — small enough that a reader starts hearing audio
-    /// promptly, large enough that the base64 and JSON overheads are noise.</para>
+    /// by whoever is sending the text. 8,192 samples (16,384 bytes PCM, ~21.8 KB
+    /// base64 / ~43.7 KB UTF-16) stays strictly below .NET's 85 KB LOH
+    /// threshold while starting playback promptly.</para>
     /// </summary>
-    private const int RenderChunkSamples = 32768;
+    private const int RenderChunkSamples = 8192;
     private static readonly short[] ZeroChunk = new short[RenderChunkSamples];
 
     /// <summary>
@@ -467,6 +468,7 @@ public sealed partial class DaemonServer
         var notices = new List<string>();
         double speechdScale = request.Rate is { } r ? SpeechRate.SpeechdRateScale(r) : 1.0;
         bool hasTextChunk = false;
+        bool isSupertonicBase = config.ResolveEngine(NonBlank(request.Voice) ?? config.ConfiguredVoice) == VoiceEngine.Supertonic;
 
         foreach (var fragment in fragments)
         {
@@ -482,7 +484,9 @@ public sealed partial class DaemonServer
 
                 default:
                 {
-                    string? explicitLang = NonBlank(fragment.Lang) ?? NonBlank(request.Language);
+                    string? explicitLang = isSupertonicBase
+                        ? SupertonicLanguages.FromTag(fragment.Lang) ?? NonBlank(request.Language)
+                        : NonBlank(fragment.Lang) ?? NonBlank(request.Language);
                     double fragRateScale = speechdScale * SpeechRate.RateAdjScale(fragment.RateAdj);
                     var scriptRuns = config.ResolveScriptRuns(
                         fragment.Text, NonBlank(request.Voice), explicitLang, fragRateScale, out string? runNotice);

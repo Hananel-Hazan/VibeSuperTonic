@@ -764,6 +764,103 @@ public sealed class Stage0BEngineRegistryTests : IDisposable
         Assert.Contains(voicesReply.Voices.Notes!, n => n.Contains("configured default voice", StringComparison.OrdinalIgnoreCase));
     }
 
+    [Fact]
+    public async Task EngineRegistry_Dispose_drains_background_PreloadAsync_before_disposing_synthesizers()
+    {
+        using var preloadEntered = new ManualResetEventSlim(false);
+        using var releasePreload = new ManualResetEventSlim(false);
+        var preloadSynth = new BlockingPreloadSynth(24000, preloadEntered, releasePreload);
+
+        var kokoroProvider = new FakeProvider(
+            VoiceEngine.Kokoro, 200, 24000,
+            (_, _) => preloadSynth);
+
+        var registry = new EngineRegistry(
+            new TrackedSynth(44100), new PiperVoiceStore(Models), _ => new TrackedSynth(22050),
+            () => SpeechStateProbe.Idle, _ => { }, startIdleTimer: false);
+        registry.RegisterProvider(kokoroProvider);
+
+        Assert.Null(registry.Select("kokoro:af_heart").Error);
+        var preloadTask = Task.Run(() => registry.PreloadAsync());
+        Assert.True(preloadEntered.Wait(TimeSpan.FromSeconds(5)), "PreloadAsync did not enter synth.");
+
+        var disposeTask = Task.Run(() => registry.Dispose());
+        await Task.Delay(50);
+
+        Assert.False(preloadSynth.Disposed, "EngineRegistry.Dispose() must drain background PreloadAsync before disposing synth.");
+
+        releasePreload.Set();
+        await disposeTask.WaitAsync(TimeSpan.FromSeconds(5));
+        await preloadTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.True(preloadSynth.Disposed);
+        Assert.False(preloadSynth.DisposedWhilePreloading);
+    }
+
+    [Fact]
+    public void EngineRegistry_CanStream_invokes_precisionForVoice_outside_gate()
+    {
+        EngineRegistry? registry = null;
+        bool gateContended = false;
+        int callbackCount = 0;
+
+        registry = new EngineRegistry(
+            new TrackedSynth(44100), new PiperVoiceStore(Models), _ => new TrackedSynth(22050),
+            () => SpeechStateProbe.Idle, _ => { },
+            precisionForVoice: _ =>
+            {
+                Interlocked.Increment(ref callbackCount);
+                // Accessing registry.Engine acquires EngineRegistry._gate; if CanStream
+                // holds _gate while calling _precisionForVoice, this Task deadlocks.
+                var probe = Task.Run(() => registry!.Engine);
+                if (!probe.Wait(TimeSpan.FromMilliseconds(300)))
+                    gateContended = true;
+                return "int8";
+            },
+            startIdleTimer: false);
+        using (registry)
+        {
+            registry.RegisterProvider(new FakeProvider(
+                VoiceEngine.Phonon, 150, 24000, (_, _) => new TrackedSynth(24000, streaming: true), streaming: true));
+
+            Assert.True(registry.CanStream(new PhononOptions("en_default")));
+            Assert.True(callbackCount > 0);
+            Assert.False(gateContended, "CanStream invoked _precisionForVoice while holding EngineRegistry._gate.");
+        }
+    }
+
+    private sealed class BlockingPreloadSynth(
+        int sampleRate,
+        ManualResetEventSlim entered,
+        ManualResetEventSlim release) : ISynthesizer
+    {
+        public int SampleRate => sampleRate;
+        public bool Disposed { get; private set; }
+        public bool DisposedWhilePreloading { get; private set; }
+
+        public short[] Synthesize(string text, SynthesisOptions options, CancellationToken ct = default) => [];
+
+        public Task PreloadAsync(CancellationToken ct = default) => Task.Run(() =>
+        {
+            entered.Set();
+            release.Wait(TimeSpan.FromSeconds(5));
+            if (Disposed) DisposedWhilePreloading = true;
+        });
+
+        public void Dispose() => Disposed = true;
+    }
+
+    [Fact]
+    public void PhononVoiceStore_FoldFileNameHashes_is_order_independent()
+    {
+        long h1 = PhononVoiceStore.FoldFileNameHashes(["a.bin", "b.bin", "c.bin"]);
+        long h2 = PhononVoiceStore.FoldFileNameHashes(["c.bin", "a.bin", "b.bin"]);
+        long h3 = PhononVoiceStore.FoldFileNameHashes(["a.bin", "b.bin", "d.bin"]);
+
+        Assert.Equal(h1, h2);
+        Assert.NotEqual(h1, h3);
+    }
+
     private sealed class NullSink(int rate) : IAudioSink
     {
         public int SampleRate => rate;

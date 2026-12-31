@@ -29,6 +29,8 @@ public sealed class SettingsSchemaTests
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public float? PitchSemitones { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? TrimChunkEdges { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? TrimLeadingSilence { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Precision { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public float? CfgScale { get; set; }
         [JsonExtensionData] public Dictionary<string, JsonElement>? Extra { get; set; }
     }
 
@@ -50,6 +52,8 @@ public sealed class SettingsSchemaTests
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public float? PitchSemitones { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? TrimChunkEdges { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? TrimLeadingSilence { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Precision { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public float? CfgScale { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? AutoDetectLanguage { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public Dictionary<string, string>? LanguageVoices { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public Dictionary<string, string>? ScriptLanguages { get; set; }
@@ -272,5 +276,84 @@ public sealed class SettingsSchemaTests
         string roundTripped = JsonSerializer.Serialize(parsed, JsonOpts);
         var reparsed = (JsonObject)JsonNode.Parse(roundTripped)!;
         Assert.Equal("keep", (string)reparsed["TextCleanup"]!["FutureNestedRule"]!);
+    }
+
+    [Fact]
+    public void IsVoiceOverrideEffectivelyGlobal_detects_v10_CfgScale_and_Precision_differences()
+    {
+        var global = new FakeWindowsSettings
+        {
+            SchemaVersion = 10,
+            Precision = "int8",
+            CfgScale = 4.0f,
+        };
+
+        var cfgDiff = new FakeVoiceOverride
+        {
+            Precision = "int8",
+            CfgScale = 4.5f,
+        };
+        Assert.False(SettingsSchema.IsVoiceOverrideEffectivelyGlobal(cfgDiff, global));
+
+        var precDiff = new FakeVoiceOverride
+        {
+            Precision = "fp32",
+            CfgScale = 4.0f,
+        };
+        Assert.False(SettingsSchema.IsVoiceOverrideEffectivelyGlobal(precDiff, global));
+    }
+
+    [Fact]
+    public void IsVoiceOverrideEffectivelyGlobal_returns_true_when_Precision_and_CfgScale_match_global()
+    {
+        var autoGlobal = new FakeWindowsSettings
+        {
+            SchemaVersion = 10,
+            Precision = "auto",
+            CfgScale = 4.0f,
+        };
+
+        Assert.True(SettingsSchema.IsVoiceOverrideEffectivelyGlobal(
+            new FakeVoiceOverride { Precision = null, CfgScale = 4.0f }, autoGlobal));
+        Assert.True(SettingsSchema.IsVoiceOverrideEffectivelyGlobal(
+            new FakeVoiceOverride { Precision = "", CfgScale = null }, autoGlobal));
+        Assert.True(SettingsSchema.IsVoiceOverrideEffectivelyGlobal(
+            new FakeVoiceOverride { Precision = "auto", CfgScale = 4.0f }, autoGlobal));
+
+        var nullGlobal = new FakeWindowsSettings
+        {
+            SchemaVersion = 10,
+            Precision = null,
+            CfgScale = null,
+        };
+        Assert.True(SettingsSchema.IsVoiceOverrideEffectivelyGlobal(
+            new FakeVoiceOverride { Precision = "auto", CfgScale = null }, nullGlobal));
+    }
+
+    [Fact]
+    public void Migration_v9_to_v10_preserves_Precision_and_CfgScale_on_global_and_overrides()
+    {
+        var v9 = new FakeWindowsSettings
+        {
+            SchemaVersion = 9,
+            Precision = "int8",
+            CfgScale = 3.5f,
+            PerVoice =
+            {
+                ["bluetts:noa"] = new FakeVoiceOverride
+                {
+                    DefaultVoice = "noa",
+                    Precision = "fp32",
+                    CfgScale = 4.25f,
+                },
+            },
+        };
+
+        Assert.True(SettingsSchema.ApplyWindowsMigrations(v9, effectiveSchema: 9));
+        Assert.Equal(SettingsSchema.CurrentSchemaVersion, v9.SchemaVersion);
+        Assert.Equal("int8", v9.Precision);
+        Assert.Equal(3.5f, v9.CfgScale!.Value, 3);
+        Assert.Equal("fp32", v9.PerVoice["bluetts:noa"].Precision);
+        Assert.Equal(4.25f, v9.PerVoice["bluetts:noa"].CfgScale!.Value, 3);
     }
 }

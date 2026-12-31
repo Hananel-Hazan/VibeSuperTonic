@@ -371,4 +371,123 @@ public sealed class AppUpdateAndHygieneTests : IDisposable
         public void Drain() { }
         public void Dispose() { }
     }
+
+    [Fact]
+    public async Task DaemonServer_UpdateApplyAsync_streams_progress_before_final_response_without_SynchronizationContext()
+    {
+        string dataDir = Path.Combine(_root, "upd-ord-data");
+        string modelsDir = Path.Combine(_root, "upd-ord-models");
+        string appDir = Path.Combine(_root, "upd-ord-app");
+        Directory.CreateDirectory(dataDir);
+        Directory.CreateDirectory(modelsDir);
+        Directory.CreateDirectory(appDir);
+
+        string appImage = Path.Combine(appDir, "VibeSuperTonic.AppImage");
+        byte[] oldBytes = [0x7F, (byte)'E', (byte)'L', (byte)'F', 1, 0, 0, 0];
+        byte[] newBytes = [0x7F, (byte)'E', (byte)'L', (byte)'F', 2, 0, 0, 0];
+        File.WriteAllBytes(appImage, oldBytes);
+        string sha = Convert.ToHexString(SHA256.HashData(newBytes)).ToLowerInvariant();
+        string releaseJson = $$"""
+        {
+          "tag_name": "v0.5.0",
+          "html_url": "https://github.com/Hananel-Hazan/VibeSuperTonic/releases/tag/v0.5.0",
+          "assets": [{
+            "name": "VibeSuperTonic-0.5.0-x86_64.AppImage",
+            "browser_download_url": "https://github.com/Hananel-Hazan/VibeSuperTonic/releases/download/v0.5.0/VibeSuperTonic-0.5.0-x86_64.AppImage",
+            "size": {{newBytes.Length}},
+            "digest": "sha256:{{sha}}"
+          }]
+        }
+        """;
+
+        string runtimeDir = Path.Combine("/tmp", $"vst-upd-ord-{Guid.NewGuid():N}"[..22]);
+        Directory.CreateDirectory(runtimeDir);
+        string? prevRuntime = Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR");
+        Environment.SetEnvironmentVariable("XDG_RUNTIME_DIR", runtimeDir);
+
+        var cfg = new HostConfig(dataDir, modelsDir);
+        using var synth = new FakeSynth();
+        using var sink = new NullAudioSink();
+        using var session = new SpeechSession(synth, sink);
+        using var server = new DaemonServer(new DaemonOptions(Version: "0.4.0"), cfg, synth, session);
+        server.UpdateService = new AppUpdateService(
+            dataDir, modelsDir, "0.4.0",
+            getOptions: () => new UpdateOptions(),
+            isGpuHealthy: () => false,
+            getConfiguredProvider: () => "auto",
+            isBusy: () => false,
+            log: _ => { },
+            installKindOverride: InstallKind.LinuxAppImage,
+            appImageFileOverride: appImage,
+            httpClientFactory: () => new HttpClient(new RouteHandler(releaseJson, newBytes)),
+            probeAppImageVersion: (_, _) => Task.FromResult<(bool, string?, string?)>((true, "0.5.0", null)),
+            triggerRestart: _ => { });
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        server.Bind();
+        var runTask = server.RunAsync(cts.Token);
+        try
+        {
+            var replies = new List<Response>();
+            using (var s = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified))
+            {
+                await s.ConnectAsync(new UnixDomainSocketEndPoint(Protocol.SocketPath()), cts.Token);
+                await using var ns = new NetworkStream(s, ownsSocket: false);
+                using var reader = new StreamReader(ns, Encoding.UTF8);
+                await using var writer = new StreamWriter(ns, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
+                await writer.WriteLineAsync(Protocol.Encode(new Request { Verb = RequestVerb.UpdateApply, AcceptLicence = true }));
+
+                while (await reader.ReadLineAsync(cts.Token) is { } line)
+                {
+                    var r = Protocol.TryDecode<Response>(line)!;
+                    replies.Add(r);
+                    if (r.Update is not null || !r.Ok) break;
+                }
+            }
+
+            Assert.True(replies.Count >= 2, "Expected UpdateProgress frames before final Update response.");
+            for (int i = 0; i < replies.Count - 1; i++)
+            {
+                Assert.NotNull(replies[i].UpdateProgress);
+                Assert.Null(replies[i].Update);
+            }
+            Assert.NotNull(replies[^1].Update);
+            Assert.True(replies[^1].Ok, replies[^1].Error);
+        }
+        finally
+        {
+            cts.Cancel();
+            try { await runTask; } catch { }
+            Environment.SetEnvironmentVariable("XDG_RUNTIME_DIR", prevRuntime);
+            try { Directory.Delete(runtimeDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void EngineExecutionCoordinator_IsGpuHealthy_reflects_live_latch_and_unlatch()
+    {
+        string dataDir = Path.Combine(_root, "gpu-health-data");
+        string modelsDir = Path.Combine(_root, "gpu-health-models");
+        Directory.CreateDirectory(dataDir);
+        Directory.CreateDirectory(modelsDir);
+
+        var cfg = new HostConfig(dataDir, modelsDir);
+        cfg.Reload(force: true);
+
+        var coordinator = new EngineExecutionCoordinator(
+            cfg, supertonicSwitcher: null, gpuProvider: ExecutionProviders.Cuda,
+            startupGpuUnavailable: null, log: _ => { });
+        Assert.True(coordinator.IsGpuHealthy);
+
+        coordinator.LatchEngineGpuOff(VoiceEngine.Kokoro, "CUDA error");
+        Assert.False(coordinator.IsGpuHealthy);
+
+        coordinator.UnlatchEngineGpu(VoiceEngine.Kokoro);
+        Assert.True(coordinator.IsGpuHealthy);
+
+        var unhealthyStartup = new EngineExecutionCoordinator(
+            cfg, supertonicSwitcher: null, gpuProvider: ExecutionProviders.Cuda,
+            startupGpuUnavailable: "no GPU", log: _ => { });
+        Assert.False(unhealthyStartup.IsGpuHealthy);
+    }
 }

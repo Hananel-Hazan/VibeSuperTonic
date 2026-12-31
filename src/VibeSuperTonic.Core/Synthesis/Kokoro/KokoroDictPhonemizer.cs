@@ -25,6 +25,8 @@ public sealed class KokoroDictPhonemizer : IKokoroPhonemizer
     private readonly string? _lexiconsDir;
     private readonly IKokoroPhonemizer? _oovFallback;
     private readonly object _gate = new();
+    private readonly SemaphoreSlim _usLoadGate = new(1, 1);
+    private readonly SemaphoreSlim _gbLoadGate = new(1, 1);
     private Dictionary<string, string>? _usDict;
     private Dictionary<string, string>? _gbDict;
     private long? _usLoadedStamp;
@@ -249,7 +251,7 @@ public sealed class KokoroDictPhonemizer : IKokoroPhonemizer
 
         // Regular English inflections (-s, -es, -ed, -ing, -ly) when base is in the gold dictionary.
         string lower = word.ToLowerInvariant();
-        if (TryInflectedLookup(lower, dict, british, out string inflected))
+        if (TryInflectedLookup(lower, dict, out string inflected))
             return inflected;
 
         // All-caps short acronym (e.g. "API", "CPU", "TTS") -> spell letter names from dictionary.
@@ -302,7 +304,7 @@ public sealed class KokoroDictPhonemizer : IKokoroPhonemizer
     }
 
     private static bool TryInflectedLookup(
-        string lower, Dictionary<string, string> dict, bool british, out string ipa)
+        string lower, Dictionary<string, string> dict, out string ipa)
     {
         // -ies -> -y + z (e.g. "libraries")
         if (lower.EndsWith("ies", StringComparison.Ordinal) && lower.Length > 4
@@ -349,7 +351,7 @@ public sealed class KokoroDictPhonemizer : IKokoroPhonemizer
         if (lower.EndsWith("ly", StringComparison.Ordinal) && lower.Length > 4
             && dict.TryGetValue(lower[..^2], out string? lyStem))
         {
-            ipa = lyStem + (british ? "li" : "li");
+            ipa = lyStem + "li";
             return true;
         }
 
@@ -470,40 +472,62 @@ public sealed class KokoroDictPhonemizer : IKokoroPhonemizer
             if (!british && _usLoadedStamp == stamp) return _usDict;
         }
 
-        Dictionary<string, string>? loaded = null;
+        var loadGate = british ? _gbLoadGate : _usLoadGate;
+        loadGate.Wait();
         try
         {
-            string goldPath = Path.Combine(_lexiconsDir, british ? GbGoldFileName : UsGoldFileName);
-            string silverPath = Path.Combine(_lexiconsDir, british ? GbSilverFileName : UsSilverFileName);
-            if (File.Exists(goldPath))
+            (hasRequired, stamp) = ProbeEnFiles(british);
+            if (!hasRequired)
             {
-                loaded = new Dictionary<string, string>(100_000, StringComparer.OrdinalIgnoreCase);
-                // Load silver first if present so gold entries always take precedence.
-                if (File.Exists(silverPath))
-                    LoadMisakiJsonInto(silverPath, loaded);
-                LoadMisakiJsonInto(goldPath, loaded);
+                ClearCache(british);
+                return null;
             }
-        }
-        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
-        {
-            ClearCache(british);
-            return null;
-        }
 
-        lock (_gate)
+            lock (_gate)
+            {
+                if (british && _gbLoadedStamp == stamp) return _gbDict;
+                if (!british && _usLoadedStamp == stamp) return _usDict;
+            }
+
+            Dictionary<string, string>? loaded = null;
+            try
+            {
+                string goldPath = Path.Combine(_lexiconsDir, british ? GbGoldFileName : UsGoldFileName);
+                string silverPath = Path.Combine(_lexiconsDir, british ? GbSilverFileName : UsSilverFileName);
+                if (File.Exists(goldPath))
+                {
+                    loaded = new Dictionary<string, string>(100_000, StringComparer.OrdinalIgnoreCase);
+                    // Load silver first if present so gold entries always take precedence.
+                    if (File.Exists(silverPath))
+                        LoadMisakiJsonInto(silverPath, loaded);
+                    LoadMisakiJsonInto(goldPath, loaded);
+                }
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                ClearCache(british);
+                return null;
+            }
+
+            lock (_gate)
+            {
+                if (british)
+                {
+                    _gbDict = loaded;
+                    _gbLoadedStamp = loaded is not null ? stamp : null;
+                    return _gbDict;
+                }
+                else
+                {
+                    _usDict = loaded;
+                    _usLoadedStamp = loaded is not null ? stamp : null;
+                    return _usDict;
+                }
+            }
+        }
+        finally
         {
-            if (british)
-            {
-                _gbDict = loaded;
-                _gbLoadedStamp = loaded is not null ? stamp : null;
-                return _gbDict;
-            }
-            else
-            {
-                _usDict = loaded;
-                _usLoadedStamp = loaded is not null ? stamp : null;
-                return _usDict;
-            }
+            loadGate.Release();
         }
     }
 

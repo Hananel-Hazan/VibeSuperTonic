@@ -108,19 +108,31 @@ public class SsmlFragmentsTests
     }
 
     /// <summary>
-    /// Windows resolves the LCID with <c>FromLcid</c>, which returns null for a
-    /// language Supertonic lacks — and a null fragment language means "the
-    /// configured one", not "whatever was around it". An unsupported tag clears
-    /// the inherited language rather than keeping it.
+    /// SSML <c>xml:lang</c> preserves any valid BCP-47 primary subtag across all engines
+    /// (Hebrew, Mandarin, Yiddish, Thai, etc.), while explicit empty or non-alphabetic
+    /// <c>xml:lang</c> clears any inherited parent language to <c>null</c>.
     /// </summary>
     [Fact]
     public void An_unsupported_language_falls_back_to_the_configured_one_not_the_parents()
     {
-        var f = Parse(Doc("Hallo <lang xml:lang=\"th-TH\">สวัสดี</lang> danke", " xml:lang=\"de\""));
+        var f = Parse(Doc(
+            "Hallo <lang xml:lang=\"th-TH\">สวัสดี</lang>"
+            + "<voice xml:lang=\"he-IL\">שלום</voice>"
+            + "<voice xml:lang=\"zh-CN\">你好</voice>"
+            + "<voice xml:lang=\"yi\">שלום־עליכם</voice>"
+            + "<lang xml:lang=\"\">leer</lang> und "
+            + "<lang xml:lang=\"123\">num</lang> danke",
+            " xml:lang=\"de\""));
 
         Assert.Equal("de", f[0].Lang);
-        Assert.Null(f[1].Lang);
-        Assert.Equal("de", f[2].Lang);
+        Assert.Equal("th", f[1].Lang);
+        Assert.Equal("he", f[2].Lang);
+        Assert.Equal("zh", f[3].Lang);
+        Assert.Equal("yi", f[4].Lang);
+        Assert.Null(f[5].Lang);
+        Assert.Equal("de", f[6].Lang);
+        Assert.Null(f[7].Lang);
+        Assert.Equal("de", f[8].Lang);
     }
 
     [Theory]

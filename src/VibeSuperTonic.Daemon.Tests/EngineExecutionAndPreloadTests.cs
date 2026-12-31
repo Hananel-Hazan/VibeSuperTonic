@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -12,6 +13,7 @@ using VibeSuperTonic.Core.Synthesis.Phonon;
 using VibeSuperTonic.Core.Synthesis.Piper;
 using VibeSuperTonic.Core.Telemetry;
 using VibeSuperTonic.Daemon;
+using VibeSuperTonic.Linux.Audio;
 using VibeSuperTonic.Onnx.Shared;
 using Xunit;
 
@@ -1617,5 +1619,258 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
         scope.Dispose(); // idempotent
         Assert.True(await drainTask.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.Equal(0, tracker.PendingCount);
+    }
+
+    [Fact]
+    public async Task EngineGpuFallbackSynthesizer_retires_gpu_synth_while_inflight_call_active_and_disposes_after_exit()
+    {
+        using var threadAEntered = new ManualResetEventSlim(false);
+        using var threadARelease = new ManualResetEventSlim(false);
+        int synthCalls = 0;
+
+        FakeSynth? gpu = null;
+        gpu = new FakeSynth(24000, onSynth: () =>
+        {
+            int call = Interlocked.Increment(ref synthCalls);
+            if (call == 1)
+            {
+                threadAEntered.Set();
+                threadARelease.Wait(TimeSpan.FromSeconds(5));
+                return [1, 2, 3];
+            }
+            throw new InvalidOperationException("CUDA failure 100: no CUDA-capable device is detected");
+        });
+        var cpu = new FakeSynth(24000, onSynth: () => [7, 8, 9]);
+
+        using var sut = new EngineGpuFallbackSynthesizer(
+            "kokoro",
+            new ExecutionDecision(4, ExecutionProviders.Cuda, "GPU", FromProfile: false),
+            interOpThreads: 1,
+            build: (prov, _, _) => prov == ExecutionProviders.Cuda ? gpu : cpu,
+            cpuFallbackDecision: () => new ExecutionDecision(4, ExecutionProviders.Cpu, "GPU fallback", FromProfile: false),
+            onGpuLatchedOff: _ => { },
+            onGpuUnlatched: () => { },
+            log: _ => { });
+
+        var taskA = Task.Run(() => sut.SynthesizeDetailed("in-flight", new KokoroOptions("af_alloy", "en-us")));
+        Assert.True(threadAEntered.Wait(TimeSpan.FromSeconds(5)), "Thread A should enter GPU SynthesizeDetailed.");
+
+        var taskB = Task.Run(() => sut.SynthesizeDetailed("triggers-fallback", new KokoroOptions("af_alloy", "en-us")));
+        var resultB = await taskB.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal([7, 8, 9], resultB.Pcm);
+
+        await Task.Delay(60);
+        Assert.False(gpu.Disposed, "GPU synthesizer must NOT be disposed while Thread A is still inside SynthesizeDetailed.");
+
+        threadARelease.Set();
+        var resultA = await taskA.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal([1, 2, 3], resultA.Pcm);
+
+        Assert.True(SpinWait.SpinUntil(() => gpu.Disposed, TimeSpan.FromSeconds(5)),
+            "Retired GPU synthesizer must be disposed once the last in-flight caller exits.");
+    }
+
+    [Fact]
+    public async Task EngineGpuFallbackSynthesizer_rebuilds_cpu_outside_gate_so_queries_do_not_block()
+    {
+        using var buildEntered = new ManualResetEventSlim(false);
+        using var buildRelease = new ManualResetEventSlim(false);
+
+        var gpu = new FakeSynth(24000, streaming: true, onSynth: () =>
+            throw new InvalidOperationException("CUDA out of memory"));
+        var cpu = new FakeSynth(24000, streaming: true, onSynth: () => [4, 5, 6]);
+
+        using var sut = new EngineGpuFallbackSynthesizer(
+            "kokoro",
+            new ExecutionDecision(4, ExecutionProviders.Cuda, "GPU", FromProfile: false),
+            interOpThreads: 1,
+            build: (prov, _, _) =>
+            {
+                if (prov == ExecutionProviders.Cuda) return gpu;
+                buildEntered.Set();
+                buildRelease.Wait(TimeSpan.FromSeconds(5));
+                return cpu;
+            },
+            cpuFallbackDecision: () => new ExecutionDecision(4, ExecutionProviders.Cpu, "GPU fallback", FromProfile: false),
+            onGpuLatchedOff: _ => { },
+            onGpuUnlatched: () => { },
+            log: _ => { });
+
+        var fallbackTask = Task.Run(() => sut.SynthesizeDetailed("hello", new KokoroOptions("af_alloy", "en-us")));
+        Assert.True(buildEntered.Wait(TimeSpan.FromSeconds(5)), "CPU fallback build never started.");
+
+        try
+        {
+            // While _build for CPU fallback is blocked, CurrentDecision and CanStream must return immediately.
+            var decisionTask = Task.Run(() => sut.CurrentDecision);
+            var canStreamTask = Task.Run(() => sut.CanStream(new KokoroOptions("af_alloy", "en-us")));
+
+            var decision = await decisionTask.WaitAsync(TimeSpan.FromMilliseconds(400));
+            bool canStream = await canStreamTask.WaitAsync(TimeSpan.FromMilliseconds(400));
+            Assert.NotNull(decision);
+            Assert.True(canStream);
+        }
+        finally
+        {
+            buildRelease.Set();
+        }
+
+        var res = await fallbackTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal([4, 5, 6], res.Pcm);
+    }
+
+    [Fact]
+    public void EngineGpuFallbackSynthesizer_UsageRecorder_shares_stats_across_slots_and_skips_fallback_renders()
+    {
+        // (a) Two slots sharing one UsageRecorder accumulate into usage-stats.json without clobbering,
+        //     and FlushUsage() / Dispose() flushes pending samples.
+        string statsPath = Path.Combine(DataDir, "usage-stats.json");
+        var sharedUsage = new UsageRecorder(statsPath, _ => { });
+
+        // Return >= 2400 samples so audioSec > 0 and elapsed ticks > 0.
+        var synth1 = new FakeSynth(24000, onSynth: () => { Thread.Sleep(2); return new short[2400]; });
+        var synth2 = new FakeSynth(24000, onSynth: () => { Thread.Sleep(2); return new short[2400]; });
+
+        using (var slot1 = new EngineGpuFallbackSynthesizer(
+            "kokoro",
+            new ExecutionDecision(4, ExecutionProviders.Cpu, "CPU", FromProfile: false),
+            1, (_, _, _) => synth1,
+            () => new ExecutionDecision(4, ExecutionProviders.Cpu, "CPU", FromProfile: false),
+            _ => { }, () => { }, _ => { }, usage: sharedUsage))
+        using (var slot2 = new EngineGpuFallbackSynthesizer(
+            "piper",
+            new ExecutionDecision(4, ExecutionProviders.Cpu, "CPU", FromProfile: false),
+            1, (_, _, _) => synth2,
+            () => new ExecutionDecision(4, ExecutionProviders.Cpu, "CPU", FromProfile: false),
+            _ => { }, () => { }, _ => { }, usage: sharedUsage))
+        {
+            slot1.SynthesizeDetailed("hello", new KokoroOptions("af_alloy", "en-us"));
+            slot2.SynthesizeDetailed("world", new PiperOptions("en_US-lessac-medium"));
+        }
+
+        Assert.True(File.Exists(statsPath), "Dispose() -> FlushUsage() should persist shared usage-stats.json.");
+        string json = File.ReadAllText(statsPath);
+        using var doc = System.Text.Json.JsonDocument.Parse(json);
+        int cpuCount = doc.RootElement.GetProperty("Providers")
+            .EnumerateArray()
+            .First(p => p.GetProperty("Provider").GetString() == "cpu")
+            .GetProperty("Count")
+            .GetInt32();
+        Assert.Equal(2, cpuCount);
+
+        // (b) A render that triggers GPU -> CPU fallback (fellBack == true) must NOT record a sample!
+        string fallbackStatsPath = Path.Combine(DataDir, "usage-fallback-skip.json");
+        var fbUsage = new UsageRecorder(fallbackStatsPath, _ => { });
+        var badGpu = new FakeSynth(24000, onSynth: () => throw new InvalidOperationException("CUDA failure 100"));
+        var goodCpu = new FakeSynth(24000, onSynth: () => { Thread.Sleep(2); return new short[2400]; });
+
+        using (var fbSlot = new EngineGpuFallbackSynthesizer(
+            "kokoro",
+            new ExecutionDecision(4, ExecutionProviders.Cuda, "GPU", FromProfile: false),
+            1, (prov, _, _) => prov == ExecutionProviders.Cuda ? badGpu : goodCpu,
+            () => new ExecutionDecision(4, ExecutionProviders.Cpu, "fallback", FromProfile: false),
+            _ => { }, () => { }, _ => { }, usage: fbUsage))
+        {
+            fbSlot.SynthesizeDetailed("fallback-render", new KokoroOptions("af_alloy", "en-us"));
+        }
+
+        Assert.False(File.Exists(fallbackStatsPath),
+            "Fallback render (fellBack == true) must not record session build time into UsageRecorder.");
+    }
+
+    [Fact]
+    public void PulseAudioSink_BuildBufferAttr_sets_30ms_PreBuf_and_clamps_to_TLength()
+    {
+        var attr = PulseAudioSink.InspectBufferAttr(24000, 150);
+        Assert.Equal(24000u * 30u / 1000u * 2u, attr.PreBuf); // 1440 bytes (~30 ms)
+        Assert.NotEqual(attr.DefaultSentinel, attr.PreBuf);
+        Assert.True(attr.PreBuf <= attr.TLength);
+
+        var clamped = PulseAudioSink.InspectBufferAttr(24000, 10);
+        Assert.True(clamped.PreBuf <= clamped.TLength);
+        Assert.Equal(24000u * 10u / 1000u * 2u, clamped.PreBuf);
+    }
+
+    private sealed class MidStreamOrderingSynth(ConcurrentQueue<string> events) : IStreamingSynthesizer
+    {
+        public int SampleRate => 24000;
+        private int _disposed;
+
+        public bool CanStream(SynthesisOptions options) => true;
+        public short[] Synthesize(string text, SynthesisOptions options, CancellationToken ct = default) =>
+            throw new NotSupportedException();
+        public SynthesisResult SynthesizeDetailed(string text, SynthesisOptions options, CancellationToken ct = default) =>
+            throw new NotSupportedException();
+        public Task PreloadAsync(CancellationToken ct = default) => Task.CompletedTask;
+
+        public IAsyncEnumerable<StreamingAudioBlock> SynthesizeStreamAsync(
+            string text, SynthesisOptions options, CancellationToken ct = default) =>
+            new FailingEnumerable(events, () => Volatile.Read(ref _disposed) != 0);
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                events.Enqueue("synth-disposed");
+        }
+
+        private sealed class FailingEnumerable(ConcurrentQueue<string> events, Func<bool> isSynthDisposed)
+            : IAsyncEnumerable<StreamingAudioBlock>
+        {
+            public IAsyncEnumerator<StreamingAudioBlock> GetAsyncEnumerator(CancellationToken cancellationToken = default) =>
+                new FailingEnumerator(events, isSynthDisposed);
+        }
+
+        private sealed class FailingEnumerator(ConcurrentQueue<string> events, Func<bool> isSynthDisposed)
+            : IAsyncEnumerator<StreamingAudioBlock>
+        {
+            private int _step;
+            public StreamingAudioBlock Current { get; private set; } = default!;
+
+            public ValueTask<bool> MoveNextAsync()
+            {
+                if (_step++ == 0)
+                {
+                    Current = new StreamingAudioBlock([10, 20], 24000, IsFinal: false);
+                    return ValueTask.FromResult(true);
+                }
+                throw new InvalidOperationException("CUDA mid-stream fault");
+            }
+
+            public async ValueTask DisposeAsync()
+            {
+                await Task.Delay(80);
+                Assert.False(isSynthDisposed(), "GPU synthesizer must not be disposed before enumerator.DisposeAsync() completes.");
+                events.Enqueue("enum-disposed");
+            }
+        }
+    }
+
+    [Fact]
+    public async Task EngineGpuFallbackSynthesizer_mid_stream_fault_disposes_old_gpu_synth_after_enumerator_DisposeAsync()
+    {
+        var events = new ConcurrentQueue<string>();
+        var gpu = new MidStreamOrderingSynth(events);
+        var cpu = new FakeSynth(24000, streaming: true);
+
+        using var sut = new EngineGpuFallbackSynthesizer(
+            "stream-dispose-order",
+            new ExecutionDecision(4, ExecutionProviders.Cuda, "GPU", FromProfile: false),
+            1,
+            (prov, _, _) => prov == ExecutionProviders.Cuda ? gpu : cpu,
+            () => new ExecutionDecision(4, ExecutionProviders.Cpu, "GPU fallback", FromProfile: false),
+            _ => { },
+            () => { },
+            _ => { });
+
+        var blocks = new List<StreamingAudioBlock>();
+        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        {
+            await foreach (var block in sut.SynthesizeStreamAsync("hello", new PhononOptions("default")))
+                blocks.Add(block);
+        });
+
+        Assert.Single(blocks);
+        Assert.True(SpinWait.SpinUntil(() => events.Count >= 2, TimeSpan.FromSeconds(5)));
+        Assert.Equal(["enum-disposed", "synth-disposed"], events.ToArray());
     }
 }
