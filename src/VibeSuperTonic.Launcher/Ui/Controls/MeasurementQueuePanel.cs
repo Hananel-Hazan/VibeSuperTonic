@@ -181,7 +181,7 @@ internal sealed class MeasurementQueuePanel : UserControl
         int seq = Interlocked.Increment(ref _refreshSeq);
         try
         {
-            var snap = await _coordinator.RefreshAsync(_disposeCts.Token);
+            var snap = await _coordinator.RefreshAsync(_disposeCts.Token).ConfigureAwait(false);
             if (IsDisposed || Disposing || seq != Volatile.Read(ref _refreshSeq)) return;
             DispatchSnapshot(snap);
         }

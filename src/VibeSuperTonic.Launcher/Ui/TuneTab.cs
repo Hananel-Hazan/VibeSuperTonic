@@ -233,6 +233,11 @@ internal sealed class TuneTab : UserControl
         _volumeTrim.ValueChanged  += (_, _) => OnAnyChanged();
         _cfgScale.ValueChanged    += (_, _) => { if (!_suppress) UpdateLabels(); };
 
+        // Populate controls before parenting body into TuneTab so TrackBar range/value
+        // initialization does not eagerly force Win32 HWND creation before MainForm adds the tab.
+        RefreshVoices();
+        ApplyMeasurementBadge(MeasurementCoordinator.Shared.CurrentSnapshot);
+
         Controls.Add(body);
         Controls.Add(buttons);
         Controls.Add(scopeRow);
@@ -240,9 +245,6 @@ internal sealed class TuneTab : UserControl
         Controls.Add(_bannerLabel);
 
         MeasurementCoordinator.Shared.SnapshotChanged += OnCoordinatorSnapshotChanged;
-
-        RefreshVoices();
-        ApplyMeasurementBadge(MeasurementCoordinator.Shared.CurrentSnapshot);
     }
 
     protected override void OnHandleCreated(EventArgs e)

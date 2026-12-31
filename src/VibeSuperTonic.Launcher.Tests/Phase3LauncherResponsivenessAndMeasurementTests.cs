@@ -411,12 +411,13 @@ public sealed class Phase3LauncherResponsivenessAndMeasurementTests
         bool tipDisposed = false;
         tip.Disposed += (_, _) => tipDisposed = true;
         Assert.Equal(2, tracker.TrackedCount);
+        Assert.True(font.GetHeight() > 0);
 
         tracker.Dispose();
 
         Assert.Equal(0, tracker.TrackedCount);
         Assert.True(tipDisposed);
-        Assert.ThrowsAny<Exception>(() => _ = font.Size);
+        Assert.ThrowsAny<Exception>(() => _ = font.GetHeight());
     }
 
     [Fact]
@@ -538,8 +539,14 @@ public sealed class Phase3LauncherResponsivenessAndMeasurementTests
     }
 
     [Fact]
-    public async Task WinForms_tabs_and_panels_ignore_off_thread_callbacks_when_handle_not_created_or_disposed()
+    public void WinForms_tabs_and_panels_ignore_off_thread_callbacks_when_handle_not_created_or_disposed()
     {
+        // Keep the test synchronous so WinForms' per-thread AutoInstall SynchronizationContext
+        // can never trap an async continuation on a thread without a Win32 message loop, while
+        // still dispatching every callback from a genuine background thread-pool thread.
+        static void RunOffThread(Action action) => Task.Run(action).GetAwaiter().GetResult();
+        static void RunOffThreadAsync(Func<Task> action) => Task.Run(action).GetAwaiter().GetResult();
+
         string tmp = Path.Combine(Path.GetTempPath(), $"vst-p3-ui-handle-{Guid.NewGuid():N}");
         Directory.CreateDirectory(tmp);
         try
@@ -569,15 +576,15 @@ public sealed class Phase3LauncherResponsivenessAndMeasurementTests
                 var list = (ListView)listField.GetValue(panel)!;
                 string initialSummary = summary.Text;
 
-                await Task.Run(() => coord.MeasurePendingAsync());
-                await Task.Run(() => panel.RefreshStateAsync());
+                RunOffThreadAsync(() => coord.MeasurePendingAsync());
+                RunOffThreadAsync(() => panel.RefreshStateAsync());
 
                 // Off-thread callbacks before handle creation must neither throw nor mutate controls off-thread.
                 Assert.Equal(initialSummary, summary.Text);
                 Assert.Empty(list.Items);
 
                 panel.Dispose();
-                await Task.Run(() => coord.MeasureAllDownloadedAsync());
+                RunOffThreadAsync(() => coord.MeasureAllDownloadedAsync());
             }
 
             var busySnap = new MeasurementQueueSnapshot(
@@ -606,22 +613,22 @@ public sealed class Phase3LauncherResponsivenessAndMeasurementTests
             {
                 Assert.False(status.IsHandleCreated);
                 var handler = PrivateMethod(typeof(StatusTab), "OnCoordinatorSnapshotChanged");
-                await Task.Run(() =>
+                RunOffThread(() =>
                 {
                     handler.Invoke(status, new object[] { busySnap });
                     handler.Invoke(status, new object[] { idleSnap });
                 });
                 status.Dispose();
-                await Task.Run(() => handler.Invoke(status, new object[] { idleSnap }));
+                RunOffThread(() => handler.Invoke(status, new object[] { idleSnap }));
             }
 
             using (var voices = new VoicesTab())
             {
                 Assert.False(voices.IsHandleCreated);
                 var handler = PrivateMethod(typeof(VoicesTab), "OnMeasurementSnapshotChanged");
-                await Task.Run(() => handler.Invoke(voices, new object[] { busySnap }));
+                RunOffThread(() => handler.Invoke(voices, new object[] { busySnap }));
                 voices.Dispose();
-                await Task.Run(() => handler.Invoke(voices, new object[] { idleSnap }));
+                RunOffThread(() => handler.Invoke(voices, new object[] { idleSnap }));
             }
 
             using (var bench = new BenchmarkTab())
@@ -631,10 +638,10 @@ public sealed class Phase3LauncherResponsivenessAndMeasurementTests
                 var label = (Label)labelField.GetValue(bench)!;
                 string before = label.Text;
                 var handler = PrivateMethod(typeof(BenchmarkTab), "OnCoordinatorSnapshotChanged");
-                await Task.Run(() => handler.Invoke(bench, new object[] { busySnap }));
+                RunOffThread(() => handler.Invoke(bench, new object[] { busySnap }));
                 Assert.Equal(before, label.Text);
                 bench.Dispose();
-                await Task.Run(() => handler.Invoke(bench, new object[] { idleSnap }));
+                RunOffThread(() => handler.Invoke(bench, new object[] { idleSnap }));
             }
 
             using (var sweep = new MachineSweepPanel())
@@ -651,7 +658,7 @@ public sealed class Phase3LauncherResponsivenessAndMeasurementTests
                 var onSnap = PrivateMethod(typeof(MachineSweepPanel), "OnCoordinatorSnapshotChanged");
                 var onLog = PrivateMethod(typeof(MachineSweepPanel), "OnCoordinatorLogMessage");
                 var onRow = PrivateMethod(typeof(MachineSweepPanel), "OnCoordinatorRowMeasured");
-                await Task.Run(() =>
+                RunOffThread(() =>
                 {
                     onSnap.Invoke(sweep, new object[] { busySnap });
                     onLog.Invoke(sweep, new object[] { "off-thread log" });
@@ -662,7 +669,7 @@ public sealed class Phase3LauncherResponsivenessAndMeasurementTests
                 Assert.Empty(resultsList.Items);
 
                 sweep.Dispose();
-                await Task.Run(() =>
+                RunOffThread(() =>
                 {
                     onSnap.Invoke(sweep, new object[] { idleSnap });
                     onLog.Invoke(sweep, new object[] { "after dispose" });
@@ -677,10 +684,10 @@ public sealed class Phase3LauncherResponsivenessAndMeasurementTests
                 var badge = (Label)badgeField.GetValue(tune)!;
                 bool beforeVisible = badge.Visible;
                 var handler = PrivateMethod(typeof(TuneTab), "OnCoordinatorSnapshotChanged");
-                await Task.Run(() => handler.Invoke(tune, new object[] { busySnap }));
+                RunOffThread(() => handler.Invoke(tune, new object[] { busySnap }));
                 Assert.Equal(beforeVisible, badge.Visible);
                 tune.Dispose();
-                await Task.Run(() => handler.Invoke(tune, new object[] { idleSnap }));
+                RunOffThread(() => handler.Invoke(tune, new object[] { idleSnap }));
             }
 
             using (var export = new ExportTab())
@@ -689,10 +696,10 @@ public sealed class Phase3LauncherResponsivenessAndMeasurementTests
                 var logField = typeof(ExportTab).GetField("_log", BindingFlags.Instance | BindingFlags.NonPublic)!;
                 var logBox = (TextBox)logField.GetValue(export)!;
                 var logLine = PrivateMethod(typeof(ExportTab), "LogLine");
-                await Task.Run(() => logLine.Invoke(export, new object[] { "off-thread export log" }));
+                RunOffThread(() => logLine.Invoke(export, new object[] { "off-thread export log" }));
                 Assert.Equal(0, logBox.TextLength);
                 export.Dispose();
-                await Task.Run(() => logLine.Invoke(export, new object[] { "after dispose export log" }));
+                RunOffThread(() => logLine.Invoke(export, new object[] { "after dispose export log" }));
             }
         }
         finally

@@ -857,7 +857,6 @@ public sealed class SpeechSession : IDisposable
 
             bool hasLatencySample = false;
             long lastMeasuredUsec = 0;
-            long lastLatencyTickMs = 0;
             long lastLatencyTimestamp = 0;
             long framesSinceMeasure = 0;
             int seenLatencyEpoch = Volatile.Read(ref _latencyResetEpoch);
@@ -865,7 +864,6 @@ public sealed class SpeechSession : IDisposable
             long RefreshLatencyUsec()
             {
                 lastMeasuredUsec = _sink.LatencyUsec;
-                lastLatencyTickMs = Environment.TickCount64;
                 lastLatencyTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
                 framesSinceMeasure = 0;
                 hasLatencySample = true;
@@ -881,15 +879,13 @@ public sealed class SpeechSession : IDisposable
                     hasLatencySample = false;
                 }
 
-                long nowTickMs = Environment.TickCount64;
-                if (!hasLatencySample
-                    || (forceFreshIfUnprimed && !clock.IsPrimed)
-                    || nowTickMs - lastLatencyTickMs >= LatencyQueryIntervalMs)
-                {
+                if (!hasLatencySample || (forceFreshIfUnprimed && !clock.IsPrimed))
                     return RefreshLatencyUsec();
-                }
 
                 long elapsedUsec = (long)System.Diagnostics.Stopwatch.GetElapsedTime(lastLatencyTimestamp).TotalMicroseconds;
+                if (elapsedUsec >= LatencyQueryIntervalMs * 1_000L)
+                    return RefreshLatencyUsec();
+
                 long recentlyWrittenUsec = framesSinceMeasure * 1_000_000L / sinkRate;
                 if (recentlyWrittenUsec - elapsedUsec > 40_000)
                     return RefreshLatencyUsec();

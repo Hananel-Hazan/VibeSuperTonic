@@ -392,7 +392,8 @@ public sealed class SupertonicAbsentLauncherMatrixTests : IDisposable
         Assert.Equal(2, storedProfile!.Threads);
         Assert.Equal(desc.Key, storedProfile.Machine.Engine);
 
-        var decision = EngineExecutionPolicy.DecideForEngine(
+        // 5a. Stored CPU benchmark profile must be honored by EngineExecutionPolicy for every engine.
+        var decisionFromCpuProfile = EngineExecutionPolicy.DecideForEngine(
             desc,
             precision,
             storedProfile,
@@ -405,10 +406,28 @@ public sealed class SupertonicAbsentLauncherMatrixTests : IDisposable
             gpuOnBattery: false,
             gpuProvider: ExecutionProviders.DirectMl);
 
+        Assert.Equal(ExecutionProviders.Cpu, decisionFromCpuProfile.Provider);
+        Assert.Equal(2, decisionFromCpuProfile.Threads);
+        Assert.True(decisionFromCpuProfile.FromProfile);
+
+        // 5b. Unbenchmarked Auto + DirectML selects DirectML iff the engine/precision is DirectML-eligible.
+        var decisionUnbenchmarked = EngineExecutionPolicy.DecideForEngine(
+            desc,
+            precision,
+            engineProfile: null,
+            FactsFor(ModelsRoot, voice1, precision),
+            maxCpuPercent: CpuBudget.DefaultMaxCpuPercent,
+            processorCount: 8,
+            preference: ProviderPreference.Auto,
+            gpuUnavailable: null,
+            powerState: PowerStates.Ac,
+            gpuOnBattery: false,
+            gpuProvider: ExecutionProviders.DirectMl);
+
         if (desc.IsGpuEligible(precision, ExecutionProviders.DirectMl))
-            Assert.Equal(ExecutionProviders.DirectMl, decision.Provider);
+            Assert.Equal(ExecutionProviders.DirectMl, decisionUnbenchmarked.Provider);
         else
-            Assert.Equal(ExecutionProviders.Cpu, decision.Provider);
+            Assert.Equal(ExecutionProviders.Cpu, decisionUnbenchmarked.Provider);
 
         AssertNoSupertonicAssets(ModelsRoot);
     }

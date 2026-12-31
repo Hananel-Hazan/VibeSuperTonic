@@ -21,12 +21,13 @@ public sealed class SpeechSessionLatencyThrottleTests
         private int _writeCount;
         private int _latencyQueryCount;
         private volatile bool _drained;
+        private Stopwatch? _paceClock;
 
         public PacedCountingSink(int sampleRate = 44100) => SampleRate = sampleRate;
 
         public int SampleRate { get; }
         public long BufferFrames { get; set; } = 4410; // 100 ms
-        public int WriteDelayMs { get; set; }
+        public bool RealTimePaced { get; set; }
 
         public long WrittenFrames => Volatile.Read(ref _written);
         public int WriteCount => Volatile.Read(ref _writeCount);
@@ -45,13 +46,33 @@ public sealed class SpeechSessionLatencyThrottleTests
 
         public void Write(ReadOnlySpan<short> pcm)
         {
-            if (WriteDelayMs > 0) Thread.Sleep(WriteDelayMs);
+            if (RealTimePaced)
+            {
+                // Pace cumulative audio delivery accurately to 1.0x real time on both Linux
+                // and Windows (where Thread.Sleep(19) rounds up to a 31.25 ms timer tick).
+                _paceClock ??= Stopwatch.StartNew();
+                long targetFrames = Volatile.Read(ref _written) + pcm.Length;
+                double targetMs = targetFrames * 1000.0 / SampleRate;
+                while (true)
+                {
+                    double remainingMs = targetMs - _paceClock.Elapsed.TotalMilliseconds;
+                    if (remainingMs <= 0) break;
+                    if (remainingMs > 18.0)
+                        Thread.Sleep(1);
+                    else
+                        Thread.SpinWait(200);
+                }
+            }
             Interlocked.Add(ref _written, pcm.Length);
             Interlocked.Increment(ref _writeCount);
         }
 
         public void RequestFlush() { }
-        public void Flush() => Interlocked.Exchange(ref _written, 0);
+        public void Flush()
+        {
+            Interlocked.Exchange(ref _written, 0);
+            _paceClock = null;
+        }
         public void Drain() => _drained = true;
         public void Dispose() { }
     }
@@ -65,7 +86,7 @@ public sealed class SpeechSessionLatencyThrottleTests
         var sink = new PacedCountingSink(rate)
         {
             BufferFrames = rate / 10, // 100 ms buffer
-            WriteDelayMs = 19,        // paced ~real-time 20 ms device block
+            RealTimePaced = true,     // paced accurately at 1.0x real-time device block rate
         };
 
         var options = new SpeechSessionOptions(WriteBlockMs: 20, PrimeMs: 100);
@@ -135,7 +156,7 @@ public sealed class SpeechSessionLatencyThrottleTests
         var sink = new PacedCountingSink(rate)
         {
             BufferFrames = rate / 10, // 100 ms
-            WriteDelayMs = 0,         // fast non-blocking sink
+            RealTimePaced = false,    // fast non-blocking sink
         };
 
         var options = new SpeechSessionOptions(WriteBlockMs: 20, PrimeMs: 100, LeadChunkChars: 24);

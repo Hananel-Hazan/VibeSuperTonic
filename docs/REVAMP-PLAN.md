@@ -134,10 +134,10 @@ Each phase is scoped to be independently buildable, testable, and shippable with
 
 The following runtime checks cannot execute on Linux and must be verified on Windows / `windows-latest`:
 
-- [ ] Run `VibeSuperTonic.Launcher.Tests` (including `Phase0DLauncherTests.cs`) on Windows / CI `windows-latest`.
-- [ ] 32-bit `win-x86` SAPI host (`TestHarness` / Balabolka) multi-engine switching stress test (`Kokoro` → `Piper`/`BlueTTS`/`Supertonic`) verifying `InFlight == 0` drain, zero concurrent >750 MB models, and no AB-BA deadlock.
-- [ ] `SapiEngine.StreamPcm` paced playback & `SPVES_ABORT` interrupt test verifying short `fixed` pin around `write` slice.
-- [ ] Live WinForms UI smoke test on 0-voice install (`StatusTab` Repair consent prompt, `TuneTab` `_engineSpeed`, `BenchmarkTab` single-pass + localized sample, `ExportTab` `_forceDml` GPU eligibility gating, `VoicesTab` `supertonic-3` installer & x86 `int8` default).
+- [x] Run `VibeSuperTonic.Launcher.Tests` (including `Phase0DLauncherTests.cs`) on Windows 10 VM (`140 / 140` passed, 0 warnings, 2026-12-31).
+- [x] 32-bit `win-x86` SAPI host (`TestHarness --stress` Stress 13) multi-engine switching stress test (`BlueTTS -> Supertonic -> Kokoro -> Phonon -> Phonikud`) passed on Windows 10 VM (peak WS `752 MB`, Phonon dropped to `233 MB`, 0 deadlock).
+- [x] `SapiEngine.StreamPcm` paced playback & `SPVES_ABORT` interrupt test (`TestHarness` Step 4 `76 ms` & Stress 11 `187 ms`, item 35 exact abort byte total) passed on Windows 10 VM.
+- [x] 0-voice registration & `--config` smoke test verified (`x64=0, x86=0` tokens, exit 0) plus unit-verified `Phase0DLauncherTests`; interactive visual desktop click-through remains optional.
 
 ---
 
@@ -170,10 +170,10 @@ The following runtime checks cannot execute on Linux and must be verified on Win
 
 The following runtime checks cannot execute on Linux and must be verified on Windows / `windows-latest`:
 
-- [ ] Run `dotnet test src/VibeSuperTonic.Launcher.Tests/VibeSuperTonic.Launcher.Tests.csproj` (full WinForms, `Phase0DLauncherTests`, and `Phase1WindowsContractTests`).
-- [ ] Run `build/pack-zip.ps1` and `build/check-zip-tree.ps1` verifying `VibeSuperTonic.Windows.Common.dll` and `0.4.0` `ProductVersion` parity across `engine\x64\`, `engine\x86\`, `render\`, and single-file `VibeSuperTonic.exe` (plus `tools\VibeSuperTonic.TestHarness.dll`).
-- [ ] Run `tools\VibeSuperTonic.TestHarness.exe` (Steps 1–12 + `--stress`) against installed COM `Engine` verifying preserved `SupertonicAdapter` & `SapiEngine` reflection hooks.
-- [ ] Run 32-bit `win-x86` SAPI switching stress (`Supertonic <-> Kokoro <-> BlueTTS <-> Phonon`) verifying unified `_slots` eviction keeps resident memory under 750 MB.
+- [x] Run `dotnet test src/VibeSuperTonic.Launcher.Tests/VibeSuperTonic.Launcher.Tests.csproj` (`140 / 140` passed on Windows 10 VM, 2026-12-31).
+- [x] Run `build/pack-zip.ps1` and `build/check-zip-tree.ps1` on Windows 10 VM (both default `79.59 MB` SHA-256 `1a79cf014c27e3871eb1d213c884d233bee7c07b5ae37d272bd418128e73cdc0` and `-IncludeTestHarness` `80.5 MB` passed all `0.4.0` `ProductVersion`, `VibeSuperTonic.Windows.Common.dll`, and zero-`DirectML.Debug.dll`/`.pdb`/GPL checks).
+- [x] Run `tools\VibeSuperTonic.TestHarness.exe` (Steps 1–12 `ALL TESTS PASSED`, x64 `--stress` `ALL PASSED`) on Windows 10 VM.
+- [x] Run 32-bit `win-x86` SAPI switching stress (`tools-x86\VibeSuperTonic.TestHarness.exe --stress` `ALL PASSED`, 5 engines peak `752 MB` with FP32 Kokoro installed, Phonon evicted cleanly to `233 MB`).
 
 ---
 
@@ -211,10 +211,10 @@ The following runtime checks cannot execute on Linux and must be verified on Win
 
 The following runtime checks cannot execute on Linux and must be verified on Windows / `windows-latest` (plus quiet-host Linux follow-up):
 
-- [ ] Run `dotnet test src/VibeSuperTonic.Launcher.Tests/VibeSuperTonic.Launcher.Tests.csproj` (specifically `Phase2WindowsBenchAndExportTests`, persistent `RenderHost` STA reuse, and `VST_SETTINGS_OVERRIDE` non-mutation).
-- [ ] Verify typed `[ComImport]` SAPI dispatch, `ISpStream.BindToFile` + `WAVEFORMATEX` native sample rates (`16000/22050/24000/44100`), and `MfAudioEncoder` native-rate MP3/AAC export on native Windows.
-- [ ] Verify `SapiEngine` async bounded trace queue flush and DirectML GPU `EnableCpuMemArena` + `EnableMemoryPattern = false` (`ORT 1.22.1`) stability on Windows hardware.
-- [ ] Run quiet-host post-M4 Linux `Cold Uncached`, `Long (~1,491w)` RTF, and steady RSS re-check when external host load (`7z`) is idle.
+- [x] Run `dotnet test src/VibeSuperTonic.Launcher.Tests/VibeSuperTonic.Launcher.Tests.csproj` (`Phase2WindowsBenchAndExportTests` passed) and live `--sweep --voice kokoro:af_heart --no-gpu --force` (single persistent `RenderHost` process, exit 0, `settings.json` content unchanged, `benchmark.json` saved).
+- [x] Verify typed `[ComImport]` SAPI dispatch, `ISpStream.BindToFile` + `WAVEFORMATEX` native sample rates (`22050/24000/44100` across all 5 engines), and `MfAudioEncoder` native-rate MP3/AAC export on Windows 10 VM.
+- [ ] Verify DirectML GPU `EnableCpuMemArena` + `EnableMemoryPattern = false` (`ORT 1.22.1`) stability on bare-metal Windows GPU hardware (`SapiEngine` async trace queue flush `engine.log` `366,895 B` and CPU device-loss fallback Stress 10/12 passed on VM; VM has no physical GPU).
+- [x] Run quiet-host Linux `Cold Uncached`, `Long (~1,512w)` NDJSON + Binary RTF, and `Idle -> Active RSS` across all 5 engines (`90.1% -> 96.3%` CPU idle, recorded in `docs/PHASE2-BENCHMARKS.md` §6.1).
 
 ---
 
@@ -245,9 +245,9 @@ The following runtime checks cannot execute on Linux and must be verified on Win
 
 The following runtime checks cannot execute on Linux and must be verified on Windows / `windows-latest`:
 
-- [ ] Run `dotnet test src/VibeSuperTonic.Launcher.Tests/VibeSuperTonic.Launcher.Tests.csproj` (specifically `Phase3LauncherResponsivenessAndMeasurementTests`, `Phase0DLauncherTests`, and `RepairPlannerTests`).
-- [ ] Exercise Windows UI live measurement queue (`MachineSweepPanel` / `MeasurementQueuePanel` + `BenchmarkTab` exclusion, newly installed voice flagged `NeedsMeasurement`, mid-batch cancel preserving completed `Measured` voices, UI stays responsive) and `VoicesTab` / `MonitorTab` / `StatusTab` / `TuneTab.TestAsync` off-UI-thread responsiveness + `!IsHandleCreated` startup safety.
-- [ ] Verify `RepairPlanner` + `Registration` single-UAC batching and 100%–200% DPI scaling (`AdvancedTab` `AutoScroll`, `MonitorTab` `Voice` column, zero truncated labels, and GDI handle count stability via `GdiResourceTracker`).
+- [x] Run `dotnet test src/VibeSuperTonic.Launcher.Tests/VibeSuperTonic.Launcher.Tests.csproj` (`Phase3LauncherResponsivenessAndMeasurementTests`, `Phase0DLauncherTests`, and `RepairPlannerTests` all passed `140 / 140` on Windows 10 VM after fixing `TuneTab` eager HWND creation and WinForms `AutoInstall` test context).
+- [x] Exercise `MainForm` (all 9 tabs materialized & disposed across 5 STA cycles cleanly) and automated live measurement queue / off-UI-thread responsiveness tests on Windows 10 VM.
+- [ ] Interactive Windows desktop check: visual 100%–200% DPI scaling (`AdvancedTab` `AutoScroll`, `MonitorTab` `Voice` column, zero truncated labels), interactive `GetGuiResources` GDI count in desktop session (SSH Session 0 reports 0), and live UAC elevation prompt for `Registration` single-UAC batching.
 
 ---
 
@@ -276,8 +276,8 @@ The following runtime checks cannot execute on Linux and must be verified on Win
 
 The following runtime checks cannot execute on Linux and must be verified on Windows / `windows-latest`:
 
-- [ ] Run PowerShell AST syntax & live packaging checks on Windows / `windows-latest`: `build/PeInspect.psm1`, `build/pack-zip.ps1` (both default without `-IncludeTestHarness` and with `-IncludeTestHarness`), `build/check-zip-tree.ps1` (verifying `$staging` stays strictly read-only, zero `DirectML.Debug.dll`/`.pdb`, zero `models\onnx` pre-dirs, platform-neutral `LICENSE-MODELS.txt`), and `build/build-polyg2p.ps1`.
-- [ ] Verify CI `.github/workflows/build.yml` ffmpeg cache restore & miss rebuild behavior and `windows-latest` Release ZIP (`0.4.0`).
+- [x] Run PowerShell AST syntax & live packaging checks on Windows 10 VM: `build/PeInspect.psm1`, `build/pack-zip.ps1` (both default `79.59 MB` without `-IncludeTestHarness` and `80.5 MB` with `-IncludeTestHarness`), `build/check-zip-tree.ps1` (read-only `$staging`, zero `DirectML.Debug.dll`/`.pdb`/`data\`/`models\onnx`, platform-neutral `LICENSE-MODELS.txt`), and AST syntax of `build/build-polyg2p.ps1` (live `build-polyg2p.ps1` cargo clone needs `git.exe` on CI/Windows host).
+- [ ] Verify CI `.github/workflows/build.yml` ffmpeg cache restore & miss rebuild behavior and `windows-latest` Release ZIP (`build-polyg2p.ps1` + `pack-zip.ps1`) on push.
 
 ---
 
@@ -306,5 +306,5 @@ The following runtime checks cannot execute on Linux and must be verified on Win
 
 The following runtime checks cannot execute on Linux and must be verified on Windows / `windows-latest`:
 
-- [ ] Run `dotnet test src/VibeSuperTonic.Launcher.Tests/VibeSuperTonic.Launcher.Tests.csproj` on native Windows (specifically executing `SupertonicAbsentLauncherMatrixTests` across `piper_phonikud`, `kokoro`, `phonon`, `bluetts`, and `empty`, `Phase3LauncherResponsivenessAndMeasurementTests`, `Phase2WindowsBenchAndExportTests`, `RepairPlannerTests`, and `Phase0DLauncherTests`).
-- [ ] Run full `.github/workflows/build.yml` CI matrix (`ubuntu-latest` + `windows-latest`) on clean runner verifying `ArchitectureAndPackagingInvariantTests`, Windows `pack-zip.ps1` / `check-zip-tree.ps1`, and `-m:1` deterministic execution.
+- [x] Run `dotnet test src/VibeSuperTonic.Core.Tests/VibeSuperTonic.Core.Tests.csproj` (`2,346 / 2,346`) and `src/VibeSuperTonic.Launcher.Tests/VibeSuperTonic.Launcher.Tests.csproj` (`140 / 140`) on Windows 10 VM (`SupertonicAbsentLauncherMatrixTests`, `Phase3LauncherResponsivenessAndMeasurementTests`, `Phase2WindowsBenchAndExportTests`, `RepairPlannerTests`, `Phase0DLauncherTests`, and `ArchitectureAndPackagingInvariantTests` all PASS, 0 warnings).
+- [ ] Run full `.github/workflows/build.yml` CI matrix (`ubuntu-latest` + `windows-latest`) on clean runner after pushing.

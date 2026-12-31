@@ -27,13 +27,19 @@ public static class ModelSet
 
     private readonly record struct CacheKey(string CanonicalRoot, string DescriptorKey, string VoiceId);
 
+    private readonly record struct WatchedDir(string Path, long WriteTicks, int EntryCount, long EntryXor, long EntrySum);
+
     private readonly record struct WatchedFile(string Path, long Length, long WriteTicks);
 
     private sealed record CachedFingerprint(
         string Fingerprint,
-        long DirWriteTicksHash,
-        string[] Dirs,
+        WatchedDir[] Dirs,
         WatchedFile[] Files);
+
+    private static readonly EnumerationOptions ImmediateEntriesOptions = new()
+    {
+        AttributesToSkip = 0,
+    };
 
     private static readonly ConcurrentDictionary<CacheKey, CachedFingerprint> FingerprintCache = new();
 
@@ -131,8 +137,7 @@ public static class ModelSet
             if (entry.Dirs.Length == 0)
                 return false;
 
-            long dirHash = ComputeDirWriteTicksHash(entry.Dirs, out bool allExist);
-            if (!allExist || dirHash != entry.DirWriteTicksHash)
+            if (!AllWatchedDirsUnchanged(entry.Dirs))
                 return false;
 
             foreach (var wf in entry.Files)
@@ -151,21 +156,74 @@ public static class ModelSet
         }
     }
 
-    private static long ComputeDirWriteTicksHash(string[] dirs, out bool allExist)
+    private static bool AllWatchedDirsUnchanged(WatchedDir[] dirs)
     {
-        long h = 17;
         for (int i = 0; i < dirs.Length; i++)
         {
-            var di = new DirectoryInfo(dirs[i]);
-            if (!di.Exists)
-            {
-                allExist = false;
-                return 0;
-            }
-            h = unchecked(h * 31 + di.LastWriteTimeUtc.Ticks);
+            var expected = dirs[i];
+            if (!TrySnapshotDir(expected.Path, out var current))
+                return false;
+            if (current.WriteTicks != expected.WriteTicks
+                || current.EntryCount != expected.EntryCount
+                || current.EntryXor != expected.EntryXor
+                || current.EntrySum != expected.EntrySum)
+                return false;
         }
-        allExist = true;
-        return h;
+        return true;
+    }
+
+    private static bool TrySnapshotDir(string path, out WatchedDir snapshot)
+    {
+        snapshot = default;
+        var di = new DirectoryInfo(path);
+        if (!di.Exists)
+            return false;
+
+        long writeTicks = di.LastWriteTimeUtc.Ticks;
+        int count = 0;
+        long xor = 0;
+        long sum = 0;
+
+        // Zero-alloc directory listing so NTFS same-tick additions/removals/renames
+        // invalidate the cache even when DirectoryInfo.LastWriteTimeUtc stays identical.
+        var entries = new System.IO.Enumeration.FileSystemEnumerable<long>(
+            path,
+            static (ref System.IO.Enumeration.FileSystemEntry entry) =>
+            {
+                ulong h = 14695981039346656037UL;
+                var name = entry.FileName;
+                for (int i = 0; i < name.Length; i++)
+                {
+                    h ^= name[i];
+                    h *= 1099511628211UL;
+                }
+                h ^= entry.IsDirectory ? 1UL : 0UL;
+                h *= 1099511628211UL;
+                if (!entry.IsDirectory)
+                {
+                    h ^= (ulong)entry.Length;
+                    h *= 1099511628211UL;
+                    h ^= (ulong)entry.LastWriteTimeUtc.Ticks;
+                    h *= 1099511628211UL;
+                }
+                h ^= h >> 30;
+                h *= 0xbf58476d1ce4e5b9UL;
+                h ^= h >> 27;
+                h *= 0x94d049bb133111ebUL;
+                h ^= h >> 31;
+                return unchecked((long)h);
+            },
+            ImmediateEntriesOptions);
+
+        foreach (long eh in entries)
+        {
+            count++;
+            xor ^= eh;
+            sum = unchecked(sum + eh);
+        }
+
+        snapshot = new WatchedDir(path, writeTicks, count, xor, sum);
+        return true;
     }
 
     private static CachedFingerprint ComputeFingerprintWithStamp(string dir)
@@ -173,15 +231,18 @@ public static class ModelSet
         try
         {
             if (!Directory.Exists(dir))
-                return new CachedFingerprint("none", 0, [], []);
+                return new CachedFingerprint("none", [], []);
 
-            var dirList = new List<string> { dir };
+            var dirPaths = new List<string> { dir };
             foreach (string sub in Directory.EnumerateDirectories(dir, "*", SearchOption.AllDirectories))
-                dirList.Add(sub);
-            string[] dirs = dirList.ToArray();
-            long dirHash = ComputeDirWriteTicksHash(dirs, out bool allExist);
-            if (!allExist)
-                return new CachedFingerprint("unknown", 0, [], []);
+                dirPaths.Add(sub);
+
+            var dirs = new WatchedDir[dirPaths.Count];
+            for (int i = 0; i < dirPaths.Count; i++)
+            {
+                if (!TrySnapshotDir(dirPaths[i], out dirs[i]))
+                    return new CachedFingerprint("unknown", [], []);
+            }
 
             var entries = new List<string>();
             var watched = new List<WatchedFile>();
@@ -197,7 +258,7 @@ public static class ModelSet
             }
 
             if (entries.Count == 0)
-                return new CachedFingerprint("none", dirHash, dirs, []);
+                return new CachedFingerprint("none", dirs, []);
 
             // Ordinal sort so the fingerprint does not depend on directory
             // enumeration order, which differs between filesystems and therefore
@@ -205,11 +266,11 @@ public static class ModelSet
             entries.Sort(StringComparer.Ordinal);
             byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n', entries)));
             string fp = Convert.ToHexString(hash, 0, 6).ToLowerInvariant();
-            return new CachedFingerprint(fp, dirHash, dirs, watched.ToArray());
+            return new CachedFingerprint(fp, dirs, watched.ToArray());
         }
         catch
         {
-            return new CachedFingerprint("unknown", 0, [], []);
+            return new CachedFingerprint("unknown", [], []);
         }
     }
 

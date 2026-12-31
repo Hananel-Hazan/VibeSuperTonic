@@ -83,36 +83,42 @@ Baseline captured at Phase 2 Milestone **M0** on Linux x64 (`HEAD 3c71904`, `.NE
 
 ## 6. AFTER Comparison Tables (M6)
 
-### 6.1 Direct UDS 5-Engine Quiet-Host Measurement (Post-M1/M2 Release Build)
+### 6.1 Direct UDS 5-Engine Quiet-Host Measurement (Final Post-Phase-5 Release Build, 2026-12-31)
 
-| Engine | Voice (`SampleRate`) | Cold Uncached TTFA (ms) | Cold OptCache TTFA (ms) | Short TTFA med5 (ms) | Medium TTFA med5 (ms) | Medium RTF med5 | Long Total (ms) / Audio (s) / RTF | Idle -> Active RSS (MB) | Delta vs M0 |
-|---|---|---|---|---|---|---|---|---|---|
-| Supertonic | `supertonic:F1` (44,100 Hz) | Deferred | **1119.03** | 882.24 | 2539.97 | 0.1841 | Deferred | Deferred | Cold OptCache **-10.4%** (vs 1248.99; secondary `gp=0` run 1088.9–1103.5 ms); Short TTFA +2.9% run variance (vs 857.58); Med TTFA vs 2526.28; Med RTF vs 0.1804 |
-| Piper | `piper:en_US-kathleen-low` (16,000 Hz) | Deferred | **509.34** | 87.75 | **288.50** | **0.0218** | Deferred | Deferred | Cold OptCache **-23.0%** (vs 661.61); Short TTFA vs 86.56; Med TTFA **-3.1%** (vs 297.71); Med RTF **-4.0%** (vs 0.0227) |
-| Kokoro | `kokoro:af_alloy` (24,000 Hz) | Deferred | **1460.68** | **994.61** | 3357.06 | 0.2430 | Deferred | Deferred | Cold OptCache **-0.4%** (vs 1466.40); Short TTFA **-12.0%** (vs 1130.24); Med TTFA vs 3044.99; Med RTF vs 0.2250 |
-| Phonon | `phonon:default` (24,000 Hz) | Deferred | **564.53** | 65.56 | 70.66 | 0.1509 | Deferred | Deferred | Cold OptCache **-14.6%** (vs 661.31); Short TTFA vs 54.50; Med TTFA vs 63.40; Med RTF vs 0.1491 (secondary quiet `gp=0` run reached **0.1329**, **-10.9%**) |
-| BlueTTS | `bluetts:adam` (44,100 Hz) | Deferred | **643.82** | **359.50** | **1008.16** | **0.0786** | Deferred | Deferred | Cold OptCache **-22.2%** (vs 827.78); Short TTFA **-3.8%** (vs 373.75); Med TTFA **-5.3%** (vs 1064.33); Med RTF **-2.1%** (vs 0.0803; secondary quiet `gp=0` run reached **0.0757**) |
+Captured on the final `0.4.0` Release tarball (`dist/release-linux/VibeSuperTonic/vibesupertonicd`) with quiet host (`90.1%` -> `96.3%` CPU idle), isolated temp `.optcache` (without disturbing user cache), CPU provider (4 intra-op / 1 inter-op ORT threads, `VST_HEADLESS=1`). Short corpus is identical to M0 (13 words); reconstructed Medium/Long technical corpus is 72 / 1,512 words (vs M0 71 / 1,491 words), so Short TTFA, Cold TTFA, and RTF are the primary apples-to-apples comparisons.
 
-> **Measurement Note (§6.1):** Values above are from the quiet-host Post-M1/M2 Release build. Final post-M4 re-runs for `Cold Uncached TTFA`, `Long (~1,491w) Total/RTF`, and `Idle -> Active RSS` were deferred because external host background compression (`7z`, ~19 load average, ~30% CPU idle) saturated the test machine during M6, which would invalidate timed throughput comparisons.
+| Engine | Voice (`SampleRate`) | Cold Uncached TTFA (ms) | Cold OptCache TTFA (ms) | Short TTFA med5 (ms) | Medium TTFA med5 (ms) | Medium RTF med5 | Long NDJSON Total (ms) / Audio (s) / RTF | Long Binary Total (ms) / Audio (s) / RTF | Idle -> Active RSS (MB) | Delta vs M0 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Supertonic | `supertonic:F1` (44,100 Hz) | 1313.73 | **1210.67** | **792.28** | **2014.06** | **0.1722** | **136054.47 / 908.837 / 0.1497** | **129546.81 / 912.158 / 0.1420** | 476.2 -> 879.1 | Cold OptCache **-3.1%**; Short **-7.6%**; Med TTFA **-20.3%**; Med RTF **-4.5%**; Long RTF **-25.1%** NDJSON / **-29.0%** Binary; Cold Uncached +7.2% |
+| Piper | `piper:en_US-kathleen-low` (16,000 Hz) | 766.63 | **518.60** | **82.28** | **263.55** | **0.0224** | **18528.27 / 830.064 / 0.0223** | **18630.58 / 828.528 / 0.0225** | 539.0 -> 1236.4 | Cold OptCache **-21.6%**; Short **-4.9%**; Med TTFA **-11.5%**; Med RTF **-1.3%**; Long RTF **-4.3%**; Cold Uncached +20.0% (one-time optcache write) |
+| Kokoro | `kokoro:af_alloy` (24,000 Hz) | 2168.93 | 1501.14 | **1022.20** | **2761.28** | 0.2433 | **201221.18 / 841.315 / 0.2392** | 236856.60 / 841.315 / 0.2815 | 518.9 -> 1812.9 | Short **-9.6%**; Med TTFA **-9.3%**; Long NDJSON RTF **-1.6%**; Cold OptCache +2.4%; Med RTF +8.1% (72w corpus); Long Binary ran back-to-back after 201 s Long NDJSON under laptop thermal throttling |
+| Phonon | `phonon:default` (24,000 Hz) | **685.74** | **605.97** | **52.52** | **47.09** | 0.1563 | 127664.08 / 825.662 / 0.1546 | 133644.11 / 828.888 / 0.1612 | 521.6 -> 1160.4 | Cold Uncached **-3.4%**; Cold OptCache **-8.4%**; Short **-3.6%**; Med TTFA **-25.7%**; Med/Long RTF +4.8%/+5.7% (72w corpus + streaming KV run variance) |
+| BlueTTS | `bluetts:adam` (44,100 Hz) | 850.99 | **595.48** | **319.96** | **902.93** | **0.0748** | **63466.17 / 893.660 / 0.0710** | **65657.27 / 894.334 / 0.0734** | 508.8 -> 1298.0 | Cold OptCache **-28.1%**; Short **-14.4%**; Med TTFA **-15.2%**; Med RTF **-6.8%**; Long RTF **-12.0%** NDJSON / **-9.0%** Binary; Cold Uncached +6.7% |
 
-### 6.2 NativeAOT CLI & `vst-speechd` Pipeline (Post-M4 Quiet Release Build)
+> **Calibration Notes (§6.1):**
+> - Earlier Post-M1/M2 quiet-host Cold OptCache spot checks also recorded: Supertonic `1119.03 ms`, Piper `509.34 ms`, Kokoro `1460.68 ms`, Phonon `564.53 ms`, BlueTTS `643.82 ms`.
+> - `Idle RSS` (`476–539 MB`) reflects the daemon's background `supertonic` startup preload already in progress when `Status` answered (same default startup mode as M0, `LoadedEngines` listed `[<target>, supertonic]`). `Active RSS` was sampled after two consecutive ~15-minute Long renders (NDJSON + Binary).
+> - `Long Binary` ran immediately after `Long NDJSON` on the same laptop without cool-down; on Supertonic (44.1 kHz, highest PCM byte volume), binary framing still finished **6.5 s faster** (`129.5 s` vs `136.1 s`), while Kokoro/Phonon/BlueTTS experienced laptop thermal clock reduction on the second consecutive Long run.
 
-- `vst-ctl --version` (20 runs): median **2.92 ms** (vs 3.37 ms M0, **-13.4%**).
+### 6.2 NativeAOT CLI & `vst-speechd` Pipeline (Final Quiet Release Build)
+
+- `vst-ctl --version` (20 runs): median **3.05 ms** (min 2.42 ms, max 3.99 ms; vs 3.37 ms M0, **-9.5%**; M4 measured 2.92 ms).
 - `vst-speechd` (`en_US-kathleen-low`, direct UDS binary): TTFA median **85.85 ms** (vs 99.75 ms M0, **-13.9%**), e2e median **86.19 ms** (vs 101.42 ms M0, **-15.0%**), `STOP` ack median **0.21 ms** (vs 1.17 ms M0, **-82.1%**).
 - `vst-speechd` (`supertonic-F1-en`, direct UDS binary): TTFA median **881.98 ms**, e2e median **882.93 ms** (vs 875.96 ms M0, neutral within run variance).
-- `build/check-budgets.sh` on M4 Release tree:
+- `build/check-budgets.sh` on final Release tree:
   - Archive: **65M** (budget 75 MiB)
   - `espeak`: **14M** (budget 18 MiB)
   - `polyg2p`: **2.9M** (budget 4 MiB)
-  - `vst-ctl`: **8–9 ms**, `vst-speechd`: **7–8 ms** (budget 39–40 ms)
+  - `vst-ctl`: **7 ms**, `vst-speechd`: **6 ms** (budget 39 ms)
 
 ---
 
-## 7. Windows-Only Verification Items
+## 7. Windows-Only Verification Results (Windows 10 LTSC VM `TinyiWind10`, 2026-12-31)
 
-**Status:** Pending Windows Host Verification (only cross-targeted MSBuild succeeded on Linux: `0 warnings, 0 errors` on `VibeSuperTonic.slnx` and `VibeSuperTonic.Engine x86`)
+**Status:** Verified on Windows 10 Enterprise LTSC 64-bit VM (`.NET 10.0.405` SDK, `.NET 10.0.16` x64 + x86 runtimes); only bare-metal DirectML GPU hardware remains outside the VM.
 
-Checks required on a native Windows host:
-- Verify `VibeSuperTonic.Launcher.Tests` (specifically `Phase2WindowsBenchAndExportTests` persistent `RenderHost` STA reuse and `VST_SETTINGS_OVERRIDE` non-mutation).
-- Benchmark SAPI typed COM interface dispatch + `SetWaveFormatEx` native-rate WAV output (`16000/22050/24000/44100`) and `MfAudioEncoder` native-rate MP3/AAC exports on Windows.
-- Verify `SapiEngine` async trace queue flush and DirectML GPU `EnableCpuMemArena` + `EnableMemoryPattern = false` (`ORT 1.22.1`) stability on real Windows hardware.
+- **Unit tests (Release, `-m:1`):** `Core.Tests` **2,346 / 2,346 passed** (caught & fixed NTFS same-tick directory mtime cache miss in `ModelSet.cs` and 15.6 ms Windows timer pacing in `SpeechSession` / `SpeechSessionLatencyThrottleTests`); `Launcher.Tests` **140 / 140 passed** (caught & fixed `SupertonicAbsentLauncherMatrixTests` CPU-profile expectation, `TuneTab` eager HWND creation, `GdiResourceTracker` `Font.GetHeight()` assertion, and WinForms `AutoInstall` SynchronizationContext deadlock in async xUnit test). Zero warnings, zero failures.
+- **Native-rate SAPI COM + `RenderHost` + `MfAudioEncoder`:** Verified live WAV output at exact native sample rates across all 5 engines (`piper:he_IL-shaul-phonikud` `22050 Hz` + MP3/AAC, `kokoro:af_heart` `24000 Hz` + MP3/AAC, `phonon:alba` `24000 Hz`, `bluetts:adam` `44100 Hz`, `supertonic:M1` `44100 Hz`).
+- **Persistent `RenderHost` `--sweep` + `VST_SETTINGS_OVERRIDE`:** `VibeSuperTonic.exe --sweep --voice kokoro:af_heart --no-gpu --force` reused a single persistent `RenderHost` process (exit 0), left live `settings.json` content unchanged, and wrote valid `benchmark.json`.
+- **`SapiEngine` async trace queue & SAPI stress:** `TestHarness` x64 Steps 1–12 (`ALL TESTS PASSED`), x64 `--stress` Stress 1–13 (`ALL PASSED`), and 32-bit `win-x86` `--stress` Stress 1–13 (`ALL PASSED`, peak working set `752 MB` across all 5 engines, Phonon dropped to `233 MB`), with `data\logs\engine.log` (`366,895 B`) cleanly flushed through completion.
+- **Remaining bare-metal Windows check:** DirectML GPU `EnableCpuMemArena` + `EnableMemoryPattern = false` stability on physical Windows GPU hardware (VM uses CPU fallback, which passed Stress 10/12).

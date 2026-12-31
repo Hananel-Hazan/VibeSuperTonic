@@ -84,6 +84,23 @@ public class ModelSetTests : IDisposable
     }
 
     [Fact]
+    public void An_added_model_with_unchanged_directory_mtime_still_invalidates_cache()
+    {
+        // Simulates Windows NTFS 15.6 ms clock-tick granularity where creating a
+        // new file in the same tick leaves DirectoryInfo.LastWriteTimeUtc unchanged.
+        string a = Models("same-tick");
+        string onnxDir = Path.Combine(a, "onnx");
+        Weight(a, "vocoder.onnx", 1000);
+        DateTime frozenDirMtime = Directory.GetLastWriteTimeUtc(onnxDir);
+        string before = ModelSet.Fingerprint(a);
+
+        Weight(a, "vector_estimator.onnx", 500);
+        Directory.SetLastWriteTimeUtc(onnxDir, frozenDirMtime);
+
+        Assert.NotEqual(before, ModelSet.Fingerprint(a));
+    }
+
+    [Fact]
     public void The_order_files_are_created_in_does_not_change_the_answer()
     {
         // Enumeration order differs between filesystems, and therefore between the
