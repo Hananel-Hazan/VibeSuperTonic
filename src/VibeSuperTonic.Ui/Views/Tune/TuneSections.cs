@@ -153,6 +153,17 @@ internal static class TuneSections
         AutomationProperties.SetName(c.CleanupUrlLabel, "Spoken URL label");
         AutomationProperties.SetName(c.CleanupEmailLabel, "Spoken email label");
         AutomationProperties.SetName(c.CleanupCodeLabel, "Spoken code block label");
+        AutomationProperties.SetName(c.Status, "Tune status");
+        AutomationProperties.SetName(c.BenchmarkStatus, "Benchmark status");
+        AutomationProperties.SetName(c.ScopeNote, "Scope override note");
+        AutomationProperties.SetName(c.ClearScope, "Clear these overrides");
+        AutomationProperties.SetName(c.Test, "Save and test voice");
+        AutomationProperties.SetName(c.Stop, "Stop test speech");
+        AutomationProperties.SetName(c.Save, "Save tune settings");
+        AutomationProperties.SetName(c.Revert, "Revert tune settings");
+        AutomationProperties.SetName(c.Reset, "Reset tune settings to defaults");
+        AutomationProperties.SetName(c.Benchmark, "Measure this machine");
+        AutomationProperties.SetName(c.InForce, "Active benchmark profile");
     }
 
     public static void WireToggleAndCleanupEvents(

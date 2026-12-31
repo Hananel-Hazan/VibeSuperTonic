@@ -134,6 +134,15 @@ public sealed class MeasurementDashboardPanel : UserControl
 
     public MeasurementCoordinator Coordinator => _vm.Coordinator;
 
+    internal TextBlock ActiveHeadlineForTest => _activeHeadline;
+    internal ProgressBar ProgressBarForTest => _progressBar;
+    internal StackPanel ActiveStepsListForTest => _activeStepsList;
+    internal StackPanel MeasuredListForTest => _measuredList;
+    internal StackPanel PendingListForTest => _pendingList;
+    internal ComboBox VoiceSelectorForTest => _voiceSelector;
+    internal Button MeasurePendingButtonForTest => _measurePendingBtn;
+    internal Button CancelButtonForTest => _cancelBtn;
+
     internal void RefreshView() => SyncFromCoordinator();
 
     private void EnsureSubscribed()

@@ -1,6 +1,7 @@
 using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Controls;
+using Avalonia.Controls.Templates;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Threading;
@@ -108,6 +109,13 @@ public sealed class FirstRunView : UserControl
     private readonly ScrollViewer _logScroller;
     private bool _installing;
 
+    internal DaemonClient? ClientForTest => _client;
+    internal ComboBox EnginePickerForTest => _enginePicker;
+    internal CheckBox AcceptCheckBoxForTest => _accept;
+    internal Button DownloadButtonForTest => _download;
+    internal Button SkipToVoicesButtonForTest => _skipToVoices;
+    internal SelectableTextBlock LogTextForTest => _log;
+
     /// <summary>Raised once a starter voice is installed on disk, so the window can become the Reader.</summary>
     public event Action? Completed;
 
@@ -134,7 +142,13 @@ public sealed class FirstRunView : UserControl
             ItemsSource = StarterChoices,
             SelectedIndex = 0,
             HorizontalAlignment = HorizontalAlignment.Stretch,
-            MinWidth = 240,
+            MinWidth = 220,
+            MaxWidth = 340,
+            ItemTemplate = new FuncDataTemplate<StarterVoiceChoice>((c, _) => new TextBlock
+            {
+                Text = c?.ToString() ?? "",
+                TextTrimming = TextTrimming.CharacterEllipsis,
+            }),
         };
         AutomationProperties.SetName(_enginePicker, "Starter TTS engine and voice");
 

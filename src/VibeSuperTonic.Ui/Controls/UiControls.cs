@@ -167,4 +167,32 @@ internal static class Ui
         TextWrapping = TextWrapping.Wrap,
         FontFamily = new FontFamily("monospace"),
     };
+
+    public static (double MaxWidth, double MaxHeight) ComputeDialogBounds(
+        Visual? anchor,
+        double defaultCap = 600,
+        double margin = 40)
+    {
+        double availW = double.PositiveInfinity;
+        double availH = double.PositiveInfinity;
+        if (anchor is not null && (anchor as Window ?? TopLevel.GetTopLevel(anchor) as Window) is { } owner)
+        {
+            double ow = owner.Bounds.Width > 0 ? owner.Bounds.Width : owner.Width;
+            double oh = owner.Bounds.Height > 0 ? owner.Bounds.Height : owner.Height;
+            if (!double.IsNaN(ow) && ow > 0) availW = Math.Min(availW, ow);
+            if (!double.IsNaN(oh) && oh > 0) availH = Math.Min(availH, oh);
+
+            if (owner.Screens?.ScreenFromVisual(owner) is { } screen
+                && screen.WorkingArea.Width > 0 && screen.WorkingArea.Height > 0)
+            {
+                double scale = owner.RenderScaling > 0 ? owner.RenderScaling : (screen.Scaling > 0 ? screen.Scaling : 1.0);
+                availW = Math.Min(availW, screen.WorkingArea.Width / scale);
+                availH = Math.Min(availH, screen.WorkingArea.Height / scale);
+            }
+        }
+
+        double maxW = double.IsInfinity(availW) ? defaultCap : Math.Clamp(availW - margin, 320, defaultCap);
+        double maxH = double.IsInfinity(availH) ? defaultCap : Math.Clamp(availH - margin, 200, defaultCap);
+        return (maxW, maxH);
+    }
 }

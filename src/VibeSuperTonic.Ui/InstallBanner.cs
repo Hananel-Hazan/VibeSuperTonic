@@ -33,6 +33,10 @@ internal sealed class InstallBanner : Border
     private readonly Button _remeasure;
     private readonly Button _dismiss = new() { Content = "Dismiss" };
 
+    internal StackPanel LinesPanelForTest => _lines;
+    internal Button RemeasureButtonForTest => _remeasure;
+    internal Button DismissButtonForTest => _dismiss;
+
     /// <summary>Raised when the user asks for the sweep. The window owns running it.</summary>
     internal event Action? RemeasureRequested;
 

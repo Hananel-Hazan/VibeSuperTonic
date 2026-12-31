@@ -2,6 +2,7 @@ using System.Text.Json.Nodes;
 using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Threading;
@@ -95,6 +96,8 @@ public sealed class MainWindow : Window
             },
         };
         AutomationProperties.SetName(_tabs, "VibeSuperTonic sections");
+        AutomationProperties.SetName(_connection, "Daemon connection status");
+        AutomationProperties.SetName(_verbNotice, "Verb action notice");
 
         WireBanners();
 
@@ -142,7 +145,18 @@ public sealed class MainWindow : Window
         };
 
         _screen.Content = _shell;
-        Content = new DockPanel { Children = { _banner, _updateBanner, _offline, _screenReader, _screen } };
+        var bannerStrip = new ScrollViewer
+        {
+            [DockPanel.DockProperty] = Dock.Top,
+            MaxHeight = 200,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            Content = new StackPanel
+            {
+                Children = { _banner, _updateBanner, _offline, _screenReader },
+            },
+        };
+        Content = new DockPanel { Children = { bannerStrip, _screen } };
 
         _screen.AttachedToVisualTree += async (_, _) => await ShowFirstRunIfNeededAsync();
         Activated += (_, _) => _client.SetWindowFocused(true);
@@ -210,6 +224,19 @@ public sealed class MainWindow : Window
 
         _tune.BenchmarkCompleted += async () => await RefreshBannerAsync();
     }
+
+    internal InstallBanner BannerForTest => _banner;
+    internal UpdateBanner UpdateBannerForTest => _updateBanner;
+    internal EngineOfflineBar OfflineBarForTest => _offline;
+    internal ScreenReaderBar ScreenReaderBarForTest => _screenReader;
+    internal TabControl TabsForTest => _tabs;
+    internal TuneTab TuneTabForTest => _tune;
+    internal ReaderTab ReaderTabForTest => _reader;
+    internal StatusTab StatusTabForTest => _status;
+    internal TextBlock ConnectionLabelForTest => _connection;
+    internal TextBlock VerbNoticeLabelForTest => _verbNotice;
+    internal bool HasOpenFallbackTimer => _openFallbackTimer is not null;
+    internal bool HasActiveOpenFallbackTimer => _openFallbackTimer is { IsEnabled: true };
 
     internal void ClampToWorkingArea()
     {

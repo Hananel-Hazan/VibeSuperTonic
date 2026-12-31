@@ -74,7 +74,9 @@ internal sealed class ReaderHistoryPanel : UserControl
         AutomationProperties.SetName(scroller, "Text being read, scrollable");
         AutomationProperties.SetName(pasteAndRead, "Paste from clipboard and read aloud");
         AutomationProperties.SetName(readClipboard, "Ask daemon to read system clipboard");
+        AutomationProperties.SetName(state, "Reader state");
         AutomationProperties.SetName(progress, "Reading progress");
+        AutomationProperties.SetName(notice, "Reader notice");
 
         pasteAndRead.Margin = new Thickness(0, 2, 6, 2);
         readClipboard.Margin = new Thickness(0, 2, 0, 2);

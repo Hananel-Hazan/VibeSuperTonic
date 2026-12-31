@@ -50,13 +50,13 @@ public sealed class Batch1UiFixesTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var textBox = TestHelpers.GetPrivateField<TextBox>(tab, "_text");
+        var textBox = TestHelpers.FindByName<TextBox>(tab, "Text to export");
         textBox.Text = "Export me safely.";
 
         await tab.ExportAsync();
 
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
-        var exportBtn = TestHelpers.GetPrivateField<Button>(tab, "_export");
+        var status = TestHelpers.FindByName<TextBlock>(tab, "Export status");
+        var exportBtn = TestHelpers.FindByName<Button>(tab, "Export audio");
         Assert.Contains("portal dialog crashed", status.Text);
         Assert.True(exportBtn.IsEnabled);
     }
@@ -93,14 +93,14 @@ public sealed class Batch1UiFixesTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        TestHelpers.InvokePrivateMethod(tab, "SetBusy", true);
-        Assert.False(TestHelpers.GetPrivateField<Button>(tab, "_stopPreview").IsEnabled);
-        TestHelpers.InvokePrivateMethod(tab, "SetBusy", false);
-        Assert.True(TestHelpers.GetPrivateField<Button>(tab, "_stopPreview").IsEnabled);
+        tab.SetBusyForTest(true);
+        Assert.False(TestHelpers.FindByName<Button>(tab, "Stop preview").IsEnabled);
+        tab.SetBusyForTest(false);
+        Assert.True(TestHelpers.FindByName<Button>(tab, "Stop preview").IsEnabled);
 
-        var voiceBox = TestHelpers.GetPrivateField<ComboBox>(tab, "_voice");
+        var voiceBox = TestHelpers.FindByName<ComboBox>(tab, "Voice");
         voiceBox.SelectedItem = "supertonic:F2";
-        TestHelpers.GetPrivateField<TextBox>(tab, "_text").Text = "Snapshot voice test.";
+        TestHelpers.FindByName<TextBox>(tab, "Text to export").Text = "Snapshot voice test.";
 
         using var tmp = new TempDirectory();
         string outFile = tmp.File("out.wav");
@@ -130,7 +130,7 @@ public sealed class Batch1UiFixesTests
             tab.ApplySnapshot(TestHelpers.MakeStatus(SpeechState.Idle, paragraph, 0, 4));
             TestHelpers.FlushUi();
 
-            var textBlock = TestHelpers.GetPrivateField<SelectableTextBlock>(tab, "_text");
+            var textBlock = tab.TextViewForTest;
             textBlock.Measure(new Size(240, double.PositiveInfinity));
             Assert.True(textBlock.TextLayout.TextLines.Count >= 3);
 
@@ -142,7 +142,7 @@ public sealed class Batch1UiFixesTests
                 KeyModifiers = KeyModifiers.None,
                 Source = textBlock,
             });
-            int afterEnd = TestHelpers.GetPrivateField<int>(tab, "_caretActive");
+            int afterEnd = tab.CaretActiveForTest;
             int lineAfterEnd = textBlock.TextLayout.GetLineIndexFromCharacterIndex(afterEnd, trailingEdge: false);
             Assert.Equal(0, lineAfterEnd);
 
@@ -154,7 +154,7 @@ public sealed class Batch1UiFixesTests
                 KeyModifiers = KeyModifiers.None,
                 Source = textBlock,
             });
-            int afterDown = TestHelpers.GetPrivateField<int>(tab, "_caretActive");
+            int afterDown = tab.CaretActiveForTest;
             int lineAfterDown = textBlock.TextLayout.GetLineIndexFromCharacterIndex(afterDown, trailingEdge: false);
             Assert.Equal(1, lineAfterDown);
         }
@@ -176,7 +176,7 @@ public sealed class Batch1UiFixesTests
         tab.ApplySnapshot(TestHelpers.MakeStatus(SpeechState.Idle, longDoc, 50, 5));
         TestHelpers.FlushUi();
 
-        var textBlock = TestHelpers.GetPrivateField<SelectableTextBlock>(tab, "_text");
+        var textBlock = tab.TextViewForTest;
 
         // Ctrl+Shift+End extends selection from 50 to 18056, reslicing _sliceStart > 6000.
         textBlock.RaiseEvent(new KeyEventArgs
@@ -186,7 +186,7 @@ public sealed class Batch1UiFixesTests
             KeyModifiers = KeyModifiers.Control | KeyModifiers.Shift,
             Source = textBlock,
         });
-        Assert.True(TestHelpers.GetPrivateField<int>(tab, "_sliceStart") > 1000);
+        Assert.True(tab.SliceStartForTest > 1000);
 
         // Enter must seek to the true selection start (50), not _sliceStart!
         textBlock.RaiseEvent(new KeyEventArgs
@@ -240,7 +240,7 @@ public sealed class Batch1UiFixesTests
             TestHelpers.Click(TestHelpers.FindButton(window, "Read selection"));
             await TestHelpers.FlushAsync();
 
-            var verbNotice = TestHelpers.GetPrivateField<TextBlock>(window, "_verbNotice");
+            var verbNotice = window.VerbNoticeLabelForTest;
             Assert.True(verbNotice.IsVisible);
 
             client.RaiseSnapshotted(TestHelpers.MakeStatus(SpeechState.Idle));

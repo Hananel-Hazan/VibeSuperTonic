@@ -42,10 +42,10 @@ public sealed class Batch3UiTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var autoDetect = TestHelpers.GetPrivateField<CheckBox>(tab, "_autoDetectLanguage");
-        var cyrlBox = TestHelpers.GetPrivateField<ComboBox>(tab, "_cyrlLanguage");
-        var mapLang = TestHelpers.GetPrivateField<ComboBox>(tab, "_mapLanguage");
-        var mapVoice = TestHelpers.GetPrivateField<ComboBox>(tab, "_mapVoice");
+        var autoDetect = tab.AutoDetectLanguageForTest;
+        var cyrlBox = tab.CyrlLanguageForTest;
+        var mapLang = tab.MapLanguageForTest;
+        var mapVoice = tab.MapVoiceForTest;
 
         autoDetect.IsChecked = true;
         await TestHelpers.FlushAsync();
@@ -96,9 +96,9 @@ public sealed class Batch3UiTests
         await TestHelpers.FlushAsync();
 
         // Saving a per-voice override for TotalStep alone must NOT write untouched TrimChunkEdges/TrimLeadingSilence.
-        var scope = TestHelpers.GetPrivateField<ComboBox>(tab, "_scope");
+        var scope = tab.LayoutForTest.Scope;
         scope.SelectedIndex = 2; // Voice scope (M1)
-        var fields = TestHelpers.GetPrivateField<Dictionary<string, TextBox>>(tab, "_fields");
+        var fields = tab.FieldsForTest;
         fields["TotalStep"].Text = "10";
 
         TestHelpers.Click(TestHelpers.FindButton(tab, "Save"));
@@ -114,8 +114,8 @@ public sealed class Batch3UiTests
         scope.SelectedIndex = 0;
         await TestHelpers.FlushAsync();
 
-        var pitchSlider = TestHelpers.GetPrivateField<Slider>(tab, "_pitchSlider");
-        var trimLead = TestHelpers.GetPrivateField<CheckBox>(tab, "_trimLeadingSilence");
+        var pitchSlider = tab.LayoutForTest.PitchSlider;
+        var trimLead = tab.LayoutForTest.TrimLeadingSilence;
         pitchSlider.Value = 2.5;
         trimLead.IsChecked = true;
         Assert.Equal("2.5", fields["PitchSemitones"].Text);
@@ -151,11 +151,11 @@ public sealed class Batch3UiTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var edits = TestHelpers.GetPrivateField<PendingEdits>(tab, "_edits");
+        var edits = tab.PendingEditsForTest;
         Assert.False(edits.Touched);
 
-        var preview = TestHelpers.GetPrivateField<TextBlock>(tab, "_preview");
-        var previewLang = TestHelpers.GetPrivateField<ComboBox>(tab, "_previewLanguage");
+        var preview = TestHelpers.FindByName<TextBlock>(tab, "Pronunciation preview output");
+        var previewLang = TestHelpers.FindByName<ComboBox>(tab, "Preview language");
         var langRows = (IReadOnlyList<PickerRow>)previewLang.ItemsSource!;
 
         previewLang.SelectedItem = langRows.First(r => r.Value == "en");
@@ -167,12 +167,12 @@ public sealed class Batch3UiTests
         Assert.Contains("40 Kilogramm", preview.Text);
 
         // Filter list to German ("de") and verify Export exports only the German rule.
-        var filterBox = TestHelpers.GetPrivateField<ComboBox>(tab, "_languageFilter");
+        var filterBox = TestHelpers.FindByName<ComboBox>(tab, "Filter rules by language");
         var filterRows = (IReadOnlyList<PickerRow>)filterBox.ItemsSource!;
         filterBox.SelectedItem = filterRows.First(r => r.Value == "de");
         await TestHelpers.FlushAsync();
 
-        var list = TestHelpers.GetPrivateField<ListBox>(tab, "_list");
+        var list = TestHelpers.FindByName<ListBox>(tab, "Pronunciation rules");
         Assert.Equal(1, list.ItemCount);
 
         using var exported = new MemoryStream();

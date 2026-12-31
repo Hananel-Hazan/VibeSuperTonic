@@ -32,10 +32,11 @@ public sealed class PronunciationsTabTests
 
         var client = TestHelpers.CreateFakeClient(_ => new Response { Ok = true });
         var tab = new PronunciationsTab(client);
+        using var window = TestHelpers.HostInWindow(tab);
 
         tab.ImportFrom(path);
 
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = TestHelpers.FindByName<TextBlock>(tab, "Pronunciations status");
         Assert.Contains("imported 1 rule", status.Text);
         Assert.Contains("skipped 4", status.Text);
     }
@@ -45,7 +46,7 @@ public sealed class PronunciationsTabTests
     {
         var client = TestHelpers.CreateFakeClient(_ => new Response { Ok = true });
         var sourceTab = new PronunciationsTab(client);
-        TestHelpers.GetPrivateField<List<System.Text.Json.Nodes.JsonObject>>(sourceTab, "_rules").Add(
+        sourceTab.RulesForTest.Add(
             new System.Text.Json.Nodes.JsonObject
             {
                 ["Match"] = "API",
@@ -63,12 +64,12 @@ public sealed class PronunciationsTabTests
         var destTab = new PronunciationsTab(client);
         await destTab.ImportFromStreamAsync(ms, "portal-import.json");
 
-        var rules = TestHelpers.GetPrivateField<List<System.Text.Json.Nodes.JsonObject>>(destTab, "_rules");
+        var rules = destTab.RulesForTest;
         var rule = Assert.Single(rules);
         Assert.Equal("API", PronunciationRuleImport.SafeString(rule, "Match"));
         Assert.Equal("A P I", PronunciationRuleImport.SafeString(rule, "Replace"));
-        Assert.False(TestHelpers.GetPrivateField<bool>(destTab, "_loading"));
-        Assert.False(TestHelpers.GetPrivateField<bool>(destTab, "_rebuilding"));
+        Assert.False(destTab.IsLoadingForTest);
+        Assert.False(destTab.IsRebuildingForTest);
     }
 
     [AvaloniaFact]
@@ -94,7 +95,7 @@ public sealed class PronunciationsTabTests
         await Task.Yield();
         await TestHelpers.FlushAsync();
 
-        var edits = TestHelpers.GetPrivateField<PendingEdits>(tab, "_edits");
+        var edits = tab.PendingEditsForTest;
         Assert.False(edits.Touched);
         Assert.True(edits.Load(() => { }));
 
@@ -115,14 +116,14 @@ public sealed class PronunciationsTabTests
         await Task.Yield();
         await TestHelpers.FlushAsync();
 
-        var rules = TestHelpers.GetPrivateField<List<JsonObject>>(tab, "_rules");
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var rules = tab.RulesForTest;
+        var status = TestHelpers.FindByName<TextBlock>(tab, "Pronunciations status");
         Assert.Equal(2, rules.Count);
         Assert.DoesNotContain("YOUR unsaved edits", status.Text);
         Assert.Contains("2 rules in ", status.Text);
 
         // Genuine user edit still marks _edits dirty and mutates the rule
-        var replaceBox = TestHelpers.GetPrivateField<TextBox>(tab, "_replace");
+        var replaceBox = TestHelpers.FindByName<TextBox>(tab, "Replace with");
         replaceBox.Text = "kilograms-edited";
         await TestHelpers.FlushAsync();
         Assert.True(edits.Touched);
@@ -150,18 +151,18 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        Assert.False(TestHelpers.GetPrivateField<bool>(tab, "_loading"));
-        Assert.False(TestHelpers.GetPrivateField<bool>(tab, "_rebuilding"));
-        Assert.False(TestHelpers.GetPrivateField<PendingEdits>(tab, "_edits").Touched);
+        Assert.False(tab.IsLoadingForTest);
+        Assert.False(tab.IsRebuildingForTest);
+        Assert.False(tab.PendingEditsForTest.Touched);
 
-        var rules = TestHelpers.GetPrivateField<List<JsonObject>>(tab, "_rules");
+        var rules = tab.RulesForTest;
         Assert.Single(rules);
-        var list = TestHelpers.GetPrivateField<ListBox>(tab, "_list");
+        var list = TestHelpers.FindByName<ListBox>(tab, "Pronunciation rules");
         Assert.Equal("kg  →  ", list.ItemsSource?.Cast<object>().First().ToString());
-        Assert.Equal("kg", TestHelpers.GetPrivateField<TextBox>(tab, "_match").Text);
-        Assert.Equal("", TestHelpers.GetPrivateField<TextBox>(tab, "_replace").Text);
-        Assert.True(TestHelpers.GetPrivateField<CheckBox>(tab, "_ruleEnabled").IsChecked);
-        Assert.Equal("Dr. Tcl weighs 40 , i.e. not much.", TestHelpers.GetPrivateField<TextBlock>(tab, "_preview").Text);
+        Assert.Equal("kg", TestHelpers.FindByName<TextBox>(tab, "Match: the text to replace").Text);
+        Assert.Equal("", TestHelpers.FindByName<TextBox>(tab, "Replace with").Text);
+        Assert.True(TestHelpers.FindByName<CheckBox>(tab, "Rule enabled").IsChecked);
+        Assert.Equal("Dr. Tcl weighs 40 , i.e. not much.", TestHelpers.FindByName<TextBlock>(tab, "Pronunciation preview output").Text);
     }
 
     [AvaloniaFact]
@@ -185,7 +186,7 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var matchBox = TestHelpers.GetPrivateField<TextBox>(tab, "_match");
+        var matchBox = TestHelpers.FindByName<TextBox>(tab, "Match: the text to replace");
         matchBox.Focus();
         matchBox.CaretIndex = matchBox.Text?.Length ?? 0;
 
@@ -200,8 +201,8 @@ public sealed class PronunciationsTabTests
 
         await TestHelpers.FlushAsync();
 
-        var edits = TestHelpers.GetPrivateField<PendingEdits>(tab, "_edits");
-        var rules = TestHelpers.GetPrivateField<List<JsonObject>>(tab, "_rules");
+        var edits = tab.PendingEditsForTest;
+        var rules = tab.RulesForTest;
         Assert.True(edits.Touched);
         Assert.Equal("kgX", PronunciationRuleImport.SafeString(rules[0], "Match"));
         Assert.Equal("kgX", matchBox.Text);
@@ -228,7 +229,7 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var matchBox = TestHelpers.GetPrivateField<TextBox>(tab, "_match");
+        var matchBox = TestHelpers.FindByName<TextBox>(tab, "Match: the text to replace");
         matchBox.Focus();
         matchBox.CaretIndex = matchBox.Text?.Length ?? 0;
 
@@ -243,7 +244,7 @@ public sealed class PronunciationsTabTests
         TestHelpers.Click(saveBtn);
         await TestHelpers.FlushAsync();
 
-        var rules = TestHelpers.GetPrivateField<List<JsonObject>>(tab, "_rules");
+        var rules = tab.RulesForTest;
         Assert.Equal("kgX", PronunciationRuleImport.SafeString(rules[0], "Match"));
 
         string savedJson = File.ReadAllText(path);
@@ -273,10 +274,10 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var list = TestHelpers.GetPrivateField<ListBox>(tab, "_list");
-        var matchBox = TestHelpers.GetPrivateField<TextBox>(tab, "_match");
-        var edits = TestHelpers.GetPrivateField<PendingEdits>(tab, "_edits");
-        var rules = TestHelpers.GetPrivateField<List<JsonObject>>(tab, "_rules");
+        var list = TestHelpers.FindByName<ListBox>(tab, "Pronunciation rules");
+        var matchBox = TestHelpers.FindByName<TextBox>(tab, "Match: the text to replace");
+        var edits = tab.PendingEditsForTest;
+        var rules = tab.RulesForTest;
 
         Assert.Equal(0, list.SelectedIndex);
 
@@ -335,7 +336,7 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var matchBox = TestHelpers.GetPrivateField<TextBox>(tab, "_match");
+        var matchBox = TestHelpers.FindByName<TextBox>(tab, "Match: the text to replace");
         matchBox.Focus();
         await TestHelpers.FlushAsync();
         matchBox.CaretIndex = matchBox.Text?.Length ?? 0;
@@ -351,8 +352,8 @@ public sealed class PronunciationsTabTests
         TestHelpers.Click(addBtn);
         await TestHelpers.FlushAsync();
 
-        var rules = TestHelpers.GetPrivateField<List<JsonObject>>(tab, "_rules");
-        var edits = TestHelpers.GetPrivateField<PendingEdits>(tab, "_edits");
+        var rules = tab.RulesForTest;
+        var edits = tab.PendingEditsForTest;
         Assert.Equal(2, rules.Count);
         Assert.Equal("kgX", PronunciationRuleImport.SafeString(rules[0], "Match"));
         Assert.True(edits.Touched);
@@ -379,7 +380,7 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var matchBox = TestHelpers.GetPrivateField<TextBox>(tab, "_match");
+        var matchBox = TestHelpers.FindByName<TextBox>(tab, "Match: the text to replace");
         matchBox.Focus();
         await TestHelpers.FlushAsync();
         matchBox.CaretIndex = matchBox.Text?.Length ?? 0;
@@ -399,8 +400,8 @@ public sealed class PronunciationsTabTests
         var exported = JsonNode.Parse(new StreamReader(ms).ReadToEnd())!.AsObject();
         Assert.Equal("kgX", exported["Rules"]![0]!["Match"]!.GetValue<string>());
 
-        var rules = TestHelpers.GetPrivateField<List<JsonObject>>(tab, "_rules");
-        var edits = TestHelpers.GetPrivateField<PendingEdits>(tab, "_edits");
+        var rules = tab.RulesForTest;
+        var edits = tab.PendingEditsForTest;
         Assert.Equal("kgX", PronunciationRuleImport.SafeString(rules[0], "Match"));
         Assert.True(edits.Touched);
     }
@@ -427,8 +428,8 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var list = TestHelpers.GetPrivateField<ListBox>(tab, "_list");
-        var matchBox = TestHelpers.GetPrivateField<TextBox>(tab, "_match");
+        var list = TestHelpers.FindByName<ListBox>(tab, "Pronunciation rules");
+        var matchBox = TestHelpers.FindByName<TextBox>(tab, "Match: the text to replace");
         matchBox.Focus();
         await TestHelpers.FlushAsync();
         matchBox.CaretIndex = matchBox.Text?.Length ?? 0;
@@ -443,8 +444,8 @@ public sealed class PronunciationsTabTests
         list.SelectedIndex = 1;
         await TestHelpers.FlushAsync();
 
-        var rules = TestHelpers.GetPrivateField<List<JsonObject>>(tab, "_rules");
-        var edits = TestHelpers.GetPrivateField<PendingEdits>(tab, "_edits");
+        var rules = tab.RulesForTest;
+        var edits = tab.PendingEditsForTest;
         Assert.Equal("kgX", PronunciationRuleImport.SafeString(rules[0], "Match"));
         Assert.True(edits.Touched);
         Assert.Equal("Dr.", matchBox.Text);
@@ -473,8 +474,8 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var list = TestHelpers.GetPrivateField<ListBox>(tab, "_list");
-        var matchBox = TestHelpers.GetPrivateField<TextBox>(tab, "_match");
+        var list = TestHelpers.FindByName<ListBox>(tab, "Pronunciation rules");
+        var matchBox = TestHelpers.FindByName<TextBox>(tab, "Match: the text to replace");
         matchBox.Focus();
         await TestHelpers.FlushAsync();
         matchBox.CaretIndex = matchBox.Text?.Length ?? 0;
@@ -489,8 +490,8 @@ public sealed class PronunciationsTabTests
         list.SelectedIndex = -1;
         await TestHelpers.FlushAsync();
 
-        var rules = TestHelpers.GetPrivateField<List<JsonObject>>(tab, "_rules");
-        var edits = TestHelpers.GetPrivateField<PendingEdits>(tab, "_edits");
+        var rules = tab.RulesForTest;
+        var edits = tab.PendingEditsForTest;
         Assert.Equal(-1, list.SelectedIndex);
         Assert.True(edits.Touched);
         Assert.Equal("kgX", PronunciationRuleImport.SafeString(rules[0], "Match"));
@@ -519,8 +520,8 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var list = TestHelpers.GetPrivateField<ListBox>(tab, "_list");
-        var matchBox = TestHelpers.GetPrivateField<TextBox>(tab, "_match");
+        var list = TestHelpers.FindByName<ListBox>(tab, "Pronunciation rules");
+        var matchBox = TestHelpers.FindByName<TextBox>(tab, "Match: the text to replace");
         matchBox.Focus();
         await TestHelpers.FlushAsync();
         matchBox.CaretIndex = matchBox.Text?.Length ?? 0;
@@ -535,8 +536,8 @@ public sealed class PronunciationsTabTests
         list.Selection.Deselect(0);
         await TestHelpers.FlushAsync();
 
-        var rules = TestHelpers.GetPrivateField<List<JsonObject>>(tab, "_rules");
-        var edits = TestHelpers.GetPrivateField<PendingEdits>(tab, "_edits");
+        var rules = tab.RulesForTest;
+        var edits = tab.PendingEditsForTest;
         Assert.Equal(-1, list.SelectedIndex);
         Assert.True(edits.Touched);
         Assert.Equal("kgX", PronunciationRuleImport.SafeString(rules[0], "Match"));
@@ -565,8 +566,8 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var list = TestHelpers.GetPrivateField<ListBox>(tab, "_list");
-        var matchBox = TestHelpers.GetPrivateField<TextBox>(tab, "_match");
+        var list = TestHelpers.FindByName<ListBox>(tab, "Pronunciation rules");
+        var matchBox = TestHelpers.FindByName<TextBox>(tab, "Match: the text to replace");
         matchBox.Text = "kgX";
 
         var item0 = Assert.IsAssignableFrom<Control>(list.ContainerFromIndex(0));
@@ -575,8 +576,8 @@ public sealed class PronunciationsTabTests
         window.Window.MouseUp(pt0, MouseButton.Left, RawInputModifiers.Control);
         await TestHelpers.FlushAsync();
 
-        var rules = TestHelpers.GetPrivateField<List<JsonObject>>(tab, "_rules");
-        var edits = TestHelpers.GetPrivateField<PendingEdits>(tab, "_edits");
+        var rules = tab.RulesForTest;
+        var edits = tab.PendingEditsForTest;
         Assert.Equal(-1, list.SelectedIndex);
         Assert.True(edits.Touched);
         Assert.Equal("kgX", PronunciationRuleImport.SafeString(rules[0], "Match"));
@@ -608,7 +609,7 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var matchBox = TestHelpers.GetPrivateField<TextBox>(tab, "_match");
+        var matchBox = TestHelpers.FindByName<TextBox>(tab, "Match: the text to replace");
         matchBox.Focus();
         await TestHelpers.FlushAsync();
         matchBox.CaretIndex = matchBox.Text?.Length ?? 0;
@@ -624,8 +625,8 @@ public sealed class PronunciationsTabTests
         TestHelpers.Click(revertBtn);
         await TestHelpers.FlushAsync();
 
-        var edits = TestHelpers.GetPrivateField<PendingEdits>(tab, "_edits");
-        var rules = TestHelpers.GetPrivateField<List<JsonObject>>(tab, "_rules");
+        var edits = tab.PendingEditsForTest;
+        var rules = tab.RulesForTest;
         Assert.False(edits.Touched);
         Assert.Equal("kg", PronunciationRuleImport.SafeString(rules[0], "Match"));
         Assert.Equal("kg", matchBox.Text);
@@ -652,8 +653,8 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var list = TestHelpers.GetPrivateField<ListBox>(tab, "_list");
-        var matchBox = TestHelpers.GetPrivateField<TextBox>(tab, "_match");
+        var list = TestHelpers.FindByName<ListBox>(tab, "Pronunciation rules");
+        var matchBox = TestHelpers.FindByName<TextBox>(tab, "Match: the text to replace");
         matchBox.Focus();
         await TestHelpers.FlushAsync();
         matchBox.CaretIndex = matchBox.Text?.Length ?? 0;
@@ -675,7 +676,7 @@ public sealed class PronunciationsTabTests
         await tab.ImportFromStreamAsync(ms, "dup.json");
         await TestHelpers.FlushAsync();
 
-        var rules = TestHelpers.GetPrivateField<List<JsonObject>>(tab, "_rules");
+        var rules = tab.RulesForTest;
         Assert.Single(rules);
         Assert.Equal("kgX", PronunciationRuleImport.SafeString(rules[0], "Match"));
         Assert.Equal("kgX  →  kilograms", list.ItemsSource?.Cast<object>().First().ToString());
@@ -703,8 +704,8 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var list = TestHelpers.GetPrivateField<ListBox>(tab, "_list");
-        var matchBox = TestHelpers.GetPrivateField<TextBox>(tab, "_match");
+        var list = TestHelpers.FindByName<ListBox>(tab, "Pronunciation rules");
+        var matchBox = TestHelpers.FindByName<TextBox>(tab, "Match: the text to replace");
         matchBox.Focus();
         await TestHelpers.FlushAsync();
         matchBox.CaretIndex = matchBox.Text?.Length ?? 0;
@@ -717,8 +718,8 @@ public sealed class PronunciationsTabTests
         window.Window.MouseUp(pt0, MouseButton.Left, RawInputModifiers.Control);
         await TestHelpers.FlushAsync();
 
-        var rules = TestHelpers.GetPrivateField<List<JsonObject>>(tab, "_rules");
-        var edits = TestHelpers.GetPrivateField<PendingEdits>(tab, "_edits");
+        var rules = tab.RulesForTest;
+        var edits = tab.PendingEditsForTest;
         Assert.Equal(-1, list.SelectedIndex);
         Assert.Equal("kgF", PronunciationRuleImport.SafeString(rules[0], "Match"));
         Assert.True(edits.Touched);
@@ -747,8 +748,8 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var list = TestHelpers.GetPrivateField<ListBox>(tab, "_list");
-        var replaceBox = TestHelpers.GetPrivateField<TextBox>(tab, "_replace");
+        var list = TestHelpers.FindByName<ListBox>(tab, "Pronunciation rules");
+        var replaceBox = TestHelpers.FindByName<TextBox>(tab, "Replace with");
         replaceBox.Focus();
         await TestHelpers.FlushAsync();
         replaceBox.CaretIndex = replaceBox.Text?.Length ?? 0;
@@ -761,8 +762,8 @@ public sealed class PronunciationsTabTests
         window.Window.MouseUp(pt0, MouseButton.Left, RawInputModifiers.Control);
         await TestHelpers.FlushAsync();
 
-        var rules = TestHelpers.GetPrivateField<List<JsonObject>>(tab, "_rules");
-        var edits = TestHelpers.GetPrivateField<PendingEdits>(tab, "_edits");
+        var rules = tab.RulesForTest;
+        var edits = tab.PendingEditsForTest;
         Assert.Equal(-1, list.SelectedIndex);
         Assert.Equal("kilogramsX", PronunciationRuleImport.SafeString(rules[0], "Replace"));
         Assert.True(edits.Touched);
@@ -791,8 +792,8 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var list = TestHelpers.GetPrivateField<ListBox>(tab, "_list");
-        var matchBox = TestHelpers.GetPrivateField<TextBox>(tab, "_match");
+        var list = TestHelpers.FindByName<ListBox>(tab, "Pronunciation rules");
+        var matchBox = TestHelpers.FindByName<TextBox>(tab, "Match: the text to replace");
         matchBox.Focus();
         await TestHelpers.FlushAsync();
         matchBox.CaretIndex = matchBox.Text?.Length ?? 0;
@@ -810,8 +811,8 @@ public sealed class PronunciationsTabTests
         window.Window.MouseUp(pt0, MouseButton.Left, RawInputModifiers.Control);
         await TestHelpers.FlushAsync();
 
-        var rules = TestHelpers.GetPrivateField<List<JsonObject>>(tab, "_rules");
-        var edits = TestHelpers.GetPrivateField<PendingEdits>(tab, "_edits");
+        var rules = tab.RulesForTest;
+        var edits = tab.PendingEditsForTest;
         Assert.Equal(-1, list.SelectedIndex);
         Assert.Equal("kgQ", PronunciationRuleImport.SafeString(rules[0], "Match"));
         Assert.True(edits.Touched);
@@ -841,10 +842,10 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var matchBox = TestHelpers.GetPrivateField<TextBox>(tab, "_match");
-        var enabledAll = TestHelpers.GetPrivateField<CheckBox>(tab, "_enabledAll");
-        var rules = TestHelpers.GetPrivateField<List<JsonObject>>(tab, "_rules");
-        var edits = TestHelpers.GetPrivateField<PendingEdits>(tab, "_edits");
+        var matchBox = TestHelpers.FindByName<TextBox>(tab, "Match: the text to replace");
+        var enabledAll = TestHelpers.FindByName<CheckBox>(tab, "Apply pronunciation rules");
+        var rules = tab.RulesForTest;
+        var edits = tab.PendingEditsForTest;
 
         // 1. Daemon returns null on Revert after committed edit, Add, and _enabledAll toggle
         nextConfigReply = null;
@@ -910,9 +911,9 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var rules = TestHelpers.GetPrivateField<List<JsonObject>>(tab, "_rules");
-        var edits = TestHelpers.GetPrivateField<PendingEdits>(tab, "_edits");
-        Assert.Null(TestHelpers.GetPrivateField<string?>(tab, "_path"));
+        var rules = tab.RulesForTest;
+        var edits = tab.PendingEditsForTest;
+        Assert.Null(tab.LoadedPathForTest);
 
         TestHelpers.Click(TestHelpers.FindButton(tab, "Add"));
         await TestHelpers.FlushAsync();
@@ -947,9 +948,9 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var matchBox = TestHelpers.GetPrivateField<TextBox>(tab, "_match");
-        var rules = TestHelpers.GetPrivateField<List<JsonObject>>(tab, "_rules");
-        var edits = TestHelpers.GetPrivateField<PendingEdits>(tab, "_edits");
+        var matchBox = TestHelpers.FindByName<TextBox>(tab, "Match: the text to replace");
+        var rules = tab.RulesForTest;
+        var edits = tab.PendingEditsForTest;
         matchBox.Text = "kgX";
         await TestHelpers.FlushAsync();
         Assert.True(edits.Touched);
@@ -960,7 +961,7 @@ public sealed class PronunciationsTabTests
 
         Assert.True(edits.Touched);
         Assert.Equal("kgX", PronunciationRuleImport.SafeString(rules[0], "Match"));
-        Assert.Null(TestHelpers.GetPrivateField<string?>(tab, "_path"));
+        Assert.Null(tab.LoadedPathForTest);
     }
 
     [AvaloniaFact]
@@ -993,12 +994,12 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var list = TestHelpers.GetPrivateField<ListBox>(tab, "_list");
-        var matchBox = TestHelpers.GetPrivateField<TextBox>(tab, "_match");
-        var replaceBox = TestHelpers.GetPrivateField<TextBox>(tab, "_replace");
-        var notesBox = TestHelpers.GetPrivateField<TextBox>(tab, "_notes");
-        var rules = TestHelpers.GetPrivateField<List<JsonObject>>(tab, "_rules");
-        var edits = TestHelpers.GetPrivateField<PendingEdits>(tab, "_edits");
+        var list = TestHelpers.FindByName<ListBox>(tab, "Pronunciation rules");
+        var matchBox = TestHelpers.FindByName<TextBox>(tab, "Match: the text to replace");
+        var replaceBox = TestHelpers.FindByName<TextBox>(tab, "Replace with");
+        var notesBox = TestHelpers.FindByName<TextBox>(tab, "Notes");
+        var rules = tab.RulesForTest;
+        var edits = tab.PendingEditsForTest;
 
         slowConfig = true;
         matchBox.Focus();
@@ -1060,9 +1061,9 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var matchBox = TestHelpers.GetPrivateField<TextBox>(tab, "_match");
-        var rules = TestHelpers.GetPrivateField<List<JsonObject>>(tab, "_rules");
-        var edits = TestHelpers.GetPrivateField<PendingEdits>(tab, "_edits");
+        var matchBox = TestHelpers.FindByName<TextBox>(tab, "Match: the text to replace");
+        var rules = tab.RulesForTest;
+        var edits = tab.PendingEditsForTest;
         Assert.Equal("kg", matchBox.Text);
         Assert.False(edits.Touched);
 
@@ -1125,7 +1126,7 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = TestHelpers.FindByName<TextBlock>(tab, "Pronunciations status");
         Assert.Contains("2 rules in ", status.Text);
 
         // Start a slow tab-visit RefreshAsync()
@@ -1179,8 +1180,8 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var matchBox = TestHelpers.GetPrivateField<TextBox>(tab, "_match");
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var matchBox = TestHelpers.FindByName<TextBox>(tab, "Match: the text to replace");
+        var status = TestHelpers.FindByName<TextBlock>(tab, "Pronunciations status");
 
         // Start a slow tab-visit RefreshAsync()
         var visitTcs = new TaskCompletionSource<Response?>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1236,7 +1237,7 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = TestHelpers.FindByName<TextBlock>(tab, "Pronunciations status");
         var reloadTcs = new TaskCompletionSource<Response?>(TaskCreationOptions.RunContinuationsAsynchronously);
         slowReloadTcs = reloadTcs;
 
@@ -1287,7 +1288,7 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = TestHelpers.FindByName<TextBlock>(tab, "Pronunciations status");
         var visitTcs = new TaskCompletionSource<Response?>(TaskCreationOptions.RunContinuationsAsynchronously);
         slowVisitTcs = visitTcs;
         var visitTask = tab.RefreshAsync();
@@ -1349,10 +1350,10 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var matchBox = TestHelpers.GetPrivateField<TextBox>(tab, "_match");
-        var rules = TestHelpers.GetPrivateField<List<JsonObject>>(tab, "_rules");
-        var edits = TestHelpers.GetPrivateField<PendingEdits>(tab, "_edits");
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var matchBox = TestHelpers.FindByName<TextBox>(tab, "Match: the text to replace");
+        var rules = tab.RulesForTest;
+        var edits = tab.PendingEditsForTest;
+        var status = TestHelpers.FindByName<TextBlock>(tab, "Pronunciations status");
 
         matchBox.Text = "kg_dirty";
         await TestHelpers.FlushAsync();
@@ -1411,10 +1412,10 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var matchBox = TestHelpers.GetPrivateField<TextBox>(tab, "_match");
-        var rules = TestHelpers.GetPrivateField<List<JsonObject>>(tab, "_rules");
-        var edits = TestHelpers.GetPrivateField<PendingEdits>(tab, "_edits");
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var matchBox = TestHelpers.FindByName<TextBox>(tab, "Match: the text to replace");
+        var rules = tab.RulesForTest;
+        var edits = tab.PendingEditsForTest;
+        var status = TestHelpers.FindByName<TextBlock>(tab, "Pronunciations status");
 
         matchBox.Text = "kg_dirty";
         await TestHelpers.FlushAsync();
@@ -1484,10 +1485,10 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tabs);
         await TestHelpers.FlushAsync();
 
-        var matchBox = TestHelpers.GetPrivateField<TextBox>(tab, "_match");
-        var rules = TestHelpers.GetPrivateField<List<JsonObject>>(tab, "_rules");
-        var edits = TestHelpers.GetPrivateField<PendingEdits>(tab, "_edits");
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var matchBox = TestHelpers.FindByName<TextBox>(tab, "Match: the text to replace");
+        var rules = tab.RulesForTest;
+        var edits = tab.PendingEditsForTest;
+        var status = TestHelpers.FindByName<TextBlock>(tab, "Pronunciations status");
 
         matchBox.Text = "kg_dirty";
         await TestHelpers.FlushAsync();
@@ -1546,9 +1547,9 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var rules = TestHelpers.GetPrivateField<List<JsonObject>>(tab, "_rules");
-        var edits = TestHelpers.GetPrivateField<PendingEdits>(tab, "_edits");
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var rules = tab.RulesForTest;
+        var edits = tab.PendingEditsForTest;
+        var status = TestHelpers.FindByName<TextBlock>(tab, "Pronunciations status");
 
         using var slowStream = new BlockingReadStream(System.Text.Encoding.UTF8.GetBytes("""
             {
@@ -1600,8 +1601,8 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var rules = TestHelpers.GetPrivateField<List<JsonObject>>(tab, "_rules");
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var rules = tab.RulesForTest;
+        var status = TestHelpers.FindByName<TextBlock>(tab, "Pronunciations status");
 
         using var slowFirst = new BlockingReadStream(System.Text.Encoding.UTF8.GetBytes("""
             {
@@ -1666,7 +1667,7 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = TestHelpers.FindByName<TextBlock>(tab, "Pronunciations status");
         var visitTcs = new TaskCompletionSource<Response?>(TaskCreationOptions.RunContinuationsAsynchronously);
         slowVisitTcs = visitTcs;
         var visitTask = tab.RefreshAsync();
@@ -1706,7 +1707,7 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = TestHelpers.FindByName<TextBlock>(tab, "Pronunciations status");
         using var slowWrite = new BlockingWriteStream();
 
         var exportTask = tab.ExportToStreamAsync(slowWrite, "exported.json");
@@ -1745,8 +1746,8 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var rules = TestHelpers.GetPrivateField<List<JsonObject>>(tab, "_rules");
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var rules = tab.RulesForTest;
+        var status = TestHelpers.FindByName<TextBlock>(tab, "Pronunciations status");
         using var slowWrite = new BlockingWriteStream();
 
         var exportTask = tab.ExportToStreamAsync(slowWrite, "exported.json");
@@ -1794,9 +1795,9 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var matchBox = TestHelpers.GetPrivateField<TextBox>(tab, "_match");
-        var edits = TestHelpers.GetPrivateField<PendingEdits>(tab, "_edits");
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var matchBox = TestHelpers.FindByName<TextBox>(tab, "Match: the text to replace");
+        var edits = tab.PendingEditsForTest;
+        var status = TestHelpers.FindByName<TextBlock>(tab, "Pronunciations status");
 
         matchBox.Text = "kg_dirty";
         await TestHelpers.FlushAsync();
@@ -1853,9 +1854,9 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var matchBox = TestHelpers.GetPrivateField<TextBox>(tab, "_match");
-        var edits = TestHelpers.GetPrivateField<PendingEdits>(tab, "_edits");
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var matchBox = TestHelpers.FindByName<TextBox>(tab, "Match: the text to replace");
+        var edits = tab.PendingEditsForTest;
+        var status = TestHelpers.FindByName<TextBlock>(tab, "Pronunciations status");
 
         matchBox.Text = "kg_dirty";
         await TestHelpers.FlushAsync();
@@ -1901,8 +1902,8 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        Assert.Null(TestHelpers.GetPrivateField<string?>(tab, "_path"));
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        Assert.Null(tab.LoadedPathForTest);
+        var status = TestHelpers.FindByName<TextBlock>(tab, "Pronunciations status");
 
         var visitTcs = new TaskCompletionSource<Response?>(TaskCreationOptions.RunContinuationsAsynchronously);
         slowVisitTcs = visitTcs;
@@ -1951,7 +1952,7 @@ public sealed class PronunciationsTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = TestHelpers.FindByName<TextBlock>(tab, "Pronunciations status");
         var visitTcs = new TaskCompletionSource<Response?>(TaskCreationOptions.RunContinuationsAsynchronously);
         slowVisitTcs = visitTcs;
         var visitTask = tab.RefreshAsync();
@@ -2063,7 +2064,7 @@ public sealed class PronunciationsTabTests
         using var exportMs = new MemoryStream();
         await tab.ExportToStreamAsync(exportMs, "out.json");
 
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = TestHelpers.FindByName<TextBlock>(tab, "Pronunciations status");
         Assert.StartsWith("exported ", status.Text);
 
         openGate.SetException(new IOException("portal read failed"));
@@ -2144,7 +2145,7 @@ public sealed class PronunciationsTabTests
         reloadGate.SetResult(new Response { Ok = true });
         await TestHelpers.FlushAsync();
 
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = TestHelpers.FindByName<TextBlock>(tab, "Pronunciations status");
         Assert.StartsWith("saved.", status.Text);
         Assert.Contains("Rule 1 regex warning", status.Text);
     }
@@ -2156,7 +2157,7 @@ public sealed class PronunciationsTabTests
         // to 0 bytes). Returning early when _statusSeq advances leaves the file empty.
         var client = TestHelpers.CreateFakeClient(_ => new Response { Ok = true });
         var tab = new PronunciationsTab(client);
-        TestHelpers.GetPrivateField<List<JsonObject>>(tab, "_rules").Add(new JsonObject
+        tab.RulesForTest.Add(new JsonObject
         {
             ["Match"] = "Tcl",
             ["Replace"] = "tickle",
@@ -2172,9 +2173,7 @@ public sealed class PronunciationsTabTests
             await Task.Yield();
             ms.SetLength(0);
             // Simulate a concurrent Refresh/status update advancing _statusSeq while OpenWriteAsync awaits.
-            var field = typeof(PronunciationsTab).GetField("_statusSeq",
-                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
-            field.SetValue(tab, (int)field.GetValue(tab)! + 1);
+            tab.AdvanceStatusSequenceForTest();
             return ms;
         }, "pronunciations.json");
 

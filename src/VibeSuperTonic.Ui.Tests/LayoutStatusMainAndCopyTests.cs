@@ -31,7 +31,7 @@ public sealed class LayoutStatusMainAndCopyTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var body = TestHelpers.GetPrivateField<TextBlock>(tab, "_body");
+        var body = tab.BodyForTest;
         Assert.Contains("auto", body.Text);
         Assert.DoesNotContain("0 threads", body.Text);
     }
@@ -61,7 +61,7 @@ public sealed class LayoutStatusMainAndCopyTests
         window.Show();
         await TestHelpers.FlushAsync();
 
-        var connection = TestHelpers.GetPrivateField<TextBlock>(window, "_connection");
+        var connection = window.ConnectionLabelForTest;
         Assert.Equal(TextWrapping.Wrap, connection.TextWrapping);
         Assert.False(connection.Parent is StackPanel sp && sp.Orientation == Orientation.Horizontal);
 
@@ -69,8 +69,8 @@ public sealed class LayoutStatusMainAndCopyTests
         TestHelpers.Click(readBtn);
         await TestHelpers.FlushAsync();
 
-        var reader = TestHelpers.GetPrivateField<ReaderTab>(window, "_reader");
-        var notice = TestHelpers.GetPrivateField<TextBlock>(reader, "_notice");
+        var reader = window.ReaderTabForTest;
+        var notice = reader.NoticeLabelForTest;
         Assert.True(notice.IsVisible);
         Assert.Contains("nothing selected right now", notice.Text);
 
@@ -143,7 +143,7 @@ public sealed class LayoutStatusMainAndCopyTests
         TestHelpers.Click(TestHelpers.FindButton(tab, "Refresh"));
         await TestHelpers.FlushAsync();
 
-        var body = TestHelpers.GetPrivateField<TextBlock>(tab, "_body");
+        var body = tab.BodyForTest;
         Assert.Contains("Speaking", body.Text);
 
         statusGate1.SetResult(null);
@@ -167,7 +167,7 @@ public sealed class LayoutStatusMainAndCopyTests
         window.Show();
         await TestHelpers.FlushAsync();
 
-        var reader = TestHelpers.GetPrivateField<ReaderTab>(window, "_reader");
+        var reader = window.ReaderTabForTest;
         reader.ShowNotice(null);
 
         TestHelpers.Click(TestHelpers.FindButton(window, "Read selection"));
@@ -179,9 +179,9 @@ public sealed class LayoutStatusMainAndCopyTests
         readGate.SetResult(new Response { Ok = false, Error = "stale read error" });
         await TestHelpers.FlushAsync();
 
-        var verbNotice = TestHelpers.GetPrivateField<TextBlock>(window, "_verbNotice");
-        var connection = TestHelpers.GetPrivateField<TextBlock>(window, "_connection");
-        var readerNotice = TestHelpers.GetPrivateField<TextBlock>(reader, "_notice");
+        var verbNotice = window.VerbNoticeLabelForTest;
+        var connection = window.ConnectionLabelForTest;
+        var readerNotice = reader.NoticeLabelForTest;
 
         Assert.False(verbNotice.IsVisible);
         Assert.False(readerNotice.IsVisible);
@@ -213,7 +213,7 @@ public sealed class LayoutStatusMainAndCopyTests
         client.RaiseConnectedChanged(false);
         await TestHelpers.FlushAsync();
 
-        var connection = TestHelpers.GetPrivateField<TextBlock>(window, "_connection");
+        var connection = window.ConnectionLabelForTest;
         Assert.Equal("not connected", connection.Text);
 
         readGate.SetResult(new Response { Ok = true });
@@ -254,8 +254,8 @@ public sealed class LayoutStatusMainAndCopyTests
         tcsConfig.SetResult(new Response { Ok = true, Config = TestHelpers.MakeConfig() });
         await TestHelpers.FlushAsync();
 
-        var reader = TestHelpers.GetPrivateField<ReaderTab>(window, "_reader");
-        var stateBlock = TestHelpers.GetPrivateField<TextBlock>(reader, "_state");
+        var reader = window.ReaderTabForTest;
+        var stateBlock = reader.StateLabelForTest;
         Assert.Equal("speaking", stateBlock.Text);
 
         window.Close();
@@ -275,7 +275,7 @@ public sealed class LayoutStatusMainAndCopyTests
         window.Show();
         await TestHelpers.FlushAsync();
 
-        var reader = TestHelpers.GetPrivateField<ReaderTab>(window, "_reader");
+        var reader = window.ReaderTabForTest;
         reader.ShowNotice(null);
 
         TestHelpers.Click(TestHelpers.FindButton(window, "Read selection"));
@@ -285,14 +285,14 @@ public sealed class LayoutStatusMainAndCopyTests
         client.RaiseSnapshotted(TestHelpers.MakeStatus());
         await TestHelpers.FlushAsync();
 
-        var connection = TestHelpers.GetPrivateField<TextBlock>(window, "_connection");
+        var connection = window.ConnectionLabelForTest;
         Assert.Equal("connected — daemon 0.3.1", connection.Text);
 
         readGate.SetResult(null);
         await TestHelpers.FlushAsync();
 
-        var verbNotice = TestHelpers.GetPrivateField<TextBlock>(window, "_verbNotice");
-        var readerNotice = TestHelpers.GetPrivateField<TextBlock>(reader, "_notice");
+        var verbNotice = window.VerbNoticeLabelForTest;
+        var readerNotice = reader.NoticeLabelForTest;
         Assert.Equal("connected — daemon 0.3.1", connection.Text);
         Assert.False(verbNotice.IsVisible);
         Assert.False(readerNotice.IsVisible);
@@ -320,10 +320,10 @@ public sealed class LayoutStatusMainAndCopyTests
         TestHelpers.Click(TestHelpers.FindButton(window, "Read selection"));
         await TestHelpers.FlushAsync();
 
-        var connection = TestHelpers.GetPrivateField<TextBlock>(window, "_connection");
-        var verbNotice = TestHelpers.GetPrivateField<TextBlock>(window, "_verbNotice");
-        var reader = TestHelpers.GetPrivateField<ReaderTab>(window, "_reader");
-        var readerNotice = TestHelpers.GetPrivateField<TextBlock>(reader, "_notice");
+        var connection = window.ConnectionLabelForTest;
+        var verbNotice = window.VerbNoticeLabelForTest;
+        var reader = window.ReaderTabForTest;
+        var readerNotice = reader.NoticeLabelForTest;
 
         Assert.Equal("No daemon is running.", connection.Text);
         Assert.True(verbNotice.IsVisible);
@@ -394,7 +394,7 @@ public sealed class LayoutStatusMainAndCopyTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var body = TestHelpers.GetPrivateField<TextBlock>(tab, "_body");
+        var body = tab.BodyForTest;
         Assert.Contains("2026-12-30", body.Text);
         Assert.Contains("cuda", body.Text);
         Assert.Contains("4 threads", body.Text);
@@ -435,15 +435,12 @@ public sealed class LayoutStatusMainAndCopyTests
         client.RaiseSnapshotted(TestHelpers.MakeStatus(voice: "bluetts:adam"));
         await TestHelpers.FlushAsync();
 
-        var banner = TestHelpers.GetPrivateField<InstallBanner>(window, "_banner");
+        var banner = window.BannerForTest;
         Assert.True(banner.IsVisible);
 
         cleared = true;
-        var tune = TestHelpers.GetPrivateField<TuneTab>(window, "_tune");
-        var evtField = typeof(TuneTab).GetField("BenchmarkCompleted",
-            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
-        Assert.NotNull(evtField);
-        ((Action?)evtField!.GetValue(tune))?.Invoke();
+        var tune = window.TuneTabForTest;
+        tune.NotifyBenchmarkCompletedForTest();
         await TestHelpers.FlushAsync();
 
         Assert.False(banner.IsVisible);
@@ -459,14 +456,12 @@ public sealed class LayoutStatusMainAndCopyTests
         {
             TestHelpers.Click(TestHelpers.FindButton(bar, "Start it now"));
             TestHelpers.FlushUi();
-            var timer = TestHelpers.GetPrivateField<Avalonia.Threading.DispatcherTimer?>(bar, "_startTimer");
-            Assert.NotNull(timer);
-            Assert.True(timer!.IsEnabled);
+            Assert.True(bar.HasStartTimer);
+            Assert.True(bar.HasActiveStartTimer);
         }
 
         // HostInWindow.Dispose() closed the window and detached the bar.
-        var afterDetach = TestHelpers.GetPrivateField<Avalonia.Threading.DispatcherTimer?>(bar, "_startTimer");
-        Assert.Null(afterDetach);
+        Assert.False(bar.HasStartTimer);
     }
 
     [AvaloniaFact]
@@ -476,17 +471,11 @@ public sealed class LayoutStatusMainAndCopyTests
         var window = new MainWindow(client);
         window.Show();
 
-        var field = typeof(MainWindow).GetField("_openFallbackTimer",
-            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
-        Assert.NotNull(field);
-
-        var beforeClose = field!.GetValue(window) as Avalonia.Threading.DispatcherTimer;
-        Assert.NotNull(beforeClose);
-        Assert.True(beforeClose!.IsEnabled);
+        Assert.True(window.HasOpenFallbackTimer);
+        Assert.True(window.HasActiveOpenFallbackTimer);
 
         window.Close();
-        Assert.False(beforeClose.IsEnabled);
-        var afterClose = field.GetValue(window) as Avalonia.Threading.DispatcherTimer;
-        Assert.Null(afterClose);
+        Assert.False(window.HasActiveOpenFallbackTimer);
+        Assert.False(window.HasOpenFallbackTimer);
     }
 }

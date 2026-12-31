@@ -46,10 +46,10 @@ public sealed class ExportTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var voiceBox = TestHelpers.GetPrivateField<ComboBox>(tab, "_voice");
+        var voiceBox = TestHelpers.FindByName<ComboBox>(tab, "Voice");
         voiceBox.SelectedItem = "piper:en_US-lessac-medium";
 
-        var textBox = TestHelpers.GetPrivateField<TextBox>(tab, "_text");
+        var textBox = TestHelpers.FindByName<TextBox>(tab, "Text to export");
         textBox.Text = "Speak with the chosen voice";
 
         var readBtn = TestHelpers.FindButton(tab, "Read");
@@ -72,7 +72,7 @@ public sealed class ExportTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var textBox = TestHelpers.GetPrivateField<TextBox>(tab, "_text");
+        var textBox = TestHelpers.FindByName<TextBox>(tab, "Text to export");
         textBox.Text = "Preview this text";
 
         var previewBtn = TestHelpers.FindButton(tab, "Preview");
@@ -92,18 +92,18 @@ public sealed class ExportTabTests
         var tab = new ExportTab(client, reader);
         using var window = TestHelpers.HostInWindow(tab);
 
-        TestHelpers.InvokePrivateMethod(tab, "SetBusy", true);
+        tab.SetBusyForTest(true);
 
         Assert.False(TestHelpers.FindButton(tab, "Load text file…").IsEnabled);
         Assert.False(TestHelpers.FindButton(tab, "Use the last text read").IsEnabled);
         Assert.False(TestHelpers.FindButton(tab, "Read").IsEnabled);
-        Assert.False(TestHelpers.GetPrivateField<ComboBox>(tab, "_voice").IsEnabled);
-        Assert.False(TestHelpers.GetPrivateField<ComboBox>(tab, "_format").IsEnabled);
-        Assert.False(TestHelpers.GetPrivateField<ComboBox>(tab, "_bitrate").IsEnabled);
-        Assert.False(TestHelpers.GetPrivateField<Button>(tab, "_export").IsEnabled);
-        Assert.False(TestHelpers.GetPrivateField<Button>(tab, "_preview").IsEnabled);
-        Assert.False(TestHelpers.GetPrivateField<TextBox>(tab, "_text").IsEnabled);
-        Assert.True(TestHelpers.GetPrivateField<Button>(tab, "_cancel").IsEnabled);
+        Assert.False(TestHelpers.FindByName<ComboBox>(tab, "Voice").IsEnabled);
+        Assert.False(TestHelpers.FindByName<ComboBox>(tab, "Output format").IsEnabled);
+        Assert.False(TestHelpers.FindByName<ComboBox>(tab, "Bitrate").IsEnabled);
+        Assert.False(TestHelpers.FindByName<Button>(tab, "Export audio").IsEnabled);
+        Assert.False(TestHelpers.FindByName<Button>(tab, "Preview audio").IsEnabled);
+        Assert.False(TestHelpers.FindByName<TextBox>(tab, "Text to export").IsEnabled);
+        Assert.True(TestHelpers.FindByName<Button>(tab, "Cancel export").IsEnabled);
     }
 
     [AvaloniaFact]
@@ -112,9 +112,10 @@ public sealed class ExportTabTests
         var client = TestHelpers.CreateFakeClient(_ => new Response { Ok = true });
         var reader = new ReaderTab(client);
         var tab = new ExportTab(client, reader);
+        using var window = TestHelpers.HostInWindow(tab);
 
-        var bitrate = TestHelpers.GetPrivateField<ComboBox>(tab, "_bitrate");
-        var bitrateLabel = TestHelpers.GetPrivateField<TextBlock>(tab, "_bitrateLabel");
+        var bitrate = TestHelpers.FindByName<ComboBox>(tab, "Bitrate");
+        var bitrateLabel = TestHelpers.FindByName<TextBlock>(tab, "Bitrate label");
         Assert.False(bitrate.IsVisible);
         Assert.False(bitrateLabel.IsVisible);
     }
@@ -129,15 +130,15 @@ public sealed class ExportTabTests
 
         Control[] controls =
         [
-            TestHelpers.GetPrivateField<TextBox>(tab, "_text"),
-            TestHelpers.GetPrivateField<ComboBox>(tab, "_voice"),
-            TestHelpers.GetPrivateField<ComboBox>(tab, "_format"),
-            TestHelpers.GetPrivateField<ComboBox>(tab, "_bitrate"),
-            TestHelpers.GetPrivateField<TextBlock>(tab, "_status"),
-            TestHelpers.GetPrivateField<Button>(tab, "_export"),
-            TestHelpers.GetPrivateField<Button>(tab, "_cancel"),
-            TestHelpers.GetPrivateField<Button>(tab, "_preview"),
-            TestHelpers.GetPrivateField<Button>(tab, "_stopPreview"),
+            TestHelpers.FindByName<TextBox>(tab, "Text to export"),
+            TestHelpers.FindByName<ComboBox>(tab, "Voice"),
+            TestHelpers.FindByName<ComboBox>(tab, "Output format"),
+            TestHelpers.FindByName<ComboBox>(tab, "Bitrate"),
+            TestHelpers.FindByName<TextBlock>(tab, "Export status"),
+            TestHelpers.FindByName<Button>(tab, "Export audio"),
+            TestHelpers.FindByName<Button>(tab, "Cancel export"),
+            TestHelpers.FindByName<Button>(tab, "Preview audio"),
+            TestHelpers.FindByName<Button>(tab, "Stop preview"),
             TestHelpers.FindButton(tab, "Load text file…"),
             TestHelpers.FindButton(tab, "Use the last text read"),
             TestHelpers.FindButton(tab, "Read"),
@@ -166,8 +167,8 @@ public sealed class ExportTabTests
         var file = FakeStorageFileProxy.Create("large-utf8.txt", combined);
         await tab.LoadFromFileAsync(file);
 
-        var textBox = TestHelpers.GetPrivateField<TextBox>(tab, "_text");
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var textBox = TestHelpers.FindByName<TextBox>(tab, "Text to export");
+        var status = TestHelpers.FindByName<TextBlock>(tab, "Export status");
         Assert.Equal(content, textBox.Text);
         Assert.Equal($"Loaded large-utf8.txt ({content.Length:N0} characters).", status.Text);
     }
@@ -180,8 +181,8 @@ public sealed class ExportTabTests
         var tab = new ExportTab(client, reader);
         using var window = TestHelpers.HostInWindow(tab);
 
-        var textBox = TestHelpers.GetPrivateField<TextBox>(tab, "_text");
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var textBox = TestHelpers.FindByName<TextBox>(tab, "Text to export");
+        var status = TestHelpers.FindByName<TextBlock>(tab, "Export status");
         textBox.Text = "existing text";
 
         byte[] oversized = Enumerable.Repeat((byte)'a', (5 * 1024 * 1024) + 128).ToArray();
@@ -204,8 +205,8 @@ public sealed class ExportTabTests
         var tab = new ExportTab(client, reader);
         using var window = TestHelpers.HostInWindow(tab);
 
-        var textBox = TestHelpers.GetPrivateField<TextBox>(tab, "_text");
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var textBox = TestHelpers.FindByName<TextBox>(tab, "Text to export");
+        var status = TestHelpers.FindByName<TextBlock>(tab, "Export status");
         textBox.Text = "existing text";
 
         // 3-byte UTF-8 BOM + (5 MB - 2) ASCII bytes = 5,242,881 raw bytes (> 5 MB), 5,242,878 chars
@@ -246,8 +247,8 @@ public sealed class ExportTabTests
         var tab = new ExportTab(client, reader);
         using var window = TestHelpers.HostInWindow(tab);
 
-        var textBox = TestHelpers.GetPrivateField<TextBox>(tab, "_text");
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var textBox = TestHelpers.FindByName<TextBox>(tab, "Text to export");
+        var status = TestHelpers.FindByName<TextBlock>(tab, "Export status");
         textBox.Text = "preserve me";
 
         var failingFile = FakeStorageFileProxy.Create(
@@ -285,8 +286,8 @@ public sealed class ExportTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var textBox = TestHelpers.GetPrivateField<TextBox>(tab, "_text");
-        var exportBtn = TestHelpers.GetPrivateField<Button>(tab, "_export");
+        var textBox = TestHelpers.FindByName<TextBox>(tab, "Text to export");
+        var exportBtn = TestHelpers.FindByName<Button>(tab, "Export audio");
         textBox.Text = "Hello";
 
         TestHelpers.Click(exportBtn);
@@ -329,8 +330,8 @@ public sealed class ExportTabTests
         readGate.SetResult();
         await slowTask;
 
-        var textBox = TestHelpers.GetPrivateField<TextBox>(tab, "_text");
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var textBox = TestHelpers.FindByName<TextBox>(tab, "Text to export");
+        var status = TestHelpers.FindByName<TextBlock>(tab, "Export status");
         Assert.Equal("NEW TEXT", textBox.Text);
         Assert.Equal("Loaded new.txt (8 characters).", status.Text);
     }
@@ -405,7 +406,7 @@ public sealed class ExportTabTests
         });
         await TestHelpers.FlushAsync();
 
-        var voiceBox = TestHelpers.GetPrivateField<ComboBox>(tab, "_voice");
+        var voiceBox = TestHelpers.FindByName<ComboBox>(tab, "Voice");
         var items = Assert.IsAssignableFrom<IEnumerable<string>>(voiceBox.ItemsSource).ToList();
         Assert.Contains("piper:en_US-lessac-medium", items);
     }
@@ -424,7 +425,7 @@ public sealed class ExportTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var textBox = TestHelpers.GetPrivateField<TextBox>(tab, "_text");
+        var textBox = TestHelpers.FindByName<TextBox>(tab, "Text to export");
         textBox.Text = "Preview me";
 
         TestHelpers.Click(TestHelpers.FindButton(tab, "Preview"));
@@ -433,7 +434,7 @@ public sealed class ExportTabTests
         TestHelpers.Click(TestHelpers.FindButton(tab, "Use the last text read"));
         await TestHelpers.FlushAsync();
 
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = TestHelpers.FindByName<TextBlock>(tab, "Export status");
         Assert.Equal("Nothing has been read in this window yet.", status.Text);
 
         seekGate.SetResult(new Response { Ok = false, Error = "stale preview" });
@@ -513,11 +514,11 @@ public sealed class ExportTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        TestHelpers.GetPrivateField<TextBox>(tab, "_text").Text = "Export this audio.";
-        var exportBtn = TestHelpers.GetPrivateField<Button>(tab, "_export");
-        var cancelBtn = TestHelpers.GetPrivateField<Button>(tab, "_cancel");
-        var progress = TestHelpers.GetPrivateField<ProgressBar>(tab, "_progress");
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        TestHelpers.FindByName<TextBox>(tab, "Text to export").Text = "Export this audio.";
+        var exportBtn = TestHelpers.FindByName<Button>(tab, "Export audio");
+        var cancelBtn = TestHelpers.FindByName<Button>(tab, "Cancel export");
+        var progress = TestHelpers.FindByName<ProgressBar>(tab, "Export progress");
+        var status = TestHelpers.FindByName<TextBlock>(tab, "Export status");
 
         await tab.ExportAsync();
         await TestHelpers.FlushAsync();
@@ -572,11 +573,11 @@ public sealed class ExportTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        TestHelpers.GetPrivateField<TextBox>(tab, "_text").Text = "Cancel this audio.";
-        var exportBtn = TestHelpers.GetPrivateField<Button>(tab, "_export");
-        var cancelBtn = TestHelpers.GetPrivateField<Button>(tab, "_cancel");
-        var progress = TestHelpers.GetPrivateField<ProgressBar>(tab, "_progress");
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        TestHelpers.FindByName<TextBox>(tab, "Text to export").Text = "Cancel this audio.";
+        var exportBtn = TestHelpers.FindByName<Button>(tab, "Export audio");
+        var cancelBtn = TestHelpers.FindByName<Button>(tab, "Cancel export");
+        var progress = TestHelpers.FindByName<ProgressBar>(tab, "Export progress");
+        var status = TestHelpers.FindByName<TextBlock>(tab, "Export status");
 
         var exportTask = tab.ExportAsync();
         await firstChunkSent.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -614,8 +615,8 @@ public sealed class ExportTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var textBox = TestHelpers.GetPrivateField<TextBox>(tab, "_text");
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var textBox = TestHelpers.FindByName<TextBox>(tab, "Text to export");
+        var status = TestHelpers.FindByName<TextBlock>(tab, "Export status");
         textBox.Text = "Current text";
 
         var readGate = new TaskCompletionSource();
@@ -652,7 +653,7 @@ public sealed class ExportTabTests
         {
             await TestHelpers.FlushAsync();
 
-            var tabs = TestHelpers.GetPrivateField<TabControl>(window, "_tabs");
+            var tabs = window.TabsForTest;
             int exportIdx = -1;
             for (int i = 0; i < tabs.ItemCount; i++)
             {
@@ -668,11 +669,11 @@ public sealed class ExportTabTests
             await TestHelpers.FlushAsync(8);
 
             var tab = Assert.IsType<ExportTab>(((TabItem)tabs.Items[exportIdx]!).Content);
-            var engineFilter = TestHelpers.GetPrivateField<ComboBox>(tab, "_engineFilter");
-            var voice = TestHelpers.GetPrivateField<ComboBox>(tab, "_voice");
-            var format = TestHelpers.GetPrivateField<ComboBox>(tab, "_format");
-            var bitrateLabel = TestHelpers.GetPrivateField<TextBlock>(tab, "_bitrateLabel");
-            var bitrate = TestHelpers.GetPrivateField<ComboBox>(tab, "_bitrate");
+            var engineFilter = TestHelpers.FindByName<ComboBox>(tab, "Filter voices by engine");
+            var voice = TestHelpers.FindByName<ComboBox>(tab, "Voice");
+            var format = TestHelpers.FindByName<ComboBox>(tab, "Output format");
+            var bitrateLabel = TestHelpers.FindByName<TextBlock>(tab, "Bitrate label");
+            var bitrate = TestHelpers.FindByName<ComboBox>(tab, "Bitrate");
 
             void AssertFitsInWindow(Avalonia.Visual control, string name)
             {
@@ -724,17 +725,17 @@ public sealed class ExportTabTests
 
         // Wait up to 3s for ffmpeg detection to finish while Voices RPC stays unresolved.
         var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(3);
-        while (TestHelpers.GetPrivateField<FfmpegTools?>(tab, "_ffmpeg") is null && DateTime.UtcNow < deadline)
+        while (tab.DetectedFfmpegForTest is null && DateTime.UtcNow < deadline)
         {
             await TestHelpers.FlushAsync(2);
             await Task.Delay(20);
         }
 
-        Assert.NotNull(TestHelpers.GetPrivateField<FfmpegTools?>(tab, "_ffmpeg"));
-        var format = TestHelpers.GetPrivateField<ComboBox>(tab, "_format");
+        Assert.NotNull(tab.DetectedFfmpegForTest);
+        var format = TestHelpers.FindByName<ComboBox>(tab, "Output format");
         format.SelectedItem = ExportFormat.Mp3;
         await TestHelpers.FlushAsync(2);
-        var formatNote = TestHelpers.GetPrivateField<TextBlock>(tab, "_formatNote");
+        var formatNote = TestHelpers.FindByName<TextBlock>(tab, "Format availability note");
         Assert.Equal("", formatNote.Text);
 
         voicesGate.SetResult(new Response { Ok = true });
@@ -799,19 +800,19 @@ public sealed class ExportTabTests
         using var window = TestHelpers.HostInWindow(tab);
 
         var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
-        while (TestHelpers.GetPrivateField<FfmpegTools?>(tab, "_ffmpeg") is null && DateTime.UtcNow < deadline)
+        while (tab.DetectedFfmpegForTest is null && DateTime.UtcNow < deadline)
         {
             await TestHelpers.FlushAsync(2);
             await Task.Delay(20);
         }
-        Assert.NotNull(TestHelpers.GetPrivateField<FfmpegTools?>(tab, "_ffmpeg"));
+        Assert.NotNull(tab.DetectedFfmpegForTest);
 
-        var formatBox = TestHelpers.GetPrivateField<ComboBox>(tab, "_format");
-        var bitrateBox = TestHelpers.GetPrivateField<ComboBox>(tab, "_bitrate");
-        var bitrateLabel = TestHelpers.GetPrivateField<TextBlock>(tab, "_bitrateLabel");
-        var formatNote = TestHelpers.GetPrivateField<TextBlock>(tab, "_formatNote");
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
-        TestHelpers.GetPrivateField<TextBox>(tab, "_text").Text = "Export in multiple formats.";
+        var formatBox = TestHelpers.FindByName<ComboBox>(tab, "Output format");
+        var bitrateBox = TestHelpers.FindByName<ComboBox>(tab, "Bitrate");
+        var bitrateLabel = TestHelpers.FindByName<TextBlock>(tab, "Bitrate label");
+        var formatNote = TestHelpers.FindByName<TextBlock>(tab, "Format availability note");
+        var status = TestHelpers.FindByName<TextBlock>(tab, "Export status");
+        TestHelpers.FindByName<TextBox>(tab, "Text to export").Text = "Export in multiple formats.";
 
         foreach (var fmt in new[] { ExportFormat.Mp3, ExportFormat.Aac, ExportFormat.Flac })
         {
@@ -898,8 +899,8 @@ public sealed class ExportTabTests
         Assert.True(probeStarted.Wait(TimeSpan.FromSeconds(5)));
 
         // Select MP3 and click Export while detection is still running.
-        TestHelpers.GetPrivateField<TextBox>(tab, "_text").Text = "Export while ffmpeg probe runs.";
-        TestHelpers.GetPrivateField<ComboBox>(tab, "_format").SelectedItem = ExportFormat.Mp3;
+        TestHelpers.FindByName<TextBox>(tab, "Text to export").Text = "Export while ffmpeg probe runs.";
+        TestHelpers.FindByName<ComboBox>(tab, "Output format").SelectedItem = ExportFormat.Mp3;
         await TestHelpers.FlushAsync(2);
 
         var exportTask = tab.ExportAsync();
@@ -908,7 +909,7 @@ public sealed class ExportTabTests
         await exportTask.WaitAsync(TimeSpan.FromSeconds(5));
         await TestHelpers.FlushAsync(2);
 
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = TestHelpers.FindByName<TextBlock>(tab, "Export status");
         Assert.Equal($"Saved {outPath}", status.Text);
         Assert.True(File.Exists(outPath));
         Assert.True(new FileInfo(outPath).Length > RenderWav.HeaderBytes);
@@ -921,17 +922,18 @@ public sealed class ExportTabTests
         var reader = new ReaderTab(client);
         var tab = new ExportTab(client, reader);
 
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        TextBlock status;
         using (var scope = TestHelpers.HostInWindow(tab))
         {
             await TestHelpers.FlushAsync();
+            status = TestHelpers.FindByName<TextBlock>(tab, "Export status");
             // Put reader into Speaking and attempt Export so ExportBusyGate.Waiting becomes true.
             reader.Apply(new VibeSuperTonic.Core.Session.SessionEvent
             {
                 Kind = VibeSuperTonic.Core.Session.SessionEventKind.StateChanged,
                 State = VibeSuperTonic.Core.Session.SpeechState.Speaking,
             });
-            TestHelpers.GetPrivateField<TextBox>(tab, "_text").Text = "Busy text";
+            TestHelpers.FindByName<TextBox>(tab, "Text to export").Text = "Busy text";
             await tab.ExportAsync();
         }
 
@@ -945,10 +947,7 @@ public sealed class ExportTabTests
         });
         Assert.Equal("detached-marker", status.Text);
 
-        var evtDelegate = typeof(ReaderTab)
-            .GetField("StateChanged", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
-            ?.GetValue(reader) as Delegate;
-        Assert.Null(evtDelegate);
+        Assert.False(reader.HasStateChangedSubscribers);
     }
 
     [Fact]

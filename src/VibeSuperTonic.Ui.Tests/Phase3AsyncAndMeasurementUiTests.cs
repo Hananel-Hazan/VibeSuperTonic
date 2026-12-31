@@ -151,7 +151,7 @@ public sealed class Phase3AsyncAndMeasurementUiTests
 
         var firstRun = TestHelpers.Descendants<FirstRunView>(window).FirstOrDefault();
         Assert.NotNull(firstRun);
-        Assert.Same(client, TestHelpers.GetPrivateField<DaemonClient?>(firstRun!, "_client"));
+        Assert.Same(client, firstRun!.ClientForTest);
         window.Close();
     }
 
@@ -177,7 +177,7 @@ public sealed class Phase3AsyncAndMeasurementUiTests
         using var scope = TestHelpers.HostInWindow(tab, width: 760, height: 600);
         await TestHelpers.FlushAsync(6);
 
-        var body = TestHelpers.GetPrivateField<SelectableTextBlock>(tab, "_body");
+        var body = tab.BodyForTest;
         Assert.IsAssignableFrom<TextBlock>(body);
         Assert.Contains("kokoro:af_heart", body.Text ?? "");
 
@@ -391,17 +391,17 @@ public sealed class Phase3AsyncAndMeasurementUiTests
         using var scope = TestHelpers.HostInWindow(tab, width: 820, height: 680);
         await TestHelpers.FlushAsync(6);
 
-        var installed = TestHelpers.GetPrivateField<StackPanel>(tab, "_installed");
+        var installed = tab.InstalledPanelForTest;
         var installedTexts = string.Join("\n", TestHelpers.Descendants<TextBlock>(installed).Select(t => t.Text ?? ""));
         Assert.Contains("Measured (cpu, 4 threads, 110 ms, 0.25x RTF)", installedTexts);
         Assert.Contains("Needs measurement", installedTexts);
 
-        var availableList = TestHelpers.GetPrivateField<ItemsControl>(tab, "_availableList");
+        var availableList = tab.AvailableListForTest;
         Assert.Equal(440, availableList.MaxHeight);
         Assert.IsType<VirtualizingStackPanel>(availableList.ItemsPanelRoot);
 
         // Typing into _search does not filter before the 150 ms debounce window elapses
-        var search = TestHelpers.GetPrivateField<TextBox>(tab, "_search");
+        var search = tab.SearchBoxForTest;
         search.Text = "thorsten";
         await TestHelpers.FlushAsync();
         Assert.Contains(TestHelpers.Descendants<TextBlock>(availableList), t => t.Text == "piper:en_US-joe-medium");
@@ -436,8 +436,8 @@ public sealed class Phase3AsyncAndMeasurementUiTests
         using var scope = TestHelpers.HostInWindow(tab, width: 780, height: 680);
         await TestHelpers.FlushAsync(6);
 
-        var preview = TestHelpers.GetPrivateField<TextBlock>(tab, "_preview");
-        var sample = TestHelpers.GetPrivateField<TextBox>(tab, "_sample");
+        var preview = TestHelpers.FindByName<TextBlock>(tab, "Pronunciation preview output");
+        var sample = TestHelpers.FindByName<TextBox>(tab, "Sample text to preview the rules on");
         Assert.Equal("Dr. Tcl weighs 40 kilograms, i.e. not much.", preview.Text);
 
         // Typing into sample does not recompute synchronously before 150 ms

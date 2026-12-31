@@ -92,6 +92,8 @@ public sealed class DiagnosticsPanel : UserControl
         DetachedFromVisualTree += (_, _) => _timer.Stop();
     }
 
+    internal SelectableTextBlock BodyForTest => _body;
+
     internal async Task CopyDiagnosticsAsync()
     {
         string text = _body.Text ?? "";

@@ -60,11 +60,11 @@ public sealed class Stage4BlueTtsUiTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var actions = TestHelpers.GetPrivateField<Panel>(tab, "_blueTtsActions");
+        var actions = tab.BlueTtsActionsForTest;
         Assert.True(actions.IsVisible);
 
         // 1. Click "Install BlueTTS Hebrew (RenikudPlus, 297 MB)"
-        var heBtn = TestHelpers.GetPrivateField<Button>(tab, "_installBlueTtsHebrew");
+        var heBtn = tab.InstallBlueTtsHebrewButtonForTest;
         Assert.True(heBtn.IsVisible);
         heBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         await TestHelpers.FlushAsync();
@@ -73,7 +73,7 @@ public sealed class Stage4BlueTtsUiTests
         Assert.True(installHeReq.AcceptLicence);
 
         // 2. Click "Clone Voice (BlueTTS)…"
-        var cloneBtn = TestHelpers.GetPrivateField<Button>(tab, "_cloneBlueTtsVoice");
+        var cloneBtn = tab.CloneBlueTtsVoiceButtonForTest;
         Assert.True(cloneBtn.IsVisible);
         cloneBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         await TestHelpers.FlushAsync();
@@ -84,7 +84,7 @@ public sealed class Stage4BlueTtsUiTests
         Assert.True(cloneReq.AcceptLicence);
 
         // 3. M9: Sample button on BlueTTS row sends Language matching the sample sentence!
-        var installedPanel = TestHelpers.GetPrivateField<StackPanel>(tab, "_installed");
+        var installedPanel = tab.InstalledPanelForTest;
         var sampleBtn = TestHelpers.Descendants<Button>(installedPanel).Single(b => b.Content?.ToString() == "Sample");
         sampleBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         await TestHelpers.FlushAsync();
@@ -166,13 +166,13 @@ public sealed class Stage4BlueTtsUiTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var engineFilter = TestHelpers.GetPrivateField<ComboBox>(tab, "_engineFilter");
-        var language = TestHelpers.GetPrivateField<ComboBox>(tab, "_language");
-        var quality = TestHelpers.GetPrivateField<ComboBox>(tab, "_quality");
-        var available = TestHelpers.GetPrivateField<ItemsControl>(tab, "_availableList");
-        var installed = TestHelpers.GetPrivateField<StackPanel>(tab, "_installed");
-        var packStatus = TestHelpers.GetPrivateField<TextBlock>(tab, "_blueTtsPackStatus");
-        var cloneBtn = TestHelpers.GetPrivateField<Button>(tab, "_cloneBlueTtsVoice");
+        var engineFilter = tab.EngineFilterForTest;
+        var language = tab.LanguageFilterForTest;
+        var quality = tab.QualityFilterForTest;
+        var available = tab.AvailableListForTest;
+        var installed = tab.InstalledPanelForTest;
+        var packStatus = tab.BlueTtsPackStatusForTest;
+        var cloneBtn = tab.CloneBlueTtsVoiceButtonForTest;
 
         // Hebrew pack installed without any BlueTTS voice must explain the next step clearly.
         Assert.False(cloneBtn.IsEnabled);

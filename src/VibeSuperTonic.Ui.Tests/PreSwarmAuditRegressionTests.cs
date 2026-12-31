@@ -58,7 +58,7 @@ public sealed class PreSwarmAuditRegressionTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var body = TestHelpers.GetPrivateField<TextBlock>(tab, "_body");
+        var body = tab.BodyForTest;
         Assert.Contains("rate curve not yet measured", body.Text!);
     }
 
@@ -110,7 +110,7 @@ public sealed class PreSwarmAuditRegressionTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var body = TestHelpers.GetPrivateField<TextBlock>(tab, "_body");
+        var body = tab.BodyForTest;
         Assert.Contains("44100 Hz", body.Text!);
     }
 
@@ -155,7 +155,7 @@ public sealed class PreSwarmAuditRegressionTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var body = TestHelpers.GetPrivateField<TextBlock>(tab, "_body");
+        var body = tab.BodyForTest;
         Assert.DoesNotContain("16000 Hz", body.Text!);
         Assert.Contains("unknown", body.Text!);
     }

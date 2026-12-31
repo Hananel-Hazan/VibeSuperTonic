@@ -102,14 +102,14 @@ public sealed class AuditRegressionTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var fields = TestHelpers.GetPrivateField<Dictionary<string, TextBox>>(tab, "_fields");
+        var fields = tab.FieldsForTest;
         fields["TotalStep"].Text = "8.5";
         await TestHelpers.FlushAsync();
 
         TestHelpers.Click(TestHelpers.FindButton(tab, "Save"));
         await TestHelpers.FlushAsync();
 
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = tab.LayoutForTest.Status;
         Assert.Contains("whole number", status.Text ?? "", StringComparison.OrdinalIgnoreCase);
 
         var onDisk = SettingsFile.Read(tmp.File("settings.json"));

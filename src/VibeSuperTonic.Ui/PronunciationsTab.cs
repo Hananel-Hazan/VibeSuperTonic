@@ -76,7 +76,8 @@ public sealed class PronunciationsTab : UserControl
         PronunciationsRuleEditor.ConfigureEllipsisTemplate(_ruleLanguage);
         PronunciationsRuleEditor.ConfigureEllipsisTemplate(_previewLanguage);
         PronunciationsRuleEditor.SetAutomationNames(
-            _list, _languageFilter, _match, _replace, _notes, _ruleLanguage, _sample, _previewLanguage);
+            _list, _languageFilter, _match, _replace, _notes, _ruleLanguage, _sample, _previewLanguage,
+            _enabledAll, _ruleEnabled, _preview, _status);
 
         _list.ItemsSource = _listLabels;
         _list.SelectionChanged += (_, _) =>
@@ -142,6 +143,13 @@ public sealed class PronunciationsTab : UserControl
     }
 
     public Task RefreshAsync() => RefreshAsync(force: false);
+
+    internal List<JsonObject> RulesForTest => _rules;
+    internal PendingEdits PendingEditsForTest => _edits;
+    internal bool IsLoadingForTest => _loading;
+    internal bool IsRebuildingForTest => _rebuilding;
+    internal string? LoadedPathForTest => _path;
+    internal void AdvanceStatusSequenceForTest() => _statusSeq++;
 
     internal void FlushPreviewDebounceForTest()
     {

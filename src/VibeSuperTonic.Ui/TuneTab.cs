@@ -516,6 +516,14 @@ public sealed class TuneTab : UserControl
         return _vm.Gate.CurrentSequence == beforeSeq + 1;
     }
 
+    internal TuneLayoutControls LayoutForTest => _layout;
+    internal Dictionary<string, TextBox> FieldsForTest => _fields;
+    internal ScopedFields StateForTest => _state;
+    internal bool TogglesTouchedForTest => _togglesTouched;
+    internal bool VoiceTouchedForTest => _voiceTouched;
+    internal bool IsLoadingForTest => _loading;
+    internal void NotifyBenchmarkCompletedForTest() => BenchmarkCompleted?.Invoke();
+
     internal event Action? BenchmarkCompleted;
     internal Task RunBenchmarkAsync() => BenchmarkAsync(force: false);
 

@@ -1,4 +1,5 @@
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Media;
@@ -29,6 +30,8 @@ internal sealed class EngineOfflineBar : Border
 
     internal EngineOfflineBar(Func<string?> start)
     {
+        AutomationProperties.SetName(_message, "Engine offline notice");
+        AutomationProperties.SetName(_start, "Start engine now");
         _start.Click += (_, _) =>
         {
             StopTimer();
@@ -60,6 +63,11 @@ internal sealed class EngineOfflineBar : Border
 
         DetachedFromVisualTree += (_, _) => StopTimer();
     }
+
+    internal bool HasStartTimer => _startTimer is not null;
+    internal bool HasActiveStartTimer => _startTimer is { IsEnabled: true };
+    internal TextBlock MessageLabelForTest => _message;
+    internal Button StartButtonForTest => _start;
 
     internal void Show(bool offline)
     {

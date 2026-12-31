@@ -46,6 +46,13 @@ public sealed class ReaderTab : UserControl
     public string Document => _document;
     public string ProgressText => _progress.Text ?? "";
     internal Func<Task<string?>>? ReadClipboardTextAsync { get; set; }
+    internal bool HasStateChangedSubscribers => StateChanged is not null;
+    internal int CaretActiveForTest => _caretActive;
+    internal int SliceStartForTest => _sliceStart;
+    internal SelectableTextBlock TextViewForTest => _text;
+    internal TextBlock NoticeLabelForTest => _notice;
+    internal TextBlock StateLabelForTest => _state;
+    internal ListBox HistoryListForTest => _history;
 
     private string _document = "";
     private List<int> _sentenceStarts = [];

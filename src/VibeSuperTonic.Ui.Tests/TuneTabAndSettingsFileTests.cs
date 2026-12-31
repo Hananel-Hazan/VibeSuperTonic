@@ -78,15 +78,15 @@ public sealed class TuneTabAndSettingsFileTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var autoCopy = TestHelpers.GetPrivateField<CheckBox>(tab, "_autoCopy");
+        var autoCopy = tab.LayoutForTest.AutoCopy;
         autoCopy.IsChecked = true;
-        Assert.True(TestHelpers.GetPrivateField<bool>(tab, "_togglesTouched"));
+        Assert.True(tab.TogglesTouchedForTest);
 
         TestHelpers.Click(TestHelpers.FindButton(tab, "Reset to defaults…"));
         TestHelpers.Click(TestHelpers.FindButton(tab, "Yes, reset"));
         await TestHelpers.FlushAsync();
 
-        Assert.False(TestHelpers.GetPrivateField<bool>(tab, "_togglesTouched"));
+        Assert.False(tab.TogglesTouchedForTest);
         Assert.False(autoCopy.IsChecked == true);
     }
 
@@ -107,19 +107,19 @@ public sealed class TuneTabAndSettingsFileTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var scope = TestHelpers.GetPrivateField<ComboBox>(tab, "_scope");
+        var scope = tab.LayoutForTest.Scope;
         scope.SelectedIndex = 1; // Engine scope
 
-        var fields = TestHelpers.GetPrivateField<Dictionary<string, TextBox>>(tab, "_fields");
+        var fields = tab.FieldsForTest;
         fields["TotalStep"].Text = "16";
         TestHelpers.FlushUi();
-        var state = TestHelpers.GetPrivateField<ScopedFields>(tab, "_state");
+        var state = tab.StateForTest;
         Assert.True(state.Touched);
 
         TestHelpers.Click(TestHelpers.FindButton(tab, "Clear these overrides"));
         await TestHelpers.FlushAsync();
 
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = tab.LayoutForTest.Status;
         Assert.Contains("overrides cleared", status.Text);
         Assert.False(state.Touched);
     }
@@ -157,7 +157,7 @@ public sealed class TuneTabAndSettingsFileTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var fields = TestHelpers.GetPrivateField<Dictionary<string, TextBox>>(tab, "_fields");
+        var fields = tab.FieldsForTest;
         fields["RateClampCeiling"].Text = "999";
 
         sent.Clear();
@@ -194,19 +194,19 @@ public sealed class TuneTabAndSettingsFileTests
         await TestHelpers.FlushAsync();
 
         // Populate engine combo manually while Voices RPC is paused in-flight, simulating user touch
-        var engineBox = TestHelpers.GetPrivateField<ComboBox>(tab, "_engine");
+        var engineBox = tab.LayoutForTest.Engine;
         engineBox.ItemsSource = new[]
         {
             new PickerRow("supertonic", "Supertonic"),
             new PickerRow("piper", "Piper"),
         };
         engineBox.SelectedIndex = 1;
-        Assert.True(TestHelpers.GetPrivateField<bool>(tab, "_voiceTouched"));
+        Assert.True(tab.VoiceTouchedForTest);
 
         voicesGate.SetResult(new Response { Ok = true, Voices = Voices() });
         await TestHelpers.FlushAsync();
 
-        Assert.True(TestHelpers.GetPrivateField<bool>(tab, "_voiceTouched"));
+        Assert.True(tab.VoiceTouchedForTest);
         Assert.Equal("piper", (engineBox.SelectedItem as PickerRow)?.Value);
     }
 
@@ -221,8 +221,8 @@ public sealed class TuneTabAndSettingsFileTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        Assert.False(TestHelpers.GetPrivateField<bool>(tab, "_loading"));
-        var provider = TestHelpers.GetPrivateField<ComboBox>(tab, "_provider");
+        Assert.False(tab.IsLoadingForTest);
+        var provider = tab.LayoutForTest.Provider;
         Assert.Equal("auto", provider.SelectedItem as string);
     }
 
@@ -270,10 +270,10 @@ public sealed class TuneTabAndSettingsFileTests
         var client = TestHelpers.CreateFakeClient(_ => new Response { Ok = true });
         var tab = new TuneTab(client);
 
-        var scopeNote = TestHelpers.GetPrivateField<TextBlock>(tab, "_scopeNote");
+        var scopeNote = tab.LayoutForTest.ScopeNote;
         Assert.False(scopeNote.Parent is StackPanel sp && sp.Orientation == Orientation.Horizontal);
 
-        var fields = TestHelpers.GetPrivateField<Dictionary<string, TextBox>>(tab, "_fields");
+        var fields = tab.FieldsForTest;
         var totalStep = fields["TotalStep"];
         Assert.False(totalStep.Parent is StackPanel rowSp && rowSp.Orientation == Orientation.Horizontal);
     }
@@ -302,15 +302,15 @@ public sealed class TuneTabAndSettingsFileTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var autoCopy = TestHelpers.GetPrivateField<CheckBox>(tab, "_autoCopy");
+        var autoCopy = tab.LayoutForTest.AutoCopy;
         autoCopy.IsChecked = true;
         TestHelpers.FlushUi();
-        Assert.True(TestHelpers.GetPrivateField<bool>(tab, "_togglesTouched"));
+        Assert.True(tab.TogglesTouchedForTest);
 
         TestHelpers.Click(TestHelpers.FindButton(tab, "Save"));
         await TestHelpers.FlushAsync();
 
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = tab.LayoutForTest.Status;
         Assert.StartsWith("saved. In force now:", status.Text);
 
         voicesGate1.SetResult(new Response { Ok = true, Voices = Voices() });
@@ -364,14 +364,14 @@ public sealed class TuneTabAndSettingsFileTests
         tabs.SelectedIndex = 1;
         await TestHelpers.FlushAsync();
 
-        var autoCopy = TestHelpers.GetPrivateField<CheckBox>(tab, "_autoCopy");
+        var autoCopy = tab.LayoutForTest.AutoCopy;
         autoCopy.IsChecked = true;
         TestHelpers.FlushUi();
 
         TestHelpers.Click(TestHelpers.FindButton(tab, "Save"));
         await TestHelpers.FlushAsync();
 
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = tab.LayoutForTest.Status;
         Assert.StartsWith("saved. In force now:", status.Text);
 
         voicesGate.SetResult(new Response { Ok = true, Voices = Voices() });
@@ -429,7 +429,7 @@ public sealed class TuneTabAndSettingsFileTests
         TestHelpers.Click(TestHelpers.FindButton(tab, "Save"));
         await TestHelpers.FlushAsync();
 
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = tab.LayoutForTest.Status;
         Assert.StartsWith("saved. In force now:", status.Text);
 
         staleConfigGate.SetResult(null);
@@ -467,26 +467,26 @@ public sealed class TuneTabAndSettingsFileTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var autoCopy = TestHelpers.GetPrivateField<CheckBox>(tab, "_autoCopy");
-        var fields = TestHelpers.GetPrivateField<Dictionary<string, TextBox>>(tab, "_fields");
+        var autoCopy = tab.LayoutForTest.AutoCopy;
+        var fields = tab.FieldsForTest;
         autoCopy.IsChecked = true;
         fields["TotalStep"].Text = "12";
         TestHelpers.FlushUi();
-        Assert.True(TestHelpers.GetPrivateField<bool>(tab, "_togglesTouched"));
+        Assert.True(tab.TogglesTouchedForTest);
 
         gateNextConfig = true;
         TestHelpers.Click(TestHelpers.FindButton(tab, "Revert"));
         await TestHelpers.FlushAsync();
 
         // While Config is pending, dirty flags must not be cleared prematurely.
-        Assert.True(TestHelpers.GetPrivateField<bool>(tab, "_togglesTouched"));
+        Assert.True(tab.TogglesTouchedForTest);
 
         revertConfigGate.SetResult(null);
         await TestHelpers.FlushAsync();
 
         Assert.False(autoCopy.IsChecked == true);
-        Assert.False(TestHelpers.GetPrivateField<bool>(tab, "_togglesTouched"));
-        Assert.False(TestHelpers.GetPrivateField<ScopedFields>(tab, "_state").Touched);
+        Assert.False(tab.TogglesTouchedForTest);
+        Assert.False(tab.StateForTest.Touched);
         Assert.Equal("8", fields["TotalStep"].Text);
     }
 
@@ -541,8 +541,8 @@ public sealed class TuneTabAndSettingsFileTests
         using var window = TestHelpers.HostInWindow(tabs);
         await TestHelpers.FlushAsync();
 
-        var autoCopy = TestHelpers.GetPrivateField<CheckBox>(tab, "_autoCopy");
-        var fields = TestHelpers.GetPrivateField<Dictionary<string, TextBox>>(tab, "_fields");
+        var autoCopy = tab.LayoutForTest.AutoCopy;
+        var fields = tab.FieldsForTest;
         fields["TotalStep"].Text = "15";
         autoCopy.IsChecked = true;
         TestHelpers.FlushUi();
@@ -587,9 +587,9 @@ public sealed class TuneTabAndSettingsFileTests
 
         Assert.Equal("8", fields["TotalStep"].Text);
         Assert.False(autoCopy.IsChecked == true);
-        Assert.False(TestHelpers.GetPrivateField<bool>(tab, "_togglesTouched"));
-        Assert.False(TestHelpers.GetPrivateField<ScopedFields>(tab, "_state").Touched);
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        Assert.False(tab.TogglesTouchedForTest);
+        Assert.False(tab.StateForTest.Touched);
+        var status = tab.LayoutForTest.Status;
         Assert.StartsWith("read from ", status.Text);
     }
 
@@ -619,7 +619,7 @@ public sealed class TuneTabAndSettingsFileTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var fields = TestHelpers.GetPrivateField<Dictionary<string, TextBox>>(tab, "_fields");
+        var fields = tab.FieldsForTest;
         fields["TotalStep"].Text = "10";
         TestHelpers.FlushUi();
 
@@ -630,7 +630,7 @@ public sealed class TuneTabAndSettingsFileTests
         TestHelpers.Click(TestHelpers.FindButton(tab, "Revert"));
         await TestHelpers.FlushAsync();
 
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = tab.LayoutForTest.Status;
         Assert.StartsWith("read from ", status.Text);
 
         reloadGate.SetResult(new Response { Ok = true });
@@ -682,7 +682,7 @@ public sealed class TuneTabAndSettingsFileTests
         using var window = TestHelpers.HostInWindow(tabs);
         await TestHelpers.FlushAsync();
 
-        var scope = TestHelpers.GetPrivateField<ComboBox>(tab, "_scope");
+        var scope = tab.LayoutForTest.Scope;
         scope.SelectedIndex = 1;
         await TestHelpers.FlushAsync();
 
@@ -695,7 +695,7 @@ public sealed class TuneTabAndSettingsFileTests
         TestHelpers.Click(TestHelpers.FindButton(tab, "Clear these overrides"));
         await TestHelpers.FlushAsync();
 
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = tab.LayoutForTest.Status;
         Assert.Contains("overrides cleared", status.Text);
 
         staleConfig1.SetResult(null);
@@ -748,7 +748,7 @@ public sealed class TuneTabAndSettingsFileTests
         await tab.RunBenchmarkAsync();
         await TestHelpers.FlushAsync();
 
-        var benchStatus = TestHelpers.GetPrivateField<TextBlock>(tab, "_benchmarkStatus");
+        var benchStatus = tab.LayoutForTest.BenchmarkStatus;
         Assert.Equal("benchmark cancelled", benchStatus.Text);
     }
 
@@ -808,7 +808,7 @@ public sealed class TuneTabAndSettingsFileTests
         reloadGate.SetResult(new Response { Ok = true });
         await TestHelpers.FlushAsync();
 
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = tab.LayoutForTest.Status;
         Assert.StartsWith("saved. In force now:", status.Text);
     }
 
@@ -835,8 +835,8 @@ public sealed class TuneTabAndSettingsFileTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var fields = TestHelpers.GetPrivateField<Dictionary<string, TextBox>>(tab, "_fields");
-        var autoCopy = TestHelpers.GetPrivateField<CheckBox>(tab, "_autoCopy");
+        var fields = tab.FieldsForTest;
+        var autoCopy = tab.LayoutForTest.AutoCopy;
         Assert.Equal("12", fields["TotalStep"].Text);
         Assert.True(autoCopy.IsChecked == true);
 
@@ -845,7 +845,7 @@ public sealed class TuneTabAndSettingsFileTests
         TestHelpers.Click(TestHelpers.FindButton(tab, "Yes, reset"));
         await TestHelpers.FlushAsync();
 
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = tab.LayoutForTest.Status;
         Assert.Contains("reset to defaults:", status.Text);
         Assert.Equal("", fields["TotalStep"].Text);
         Assert.False(autoCopy.IsChecked == true);
@@ -887,12 +887,12 @@ public sealed class TuneTabAndSettingsFileTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var scope = TestHelpers.GetPrivateField<ComboBox>(tab, "_scope");
+        var scope = tab.LayoutForTest.Scope;
         scope.SelectedIndex = 1; // Engine scope
         await TestHelpers.FlushAsync();
 
-        var fields = TestHelpers.GetPrivateField<Dictionary<string, TextBox>>(tab, "_fields");
-        var clearScope = TestHelpers.GetPrivateField<Button>(tab, "_clearScope");
+        var fields = tab.FieldsForTest;
+        var clearScope = tab.LayoutForTest.ClearScope;
         Assert.Equal("14", fields["TotalStep"].Text);
         Assert.True(clearScope.IsEnabled);
 
@@ -900,7 +900,7 @@ public sealed class TuneTabAndSettingsFileTests
         TestHelpers.Click(clearScope);
         await TestHelpers.FlushAsync();
 
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = tab.LayoutForTest.Status;
         Assert.Contains("overrides cleared", status.Text);
         Assert.Equal("8", fields["TotalStep"].Text);
         Assert.False(clearScope.IsEnabled);
@@ -938,9 +938,9 @@ public sealed class TuneTabAndSettingsFileTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var scope = TestHelpers.GetPrivateField<ComboBox>(tab, "_scope");
-        var fields = TestHelpers.GetPrivateField<Dictionary<string, TextBox>>(tab, "_fields");
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var scope = tab.LayoutForTest.Scope;
+        var fields = tab.FieldsForTest;
+        var status = tab.LayoutForTest.Status;
         scope.SelectedIndex = 1; // Engine scope
         await TestHelpers.FlushAsync();
         Assert.Equal("11", fields["TotalStep"].Text);
@@ -1000,12 +1000,12 @@ public sealed class TuneTabAndSettingsFileTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var clipboardFallback = TestHelpers.GetPrivateField<CheckBox>(tab, "_clipboardFallback");
+        var clipboardFallback = tab.LayoutForTest.ClipboardFallback;
         clipboardFallback.IsChecked = true;
         TestHelpers.FlushUi();
-        Assert.True(TestHelpers.GetPrivateField<bool>(tab, "_togglesTouched"));
+        Assert.True(tab.TogglesTouchedForTest);
 
-        var scope = TestHelpers.GetPrivateField<ComboBox>(tab, "_scope");
+        var scope = tab.LayoutForTest.Scope;
         scope.SelectedIndex = 1; // Engine scope
         await TestHelpers.FlushAsync();
 
@@ -1013,7 +1013,7 @@ public sealed class TuneTabAndSettingsFileTests
         TestHelpers.Click(TestHelpers.FindButton(tab, "Yes, reset"));
         await TestHelpers.FlushAsync();
 
-        Assert.True(TestHelpers.GetPrivateField<bool>(tab, "_togglesTouched"),
+        Assert.True(tab.TogglesTouchedForTest,
             "Resetting a non-All scope must keep _togglesTouched true so unsaved global toggles survive refresh.");
         Assert.True(clipboardFallback.IsChecked);
     }
@@ -1067,11 +1067,11 @@ public sealed class TuneTabAndSettingsFileTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var scope = TestHelpers.GetPrivateField<ComboBox>(tab, "_scope");
+        var scope = tab.LayoutForTest.Scope;
         Assert.Equal("All", (scope.SelectedItem as PickerRow)?.Value);
 
-        var fields = TestHelpers.GetPrivateField<Dictionary<string, TextBox>>(tab, "_fields");
-        var precision = TestHelpers.GetPrivateField<ComboBox>(tab, "_precision");
+        var fields = tab.FieldsForTest;
+        var precision = tab.LayoutForTest.Precision;
 
         Assert.True(fields["Language"].IsEnabled);
         Assert.True(fields["TotalStep"].IsEnabled);
@@ -1098,7 +1098,7 @@ public sealed class TuneTabAndSettingsFileTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var scope = TestHelpers.GetPrivateField<ComboBox>(tab, "_scope");
+        var scope = tab.LayoutForTest.Scope;
         var scopeLabels = ((IReadOnlyList<PickerRow>)scope.ItemsSource!).Select(r => r.Label).ToList();
         Assert.DoesNotContain(scopeLabels, l => l.Contains("M1", StringComparison.Ordinal));
         Assert.DoesNotContain(scopeLabels, l => l.Contains("Supertonic", StringComparison.Ordinal));
@@ -1128,7 +1128,7 @@ public sealed class TuneTabAndSettingsFileTests
         TestHelpers.Click(TestHelpers.FindButton(tab, "Save & test"));
         await TestHelpers.FlushAsync(6);
 
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = tab.LayoutForTest.Status;
         Assert.StartsWith("saved.", status.Text);
         Assert.DoesNotContain("steps", status.Text!, StringComparison.OrdinalIgnoreCase);
     }

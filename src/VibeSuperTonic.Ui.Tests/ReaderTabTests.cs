@@ -68,7 +68,7 @@ public sealed class ReaderTabTests
 
         // Prior document clears notice (_notice.IsVisible = false)
         tab.ApplySnapshot(TestHelpers.MakeStatus(SpeechState.Idle, "Prior text", 0, 5));
-        var notice = TestHelpers.GetPrivateField<TextBlock>(tab, "_notice");
+        var notice = tab.NoticeLabelForTest;
         Assert.False(notice.IsVisible);
 
         var file = await window.Window.StorageProvider.TryGetFileFromPathAsync(new Uri(bigPath));
@@ -96,7 +96,7 @@ public sealed class ReaderTabTests
         tab.ApplySnapshot(TestHelpers.MakeStatus(SpeechState.Idle, doc, 0, 5));
         TestHelpers.FlushUi();
 
-        var textBlock = TestHelpers.GetPrivateField<SelectableTextBlock>(tab, "_text");
+        var textBlock = tab.TextViewForTest;
 
         // Move right by 1 character
         var right = new KeyEventArgs
@@ -163,7 +163,7 @@ public sealed class ReaderTabTests
         using var window = TestHelpers.HostInWindow(tab);
 
         tab.ApplySnapshot(TestHelpers.MakeStatus(SpeechState.Idle, "First utterance", 0, 5));
-        var history = TestHelpers.GetPrivateField<ListBox>(tab, "_history");
+        var history = tab.HistoryListForTest;
         history.SelectedIndex = 0;
 
         history.RaiseEvent(new KeyEventArgs
@@ -178,7 +178,7 @@ public sealed class ReaderTabTests
         Assert.Equal(RequestVerb.Seek, req.Verb);
         Assert.Equal(0, req.Offset);
 
-        var notice = TestHelpers.GetPrivateField<TextBlock>(tab, "_notice");
+        var notice = tab.NoticeLabelForTest;
         Assert.True(notice.IsVisible);
         Assert.Contains("cannot interrupt right now", notice.Text);
     }
@@ -193,7 +193,7 @@ public sealed class ReaderTabTests
         tab.ApplySnapshot(TestHelpers.MakeStatus(SpeechState.Idle, "Beta", 0, 4));
         tab.ApplySnapshot(TestHelpers.MakeStatus(SpeechState.Idle, "Alpha", 0, 5));
 
-        var history = TestHelpers.GetPrivateField<ListBox>(tab, "_history");
+        var history = tab.HistoryListForTest;
         Assert.Equal(2, history.Items.Count);
         Assert.Equal("Alpha", history.Items[0]);
         Assert.Equal("Beta", history.Items[1]);
@@ -207,7 +207,7 @@ public sealed class ReaderTabTests
         string doc = new('a', 20_000);
 
         tab.ApplySnapshot(TestHelpers.MakeStatus(SpeechState.Speaking, doc, 14_000, 4));
-        var textBlock = TestHelpers.GetPrivateField<SelectableTextBlock>(tab, "_text");
+        var textBlock = tab.TextViewForTest;
         Assert.Equal(12_000, textBlock.Text?.Length);
 
         // Moving to 17,500 is inside the [8,000..20,000) slice that already reaches EOF,
@@ -222,8 +222,8 @@ public sealed class ReaderTabTests
         var client = TestHelpers.CreateFakeClient(_ => new Response { Ok = true });
         var tab = new ReaderTab(client);
 
-        var notice = TestHelpers.GetPrivateField<TextBlock>(tab, "_notice");
-        var state = TestHelpers.GetPrivateField<TextBlock>(tab, "_state");
+        var notice = tab.NoticeLabelForTest;
+        var state = tab.StateLabelForTest;
         Assert.Equal(TextWrapping.Wrap, notice.TextWrapping);
         Assert.Equal(TextWrapping.Wrap, state.TextWrapping);
     }
@@ -236,7 +236,7 @@ public sealed class ReaderTabTests
         using var window = TestHelpers.HostInWindow(tab);
 
         await tab.HandleDroppedFileAsync(FakeStorageFileProxy.Create("program.exe", [1, 2, 3]));
-        var notice = TestHelpers.GetPrivateField<TextBlock>(tab, "_notice");
+        var notice = tab.NoticeLabelForTest;
         Assert.True(notice.IsVisible);
         Assert.Contains(".txt, .text, and .md", notice.Text);
     }
@@ -250,7 +250,7 @@ public sealed class ReaderTabTests
 
         tab.ApplySnapshot(TestHelpers.MakeStatus(SpeechState.Idle, "hello world", 0, 5));
         TestHelpers.FlushUi();
-        var textBlock = TestHelpers.GetPrivateField<SelectableTextBlock>(tab, "_text");
+        var textBlock = tab.TextViewForTest;
 
         textBlock.RaiseEvent(new KeyEventArgs
         {
@@ -280,7 +280,7 @@ public sealed class ReaderTabTests
         using var window = TestHelpers.HostInWindow(tab);
 
         tab.ApplySnapshot(TestHelpers.MakeStatus(SpeechState.Idle, "Hello world", 0, 5));
-        var textBlock = TestHelpers.GetPrivateField<SelectableTextBlock>(tab, "_text");
+        var textBlock = tab.TextViewForTest;
         Assert.Equal("Hello world", textBlock.Text);
 
         tab.ApplySnapshot(TestHelpers.MakeStatus(SpeechState.Idle, "", 0, 0));
@@ -298,7 +298,7 @@ public sealed class ReaderTabTests
         using var window = TestHelpers.HostInWindow(tab);
 
         tab.ApplySnapshot(TestHelpers.MakeStatus(SpeechState.Idle, "Prior text", 0, 5));
-        var notice = TestHelpers.GetPrivateField<TextBlock>(tab, "_notice");
+        var notice = tab.NoticeLabelForTest;
         Assert.False(notice.IsVisible);
 
         var file = FakeStorageFileProxy.Create("pipe-big.txt", new byte[(2 * 1024 * 1024) + 10], nonSeekable: true);
@@ -337,7 +337,7 @@ public sealed class ReaderTabTests
         tcs1.SetResult(new Response { Ok = false, Error = "stale failure" });
         await dropTask;
 
-        var notice = TestHelpers.GetPrivateField<TextBlock>(tab, "_notice");
+        var notice = tab.NoticeLabelForTest;
         Assert.False(notice.IsVisible);
     }
 
@@ -354,7 +354,7 @@ public sealed class ReaderTabTests
         using var window = TestHelpers.HostInWindow(tab);
 
         tab.ApplySnapshot(TestHelpers.MakeStatus(SpeechState.Idle, "First", 0, 5));
-        var history = TestHelpers.GetPrivateField<ListBox>(tab, "_history");
+        var history = tab.HistoryListForTest;
         history.SelectedIndex = 0;
 
         history.RaiseEvent(new KeyEventArgs
@@ -376,7 +376,7 @@ public sealed class ReaderTabTests
         tcs1.SetResult(new Response { Ok = false, Error = "stale error" });
         await TestHelpers.FlushAsync();
 
-        var notice = TestHelpers.GetPrivateField<TextBlock>(tab, "_notice");
+        var notice = tab.NoticeLabelForTest;
         Assert.False(notice.IsVisible);
     }
 
@@ -411,7 +411,7 @@ public sealed class ReaderTabTests
 
         var req = Assert.Single(sent);
         Assert.Equal("new text", req.Text);
-        var notice = TestHelpers.GetPrivateField<TextBlock>(tab, "_notice");
+        var notice = tab.NoticeLabelForTest;
         Assert.False(notice.IsVisible);
     }
 }

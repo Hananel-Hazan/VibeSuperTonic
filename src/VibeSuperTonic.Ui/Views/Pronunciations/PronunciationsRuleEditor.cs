@@ -93,7 +93,11 @@ internal sealed class PronunciationsRuleEditor : UserControl
         TextBox notes,
         ComboBox ruleLanguage,
         TextBox sample,
-        ComboBox previewLanguage)
+        ComboBox previewLanguage,
+        CheckBox? enabledAll = null,
+        CheckBox? ruleEnabled = null,
+        TextBlock? preview = null,
+        TextBlock? status = null)
     {
         AutomationProperties.SetName(list, "Pronunciation rules");
         AutomationProperties.SetName(languageFilter, "Filter rules by language");
@@ -103,6 +107,10 @@ internal sealed class PronunciationsRuleEditor : UserControl
         AutomationProperties.SetName(ruleLanguage, "Rule language");
         AutomationProperties.SetName(sample, "Sample text to preview the rules on");
         AutomationProperties.SetName(previewLanguage, "Preview language");
+        if (enabledAll is not null) AutomationProperties.SetName(enabledAll, "Apply pronunciation rules");
+        if (ruleEnabled is not null) AutomationProperties.SetName(ruleEnabled, "Rule enabled");
+        if (preview is not null) AutomationProperties.SetName(preview, "Pronunciation preview output");
+        if (status is not null) AutomationProperties.SetName(status, "Pronunciations status");
     }
 
     public static Control BuildPageContent(

@@ -59,6 +59,23 @@ public sealed class VoicesTab : UserControl
 
     internal Func<VoiceEntry, Task<bool>>? ConfirmLicenceForTest { get; set; }
     internal Func<bool, Task<(string Name, string WavPath, bool AcceptLicence)?>>? PromptCloneForTest { get; set; }
+    internal VoiceDownloadTracker TrackerForTest => _tracker;
+    internal StackPanel InstalledPanelForTest => _installed;
+    internal ItemsControl AvailableListForTest => _availableList;
+    internal StackPanel LanguageMappingsPanelForTest => _languageMappings;
+    internal WrapPanel BlueTtsActionsForTest => _blueTtsActions;
+    internal TextBlock StatusLabelForTest => _status;
+    internal TextBox SearchBoxForTest => _search;
+    internal ComboBox EngineFilterForTest => _engineFilter;
+    internal ComboBox LanguageFilterForTest => _language;
+    internal ComboBox QualityFilterForTest => _quality;
+    internal CheckBox AutoDetectLanguageForTest => _autoDetectLanguage;
+    internal ComboBox CyrlLanguageForTest => _cyrlLanguage;
+    internal ComboBox MapLanguageForTest => _mapLanguage;
+    internal ComboBox MapVoiceForTest => _mapVoice;
+    internal Button InstallBlueTtsHebrewButtonForTest => _installBlueTtsHebrew;
+    internal Button CloneBlueTtsVoiceButtonForTest => _cloneBlueTtsVoice;
+    internal TextBlock BlueTtsPackStatusForTest => _blueTtsPackStatus;
 
     public VoicesTab(DaemonClient client)
     {
@@ -78,6 +95,8 @@ public sealed class VoicesTab : UserControl
         AutomationProperties.SetName(_quality, "Filter by quality");
         AutomationProperties.SetName(_installBlueTtsHebrew, "Install BlueTTS Hebrew pack");
         AutomationProperties.SetName(_cloneBlueTtsVoice, "Clone local WAV voice for BlueTTS");
+        AutomationProperties.SetName(_status, "Voices status");
+        AutomationProperties.SetName(_blueTtsPackStatus, "BlueTTS pack status");
 
         _installBlueTtsHebrew.Click += async (_, _) => await InstallBlueTtsHebrewAsync();
         _cloneBlueTtsVoice.Click += async (_, _) => await CloneBlueTtsVoiceAsync();

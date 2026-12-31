@@ -66,18 +66,18 @@ public sealed class Stage1PhonikudUiTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var installed = TestHelpers.GetPrivateField<StackPanel>(tab, "_installed");
+        var installed = tab.InstalledPanelForTest;
         var texts = TestHelpers.Descendants<TextBlock>(installed).Select(t => t.Text ?? "").ToList();
         Assert.Contains(texts, t => t.Contains("~820 MB RAM", StringComparison.Ordinal));
         Assert.Contains(texts, t => t.Contains("CC BY-NC 4.0", StringComparison.Ordinal));
 
         // Quality filter dynamically exposes the "phonikud" tier and narrows the available list cleanly.
-        var quality = TestHelpers.GetPrivateField<ComboBox>(tab, "_quality");
+        var quality = tab.QualityFilterForTest;
         var tiers = ((IEnumerable<string>)quality.ItemsSource!).ToList();
         Assert.Contains("phonikud", tiers);
         quality.SelectedItem = "phonikud";
         await TestHelpers.FlushAsync();
-        var available = TestHelpers.GetPrivateField<ItemsControl>(tab, "_availableList");
+        var available = tab.AvailableListForTest;
         var availTexts = TestHelpers.Descendants<TextBlock>(available).Select(t => t.Text ?? "").ToList();
         Assert.Contains(availTexts, t => t == "piper:he_IL-shaul-phonikud");
         Assert.DoesNotContain(availTexts, t => t == "piper:en_US-lessac-medium");
@@ -144,7 +144,7 @@ public sealed class Stage1PhonikudUiTests
         using var window = TestHelpers.HostInWindow(tab);
 
         tab.Apply(SessionEvent.Preparing(text, 0));
-        var textBlock = TestHelpers.GetPrivateField<SelectableTextBlock>(tab, "_text");
+        var textBlock = tab.TextViewForTest;
         Assert.Equal(FlowDirection.RightToLeft, textBlock.FlowDirection);
         Assert.Equal(TextAlignment.Right, textBlock.TextAlignment);
 

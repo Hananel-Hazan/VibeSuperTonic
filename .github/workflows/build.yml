@@ -148,7 +148,7 @@ jobs:
       # and only obscures a failure to restore.
       - name: Test platform-neutral code
         run: >
-          dotnet test VibeSuperTonic.linux.slnx -c Release --nologo
+          dotnet test VibeSuperTonic.linux.slnx -c Release -m:1 --nologo
           --logger "trx" --results-directory TestResults
 
       # WHY THIS EXISTS. A failing test step reports "Process completed with exit

@@ -281,7 +281,14 @@ The following runtime checks cannot execute on Linux and must be verified on Win
 
 ---
 
-### Phase 5 — Systematic Guardrail Tests (Prevent Regressions Permanently)
+### Phase 5 — Systematic Guardrail Tests (Prevent Regressions Permanently) — COMPLETED (2026-12-31)
+
+> **Status: COMPLETED (2026-12-31).**
+> - **Universal Layout & Overflow Suite (`Ui.Tests/UniversalLayoutOverflowTests.cs`):** Parameterized `[AvaloniaTheory]` across all 8 tabs, `FirstRunView`, all 4 banners solo & simultaneous in `MainWindow`, and `LicenceConfirmDialog`/`BlueTtsCloneDialog` at `900×700`, `720×520`, and `1280×800` with worst-case 109-speaker Piper, active download `ProgressBar`, `NON-COMMERCIAL use only`, and active `MeasurementDashboardPanel`, plus production fixes in `FirstRunView` `ComboBox` width, `MainWindow` 4-banner `ScrollViewer`, and modal dialog `Ui.ComputeDialogBounds` owner/screen clamping.
+> - **Reflection-Free `Ui.Tests` Migration:** Eliminated all **391+** reflection occurrences (`GetPrivateField`, `InvokePrivateMethod`, `BindingFlags.NonPublic`, `.GetField(`, `.GetProperty(`, `.GetMethod(`) across 15 test files + `TestHelpers.cs` onto `AutomationProperties.Name` + concise `internal` accessors (`<= 600` LOC on all touched `Ui/` files), guarded permanently by `UiReflectionGuardrailTests.cs` (`LexFrame` `{...}` interpolation-aware comment stripper + `[GeneratedRegex]`).
+> - **Parameterized 5-State Supertonic-Absent E2E Matrices:** `Daemon.Tests/SupertonicAbsentEngineMatrixTests.cs`, `SpeechD.Tests/SupertonicAbsentSpeechdMatrixTests.cs`, `Ui.Tests/SupertonicAbsentUiMatrixTests.cs`, and `Launcher.Tests/SupertonicAbsentLauncherMatrixTests.cs` proving startup, voice discovery, activation, multi-scope tuning, streaming benchmark + downloaded-only `MeasurementStateStore` (`NeedsMeasurement` on newly added 2nd voice, removal cleanup, cancel persistence, restart `in_progress` recovery), live tab-switch responsiveness, export/render, and `vst-speechd` with zero `models/onnx` or `models/voice_styles`.
+> - **Architecture & Packaging CI Guardrails:** `Core.Tests/ArchitectureAndPackagingInvariantTests.cs` + `.github/workflows/build.yml` (`-m:1`) enforcing `Core` purity, `Onnx.Shared` zero-GPL boundary, `<VstOrtVersion>1.22.1</VstOrtVersion>`, `0` `RegexOptions.Compiled` under `src/`, and catalog/AUR/winget/metainfo/Flathub pin sync.
+> - **Gate 1:** `3,397 / 3,397` Linux tests passed (`Core.Tests` 2,345, `Ctl.Tests` 12, `Daemon.Tests` 630, `SpeechD.Tests` 167, `Ui.Tests` 243), `0` warnings, `0` failures; `VibeSuperTonic.slnx` and `VibeSuperTonic.Engine x86` Release cross-builds passed with `0` warnings; `pack-tar.sh -v 0.4.0` (65M), `pack-appimage.sh -v 0.4.0` (60M), `smoke-test.sh`, `check-speechd-payload.sh`, `check-budgets.sh` (`vst-ctl` 7 ms, `vst-speechd` 10 ms), `check-version-sync.sh`, and `test-catalog-check-lib.py` all PASS with zero `build/__pycache__`.
 
 **Goal:** Guarantee that layout clipping, Supertonic-absent breakage, and cross-platform/packaging drift can never silently ship again.
 
@@ -294,3 +301,10 @@ The following runtime checks cannot execute on Linux and must be verified on Win
    - Progressively replace the 368 `GetPrivateField`/`InvokePrivateMethod` calls in `Ui.Tests` with ViewModel tests and `AutomationProperties.Name` / public command queries.
 4. **Architecture & packaging invariants in CI:**
    - Automated check ensuring `Core` has zero `NativeLibrary`/`DllImport`/`LibraryImport` references, `Onnx.Shared` has zero `espeak`/GPL references, and all catalogs/manifests/version pins stay in sync across `Directory.Build.props`, `build/`, and `.github/workflows/`.
+
+#### Windows-Only Runtime Verification Checklist (Phase 5)
+
+The following runtime checks cannot execute on Linux and must be verified on Windows / `windows-latest`:
+
+- [ ] Run `dotnet test src/VibeSuperTonic.Launcher.Tests/VibeSuperTonic.Launcher.Tests.csproj` on native Windows (specifically executing `SupertonicAbsentLauncherMatrixTests` across `piper_phonikud`, `kokoro`, `phonon`, `bluetts`, and `empty`, `Phase3LauncherResponsivenessAndMeasurementTests`, `Phase2WindowsBenchAndExportTests`, `RepairPlannerTests`, and `Phase0DLauncherTests`).
+- [ ] Run full `.github/workflows/build.yml` CI matrix (`ubuntu-latest` + `windows-latest`) on clean runner verifying `ArchitectureAndPackagingInvariantTests`, Windows `pack-zip.ps1` / `check-zip-tree.ps1`, and `-m:1` deterministic execution.

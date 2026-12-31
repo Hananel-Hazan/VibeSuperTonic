@@ -159,7 +159,7 @@ public sealed class Phase3LayoutAndOnboardingTests
         using var scope = TestHelpers.HostInWindow(panel, width: 720, height: 500);
         await TestHelpers.FlushAsync(6);
 
-        var body = TestHelpers.GetPrivateField<SelectableTextBlock>(panel, "_body");
+        var body = panel.BodyForTest;
         Assert.IsAssignableFrom<TextBlock>(body);
         Assert.Contains("kokoro", body.Text ?? "", StringComparison.OrdinalIgnoreCase);
 

@@ -24,7 +24,8 @@ internal static class BlueTtsCloneDialog
         Func<string, bool> isAllowedCloneName)
     {
         var tcs = new TaskCompletionSource<(string Name, string WavPath, bool AcceptLicence)?>();
-        var dialog = BuildWindow(clonerInstalled, isAllowedCloneName, res => tcs.TrySetResult(res));
+        var (maxW, maxH) = Controls.Ui.ComputeDialogBounds(anchor);
+        var dialog = BuildWindow(clonerInstalled, isAllowedCloneName, res => tcs.TrySetResult(res), maxW, maxH);
 
         if (TopLevel.GetTopLevel(anchor) is Window owner) await dialog.ShowDialog(owner);
         else dialog.Show();
@@ -35,8 +36,12 @@ internal static class BlueTtsCloneDialog
     internal static Window BuildWindow(
         bool clonerInstalled,
         Func<string, bool> isAllowedCloneName,
-        Action<(string Name, string WavPath, bool AcceptLicence)?>? onResult = null)
+        Action<(string Name, string WavPath, bool AcceptLicence)?>? onResult = null,
+        double maxWidth = 600,
+        double maxHeight = 600)
     {
+        maxWidth = Math.Clamp(maxWidth, 320, 600);
+        maxHeight = Math.Clamp(maxHeight, 200, 600);
         var nameBox = new TextBox { Watermark = "e.g. my_voice" };
         var wavBox = new TextBox { Watermark = "Path to local clean 8–10 s WAV file", HorizontalAlignment = HorizontalAlignment.Stretch };
         var browse = new Button { Content = "Browse…" };
@@ -63,9 +68,9 @@ internal static class BlueTtsCloneDialog
         var dialog = new Window
         {
             Title = "Clone Voice (BlueTTS V3 — offline)",
-            Width = 560,
-            MaxWidth = 600,
-            MaxHeight = 600,
+            Width = Math.Min(560, maxWidth),
+            MaxWidth = maxWidth,
+            MaxHeight = maxHeight,
             SizeToContent = SizeToContent.Height,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
         };
@@ -130,9 +135,9 @@ internal static class BlueTtsCloneDialog
             Children = { cancelBtn, cloneBtn },
         };
 
-        dialog.Content = new ScrollViewer
+        var scroller = new ScrollViewer
         {
-            MaxHeight = 600,
+            MaxHeight = maxHeight,
             Content = new StackPanel
             {
                 Margin = new Thickness(16),
@@ -154,6 +159,18 @@ internal static class BlueTtsCloneDialog
                     actions,
                 },
             },
+        };
+        dialog.Content = scroller;
+        dialog.Opened += (_, _) =>
+        {
+            if (dialog.Owner is Window ownerWindow)
+            {
+                var (w, h) = Controls.Ui.ComputeDialogBounds(ownerWindow);
+                dialog.MaxWidth = Math.Min(dialog.MaxWidth, w);
+                dialog.MaxHeight = Math.Min(dialog.MaxHeight, h);
+                dialog.Width = Math.Min(dialog.Width, dialog.MaxWidth);
+                scroller.MaxHeight = dialog.MaxHeight;
+            }
         };
 
         return dialog;

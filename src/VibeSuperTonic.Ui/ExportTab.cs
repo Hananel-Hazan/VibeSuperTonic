@@ -86,7 +86,8 @@ public sealed class ExportTab : UserControl
         UpdateFormatNote();
 
         ExportFormatPanel.SetTabAutomationNames(
-            _text, _status, _export, _cancel, _preview, _stopPreview, _load, _useReader, _read);
+            _text, _status, _export, _cancel, _preview, _stopPreview, _load, _useReader, _read,
+            _progress, _bitrateLabel, _formatNote);
 
         _voice.ItemsSource = new[] { ExportViewModel.DefaultVoiceLabel };
         _voice.SelectedIndex = 0;
@@ -533,6 +534,9 @@ public sealed class ExportTab : UserControl
         _splitChapters.IsEnabled = !busy;
         _progress.IsVisible = busy;
     }
+
+    internal void SetBusyForTest(bool busy) => SetBusy(busy);
+    internal FfmpegTools? DetectedFfmpegForTest => _ffmpeg;
 
     internal static int ResolveFallbackSampleRate(VoiceEntry? targetEntry) =>
         ExportViewModel.ResolveFallbackSampleRate(targetEntry, voice: null);

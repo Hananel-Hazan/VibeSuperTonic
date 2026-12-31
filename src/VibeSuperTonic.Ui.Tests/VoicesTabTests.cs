@@ -60,7 +60,7 @@ public sealed class VoicesTabTests
         TestHelpers.Click(removeBtn);
         await TestHelpers.FlushAsync();
 
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = tab.StatusLabelForTest;
         Assert.Contains("cannot remove the default voice.", status.Text);
     }
 
@@ -79,7 +79,7 @@ public sealed class VoicesTabTests
         TestHelpers.Click(useBtn);
         await TestHelpers.FlushAsync();
 
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = tab.StatusLabelForTest;
         Assert.Contains("will be used from the next utterance.", status.Text);
     }
 
@@ -105,7 +105,7 @@ public sealed class VoicesTabTests
         Assert.Equal(RequestVerb.Seek, req.Verb);
         Assert.Equal(0, req.Offset);
 
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = tab.StatusLabelForTest;
         Assert.Contains("voice busy right now", status.Text);
     }
 
@@ -114,7 +114,7 @@ public sealed class VoicesTabTests
     {
         var client = TestHelpers.CreateFakeClient(_ => new Response { Ok = true });
         var tab = new VoicesTab(client);
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = tab.StatusLabelForTest;
 
         Assert.Equal(TextWrapping.Wrap, status.TextWrapping);
         Assert.False(status.Parent is StackPanel sp && sp.Orientation == Avalonia.Layout.Orientation.Horizontal);
@@ -160,14 +160,14 @@ public sealed class VoicesTabTests
         await TestHelpers.FlushAsync();
 
         // Filter search triggers Render(), rebuilding AvailableRow controls while download is active
-        var search = TestHelpers.GetPrivateField<TextBox>(tab, "_search");
+        var search = tab.SearchBoxForTest;
         search.Text = "ljspeech";
         tab.FlushSearchDebounceForTest();
         await TestHelpers.FlushAsync();
 
         var rebuiltButton = TestHelpers.FindButton(tab, "Downloading…");
         Assert.False(rebuiltButton.IsEnabled);
-        var available = TestHelpers.GetPrivateField<ItemsControl>(tab, "_availableList");
+        var available = tab.AvailableListForTest;
         var rebuiltBar = TestHelpers.Descendants<ProgressBar>(available).Single();
         Assert.True(rebuiltBar.IsVisible);
         Assert.Equal(0.2, rebuiltBar.Value, precision: 3);
@@ -189,7 +189,7 @@ public sealed class VoicesTabTests
         });
         await TestHelpers.FlushAsync();
 
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = tab.StatusLabelForTest;
         Assert.Contains("installed.", status.Text);
         Assert.Contains("measuring this voice's rate curve...", status.Text);
     }
@@ -241,7 +241,7 @@ public sealed class VoicesTabTests
         TestHelpers.Click(TestHelpers.FindButton(tab, "Remove"));
         await TestHelpers.FlushAsync();
 
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = tab.StatusLabelForTest;
         Assert.Contains("cannot remove the default voice.", status.Text);
 
         staleVoicesGate.SetResult(new Response { Ok = true, Voices = TwoVoicesPayload() });
@@ -309,7 +309,7 @@ public sealed class VoicesTabTests
         TestHelpers.Click(coriUseBtn);
         await TestHelpers.FlushAsync();
 
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = tab.StatusLabelForTest;
         Assert.Contains("will be used from the next utterance.", status.Text);
 
         staleVoicesGate.SetResult(new Response
@@ -328,7 +328,7 @@ public sealed class VoicesTabTests
         await TestHelpers.FlushAsync();
 
         Assert.Contains("will be used from the next utterance.", status.Text);
-        var installed = TestHelpers.GetPrivateField<StackPanel>(tab, "_installed");
+        var installed = tab.InstalledPanelForTest;
         var coriRow = installed.Children.OfType<Panel>().First(r =>
             r.Children.OfType<TextBlock>().Any(t => t.Text == "piper:en_GB-cori-high"));
         Assert.Equal("●", coriRow.Children.OfType<TextBlock>().First().Text);
@@ -391,7 +391,7 @@ public sealed class VoicesTabTests
         TestHelpers.Click(TestHelpers.FindButton(tab, "Sample"));
         await TestHelpers.FlushAsync();
 
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = tab.StatusLabelForTest;
         Assert.Contains("voice busy right now", status.Text);
 
         configGate.SetResult(new Response { Ok = true, Config = TestHelpers.MakeConfig(tmp.Path) });
@@ -459,10 +459,10 @@ public sealed class VoicesTabTests
         });
         await TestHelpers.FlushAsync();
 
-        var tracker = TestHelpers.GetPrivateField<VoiceDownloadTracker>(tab, "_tracker");
+        var tracker = tab.TrackerForTest;
         Assert.False(tracker.IsActive);
         Assert.Equal("", tracker.StatusText);
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = tab.StatusLabelForTest;
         Assert.Contains("installed.", status.Text);
     }
 
@@ -515,7 +515,7 @@ public sealed class VoicesTabTests
         voicesGate.SetResult(new Response { Ok = true, Voices = TwoVoicesPayload() });
         await TestHelpers.FlushAsync();
 
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = tab.StatusLabelForTest;
         Assert.Contains("will be used from the next utterance.", status.Text);
     }
 
@@ -569,7 +569,7 @@ public sealed class VoicesTabTests
         voicesGate.SetResult(new Response { Ok = true, Voices = TwoVoicesPayload() });
         await TestHelpers.FlushAsync();
 
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = tab.StatusLabelForTest;
         Assert.Contains("cannot remove the default voice.", status.Text);
     }
 
@@ -634,7 +634,7 @@ public sealed class VoicesTabTests
         voicesGate.SetResult(new Response { Ok = true, Voices = TwoVoicesPayload() });
         await TestHelpers.FlushAsync();
 
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = tab.StatusLabelForTest;
         Assert.Contains("installed.", status.Text);
         Assert.Contains("measuring this voice's rate curve...", status.Text);
     }
@@ -696,7 +696,7 @@ public sealed class VoicesTabTests
         removeGate.SetResult(new Response { Ok = true, Voices = TwoVoicesPayload() });
         await TestHelpers.FlushAsync();
 
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = tab.StatusLabelForTest;
         Assert.Contains("cannot remove the default voice.", status.Text);
     }
 
@@ -731,7 +731,7 @@ public sealed class VoicesTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var available = TestHelpers.GetPrivateField<ItemsControl>(tab, "_availableList");
+        var available = tab.AvailableListForTest;
         var blocks = TestHelpers.Descendants<TextBlock>(available).ToList();
 
         var mitBlock = Assert.Single(blocks, b => b.Text == "MIT");
@@ -821,7 +821,7 @@ public sealed class VoicesTabTests
         await TestHelpers.FlushAsync();
 
         // 1. Installed Supertonic row has a Remove button; clicking it sends VoiceRemove and moves F2 to Available.
-        var installed = TestHelpers.GetPrivateField<StackPanel>(tab, "_installed");
+        var installed = tab.InstalledPanelForTest;
         var stRow = installed.Children.OfType<Panel>()
             .Single(r => r.Children.OfType<TextBlock>().Any(t => t.Text == "supertonic:F2"));
         var removeBtn = TestHelpers.Descendants<Button>(stRow).Single(b => b.Content?.ToString() == "Remove");
@@ -829,12 +829,12 @@ public sealed class VoicesTabTests
         await TestHelpers.FlushAsync();
 
         Assert.Contains(sent, r => r.Verb == RequestVerb.VoiceRemove && r.Voice == "supertonic:F2");
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = tab.StatusLabelForTest;
         Assert.Contains("398 MB freed", status.Text);
 
         // 2. Language filter for French matches multilingual Supertonic; Hebrew does not.
-        var languageCombo = TestHelpers.GetPrivateField<ComboBox>(tab, "_language");
-        var available = TestHelpers.GetPrivateField<ItemsControl>(tab, "_availableList");
+        var languageCombo = tab.LanguageFilterForTest;
+        var available = tab.AvailableListForTest;
 
         languageCombo.SelectedItem = "French (France)";
         await TestHelpers.FlushAsync();
@@ -900,7 +900,7 @@ public sealed class VoicesTabTests
         var written = SettingsFile.Read(settingsPath);
         Assert.Equal("supertonic:M1", written.String("VoiceId"));
         Assert.Equal("M1", written.String("DefaultVoice"));
-        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        var status = tab.StatusLabelForTest;
         Assert.Contains("supertonic:M1 will be used from the next utterance.", status.Text);
     }
 
@@ -1035,10 +1035,10 @@ public sealed class VoicesTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var mapVoice = TestHelpers.GetPrivateField<ComboBox>(tab, "_mapVoice");
+        var mapVoice = tab.MapVoiceForTest;
         var values = ((IEnumerable)mapVoice.ItemsSource!)
-            .Cast<object>()
-            .Select(item => (string)item.GetType().GetProperty("Value")!.GetValue(item)!)
+            .Cast<PickerRow>()
+            .Select(item => item.Value)
             .ToList();
 
         Assert.Equal(
@@ -1047,7 +1047,7 @@ public sealed class VoicesTabTests
         Assert.DoesNotContain("supertonic:Alice", values);
         Assert.DoesNotContain("supertonic:Bob", values);
 
-        var mappingsPanel = TestHelpers.GetPrivateField<StackPanel>(tab, "_languageMappings");
+        var mappingsPanel = tab.LanguageMappingsPanelForTest;
         var mappingLabels = TestHelpers.Descendants<TextBlock>(mappingsPanel).Select(t => t.Text ?? "").ToList();
         Assert.Contains(mappingLabels, s => s.Contains("fr") && s.Contains("supertonic:F2") && !s.Contains("not installed"));
         Assert.Contains(mappingLabels, s => s.Contains("he") && s.Contains("bluetts:noa") && !s.Contains("not installed"));

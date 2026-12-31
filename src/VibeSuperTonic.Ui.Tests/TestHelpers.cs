@@ -1,8 +1,10 @@
 using System.Reflection;
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
+using Avalonia.LogicalTree;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
@@ -120,23 +122,19 @@ internal static class TestHelpers
     public static Button? TryFindButton(Visual root, string content)
         => Descendants<Button>(root).FirstOrDefault(b => string.Equals(b.Content?.ToString(), content, StringComparison.Ordinal));
 
+    public static T FindByName<T>(Visual root, string automationName) where T : Visual
+        => TryFindByName<T>(root, automationName)
+           ?? throw new InvalidOperationException(
+               $"{typeof(T).Name} with AutomationProperties.Name '{automationName}' not found under {root.GetType().Name}.");
+
+    public static T? TryFindByName<T>(Visual root, string automationName) where T : Visual
+        => Descendants<T>(root).FirstOrDefault(v => string.Equals(AutomationProperties.GetName(v), automationName, StringComparison.Ordinal))
+           ?? ((ILogical)root).GetLogicalDescendants().OfType<T>()
+               .FirstOrDefault(v => string.Equals(AutomationProperties.GetName(v), automationName, StringComparison.Ordinal));
+
     public static void Click(Button button)
     {
         button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent, button));
-    }
-
-    public static T GetPrivateField<T>(object target, string fieldName)
-    {
-        var field = target.GetType().GetField(fieldName, BindingFlags.Instance | BindingFlags.NonPublic)
-            ?? throw new InvalidOperationException($"Field {fieldName} not found on {target.GetType().Name}");
-        return (T)field.GetValue(target)!;
-    }
-
-    public static void InvokePrivateMethod(object target, string methodName, params object?[] args)
-    {
-        var method = target.GetType().GetMethod(methodName, BindingFlags.Instance | BindingFlags.NonPublic)
-            ?? throw new InvalidOperationException($"Method {methodName} not found on {target.GetType().Name}");
-        method.Invoke(target, args);
     }
 }
 

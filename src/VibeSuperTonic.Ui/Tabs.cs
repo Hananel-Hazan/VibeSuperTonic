@@ -60,6 +60,9 @@ public sealed class StatusTab : UserControl
         AttachedToVisualTree += async (_, _) => await RefreshAsync();
     }
 
+    internal SelectableTextBlock BodyForTest => _body;
+    internal TextBlock CopyStatusForTest => _copyStatus;
+
     internal static string FormatBenchmarkSummary(BenchmarkSummary b) =>
         StatusFormatter.FormatBenchmarkSummary(b);
 
@@ -111,6 +114,8 @@ public sealed class AboutTab : UserControl
 {
     private readonly AboutViewModel _vm;
     private readonly UpdatesMaintenancePanel? _updatesPanel;
+
+    internal UpdatesMaintenancePanel? UpdatesPanelForTest => _updatesPanel;
 
     public AboutTab(DaemonClient? client = null)
     {

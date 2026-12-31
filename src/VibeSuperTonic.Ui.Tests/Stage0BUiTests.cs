@@ -123,7 +123,7 @@ public sealed class Stage0BUiTests
         using var window = TestHelpers.HostInWindow(tab);
 
         tab.Apply(SessionEvent.Preparing("שלום עולם, זו בדיקת קריאה בעברית.", 0));
-        var textBlock = TestHelpers.GetPrivateField<SelectableTextBlock>(tab, "_text");
+        var textBlock = tab.TextViewForTest;
         Assert.Equal(FlowDirection.RightToLeft, textBlock.FlowDirection);
         Assert.Equal(TextAlignment.Right, textBlock.TextAlignment);
 
@@ -162,7 +162,7 @@ public sealed class Stage0BUiTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var installed = TestHelpers.GetPrivateField<StackPanel>(tab, "_installed");
+        var installed = tab.InstalledPanelForTest;
         var texts = TestHelpers.Descendants<TextBlock>(installed).Select(t => t.Text ?? "").ToList();
 
         // Engine group headers present AND RAM badges rendered!
@@ -191,7 +191,7 @@ public sealed class Stage0BUiTests
         Assert.Contains('ש', seekReq.Text!);
 
         // Filtering by engine narrows both Installed and Available lists.
-        var engineFilter = TestHelpers.GetPrivateField<ComboBox>(tab, "_engineFilter");
+        var engineFilter = tab.EngineFilterForTest;
         engineFilter.SelectedItem = "kokoro";
         await TestHelpers.FlushAsync();
         Assert.Single(installed.Children.OfType<Panel>());
@@ -224,9 +224,9 @@ public sealed class Stage0BUiTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var fields = TestHelpers.GetPrivateField<Dictionary<string, TextBox>>(tab, "_fields");
-        var precision = TestHelpers.GetPrivateField<ComboBox>(tab, "_precision");
-        var scope = TestHelpers.GetPrivateField<ComboBox>(tab, "_scope");
+        var fields = tab.FieldsForTest;
+        var precision = tab.LayoutForTest.Precision;
+        var scope = tab.LayoutForTest.Scope;
 
         // Under Engine scope ("All BlueTTS voices"): supports CfgScale, Precision, TotalStep, Language; does NOT support RateClampCeiling!
         scope.SelectedItem = ((IReadOnlyList<PickerRow>)scope.ItemsSource!).Single(r => r.Value == "Engine");
@@ -247,7 +247,7 @@ public sealed class Stage0BUiTests
         Assert.Contains('ק', seekReq.Text!);
 
         // Switch engine to Kokoro -> Precision enabled; CfgScale, TotalStep, Language disabled!
-        var engineCombo = TestHelpers.GetPrivateField<ComboBox>(tab, "_engine");
+        var engineCombo = tab.LayoutForTest.Engine;
         var kokoroRow = ((IReadOnlyList<PickerRow>)engineCombo.ItemsSource!).Single(r => r.Value == "kokoro");
         engineCombo.SelectedItem = kokoroRow;
         await TestHelpers.FlushAsync();
@@ -288,7 +288,7 @@ public sealed class Stage0BUiTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var body = TestHelpers.GetPrivateField<TextBlock>(tab, "_body");
+        var body = tab.BodyForTest;
         Assert.Contains("(kokoro, int8)", body.Text!);
         Assert.DoesNotContain("/ en", body.Text!);
         Assert.DoesNotContain("steps", body.Text!, StringComparison.OrdinalIgnoreCase);
@@ -318,8 +318,8 @@ public sealed class Stage0BUiTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var voiceCombo = TestHelpers.GetPrivateField<ComboBox>(tab, "_voice");
-        var engineFilter = TestHelpers.GetPrivateField<ComboBox>(tab, "_engineFilter");
+        var voiceCombo = TestHelpers.FindByName<ComboBox>(tab, "Voice");
+        var engineFilter = TestHelpers.FindByName<ComboBox>(tab, "Filter voices by engine");
 
         // Wait for async Voices refresh to populate the combo (ItemsSource starts non-null with Default).
         var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
@@ -378,11 +378,11 @@ public sealed class Stage0BUiTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var scope = TestHelpers.GetPrivateField<ComboBox>(tab, "_scope");
+        var scope = tab.LayoutForTest.Scope;
         scope.SelectedItem = ((IReadOnlyList<PickerRow>)scope.ItemsSource!).Single(r => r.Value == "Engine");
         await TestHelpers.FlushAsync();
 
-        var fields = TestHelpers.GetPrivateField<Dictionary<string, TextBox>>(tab, "_fields");
+        var fields = tab.FieldsForTest;
         Assert.False(fields["RateClampCeiling"].IsEnabled);
         Assert.Equal("de", fields["Language"].Text);
 
@@ -415,7 +415,7 @@ public sealed class Stage0BUiTests
 
         var reader = new ReaderTab(client);
         var tab = new ExportTab(client, reader);
-        var voiceCombo = TestHelpers.GetPrivateField<ComboBox>(tab, "_voice");
+        var voiceCombo = TestHelpers.FindByName<ComboBox>(tab, "Voice");
 
         // Even BEFORE attaching to visual tree or running RefreshAsync, ItemsSource is initialized (never null)!
         Assert.NotNull(voiceCombo.ItemsSource);

@@ -114,7 +114,10 @@ internal sealed class ExportFormatPanel : UserControl
         Button stopPreview,
         Button load,
         Button useReader,
-        Button read)
+        Button read,
+        ProgressBar? progress = null,
+        TextBlock? bitrateLabel = null,
+        TextBlock? formatNote = null)
     {
         AutomationProperties.SetName(text, "Text to export");
         AutomationProperties.SetName(status, "Export status");
@@ -125,6 +128,9 @@ internal sealed class ExportFormatPanel : UserControl
         AutomationProperties.SetName(load, "Load text file");
         AutomationProperties.SetName(useReader, "Use the last text read");
         AutomationProperties.SetName(read, "Read text aloud");
+        if (progress is not null) AutomationProperties.SetName(progress, "Export progress");
+        if (bitrateLabel is not null) AutomationProperties.SetName(bitrateLabel, "Bitrate label");
+        if (formatNote is not null) AutomationProperties.SetName(formatNote, "Format availability note");
     }
 
     public static Control BuildTabContent(
