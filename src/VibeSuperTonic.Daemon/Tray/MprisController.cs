@@ -43,6 +43,8 @@ internal sealed class MprisController : IMethodHandler, IDisposable
     private readonly Action<string> _log;
     private readonly string? _busAddressOverride;
     private readonly TimeSpan _idleReleaseDelay;
+    private readonly DbusSessionHub _hub;
+    private readonly bool _ownsHub;
 
     private readonly object _stateLock = new();
     private readonly SemaphoreSlim _nameGate = new(1, 1);
@@ -67,7 +69,8 @@ internal sealed class MprisController : IMethodHandler, IDisposable
         Action<string> log,
         string? busName = null,
         string? busAddress = null,
-        TimeSpan? idleReleaseDelay = null)
+        TimeSpan? idleReleaseDelay = null,
+        DbusSessionHub? dbusHub = null)
     {
         _invoke = invoke;
         _raiseWindow = raiseWindow;
@@ -78,6 +81,39 @@ internal sealed class MprisController : IMethodHandler, IDisposable
         BusName = busName ?? BusNameFor(LinuxDataPaths.Sandbox);
         _busAddressOverride = busAddress;
         _idleReleaseDelay = idleReleaseDelay ?? DefaultIdleReleaseDelay;
+        _ownsHub = dbusHub is null;
+        _hub = dbusHub ?? new DbusSessionHub(log, busAddress);
+        _hub.Disconnected += OnHubDisconnected;
+        _hub.Reconnected += OnHubReconnected;
+    }
+
+    private void OnHubDisconnected(Exception? reason)
+    {
+        bool disposed;
+        lock (_stateLock)
+        {
+            _currentlyOwned = false;
+            _connection = null;
+            disposed = _disposed;
+        }
+        if (!disposed)
+            Status = "mpris lost the session bus";
+    }
+
+    private void OnHubReconnected(Connection newConn)
+    {
+        bool desired;
+        lock (_stateLock)
+        {
+            if (_disposed) return;
+            newConn.AddMethodHandler(this);
+            _connection = newConn;
+            _currentlyOwned = false;
+            desired = _desiredOwned;
+            Status = $"ready (idle, bus name {BusName})";
+        }
+        if (desired)
+            _ = SyncNameAsync();
     }
 
     public string Path => ObjectPath;
@@ -136,8 +172,7 @@ internal sealed class MprisController : IMethodHandler, IDisposable
 
     public async Task StartAsync(CancellationToken ct = default)
     {
-        string? address = _busAddressOverride ?? Environment.GetEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS");
-        if (string.IsNullOrEmpty(address))
+        if (string.IsNullOrEmpty(_hub.BusAddress))
         {
             Status = "mpris disabled: DBUS_SESSION_BUS_ADDRESS is not set";
             return;
@@ -153,54 +188,38 @@ internal sealed class MprisController : IMethodHandler, IDisposable
             startCts = CancellationTokenSource.CreateLinkedTokenSource(stopToken, ct);
         }
 
-        Connection? connection = null;
         try
         {
             using (startCts)
             {
                 CancellationToken token = startCts.Token;
-                connection = new Connection(address);
-                var connectTask = connection.ConnectAsync().AsTask();
-                _ = connectTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
-                await connectTask.WaitAsync(token).ConfigureAwait(false);
+                Connection? connection = await _hub.GetConnectionAsync(token).ConfigureAwait(false);
+                if (connection is null)
+                {
+                    bool stopped;
+                    lock (_stateLock) stopped = _disposed || token.IsCancellationRequested;
+                    if (!stopped)
+                        Status = "mpris disabled: DBUS_SESSION_BUS_ADDRESS is not set";
+                    return;
+                }
 
                 lock (_stateLock)
                 {
                     if (_disposed || token.IsCancellationRequested)
-                    {
-                        connection.Dispose();
-                        connection = null;
                         return;
-                    }
                     connection.AddMethodHandler(this);
                     _connection = connection;
                     Status = $"ready (idle, bus name {BusName})";
                 }
 
-                var liveConn = connection;
-                connection = null;
                 _log($"mpris: {Status}");
-
-                _ = liveConn.DisconnectedAsync().ContinueWith(_ =>
-                {
-                    bool disposed;
-                    lock (_stateLock)
-                    {
-                        _currentlyOwned = false;
-                        disposed = _disposed;
-                    }
-                    if (!disposed)
-                        Status = "mpris lost the session bus";
-                }, TaskScheduler.Default);
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested || stopToken.IsCancellationRequested)
         {
-            connection?.Dispose();
         }
         catch (Exception ex)
         {
-            connection?.Dispose();
             Status = $"mpris unavailable: {ex.GetType().Name}: {ex.Message}";
             _log(Status);
         }
@@ -756,6 +775,8 @@ internal sealed class MprisController : IMethodHandler, IDisposable
             CancelIdleTimerLocked();
             _desiredOwned = false;
         }
+        _hub.Disconnected -= OnHubDisconnected;
+        _hub.Reconnected -= OnHubReconnected;
         try { _stopping.Cancel(); } catch (ObjectDisposedException) { }
         var conn = Interlocked.Exchange(ref _connection, null);
         if (conn is not null)
@@ -772,8 +793,13 @@ internal sealed class MprisController : IMethodHandler, IDisposable
                 }
                 catch { /* best effort */ }
             }
-            conn.Dispose();
+            if (!_ownsHub)
+            {
+                try { conn.RemoveMethodHandler(ObjectPath); } catch { }
+            }
         }
+        if (_ownsHub)
+            _hub.Dispose();
         _stopping.Dispose();
         _nameGate.Dispose();
         _commands.Dispose();

@@ -13,65 +13,62 @@ namespace VibeSuperTonic.Core.Synthesis.BlueTts;
 /// <c>SentenceChunker</c>, <c>TextOffsetMap</c>, and <c>BoundaryPlanner</c> always see
 /// clean plain text with accurate word offsets.</para>
 /// </summary>
-public static class BlueTtsIpaText
+public static partial class BlueTtsIpaText
 {
-    private static readonly TimeSpan RegexTimeout = TimeSpan.FromSeconds(2);
+    private const int RegexTimeoutMs = 2000;
 
     // Affricate ligatures matching blue_onnx/ipa_text.py verbatim.
-    private static readonly Regex AffricateTsRx = new(
-        @"t\u0361s|ts(?=[^\w]|$)", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexTimeout);
-    private static readonly Regex AffricateTshRx = new(
-        @"t\u0361\u0283|t\u0283", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexTimeout);
-    private static readonly Regex AffricateDzhRx = new(
-        @"d\u0361\u0292|d\u0292", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexTimeout);
-    private static readonly Regex AffricateDzRx = new(
-        @"d\u0361z|dz", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexTimeout);
+    [GeneratedRegex(@"t\u0361s|ts(?=[^\w]|$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex AffricateTsRx();
 
-    private static readonly Regex SpecialStripRx = new(
-        @"[♥☆♡©]", RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
+    [GeneratedRegex(@"t\u0361\u0283|t\u0283", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex AffricateTshRx();
 
-    private static readonly Regex MultiSpaceRx = new(
-        @"\s+", RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
+    [GeneratedRegex(@"d\u0361\u0292|d\u0292", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex AffricateDzhRx();
 
-    private static readonly Regex TerminalRx = new(
-        @"[.!?;:,'""')\]}…。\\』】〉》›»]$", RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
+    [GeneratedRegex(@"d\u0361z|dz", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex AffricateDzRx();
 
-    private static readonly Regex AnyTagRx = new(
-        @"</?\w+>", RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
+    [GeneratedRegex(@"[♥☆♡©]", RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex SpecialStripRx();
+
+    [GeneratedRegex(@"\s+", RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex MultiSpaceRx();
+
+    [GeneratedRegex(@"[.!?;:,'""')\]}…。\\』】〉》›»]$", RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex TerminalRx();
+
+    [GeneratedRegex(@"</?\w+>", RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex AnyTagRx();
 
     // Linear-time (non-backtracking) matcher for explicit <lang>...</lang> spans:
     // restricting the inner content to `[^<]*` prevents O(N^2) backtracking on repeated
     // unclosed `<tag>` runs such as C# generics or HTML fragments.
-    private static readonly Regex InlineSpanRx = new(
-        @"<(he|en|es|it|de|ru|ge)>([^<]*)</\1>",
-        RegexOptions.Compiled | RegexOptions.Singleline | RegexOptions.CultureInvariant, RegexTimeout);
+    [GeneratedRegex(@"<(he|en|es|it|de|ru|ge)>([^<]*)</\1>", RegexOptions.Singleline | RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex InlineSpanRx();
 
-    private static readonly Regex SpanOrTagRx = new(
-        @"(<(he|en|es|it|de|ru|ge)>[^<]*</\2>|</?\w+>)",
-        RegexOptions.Compiled | RegexOptions.Singleline | RegexOptions.CultureInvariant, RegexTimeout);
+    [GeneratedRegex(@"(<(he|en|es|it|de|ru|ge)>[^<]*</\2>|</?\w+>)", RegexOptions.Singleline | RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex SpanOrTagRx();
 
-    private static readonly Regex BracketTagRx = new(
-        @"\s*\[[^\]]*\]\s*", RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
+    [GeneratedRegex(@"\s*\[[^\]]*\]\s*", RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex BracketTagRx();
 
     private const string LatinChars = @"A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F";
     private const string LatinWord = $@"\d*[{LatinChars}][{LatinChars}\d]*(?:['’.\-][{LatinChars}\d]+)*";
 
-    private static readonly Regex LatinRunRx = new(
-        $@"{LatinWord}(?:\s+(?:{LatinWord}|\d+(?:[.,]\d+)*(?![{LatinChars}\d])))*",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant,
-        RegexTimeout);
+    [GeneratedRegex($@"{LatinWord}(?:\s+(?:{LatinWord}|\d+(?:[.,]\d+)*(?![{LatinChars}\d])))*", RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex LatinRunRx();
 
     // "BlueTTS" -> "Blue TTS", "ChatGPT" -> "Chat GPT", "OpenAI" -> "Open AI"
-    private static readonly Regex CapsTailRx = new(
-        @"(?<=[a-z])(?=[A-Z]{2,}(?![A-Za-z]))",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant,
-        RegexTimeout);
+    [GeneratedRegex(@"(?<=[a-z])(?=[A-Z]{2,}(?![A-Za-z]))", RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex CapsTailRx();
 
-    private static readonly Regex EndsWordCharRx = new(
-        @"\w$", RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
+    [GeneratedRegex(@"\w$", RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex EndsWordCharRx();
 
-    private static readonly Regex StripQuotesRx = new(
-        @"[""“”„]", RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
+    [GeneratedRegex(@"[""“”„]", RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex StripQuotesRx();
 
     private static readonly string[] PunctNoLeadSpace = [",", ".", "!", "?", ";", ":", "'"];
 
@@ -82,8 +79,17 @@ public static class BlueTtsIpaText
     /// </summary>
     public static string NormalizeIpa(string text, string? lang = null, bool finalPeriod = true)
     {
+        bool isHebrew = string.Equals(lang, "he", StringComparison.OrdinalIgnoreCase);
+        return NormalizeIpaCore(text, isHebrew, finalPeriod, out _);
+    }
+
+    private static string NormalizeIpaCore(string text, bool isHebrew, bool finalPeriod, out bool endsWithTerminal)
+    {
         if (string.IsNullOrEmpty(text))
+        {
+            endsWithTerminal = false;
             return finalPeriod ? "." : string.Empty;
+        }
 
         string s = text.Trim().Normalize(NormalizationForm.FormD);
         s = StripEmoji(s);
@@ -102,7 +108,7 @@ public static class BlueTtsIpaText
             });
         }
         s = sb.ToString();
-        s = SpecialStripRx.Replace(s, string.Empty);
+        s = SpecialStripRx().Replace(s, string.Empty);
 
         foreach (string p in PunctNoLeadSpace)
             s = s.Replace(" " + p, p, StringComparison.Ordinal);
@@ -114,20 +120,20 @@ public static class BlueTtsIpaText
                 s = s.Replace(q, single, StringComparison.Ordinal);
         }
 
-        bool isHebrew = string.Equals(lang, "he", StringComparison.OrdinalIgnoreCase);
         if (isHebrew)
             s = s.Replace('r', 'ʁ').Replace('g', 'ɡ');
 
-        s = AffricateTsRx.Replace(s, "ʦ");
-        s = AffricateTshRx.Replace(s, "ʧ");
-        s = AffricateDzhRx.Replace(s, "ʤ");
-        s = AffricateDzRx.Replace(s, "ʣ");
+        s = AffricateTsRx().Replace(s, "ʦ");
+        s = AffricateTshRx().Replace(s, "ʧ");
+        s = AffricateDzhRx().Replace(s, "ʤ");
+        s = AffricateDzRx().Replace(s, "ʣ");
 
         if (isHebrew)
             s = s.Replace("ʦ", "ts", StringComparison.Ordinal);
 
-        s = MultiSpaceRx.Replace(s, " ").Trim();
-        if (finalPeriod && (s.Length == 0 || !TerminalRx.IsMatch(s)))
+        s = MultiSpaceRx().Replace(s, " ").Trim();
+        endsWithTerminal = s.Length > 0 && TerminalRx().IsMatch(s);
+        if (finalPeriod && !endsWithTerminal)
             s += ".";
 
         return s;
@@ -174,7 +180,7 @@ public static class BlueTtsIpaText
 
         var sb = new StringBuilder(text.Length + 16);
         int last = 0;
-        foreach (Match m in SpanOrTagRx.Matches(text))
+        foreach (Match m in SpanOrTagRx().Matches(text))
         {
             if (m.Index > last)
                 sb.Append(TagPlainSegment(text[last..m.Index]));
@@ -187,7 +193,7 @@ public static class BlueTtsIpaText
     }
 
     private static string TagPlainSegment(string segment) =>
-        LatinRunRx.Replace(segment, m => $"<en>{PrepareEnglishRun(m.Value)}</en>");
+        LatinRunRx().Replace(segment, m => $"<en>{PrepareEnglishRun(m.Value)}</en>");
 
     internal static string PrepareEnglishRun(string run)
     {
@@ -198,7 +204,7 @@ public static class BlueTtsIpaText
             if (CharUnicodeInfo.GetUnicodeCategory(c) != UnicodeCategory.NonSpacingMark)
                 sb.Append(c);
         }
-        return CapsTailRx.Replace(sb.ToString(), " ");
+        return CapsTailRx().Replace(sb.ToString(), " ");
     }
 
     /// <summary>
@@ -211,7 +217,7 @@ public static class BlueTtsIpaText
         if (string.IsNullOrWhiteSpace(text)) return result;
 
         int last = 0;
-        foreach (Match m in InlineSpanRx.Matches(text))
+        foreach (Match m in InlineSpanRx().Matches(text))
         {
             if (m.Index > last)
             {
@@ -232,13 +238,13 @@ public static class BlueTtsIpaText
     }
 
     public static bool HasInlineSpans(string text) =>
-        !string.IsNullOrEmpty(text) && InlineSpanRx.IsMatch(text);
+        !string.IsNullOrEmpty(text) && InlineSpanRx().IsMatch(text);
 
     public static string StripLangTags(string text) =>
-        string.IsNullOrEmpty(text) ? string.Empty : AnyTagRx.Replace(text, string.Empty);
+        string.IsNullOrEmpty(text) ? string.Empty : AnyTagRx().Replace(text, string.Empty);
 
     public static string StripBracketTags(string text) =>
-        string.IsNullOrEmpty(text) ? string.Empty : BracketTagRx.Replace(text, " ").Trim();
+        string.IsNullOrEmpty(text) ? string.Empty : BracketTagRx().Replace(text, " ").Trim();
 
     /// <summary>
     /// Join mixed-language phonemized segments into one IPA string matching
@@ -253,7 +259,7 @@ public static class BlueTtsIpaText
             var (lg, src, rawIpa) = segments[k];
             if (!HasLetterOrDigit(src))
             {
-                string punct = StripQuotesRx.Replace(src, string.Empty).Trim();
+                string punct = StripQuotesRx().Replace(src, string.Empty).Trim();
                 if (punct.Length > 0) parts.Add(punct);
                 continue;
             }
@@ -262,7 +268,7 @@ public static class BlueTtsIpaText
             if (k < segments.Count - 1
                 && ipa.EndsWith('.')
                 && !ipa.EndsWith("..", StringComparison.Ordinal)
-                && EndsWordCharRx.IsMatch(src))
+                && EndsWordCharRx().IsMatch(src))
             {
                 ipa = ipa[..^1].TrimEnd();
             }
@@ -328,35 +334,47 @@ public static class BlueTtsIpaText
     {
         string cleaned = StripLangTags(ipa).Trim();
         if (string.IsNullOrWhiteSpace(cleaned)) return [];
-        if (TaggedLength(cleaned, lang) <= maxTokens) return [cleaned];
 
-        var result = new List<string>();
+        string code = CanonicalTagCode(lang);
+        int tagOverhead = 2 * code.Length + 5;
+        bool isHebrew = string.Equals(lang, "he", StringComparison.OrdinalIgnoreCase);
+
+        if (NormalizeIpaCore(cleaned, isHebrew, finalPeriod: true, out _).Length + tagOverhead <= maxTokens)
+            return [cleaned];
+
+        var packer = new ChunkPacker(isHebrew, tagOverhead, maxTokens);
         foreach (string sent in SplitByTerminators(cleaned, ".!?;…\n"))
         {
-            if (TaggedLength(sent, lang) <= maxTokens)
+            string sentNorm = NormalizeIpaCore(sent, isHebrew, finalPeriod: false, out bool sentEndsTerm);
+            int sentLen = sentNorm.Length + (sentNorm.Length == 0 || !sentEndsTerm ? 1 : 0) + tagOverhead;
+            if (sentLen <= maxTokens)
             {
-                PackChunk(result, sent, lang, maxTokens);
+                packer.Pack(sent, sentNorm, sentEndsTerm);
                 continue;
             }
 
             foreach (string clause in SplitByTerminators(sent, ",:–—-"))
             {
-                if (TaggedLength(clause, lang) <= maxTokens)
+                string clauseNorm = NormalizeIpaCore(clause, isHebrew, finalPeriod: false, out bool clauseEndsTerm);
+                int clauseLen = clauseNorm.Length + (clauseNorm.Length == 0 || !clauseEndsTerm ? 1 : 0) + tagOverhead;
+                if (clauseLen <= maxTokens)
                 {
-                    PackChunk(result, clause, lang, maxTokens);
+                    packer.Pack(clause, clauseNorm, clauseEndsTerm);
                     continue;
                 }
 
                 foreach (string word in clause.Split(' ', StringSplitOptions.RemoveEmptyEntries))
                 {
-                    if (TaggedLength(word, lang) <= maxTokens)
+                    string wordNorm = NormalizeIpaCore(word, isHebrew, finalPeriod: false, out bool wordEndsTerm);
+                    int wordLen = wordNorm.Length + (wordNorm.Length == 0 || !wordEndsTerm ? 1 : 0) + tagOverhead;
+                    if (wordLen <= maxTokens)
                     {
-                        PackChunk(result, word, lang, maxTokens);
+                        packer.Pack(word, wordNorm, wordEndsTerm);
                     }
                     else
                     {
                         // Pathological single token exceeding maxTokens: cut safely on char budget.
-                        int overhead = 2 * CanonicalTagCode(lang).Length + 6;
+                        int overhead = 2 * code.Length + 6;
                         int sliceMax = Math.Max(16, maxTokens - overhead);
                         for (int i = 0; i < word.Length;)
                         {
@@ -364,14 +382,14 @@ public static class BlueTtsIpaText
                             if (i + len < word.Length && char.IsHighSurrogate(word[i + len - 1]))
                                 len = Math.Max(1, len - 1);
                             string piece = word.Substring(i, len);
-                            result.Add(piece);
+                            packer.AddDirectSlice(piece);
                             i += len;
                         }
                     }
                 }
             }
         }
-        return result;
+        return packer.Finish();
     }
 
     public static bool HasLetterOrDigit(string text)
@@ -403,21 +421,131 @@ public static class BlueTtsIpaText
         return sb.Length > 0 ? sb.ToString() : "en";
     }
 
-    private static void PackChunk(List<string> chunks, string piece, string lang, int maxTokens)
-    {
-        piece = piece.Trim();
-        if (piece.Length == 0) return;
+    private static bool IsPunctNoLeadSpaceChar(char c) =>
+        c is ',' or '.' or '!' or '?' or ';' or ':' or '\'';
 
-        if (chunks.Count > 0)
+    private ref struct ChunkPacker
+    {
+        private readonly bool _isHebrew;
+        private readonly int _tagOverhead;
+        private readonly int _maxTokens;
+        private readonly List<string> _chunks;
+        private readonly StringBuilder _cur;
+        private int _curNormLen;
+        private bool _curEndsTerm;
+        private char _curLastChar;
+
+        public ChunkPacker(bool isHebrew, int tagOverhead, int maxTokens)
         {
-            string candidate = chunks[^1] + " " + piece;
-            if (TaggedLength(candidate, lang) <= maxTokens)
-            {
-                chunks[^1] = candidate;
-                return;
-            }
+            _isHebrew = isHebrew;
+            _tagOverhead = tagOverhead;
+            _maxTokens = maxTokens;
+            _chunks = new List<string>();
+            _cur = new StringBuilder();
         }
-        chunks.Add(piece);
+
+        public void Pack(string piece, string pieceNorm, bool pieceEndsTerm)
+        {
+            piece = piece.Trim();
+            if (piece.Length == 0) return;
+
+            if (_cur.Length > 0)
+            {
+                if (pieceNorm.Length == 0)
+                {
+                    int candTaggedLen = _curNormLen + (_curNormLen == 0 || !_curEndsTerm ? 1 : 0) + _tagOverhead;
+                    if (candTaggedLen <= _maxTokens)
+                    {
+                        _cur.Append(' ').Append(piece);
+                        return;
+                    }
+                }
+                else if (_curNormLen == 0)
+                {
+                    int candTaggedLen = pieceNorm.Length + (!pieceEndsTerm ? 1 : 0) + _tagOverhead;
+                    if (candTaggedLen <= _maxTokens)
+                    {
+                        _cur.Append(' ').Append(piece);
+                        _curNormLen = pieceNorm.Length;
+                        _curEndsTerm = pieceEndsTerm;
+                        _curLastChar = pieceNorm[^1];
+                        return;
+                    }
+                }
+                else if (!IsPunctNoLeadSpaceChar(pieceNorm[0]))
+                {
+                    int joinedNormLen = _curNormLen + 1 + pieceNorm.Length;
+                    int candTaggedLen = joinedNormLen + (!pieceEndsTerm ? 1 : 0) + _tagOverhead;
+                    if (candTaggedLen <= _maxTokens)
+                    {
+                        _cur.Append(' ').Append(piece);
+                        _curNormLen = joinedNormLen;
+                        _curEndsTerm = pieceEndsTerm;
+                        _curLastChar = pieceNorm[^1];
+                        return;
+                    }
+                }
+                else if (!(pieceNorm[0] == '\'' && _curLastChar == '\''))
+                {
+                    int joinedNormLen = _curNormLen + pieceNorm.Length;
+                    int candTaggedLen = joinedNormLen + (!pieceEndsTerm ? 1 : 0) + _tagOverhead;
+                    if (candTaggedLen <= _maxTokens)
+                    {
+                        _cur.Append(' ').Append(piece);
+                        _curNormLen = joinedNormLen;
+                        _curEndsTerm = pieceEndsTerm;
+                        _curLastChar = pieceNorm[^1];
+                        return;
+                    }
+                }
+                else
+                {
+                    string cand = _cur.ToString() + " " + piece;
+                    string candNorm = NormalizeIpaCore(cand, _isHebrew, finalPeriod: false, out bool candEndsTerm);
+                    int candTaggedLen = candNorm.Length + (candNorm.Length == 0 || !candEndsTerm ? 1 : 0) + _tagOverhead;
+                    if (candTaggedLen <= _maxTokens)
+                    {
+                        _cur.Append(' ').Append(piece);
+                        _curNormLen = candNorm.Length;
+                        _curEndsTerm = candEndsTerm;
+                        _curLastChar = candNorm.Length > 0 ? candNorm[^1] : '\0';
+                        return;
+                    }
+                }
+
+                _chunks.Add(_cur.ToString());
+                _cur.Clear();
+            }
+
+            _cur.Append(piece);
+            _curNormLen = pieceNorm.Length;
+            _curEndsTerm = pieceEndsTerm;
+            _curLastChar = pieceNorm.Length > 0 ? pieceNorm[^1] : '\0';
+        }
+
+        public void AddDirectSlice(string slice)
+        {
+            if (_cur.Length > 0)
+            {
+                _chunks.Add(_cur.ToString());
+                _cur.Clear();
+            }
+            string sliceNorm = NormalizeIpaCore(slice, _isHebrew, finalPeriod: false, out bool sliceEndsTerm);
+            _cur.Append(slice);
+            _curNormLen = sliceNorm.Length;
+            _curEndsTerm = sliceEndsTerm;
+            _curLastChar = sliceNorm.Length > 0 ? sliceNorm[^1] : '\0';
+        }
+
+        public List<string> Finish()
+        {
+            if (_cur.Length > 0)
+            {
+                _chunks.Add(_cur.ToString());
+                _cur.Clear();
+            }
+            return _chunks;
+        }
     }
 
     private static List<string> SplitByTerminators(string text, string terminators)

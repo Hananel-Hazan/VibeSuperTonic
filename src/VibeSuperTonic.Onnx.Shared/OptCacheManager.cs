@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -45,9 +46,22 @@ public static class OptCacheManager
         new(() => OrtEnv.Instance().GetVersionString());
 
     private static readonly TimeSpan AbandonedTempAge = TimeSpan.FromHours(1);
+    private static readonly long TouchThrottleTicks = TimeSpan.FromHours(24).Ticks;
     private static readonly object BudgetGate = new();
     private static readonly StringComparison PathComparison =
         OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+    private static readonly StringComparer PathComparer =
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
+    private static readonly ConcurrentDictionary<string, bool> WritableDirCache = new(PathComparer);
+    private static readonly ConcurrentDictionary<string, long> LastTouchedTicks = new(PathComparer);
+    private static int _hasExternalDataChecks;
+
+    internal static int HasExternalDataCheckCountForTest => Volatile.Read(ref _hasExternalDataChecks);
+
+    internal static void InvalidateWritableCacheForTest() => WritableDirCache.Clear();
+
+    internal static void InvalidateTouchCacheForTest() => LastTouchedTicks.Clear();
 
     private static readonly string CpuFeatures = string.Concat(
         System.Runtime.Intrinsics.X86.Avx.IsSupported ? "avx," : "",
@@ -74,6 +88,7 @@ public static class OptCacheManager
     /// </summary>
     public static bool HasExternalData(string modelPath)
     {
+        Interlocked.Increment(ref _hasExternalDataChecks);
         if (string.IsNullOrWhiteSpace(modelPath)) return false;
 
         string fullPath = Path.GetFullPath(modelPath);
@@ -157,12 +172,37 @@ public static class OptCacheManager
         GraphOptimizationLevel optimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
+        bool hasExternalData = maxCacheBytes > 0 && HasExternalData(sourcePath);
+        return Load(
+            sourcePath,
+            cacheDir,
+            stem,
+            newOptions,
+            out cacheHit,
+            hasExternalData,
+            ownerTag,
+            maxCacheBytes,
+            optimizationLevel);
+    }
+
+    internal static InferenceSession Load(
+        string sourcePath,
+        string cacheDir,
+        string stem,
+        Func<SessionOptions> newOptions,
+        out bool cacheHit,
+        bool hasExternalData,
+        string? ownerTag = null,
+        long maxCacheBytes = DefaultMaxBytes,
+        GraphOptimizationLevel optimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
         ArgumentException.ThrowIfNullOrWhiteSpace(cacheDir);
         ArgumentException.ThrowIfNullOrWhiteSpace(stem);
         ArgumentNullException.ThrowIfNull(newOptions);
 
         // Zero/negative cache budget disables disk caching; external-data models bypass disk cache.
-        if (maxCacheBytes <= 0 || HasExternalData(sourcePath))
+        if (maxCacheBytes <= 0 || hasExternalData)
         {
             cacheHit = false;
             using var directOpts = newOptions();
@@ -203,8 +243,15 @@ public static class OptCacheManager
             return new InferenceSession(sourcePath, plainRo);
         }
 
-        string temp = final + "." + Environment.ProcessId.ToString(CultureInfo.InvariantCulture)
-            + "-" + Guid.NewGuid().ToString("N") + ".tmp";
+        string temp = string.Concat(
+            final,
+            ".",
+            Environment.ProcessId.ToString(CultureInfo.InvariantCulture),
+            ".",
+            Environment.CurrentManagedThreadId.ToString(CultureInfo.InvariantCulture),
+            ".",
+            Guid.NewGuid().ToString("N"),
+            ".tmp");
 
         InferenceSession built;
         try
@@ -216,6 +263,8 @@ public static class OptCacheManager
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
+            if (ex is IOException or UnauthorizedAccessException)
+                InvalidateWritableCache(cacheDir);
             TryDelete(temp);
             using var plain = newOptions();
             plain.GraphOptimizationLevel = optimizationLevel;
@@ -224,7 +273,7 @@ public static class OptCacheManager
 
         lock (BudgetGate)
         {
-            Publish(temp, final);
+            Publish(temp, final, cacheDir);
             PruneStem(cacheDir, stem, ownerTag, keep: final);
             EnforceBudgetLocked(cacheDir, maxCacheBytes, protectedPath: final);
         }
@@ -261,7 +310,13 @@ public static class OptCacheManager
                 {
                     var fi = new FileInfo(file);
                     if (!fi.Exists) continue;
-                    entries.Add((fi.FullName, fi.Length, fi.LastWriteTimeUtc));
+                    DateTime lastUsedUtc = fi.LastWriteTimeUtc;
+                    if (LastTouchedTicks.TryGetValue(fi.FullName, out long touchedTicks)
+                        && touchedTicks > lastUsedUtc.Ticks)
+                    {
+                        lastUsedUtc = new DateTime(touchedTicks, DateTimeKind.Utc);
+                    }
+                    entries.Add((fi.FullName, fi.Length, lastUsedUtc));
                     total += fi.Length;
                 }
                 catch (IOException) { }
@@ -423,7 +478,29 @@ public static class OptCacheManager
 
     private static bool IsDirWritable(string dir)
     {
-        string probe = Path.Combine(dir, $".vst-write-probe-{Environment.ProcessId}-{Guid.NewGuid():N}.tmp");
+        string fullDir = Path.GetFullPath(dir);
+        if (WritableDirCache.TryGetValue(fullDir, out bool cached))
+            return cached;
+
+        bool writable = ProbeDirWritable(fullDir);
+        WritableDirCache[fullDir] = writable;
+        return writable;
+    }
+
+    private static void InvalidateWritableCache(string dir)
+    {
+        try
+        {
+            WritableDirCache.TryRemove(Path.GetFullPath(dir), out _);
+        }
+        catch (Exception) { }
+    }
+
+    private static bool ProbeDirWritable(string dir)
+    {
+        string probe = Path.Combine(
+            dir,
+            $".vst-write-probe-{Environment.ProcessId}-{Environment.CurrentManagedThreadId}-{Guid.NewGuid():N}.tmp");
         try
         {
             using (new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
@@ -439,15 +516,23 @@ public static class OptCacheManager
         }
     }
 
-    private static void Publish(string temp, string final)
+    private static void Publish(string temp, string final, string cacheDir)
     {
         try
         {
             File.Move(temp, final, overwrite: false);
-            TryTouch(final);
         }
-        catch (IOException) { TryDelete(temp); }
-        catch (UnauthorizedAccessException) { TryDelete(temp); }
+        catch (IOException)
+        {
+            if (!File.Exists(final))
+                InvalidateWritableCache(cacheDir);
+            TryDelete(temp);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            InvalidateWritableCache(cacheDir);
+            TryDelete(temp);
+        }
     }
 
     private static void PruneStem(string cacheDir, string stem, string? ownerTag, string keep)
@@ -471,7 +556,16 @@ public static class OptCacheManager
 
     private static void TryTouch(string path)
     {
-        try { File.SetLastWriteTimeUtc(path, DateTime.UtcNow); }
+        string fullPath = Path.GetFullPath(path);
+        long nowTicks = DateTime.UtcNow.Ticks;
+        if (LastTouchedTicks.TryGetValue(fullPath, out long prevTicks)
+            && (nowTicks - prevTicks) < TouchThrottleTicks)
+        {
+            return;
+        }
+
+        LastTouchedTicks[fullPath] = nowTicks;
+        try { File.SetLastWriteTimeUtc(fullPath, new DateTime(nowTicks, DateTimeKind.Utc)); }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
     }
@@ -481,6 +575,7 @@ public static class OptCacheManager
         try
         {
             File.Delete(path);
+            LastTouchedTicks.TryRemove(Path.GetFullPath(path), out _);
             return true;
         }
         catch (IOException) { return false; }

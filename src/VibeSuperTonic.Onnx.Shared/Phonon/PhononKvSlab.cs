@@ -44,6 +44,19 @@ public sealed class PhononKvSlab : IDisposable
     private long[] _inputIdsBuf;
     private float[] _emptyVoiceBuf;
 
+    private OrtValue[] _stepInputs;
+    private OrtValue[] _stepOutputs;
+    private readonly long[] _inputIdsShape;
+    private readonly long[] _voicePromptShape;
+    private readonly long[] _attentionMaskShape;
+    private readonly long[] _positionIdsShape;
+    private readonly long[] _pastLatentsShape;
+    private readonly long[] _noiseShape;
+    private readonly long[] _pastKvShape;
+    private readonly long[] _nextLatentsShape;
+    private readonly long[] _eosLogitsShape;
+    private readonly long[] _nextKvShape;
+
     private int _seqCapacity;
     private int _frameCapacity;
     private int _readBank; // 0 => read A / write B; 1 => read B / write A
@@ -68,6 +81,9 @@ public sealed class PhononKvSlab : IDisposable
     /// <summary>Current unnormalized <c>audio_latents</c> output buffer from the latest step (<c>[1, frames, 32]</c>).</summary>
     public ReadOnlySpan<float> CurrentAudioLatents(int frames) =>
         _audioLatentsOut.AsSpan(0, checked(frames * _latentDim));
+
+    /// <summary>Backing pinned array for <see cref="CurrentAudioLatents"/> (zero-copy Mimi input).</summary>
+    internal float[] CurrentAudioLatentsBuffer => _audioLatentsOut;
 
     /// <summary>Current step's <c>eos_logits</c> (<c>[1, blockFrames]</c>).</summary>
     public ReadOnlySpan<float> CurrentEosLogits =>
@@ -118,6 +134,20 @@ public sealed class PhononKvSlab : IDisposable
         _inputIdsBuf = GC.AllocateArray<long>(_seqCapacity, pinned: true);
         // 1-element pinned backing array so zero-length [1,0,512] slices still pin a valid non-null address.
         _emptyVoiceBuf = GC.AllocateArray<float>(1, pinned: true);
+
+        int kvTensorCount = _numLayers * 2;
+        _stepInputs = new OrtValue[6 + kvTensorCount];
+        _stepOutputs = new OrtValue[3 + kvTensorCount];
+        _inputIdsShape = [1L, 0L];
+        _voicePromptShape = [1L, 0L, _voiceDim];
+        _attentionMaskShape = [1L, 0L];
+        _positionIdsShape = [1L, 0L];
+        _pastLatentsShape = [1L, 0L, _latentDim];
+        _noiseShape = [1L, _blockFrames, _latentDim];
+        _pastKvShape = [1L, _numHeads, 0L, _headDim];
+        _nextLatentsShape = [1L, 0L, _latentDim];
+        _eosLogitsShape = [1L, _blockFrames];
+        _nextKvShape = [1L, _numHeads, 0L, _headDim];
     }
 
     /// <summary>Reset ping-pong bank selection for a new utterance and ensure buffers hold the planned sequence &amp; frame counts.</summary>
@@ -242,56 +272,66 @@ public sealed class PhononKvSlab : IDisposable
         float[] writePastLat = _readBank == 0 ? _pastLatentsBankB : _pastLatentsBankA;
 
         int kvTensorCount = _numLayers * 2;
-        var inputs = new OrtValue[6 + kvTensorCount];
-        var outputs = new OrtValue[3 + kvTensorCount];
+        OrtValue[] inputs = _stepInputs;
+        OrtValue[] outputs = _stepOutputs;
 
         try
         {
             // Inputs (ordered to match PhononLmInputNames):
             // 0: input_ids [1, textLen]
-            inputs[0] = Track(CreateMemoryTensor(_inputIdsBuf, textLen, [1L, textLen]));
+            _inputIdsShape[1] = textLen;
+            inputs[0] = Track(CreateMemoryTensor(_inputIdsBuf, textLen, _inputIdsShape));
 
             // 1: audio_prompt_latents [1, voiceFrames, voiceDim]
             if (voiceFrames > 0 && voicePromptData is not null)
-                inputs[1] = Track(CreateMemoryTensor(voicePromptData, checked(voiceFrames * _voiceDim), [1L, voiceFrames, _voiceDim]));
+            {
+                _voicePromptShape[1] = voiceFrames;
+                inputs[1] = Track(CreateMemoryTensor(voicePromptData, checked(voiceFrames * _voiceDim), _voicePromptShape));
+            }
             else
-                inputs[1] = Track(CreateMemoryTensor(_emptyVoiceBuf, 0, [1L, 0L, _voiceDim]));
+            {
+                _voicePromptShape[1] = 0L;
+                inputs[1] = Track(CreateMemoryTensor(_emptyVoiceBuf, 0, _voicePromptShape));
+            }
 
             // 2: attention_mask [1, nextSeqLen]
-            inputs[2] = Track(CreateMemoryTensor(_attentionMaskBuf, nextSeqLen, [1L, nextSeqLen]));
+            _attentionMaskShape[1] = nextSeqLen;
+            inputs[2] = Track(CreateMemoryTensor(_attentionMaskBuf, nextSeqLen, _attentionMaskShape));
 
             // 3: position_ids [1, stepSeqLen]
-            inputs[3] = Track(CreateMemoryTensor(_positionIdsBuf, stepSeqLen, [1L, stepSeqLen]));
+            _positionIdsShape[1] = stepSeqLen;
+            inputs[3] = Track(CreateMemoryTensor(_positionIdsBuf, stepSeqLen, _positionIdsShape));
 
             // 4: past_key_values.audio_latents [1, pastAudioFrames, latentDim]
-            inputs[4] = Track(CreateMemoryTensor(readPastLat, checked(pastAudioFrames * _latentDim), [1L, pastAudioFrames, _latentDim]));
+            _pastLatentsShape[1] = pastAudioFrames;
+            inputs[4] = Track(CreateMemoryTensor(readPastLat, checked(pastAudioFrames * _latentDim), _pastLatentsShape));
 
             // 5: noise [1, blockFrames, latentDim]
-            inputs[5] = Track(CreateMemoryTensor(_noiseBuf, checked(_blockFrames * _latentDim), [1L, _blockFrames, _latentDim]));
+            inputs[5] = Track(CreateMemoryTensor(_noiseBuf, checked(_blockFrames * _latentDim), _noiseShape));
 
             // 6..: past_key_values.{l}.{key,value} [1, numHeads, pastSeqLen, headDim]
             int pastKvLen = checked(_numHeads * pastSeqLen * _headDim);
-            long[] pastKvShape = [1L, _numHeads, pastSeqLen, _headDim];
+            _pastKvShape[2] = pastSeqLen;
             for (int t = 0; t < kvTensorCount; t++)
-                inputs[6 + t] = Track(CreateMemoryTensor(readKv[t], pastKvLen, pastKvShape));
+                inputs[6 + t] = Track(CreateMemoryTensor(readKv[t], pastKvLen, _pastKvShape));
 
             // Pre-allocated outputs (ordered to match PhononLmOutputNames):
             // 0: audio_latents [1, nextAudioFrames, latentDim]
             int nextLatLen = checked(nextAudioFrames * _latentDim);
-            long[] nextLatShape = [1L, nextAudioFrames, _latentDim];
-            outputs[0] = Track(CreateMemoryTensor(_audioLatentsOut, nextLatLen, nextLatShape));
+            _nextLatentsShape[1] = nextAudioFrames;
+            outputs[0] = Track(CreateMemoryTensor(_audioLatentsOut, nextLatLen, _nextLatentsShape));
 
             // 1: present.audio_latents [1, nextAudioFrames, latentDim]
-            outputs[1] = Track(CreateMemoryTensor(writePastLat, nextLatLen, nextLatShape));
+            outputs[1] = Track(CreateMemoryTensor(writePastLat, nextLatLen, _nextLatentsShape));
 
             // 2: eos_logits [1, blockFrames]
-            outputs[2] = Track(CreateMemoryTensor(_eosLogitsOut, _blockFrames, [1L, _blockFrames]));
+            outputs[2] = Track(CreateMemoryTensor(_eosLogitsOut, _blockFrames, _eosLogitsShape));
 
             // 3..: present.{l}.{key,value} [1, numHeads, nextSeqLen, headDim]
             int nextKvLen = checked(_numHeads * nextSeqLen * _headDim);
-            long[] nextKvShape = [1L, _numHeads, nextSeqLen, _headDim];
+            _nextKvShape[2] = nextSeqLen;
             for (int t = 0; t < kvTensorCount; t++)
-                outputs[3 + t] = Track(CreateMemoryTensor(writeKv[t], nextKvLen, nextKvShape));
+                outputs[3 + t] = Track(CreateMemoryTensor(writeKv[t], nextKvLen, _nextKvShape));
 
             session.Run(runOptions, inputNames, inputs, outputNames, outputs);
 
@@ -363,5 +403,7 @@ public sealed class PhononKvSlab : IDisposable
         _attentionMaskBuf = [];
         _inputIdsBuf = [];
         _emptyVoiceBuf = [];
+        _stepInputs = [];
+        _stepOutputs = [];
     }
 }

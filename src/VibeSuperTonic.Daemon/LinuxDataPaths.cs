@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 
 namespace VibeSuperTonic.Daemon;
@@ -562,6 +563,10 @@ internal static class LinuxDataPaths
     public static string UsageStatsFile(string dataDir) =>
         Path.Combine(dataDir, "usage-stats.json");
 
+    private static readonly ConcurrentDictionary<string, bool> WritableByDir = new(StringComparer.Ordinal);
+
+    internal static void InvalidateWritableCacheForTest() => WritableByDir.Clear();
+
     /// <summary>
     /// Best effort, and deliberately not fatal. A portable folder can sit on a
     /// read-only mount, a CD, or a directory owned by root — in which case the
@@ -569,14 +574,40 @@ internal static class LinuxDataPaths
     /// saving is unavailable. Refusing to start would turn a read-only install
     /// into a hotkey that does nothing, which is the failure
     /// <see cref="Program"/> already refuses to have for missing models.
+    ///
+    /// <para>Probed once per canonical directory (unless <paramref name="force"/> is
+    /// set or the directory does not exist yet), eliminating per-reload probe file
+    /// writes on <see cref="HostConfig.Reload"/>.</para>
     /// </summary>
     /// <returns>True if the data directory exists and is writable.</returns>
-    public static bool TryEnsureWritable(string dataDir)
+    public static bool TryEnsureWritable(string dataDir) => TryEnsureWritable(dataDir, force: false);
+
+    public static bool TryEnsureWritable(string dataDir, bool force)
+    {
+        if (string.IsNullOrWhiteSpace(dataDir))
+            return false;
+
+        string canonical;
+        try { canonical = Path.TrimEndingDirectorySeparator(Path.GetFullPath(dataDir)); }
+        catch { return false; }
+
+        if (!force && WritableByDir.TryGetValue(canonical, out bool cached))
+        {
+            if (!cached || Directory.Exists(canonical))
+                return cached;
+        }
+
+        bool writable = ProbeWritable(canonical);
+        WritableByDir[canonical] = writable;
+        return writable;
+    }
+
+    private static bool ProbeWritable(string dir)
     {
         try
         {
-            Directory.CreateDirectory(dataDir);
-            string probe = Path.Combine(dataDir, $".write-probe-{Environment.ProcessId}-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            string probe = Path.Combine(dir, $".write-probe-{Environment.ProcessId}-{Guid.NewGuid():N}");
             File.WriteAllText(probe, "");
             File.Delete(probe);
             return true;

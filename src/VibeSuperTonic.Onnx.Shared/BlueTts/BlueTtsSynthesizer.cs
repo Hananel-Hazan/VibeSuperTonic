@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using System.Numerics.Tensors;
 using System.Text.Json;
@@ -323,6 +324,15 @@ public sealed class BlueTtsSynthesizer : ISynthesizer
         {
             return _session.RunWithSession((bundle, runOptions) =>
             {
+                if (chunks.Count == 1)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    short[] singlePcm = SynthesizeSingleChunkPcm(
+                        bundle, chunks[0], modelLang, style, steps, speed, cfgScale, opts.Seed,
+                        runOptions, cancellationToken);
+                    return new SynthesisResult(singlePcm, _config.SampleRate, WordTimings: null);
+                }
+
                 var rendered = new List<float[]>(chunks.Count);
 
                 for (int c = 0; c < chunks.Count; c++)
@@ -775,7 +785,102 @@ public sealed class BlueTtsSynthesizer : ISynthesizer
         return _nonHebrewPhonemizer.Phonemize(stripped, g2pLang);
     }
 
+    private short[] SynthesizeSingleChunkPcm(
+        GraphBundle bundle,
+        string ipaChunk,
+        string modelLang,
+        BlueTtsVoiceStyle style,
+        int totalStep,
+        float speed,
+        float cfgScale,
+        int? seed,
+        RunOptions runOptions,
+        CancellationToken cancellationToken)
+    {
+        using var vocRes = SynthesizeChunkVocoder(
+            bundle, ipaChunk, modelLang, style, totalStep, speed, cfgScale, seed,
+            runOptions, cancellationToken);
+        if (vocRes is null)
+            return [];
+
+        var vocTensor = vocRes[0].AsTensor<float>();
+        float[]? rented = null;
+        try
+        {
+            ReadOnlySpan<float> src;
+            float[]? fallback = null;
+            if (vocTensor is DenseTensor<float> denseVoc)
+            {
+                src = denseVoc.Buffer.Span;
+            }
+            else
+            {
+                fallback = vocTensor.ToArray();
+                src = fallback;
+            }
+
+            int frameLen = _config.FrameLen;
+            if (_config.TrimEdges && src.Length > 2 * frameLen)
+                src = src.Slice(frameLen, src.Length - 2 * frameLen);
+
+            if (src.IsEmpty)
+                return [];
+
+            rented = ArrayPool<float>.Shared.Rent(src.Length);
+            Span<float> work = rented.AsSpan(0, src.Length);
+            src.CopyTo(work);
+
+            DeclickSilPadTail(work, _config.SampleRate);
+            SoftLimitPeakInPlace(work, _config.PeakLimit);
+            return AudioBuffer.FloatToPcm16(work);
+        }
+        finally
+        {
+            if (rented is not null)
+                ArrayPool<float>.Shared.Return(rented);
+        }
+    }
+
     private float[] SynthesizeChunk(
+        GraphBundle bundle,
+        string ipaChunk,
+        string modelLang,
+        BlueTtsVoiceStyle style,
+        int totalStep,
+        float speed,
+        float cfgScale,
+        int? seed,
+        RunOptions runOptions,
+        CancellationToken cancellationToken)
+    {
+        using var vocRes = SynthesizeChunkVocoder(
+            bundle, ipaChunk, modelLang, style, totalStep, speed, cfgScale, seed,
+            runOptions, cancellationToken);
+        if (vocRes is null)
+            return [];
+
+        var vocTensor = vocRes[0].AsTensor<float>();
+        float[] wav;
+        int frameLen = _config.FrameLen;
+        if (vocTensor is DenseTensor<float> denseVoc)
+        {
+            ReadOnlySpan<float> span = denseVoc.Buffer.Span;
+            if (_config.TrimEdges && span.Length > 2 * frameLen)
+                span = span.Slice(frameLen, span.Length - 2 * frameLen);
+            wav = span.ToArray();
+        }
+        else
+        {
+            wav = vocTensor.ToArray();
+            if (_config.TrimEdges && wav.Length > 2 * frameLen)
+                wav = wav.AsSpan(frameLen, wav.Length - 2 * frameLen).ToArray();
+        }
+
+        DeclickSilPadTail(wav, _config.SampleRate);
+        return wav;
+    }
+
+    private IDisposableReadOnlyCollection<DisposableNamedOnnxValue>? SynthesizeChunkVocoder(
         GraphBundle bundle,
         string ipaChunk,
         string modelLang,
@@ -790,7 +895,7 @@ public sealed class BlueTtsSynthesizer : ISynthesizer
         long[] ids = BlueTtsIpaText.EncodeTagged(
             NormalizePauseColonsForInference(ipaChunk), modelLang, _vocab.CharToId, _vocab.PadId,
             _vocab.OpenTag, _vocab.CloseTag, _vocab.SlashTag);
-        if (ids.Length == 0) return [];
+        if (ids.Length == 0) return null;
 
         int textLen = ids.Length;
         var textIdsTensor = new DenseTensor<long>(ids, [1, textLen]);
@@ -800,16 +905,19 @@ public sealed class BlueTtsSynthesizer : ISynthesizer
         var styleDpTensor = new DenseTensor<float>(style.StyleDp, style.StyleDpDims);
         var styleTtlTensor = new DenseTensor<float>(style.StyleTtl, style.StyleTtlDims);
 
+        var textIdsVal = NamedOnnxValue.CreateFromTensor("text_ids", textIdsTensor);
+        var textMaskVal = NamedOnnxValue.CreateFromTensor("text_mask", textMaskTensor);
+        var styleTtlVal = NamedOnnxValue.CreateFromTensor("style_ttl", styleTtlTensor);
+
         // 1. Duration predictor
         float rawDuration;
-        using (var dpRes = bundle.DurationPredictor.Run(
-            [
-                NamedOnnxValue.CreateFromTensor("text_ids", textIdsTensor),
-                NamedOnnxValue.CreateFromTensor("style_dp", styleDpTensor),
-                NamedOnnxValue.CreateFromTensor("text_mask", textMaskTensor),
-            ],
-            bundle.DpOutputs,
-            runOptions))
+        var dpInputs = new[]
+        {
+            textIdsVal,
+            NamedOnnxValue.CreateFromTensor("style_dp", styleDpTensor),
+            textMaskVal,
+        };
+        using (var dpRes = bundle.DurationPredictor.Run(dpInputs, bundle.DpOutputs, runOptions))
         {
             rawDuration = dpRes[0].AsTensor<float>().GetValue(0);
         }
@@ -828,14 +936,13 @@ public sealed class BlueTtsSynthesizer : ISynthesizer
         // 2. Text encoder
         float[] textEmbData;
         int[] textEmbDims;
-        using (var encRes = bundle.TextEncoder.Run(
-            [
-                NamedOnnxValue.CreateFromTensor("text_ids", textIdsTensor),
-                NamedOnnxValue.CreateFromTensor("style_ttl", styleTtlTensor),
-                NamedOnnxValue.CreateFromTensor("text_mask", textMaskTensor),
-            ],
-            bundle.EncOutputs,
-            runOptions))
+        var encInputs = new[]
+        {
+            textIdsVal,
+            styleTtlVal,
+            textMaskVal,
+        };
+        using (var encRes = bundle.TextEncoder.Run(encInputs, bundle.EncOutputs, runOptions))
         {
             var t = encRes[0].AsTensor<float>();
             textEmbDims = t.Dimensions.ToArray();
@@ -850,68 +957,55 @@ public sealed class BlueTtsSynthesizer : ISynthesizer
         var latentMaskArr = new float[latentLen];
         Array.Fill(latentMaskArr, 1.0f);
         var latentMaskTensor = new DenseTensor<float>(latentMaskArr, [1, 1, latentLen]);
-        var totalStepTensor = new DenseTensor<float>(new float[] { totalStep }, new[] { 1 });
-        var cfgScaleTensor = bundle.VectorEstimatorAcceptsCfg
-            ? new DenseTensor<float>(new float[] { cfgScale }, new[] { 1 })
-            : null;
+        var totalStepTensor = new DenseTensor<float>(new float[] { totalStep }, [1]);
+        var currentStepBuf = new float[1];
+        var currentStepTensor = new DenseTensor<float>(currentStepBuf, [1]);
+        var xtTensor = new DenseTensor<float>(xt, [1, latentChannels, latentLen]);
 
-        // 4. Flow-matching Euler steps
+        var vfInputs = bundle.VectorEstimatorAcceptsCfg
+            ? new NamedOnnxValue[8]
+            : new NamedOnnxValue[7];
+        vfInputs[0] = NamedOnnxValue.CreateFromTensor("noisy_latent", xtTensor);
+        vfInputs[1] = NamedOnnxValue.CreateFromTensor("text_emb", textEmbTensor);
+        vfInputs[2] = styleTtlVal;
+        vfInputs[3] = textMaskVal;
+        vfInputs[4] = NamedOnnxValue.CreateFromTensor("latent_mask", latentMaskTensor);
+        vfInputs[5] = NamedOnnxValue.CreateFromTensor("current_step", currentStepTensor);
+        vfInputs[6] = NamedOnnxValue.CreateFromTensor("total_step", totalStepTensor);
+        if (bundle.VectorEstimatorAcceptsCfg)
+            vfInputs[7] = NamedOnnxValue.CreateFromTensor("cfg_scale", new DenseTensor<float>(new float[] { cfgScale }, [1]));
+
+        // 4. Flow-matching Euler steps (zero managed allocations per step)
         for (int step = 0; step < totalStep; step++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var xtTensor = new DenseTensor<float>(xt, [1, latentChannels, latentLen]);
-            var currentStepTensor = new DenseTensor<float>(new float[] { step }, new[] { 1 });
-
-            var vfInputs = new List<NamedOnnxValue>(8)
-            {
-                NamedOnnxValue.CreateFromTensor("noisy_latent", xtTensor),
-                NamedOnnxValue.CreateFromTensor("text_emb", textEmbTensor),
-                NamedOnnxValue.CreateFromTensor("style_ttl", styleTtlTensor),
-                NamedOnnxValue.CreateFromTensor("text_mask", textMaskTensor),
-                NamedOnnxValue.CreateFromTensor("latent_mask", latentMaskTensor),
-                NamedOnnxValue.CreateFromTensor("current_step", currentStepTensor),
-                NamedOnnxValue.CreateFromTensor("total_step", totalStepTensor),
-            };
-            if (cfgScaleTensor is not null)
-                vfInputs.Add(NamedOnnxValue.CreateFromTensor("cfg_scale", cfgScaleTensor));
+            currentStepBuf[0] = step;
 
             using var vfRes = bundle.VectorEstimator.Run(vfInputs, bundle.VfOutputs, runOptions);
             var outTensor = vfRes[0].AsTensor<float>();
             if (outTensor is DenseTensor<float> denseOut)
+            {
                 denseOut.Buffer.Span.CopyTo(xt);
+            }
             else
-                xt = outTensor.ToArray();
+            {
+                var arr = outTensor.ToArray();
+                arr.CopyTo(xt, 0);
+            }
         }
 
         cancellationToken.ThrowIfCancellationRequested();
 
         // 5. Vocoder (BlueV3 release vocoder takes normalized [1, 144, T] directly)
-        float[] wav;
-        using (var vocRes = bundle.Vocoder.Run(
-            [NamedOnnxValue.CreateFromTensor("latent", new DenseTensor<float>(xt, [1, latentChannels, latentLen]))],
-            bundle.VocOutputs,
-            runOptions))
-        {
-            var vocTensor = vocRes[0].AsTensor<float>();
-            wav = vocTensor is DenseTensor<float> denseVoc ? denseVoc.Buffer.ToArray() : vocTensor.ToArray();
-        }
-
-        int frameLen = _config.FrameLen;
-        if (_config.TrimEdges && wav.Length > 2 * frameLen)
-            wav = wav.AsSpan(frameLen, wav.Length - 2 * frameLen).ToArray();
-
-        DeclickSilPadTail(wav, _config.SampleRate);
-        return wav;
+        var vocInputs = new[] { NamedOnnxValue.CreateFromTensor("latent", xtTensor) };
+        return bundle.Vocoder.Run(vocInputs, bundle.VocOutputs, runOptions);
     }
 
     private GraphBundle CreateGraphBundle(CancellationToken cancellationToken)
     {
-        void CheckCanContinue()
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (_session.IsDisposed)
-                throw new ObjectDisposedException(nameof(BlueTtsSynthesizer));
-        }
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_session.IsDisposed)
+            throw new ObjectDisposedException(nameof(BlueTtsSynthesizer));
 
         var sessionConfig = new OrtSessionConfig(
             Provider: _provider,
@@ -924,17 +1018,27 @@ public sealed class BlueTtsSynthesizer : ISynthesizer
             MaxOptCacheBytes: _maxOptCacheBytes,
             GraphOptimizationLevel: _graphOptimizationLevel);
 
-        InferenceSession? dp = null, enc = null, vf = null, voc = null;
+        string[] paths =
+        [
+            Path.Combine(_modelDir, BlueTtsAssets.DurationPredictorFileName),
+            Path.Combine(_modelDir, BlueTtsAssets.TextEncoderFileName),
+            Path.Combine(_modelDir, BlueTtsAssets.VectorEstimatorFileFor(_precision)),
+            Path.Combine(_modelDir, BlueTtsAssets.VocoderFileName),
+        ];
+        OrtSessionConfig[] configs = [sessionConfig, sessionConfig, sessionConfig, sessionConfig];
+        var sessions = new InferenceSession?[4];
+        var hits = new bool[4];
+
+        OrtSessionFactory.CreateParallel(paths, configs, sessions, hits, cancellationToken);
+
+        InferenceSession dp = sessions[0]!;
+        InferenceSession enc = sessions[1]!;
+        InferenceSession vf = sessions[2]!;
+        InferenceSession voc = sessions[3]!;
         try
         {
-            CheckCanContinue();
-            dp = OrtSessionFactory.Create(Path.Combine(_modelDir, BlueTtsAssets.DurationPredictorFileName), sessionConfig, out bool hit1);
-            CheckCanContinue();
-            enc = OrtSessionFactory.Create(Path.Combine(_modelDir, BlueTtsAssets.TextEncoderFileName), sessionConfig, out bool hit2);
-            CheckCanContinue();
-            vf = OrtSessionFactory.Create(Path.Combine(_modelDir, BlueTtsAssets.VectorEstimatorFileFor(_precision)), sessionConfig, out bool hit3);
-            CheckCanContinue();
-            voc = OrtSessionFactory.Create(Path.Combine(_modelDir, BlueTtsAssets.VocoderFileName), sessionConfig, out bool hit4);
+            if (_session.IsDisposed)
+                throw new ObjectDisposedException(nameof(BlueTtsSynthesizer));
 
             var bundle = new GraphBundle
             {
@@ -948,15 +1052,15 @@ public sealed class BlueTtsSynthesizer : ISynthesizer
                 VocOutputs = voc.OutputMetadata.Keys.ToArray(),
                 VectorEstimatorAcceptsCfg = vf.InputMetadata.ContainsKey("cfg_scale"),
             };
-            Volatile.Write(ref _cacheHit, hit1 && hit2 && hit3 && hit4);
+            Volatile.Write(ref _cacheHit, hits[0] && hits[1] && hits[2] && hits[3]);
             return bundle;
         }
         catch
         {
-            dp?.Dispose();
-            enc?.Dispose();
-            vf?.Dispose();
-            voc?.Dispose();
+            dp.Dispose();
+            enc.Dispose();
+            vf.Dispose();
+            voc.Dispose();
             throw;
         }
     }

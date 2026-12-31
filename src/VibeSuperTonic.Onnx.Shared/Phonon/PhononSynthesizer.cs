@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Threading.Channels;
@@ -86,6 +87,14 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
         }
     }
 
+    private sealed class MimiDecodeScratch
+    {
+        public readonly long[] LatentsShape = [1L, 0L, 0L];
+        public readonly long[] NumFramesBuf = new long[1];
+        public readonly long[] NumFramesShape = [1L];
+        public readonly OrtValue[] Inputs = new OrtValue[2];
+    }
+
     private readonly PhononModelPaths _paths;
     private readonly string _provider;
     private readonly int _deviceId;
@@ -102,6 +111,7 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
         new(MaxCachedVoices, StringComparer.OrdinalIgnoreCase);
 
     private PhononKvSlab? _pooledSlab;
+    private MimiDecodeScratch? _pooledMimiScratch;
     private int _activeMimiOrtValues;
     private int _overlapDecodesObserved;
 
@@ -140,6 +150,9 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
     }
 
     internal int NativeDisposals => _session.NativeDisposals;
+
+    internal bool HasPooledSlabForTest => Volatile.Read(ref _pooledSlab) is not null;
+    internal bool HasPooledMimiScratchForTest => Volatile.Read(ref _pooledMimiScratch) is not null;
 
     /// <summary>Optional test hook invoked before each LM block step (stepIndex, cancellationToken).</summary>
     internal Action<int, CancellationToken>? BeforeLmStepForTest { get; set; }
@@ -397,6 +410,10 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
             int pastAudioFrames = 0;
             int stepIndex = 0;
 
+            var (runOptions, reg) = OrtDrainGate.CreateRunOptions(cancellationToken);
+            using var _1 = runOptions;
+            using var _2 = reg;
+
             while (!eosTracker.IsComplete)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -409,10 +426,6 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
                 int stepVoiceFrames = isPrefill && !usedCachedPrefix ? voice.Prompt.Frames : 0;
 
                 PhononSampler.FillFlowNoise(slab.NoiseSpan, opts.Temperature, rng);
-
-                var (runOptions, reg) = OrtDrainGate.CreateRunOptions(cancellationToken);
-                using var _1 = runOptions;
-                using var _2 = reg;
 
                 try
                 {
@@ -453,8 +466,14 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
             BeforeMimiDecodeForTest?.Invoke(0, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
 
-            ReadOnlySpan<float> allLatents = slab.CurrentAudioLatents(finalFrames);
-            return DecodeMimiSlice(loaded, allLatents.ToArray(), finalFrames, emitOffsetFrames: 0, emitFrames: finalFrames, cancellationToken);
+            return DecodeMimiSlice(
+                loaded,
+                slab.CurrentAudioLatentsBuffer,
+                finalFrames,
+                emitOffsetFrames: 0,
+                emitFrames: finalFrames,
+                runOptions,
+                cancellationToken);
         }
         finally
         {
@@ -520,6 +539,10 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
                 int pastAudioFrames = 0;
                 int stepIndex = 0;
 
+                var (runOptions, reg) = OrtDrainGate.CreateRunOptions(linkedCt);
+                using var _1 = runOptions;
+                using var _2 = reg;
+
                 while (!eosTracker.IsComplete)
                 {
                     linkedCt.ThrowIfCancellationRequested();
@@ -532,10 +555,6 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
                     int stepVoiceFrames = isPrefill && !usedCachedPrefix ? voice.Prompt.Frames : 0;
 
                     PhononSampler.FillFlowNoise(slab.NoiseSpan, opts.Temperature, rng);
-
-                    var (runOptions, reg) = OrtDrainGate.CreateRunOptions(linkedCt);
-                    using var _1 = runOptions;
-                    using var _2 = reg;
 
                     if (Volatile.Read(ref mimiBusyFlag) != 0)
                         Interlocked.Increment(ref _overlapDecodesObserved);
@@ -576,10 +595,11 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
                         int winFrames = winEnd - winStart;
                         int emitOffset = blockStart - winStart;
 
-                        var windowCopy = new float[checked(winFrames * loaded.LatentDim)];
+                        int windowFloats = checked(winFrames * loaded.LatentDim);
+                        float[] windowCopy = ArrayPool<float>.Shared.Rent(windowFloats);
                         slab.CurrentAudioLatents(winEnd)
-                            .Slice(checked(winStart * loaded.LatentDim), windowCopy.Length)
-                            .CopyTo(windowCopy);
+                            .Slice(checked(winStart * loaded.LatentDim), windowFloats)
+                            .CopyTo(windowCopy.AsSpan(0, windowFloats));
 
                         var item = new MimiWorkItem(
                             WindowLatents: windowCopy,
@@ -588,7 +608,15 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
                             EmitFrames: validFrames,
                             IsFinal: isChunkFinal && isLastSubChunk);
 
-                        await mimiChannel.Writer.WriteAsync(item, linkedCt).ConfigureAwait(false);
+                        try
+                        {
+                            await mimiChannel.Writer.WriteAsync(item, linkedCt).ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            ArrayPool<float>.Shared.Return(windowCopy);
+                            throw;
+                        }
                     }
 
                     stepIndex++;
@@ -616,27 +644,39 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
             int blockIdx = 0;
             try
             {
+                var (mimiRunOptions, mimiReg) = OrtDrainGate.CreateRunOptions(linkedCt);
+                using var _1 = mimiRunOptions;
+                using var _2 = mimiReg;
+
                 await foreach (var work in mimiChannel.Reader.ReadAllAsync(linkedCt).ConfigureAwait(false))
                 {
-                    linkedCt.ThrowIfCancellationRequested();
-                    BeforeMimiDecodeForTest?.Invoke(blockIdx, linkedCt);
-                    linkedCt.ThrowIfCancellationRequested();
-
-                    Interlocked.Exchange(ref mimiBusyFlag, 1);
                     short[] pcm;
                     try
                     {
-                        pcm = DecodeMimiSlice(
-                            loaded,
-                            work.WindowLatents,
-                            work.WindowFrames,
-                            work.EmitOffsetFrames,
-                            work.EmitFrames,
-                            linkedCt);
+                        linkedCt.ThrowIfCancellationRequested();
+                        BeforeMimiDecodeForTest?.Invoke(blockIdx, linkedCt);
+                        linkedCt.ThrowIfCancellationRequested();
+
+                        Interlocked.Exchange(ref mimiBusyFlag, 1);
+                        try
+                        {
+                            pcm = DecodeMimiSlice(
+                                loaded,
+                                work.WindowLatents,
+                                work.WindowFrames,
+                                work.EmitOffsetFrames,
+                                work.EmitFrames,
+                                mimiRunOptions,
+                                linkedCt);
+                        }
+                        finally
+                        {
+                            Interlocked.Exchange(ref mimiBusyFlag, 0);
+                        }
                     }
                     finally
                     {
-                        Interlocked.Exchange(ref mimiBusyFlag, 0);
+                        ArrayPool<float>.Shared.Return(work.WindowLatents);
                     }
 
                     await outputChannel.Writer.WriteAsync(
@@ -700,6 +740,8 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
             outputChannel.Writer.TryComplete();
             try { await Task.WhenAll(lmTask, mimiTask).ConfigureAwait(false); }
             catch { /* errors were already surfaced to the consumer or stem from cancellation */ }
+            while (mimiChannel.Reader.TryRead(out var leftover))
+                ArrayPool<float>.Shared.Return(leftover.WindowLatents);
         }
     }
 
@@ -709,16 +751,17 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
         int windowFrames,
         int emitOffsetFrames,
         int emitFrames,
+        RunOptions runOptions,
         CancellationToken cancellationToken)
     {
         if (emitFrames <= 0 || windowFrames <= 0)
             return [];
 
-        var (runOptions, reg) = OrtDrainGate.CreateRunOptions(cancellationToken);
-        using var _1 = runOptions;
-        using var _2 = reg;
+        var scratch = RentMimiScratch();
+        scratch.LatentsShape[1] = windowFrames;
+        scratch.LatentsShape[2] = loaded.LatentDim;
+        scratch.NumFramesBuf[0] = windowFrames;
 
-        var numFramesArr = new long[] { windowFrames };
         OrtValue? latVal = null;
         OrtValue? numVal = null;
         try
@@ -726,11 +769,15 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
             latVal = TrackMimi(PhononKvSlab.CreateMemoryTensor(
                 windowLatents,
                 checked(windowFrames * loaded.LatentDim),
-                [1L, windowFrames, loaded.LatentDim]));
-            numVal = TrackMimi(PhononKvSlab.CreateMemoryTensor(numFramesArr, 1, [1L]));
+                scratch.LatentsShape));
+            numVal = TrackMimi(PhononKvSlab.CreateMemoryTensor(
+                scratch.NumFramesBuf,
+                1,
+                scratch.NumFramesShape));
 
-            OrtValue[] mimiInputs = [latVal, numVal];
-            using var results = loaded.MimiSession.Run(runOptions, loaded.MimiInputNames, mimiInputs, loaded.MimiOutputNames);
+            scratch.Inputs[0] = latVal;
+            scratch.Inputs[1] = numVal;
+            using var results = loaded.MimiSession.Run(runOptions, loaded.MimiInputNames, scratch.Inputs, loaded.MimiOutputNames);
 
             ReadOnlySpan<float> fullAudio = results[0].GetTensorDataAsSpan<float>();
             int totalSamples = fullAudio.Length;
@@ -755,9 +802,21 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
         }
         finally
         {
+            scratch.Inputs[0] = null!;
+            scratch.Inputs[1] = null!;
             DisposeMimi(ref latVal);
             DisposeMimi(ref numVal);
+            ReturnMimiScratch(scratch);
         }
+    }
+
+    private MimiDecodeScratch RentMimiScratch() =>
+        Interlocked.Exchange(ref _pooledMimiScratch, null) ?? new MimiDecodeScratch();
+
+    private void ReturnMimiScratch(MimiDecodeScratch scratch)
+    {
+        if (!_session.IsDisposed)
+            Interlocked.CompareExchange(ref _pooledMimiScratch, scratch, null);
     }
 
     private OrtValue TrackMimi(OrtValue value)
@@ -907,9 +966,6 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
 
         var tokenizer = UnigramTokenizer.LoadTokenizerJson(_paths.TokenizerPath);
 
-        // External .onnx_data graphs MUST bypass .optcache/ (belt & suspenders on top of OrtSessionFactory).
-        bool lmEnableOptCache = !OptCacheManager.HasExternalData(_paths.LmModelPath);
-        bool mimiEnableOptCache = !OptCacheManager.HasExternalData(_paths.MimiDecoderPath);
         string cacheOwnerTag = PhononCatalog.DependencyIdForPrecision(_paths.Precision);
 
         var lmConfig = new OrtSessionConfig(
@@ -917,7 +973,7 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
             DeviceId: _deviceId,
             IntraOpThreads: _intraOpThreads,
             InterOpThreads: _interOpThreads,
-            EnableOptCache: lmEnableOptCache,
+            EnableOptCache: _maxOptCacheBytes > 0 && !string.IsNullOrWhiteSpace(_paths.OptCacheDir),
             OptCacheDir: _paths.OptCacheDir,
             CacheOwnerTag: cacheOwnerTag,
             MaxOptCacheBytes: _maxOptCacheBytes);
@@ -927,18 +983,24 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
             DeviceId: _deviceId,
             IntraOpThreads: _intraOpThreads,
             InterOpThreads: _interOpThreads,
-            EnableOptCache: mimiEnableOptCache,
+            EnableOptCache: _maxOptCacheBytes > 0 && !string.IsNullOrWhiteSpace(_paths.OptCacheDir),
             OptCacheDir: _paths.OptCacheDir,
             CacheOwnerTag: cacheOwnerTag,
             MaxOptCacheBytes: _maxOptCacheBytes);
 
-        InferenceSession? lm = null;
-        InferenceSession? mimi = null;
+        var sessions = new InferenceSession?[2];
+        var hits = new bool[2];
+        OrtSessionFactory.CreateParallel(
+            [_paths.LmModelPath, _paths.MimiDecoderPath],
+            [lmConfig, mimiConfig],
+            sessions,
+            hits,
+            cancellationToken);
+
+        InferenceSession lm = sessions[0]!;
+        InferenceSession mimi = sessions[1]!;
         try
         {
-            lm = OrtSessionFactory.Create(_paths.LmModelPath, lmConfig);
-            mimi = OrtSessionFactory.Create(_paths.MimiDecoderPath, mimiConfig);
-
             var meta = InspectGraphContract(lm, mimi, _paths.LmModelPath);
             return new LoadedSessions
             {
@@ -960,8 +1022,8 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
         }
         catch
         {
-            lm?.Dispose();
-            mimi?.Dispose();
+            lm.Dispose();
+            mimi.Dispose();
             throw;
         }
     }
@@ -969,6 +1031,7 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
     private void OnSessionsUnloaded(LoadedSessions _)
     {
         Interlocked.Exchange(ref _pooledSlab, null)?.Dispose();
+        Interlocked.Exchange(ref _pooledMimiScratch, null);
         _prefixCache.Clear();
     }
 
@@ -1079,6 +1142,8 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
     public void Dispose()
     {
         _session.Dispose();
+        Interlocked.Exchange(ref _pooledSlab, null)?.Dispose();
+        Interlocked.Exchange(ref _pooledMimiScratch, null);
         _prefixCache.Clear();
         _voiceCache.Clear();
     }

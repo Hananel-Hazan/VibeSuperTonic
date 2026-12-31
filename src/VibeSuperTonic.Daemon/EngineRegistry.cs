@@ -1,9 +1,11 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using VibeSuperTonic.Core.Models;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Synthesis.Piper;
+using VibeSuperTonic.Onnx.Shared;
 using VibeSuperTonic.Onnx.Shared.Supertonic;
 
 namespace VibeSuperTonic.Daemon;
@@ -866,17 +868,29 @@ public class EngineRegistry : IStreamingSynthesizer
     public static string StartupVoice(string? voiceOverride, HostConfig config) =>
         string.IsNullOrWhiteSpace(voiceOverride) ? config.ConfiguredVoice : voiceOverride.Trim();
 
-    public Selection Select(string? requestedId) => SelectCore(requestedId, pin: false, out _, deferRateProbe: false);
+    public Selection Select(string? requestedId) =>
+        SelectCore(requestedId, pin: false, out _, deferRateProbe: false, shouldAbort: null);
+
+    internal Selection Select(string? requestedId, Func<bool>? shouldAbort) =>
+        SelectCore(requestedId, pin: false, out _, deferRateProbe: false, shouldAbort: shouldAbort);
 
     public Selection Select(string? requestedId, out EngineLease? lease) =>
-        SelectCore(requestedId, pin: true, out lease, deferRateProbe: false);
+        SelectCore(requestedId, pin: true, out lease, deferRateProbe: false, shouldAbort: null);
+
+    internal Selection Select(string? requestedId, out EngineLease? lease, Func<bool>? shouldAbort) =>
+        SelectCore(requestedId, pin: true, out lease, deferRateProbe: false, shouldAbort: shouldAbort);
 
     /// <summary>
     /// Startup selection: points at <paramref name="voiceId"/> without eagerly probing
     /// <see cref="ISynthesizer.SampleRate"/> on providers with <see cref="IEngineProvider.DeferSampleRateOnStartup"/>.
     /// </summary>
-    public Selection SelectAtStartup(string? voiceId)
+    public Selection SelectAtStartup(string? voiceId) => SelectAtStartup(voiceId, shouldAbort: null);
+
+    internal Selection SelectAtStartup(string? voiceId, Func<bool>? shouldAbort)
     {
+        if (shouldAbort?.Invoke() == true)
+            return new Selection(false, 0, null, NeedsIdle: true);
+
         VoiceId? requested = VoiceId.TryParse(voiceId, out var parsed) ? parsed : null;
         IEngineProvider? provider = null;
         string? resolveError = null;
@@ -920,7 +934,9 @@ public class EngineRegistry : IStreamingSynthesizer
                     {
                         string qualifiedFallback = VoiceId.For(fallback.Engine, repVoice).ToString();
                         _log($"engine: '{voiceId ?? "(default)"}' is not installed; selecting {qualifiedFallback} instead");
-                        return SelectCore(qualifiedFallback, pin: false, out _, deferRateProbe: false);
+                        if (shouldAbort?.Invoke() == true)
+                            return new Selection(false, 0, null, NeedsIdle: true);
+                        return SelectCore(qualifiedFallback, pin: false, out _, deferRateProbe: false, shouldAbort: shouldAbort);
                     }
                     else
                     {
@@ -959,18 +975,22 @@ public class EngineRegistry : IStreamingSynthesizer
             }
         }
 
+        if (shouldAbort?.Invoke() == true)
+            return new Selection(false, 0, null, NeedsIdle: true);
+
         if (provider.DeferSampleRateOnStartup)
         {
-            return BindDeferredStartupSlot(provider, effectiveId, voiceId);
+            return BindDeferredStartupSlot(provider, effectiveId, voiceId, shouldAbort);
         }
 
         string? coreId = requested is null && !string.IsNullOrWhiteSpace(effectiveId.Bare)
             ? effectiveId.ToString()
             : voiceId;
-        return SelectCore(coreId, pin: false, out _, deferRateProbe: false);
+        return SelectCore(coreId, pin: false, out _, deferRateProbe: false, shouldAbort: shouldAbort);
     }
 
-    private Selection BindDeferredStartupSlot(IEngineProvider provider, VoiceId effectiveId, string? displayId)
+    private Selection BindDeferredStartupSlot(
+        IEngineProvider provider, VoiceId effectiveId, string? displayId, Func<bool>? shouldAbort = null)
     {
         string? precision = string.IsNullOrWhiteSpace(effectiveId.Bare) ? null : _precisionForVoice(effectiveId.ToString());
         string slotKey = provider.SlotKey(effectiveId, precision);
@@ -979,10 +999,15 @@ public class EngineRegistry : IStreamingSynthesizer
         loadGate.Wait();
         try
         {
+            if (shouldAbort?.Invoke() == true)
+                return new Selection(false, 0, null, NeedsIdle: true);
+
             lock (_gate)
             {
                 if (_disposed)
                     return new Selection(false, 0, "the engine registry has been shut down");
+                if (shouldAbort?.Invoke() == true)
+                    return new Selection(false, 0, null, NeedsIdle: true);
                 if (_slots.TryGetValue(slotKey, out var existing))
                 {
                     _current = existing.Synth;
@@ -998,8 +1023,19 @@ public class EngineRegistry : IStreamingSynthesizer
             ISynthesizer built = provider.Create(effectiveId, precision);
             bool ownsBuilt = provider.OwnsInstances;
             bool committed = false;
+            bool aborted = false;
             try
             {
+                if (shouldAbort?.Invoke() == true)
+                {
+                    if (ownsBuilt)
+                    {
+                        ownsBuilt = false;
+                        DisposeOutsideGate(built, $"preempted startup {slotKey}");
+                    }
+                    return new Selection(false, 0, null, NeedsIdle: true);
+                }
+
                 var slot = new LoadedSlot
                 {
                     SlotKey = slotKey,
@@ -1024,7 +1060,11 @@ public class EngineRegistry : IStreamingSynthesizer
                 {
                     if (_disposed)
                         return new Selection(false, 0, "the engine registry has been shut down");
-                    if (!_slots.ContainsKey(slotKey))
+                    if (shouldAbort?.Invoke() == true)
+                    {
+                        aborted = true;
+                    }
+                    else if (!_slots.ContainsKey(slotKey))
                     {
                         _slots[slotKey] = slot;
                         ownsBuilt = false;
@@ -1035,6 +1075,15 @@ public class EngineRegistry : IStreamingSynthesizer
                         _currentSlotKey = slot.SlotKey;
                         _currentSampleRate = 0;
                     }
+                }
+                if (aborted)
+                {
+                    if (ownsBuilt)
+                    {
+                        ownsBuilt = false;
+                        DisposeOutsideGate(built, $"preempted startup {slotKey}");
+                    }
+                    return new Selection(false, 0, null, NeedsIdle: true);
                 }
                 if (!committed && ownsBuilt)
                 {
@@ -1178,9 +1227,17 @@ public class EngineRegistry : IStreamingSynthesizer
         }
     }
 
-    private Selection SelectCore(string? requestedId, bool pin, out EngineLease? lease, bool deferRateProbe)
+    private Selection SelectCore(
+        string? requestedId,
+        bool pin,
+        out EngineLease? lease,
+        bool deferRateProbe,
+        Func<bool>? shouldAbort = null)
     {
         lease = null;
+        if (shouldAbort?.Invoke() == true)
+            return new Selection(false, 0, null, NeedsIdle: true);
+
         VoiceId? requested = VoiceId.TryParse(requestedId, out var parsed) ? parsed : null;
 
         IEngineProvider? provider;
@@ -1225,6 +1282,7 @@ public class EngineRegistry : IStreamingSynthesizer
         LoadedSlot? postActivateSlot = null;
         Selection? fastResult = null;
         bool fastBusy = false;
+        bool fastAborted = false;
         try
         {
             bool? dynamicUsesExternal = hasWarm ? provider.UsesExternalResource(effectiveId) : null;
@@ -1233,8 +1291,11 @@ public class EngineRegistry : IStreamingSynthesizer
             {
                 if (_disposed)
                     return new Selection(false, 0, "the engine registry has been shut down");
-
-                if (_slots.TryGetValue(targetSlotKey, out var warm)
+                if (shouldAbort?.Invoke() == true)
+                {
+                    fastAborted = true;
+                }
+                else if (_slots.TryGetValue(targetSlotKey, out var warm)
                     && !TryRetireStaleSlotLocked(warm, wantedExecSig))
                 {
                     if (!deferRateProbe && Volatile.Read(ref warm.SampleRate) <= 0)
@@ -1271,6 +1332,9 @@ public class EngineRegistry : IStreamingSynthesizer
                 }
             }
 
+            if (fastAborted)
+                return new Selection(false, 0, null, NeedsIdle: true);
+
             if (warmNeedRate is not null)
             {
                 try
@@ -1286,23 +1350,37 @@ public class EngineRegistry : IStreamingSynthesizer
                         if (ReferenceEquals(_current, warmNeedRate.Synth))
                             _currentSampleRate = probedRate;
 
-                        alreadyCurrentWarm = string.Equals(_currentSlotKey, warmNeedRate.SlotKey, StringComparison.OrdinalIgnoreCase)
-                                             && ReferenceEquals(_current, warmNeedRate.Synth);
-                        fastResult = ActivateSlotLocked(
-                            warmNeedRate, provider, effectiveId, pin, out lease,
-                            out busyCurrent, out busyCachedRate, out externalsToUnload,
-                            out postActivateSlot, ref ownsUnused,
-                            usesExternalOverride: dynamicUsesExternal);
-                        fastBusy = busyCurrent is not null || fastResult.Value.NeedsIdle;
-                        if (alreadyCurrentWarm && !fastResult.Value.NeedsIdle && fastResult.Value.Error is null)
-                            fastResult = new Selection(false, probedRate, null);
-                        extScope = EnterExternalUnloadScopeLocked(externalsToUnload);
+                        if (shouldAbort?.Invoke() == true)
+                        {
+                            fastAborted = true;
+                        }
+                        else
+                        {
+                            alreadyCurrentWarm = string.Equals(_currentSlotKey, warmNeedRate.SlotKey, StringComparison.OrdinalIgnoreCase)
+                                                 && ReferenceEquals(_current, warmNeedRate.Synth);
+                            fastResult = ActivateSlotLocked(
+                                warmNeedRate, provider, effectiveId, pin, out lease,
+                                out busyCurrent, out busyCachedRate, out externalsToUnload,
+                                out postActivateSlot, ref ownsUnused,
+                                usesExternalOverride: dynamicUsesExternal);
+                            fastBusy = busyCurrent is not null || fastResult.Value.NeedsIdle;
+                            if (alreadyCurrentWarm && !fastResult.Value.NeedsIdle && fastResult.Value.Error is null)
+                                fastResult = new Selection(false, probedRate, null);
+                            extScope = EnterExternalUnloadScopeLocked(externalsToUnload);
+                        }
                     }
                 }
                 finally
                 {
                     Release(warmNeedRate.Synth, voice: null);
                 }
+            }
+
+            if (fastAborted)
+            {
+                extScope?.Dispose();
+                extScope = null;
+                return new Selection(false, 0, null, NeedsIdle: true);
             }
 
             if (fastBusy)
@@ -1313,7 +1391,7 @@ public class EngineRegistry : IStreamingSynthesizer
             }
             if (fastResult is { } done)
             {
-                UnloadExternals(externalsToUnload, extScope);
+                UnloadExternals(externalsToUnload, extScope, targetSlotKey);
                 extScope = null;
                 if (postActivateSlot is not null)
                     RunPostSlotActivated(provider, postActivateSlot);
@@ -1331,12 +1409,18 @@ public class EngineRegistry : IStreamingSynthesizer
             return SelectError(requestedId, ex);
         }
 
+        if (shouldAbort?.Invoke() == true)
+            return new Selection(false, 0, null, NeedsIdle: true);
+
         // Step 2: cold load OUTSIDE _gate (per-slot SemaphoreSlim deduplicated).
         var loadGate = _slotLoadGates.GetOrAdd(targetSlotKey, static _ => new SemaphoreSlim(1, 1));
         loadGate.Wait();
         IDisposable? coldLoadScope = null;
         try
         {
+            if (shouldAbort?.Invoke() == true)
+                return new Selection(false, 0, null, NeedsIdle: true);
+
             busyCurrent = null;
             busyCachedRate = 0;
             externalsToUnload = null;
@@ -1353,6 +1437,7 @@ public class EngineRegistry : IStreamingSynthesizer
                 hasRacedWarm = _slots.ContainsKey(targetSlotKey);
             }
             bool racedBusy = false;
+            bool racedAborted = false;
             try
             {
                 bool? racedUsesExternal = hasRacedWarm ? provider.UsesExternalResource(effectiveId) : null;
@@ -1364,7 +1449,11 @@ public class EngineRegistry : IStreamingSynthesizer
 
                     genBeforeLoad = Volatile.Read(ref _storeMutationGeneration);
 
-                    if (_slots.TryGetValue(targetSlotKey, out var raced)
+                    if (shouldAbort?.Invoke() == true)
+                    {
+                        racedAborted = true;
+                    }
+                    else if (_slots.TryGetValue(targetSlotKey, out var raced)
                         && !TryRetireStaleSlotLocked(raced, racedExecSig))
                     {
                         if (!deferRateProbe && Volatile.Read(ref raced.SampleRate) <= 0)
@@ -1396,6 +1485,9 @@ public class EngineRegistry : IStreamingSynthesizer
                     }
                 }
 
+                if (racedAborted)
+                    return new Selection(false, 0, null, NeedsIdle: true);
+
                 if (racedNeedRate is not null)
                 {
                     try
@@ -1407,19 +1499,33 @@ public class EngineRegistry : IStreamingSynthesizer
                             if (_disposed)
                                 return new Selection(false, 0, "the engine registry has been shut down");
                             Volatile.Write(ref racedNeedRate.SampleRate, rate);
-                            racedResult = ActivateSlotLocked(
-                                racedNeedRate, provider, effectiveId, pin, out lease,
-                                out busyCurrent, out busyCachedRate, out externalsToUnload,
-                                out postActivateSlot, ref dummyOwns,
-                                usesExternalOverride: racedUsesExternal);
-                            racedBusy = busyCurrent is not null || racedResult.Value.NeedsIdle;
-                            extScope = EnterExternalUnloadScopeLocked(externalsToUnload);
+                            if (shouldAbort?.Invoke() == true)
+                            {
+                                racedAborted = true;
+                            }
+                            else
+                            {
+                                racedResult = ActivateSlotLocked(
+                                    racedNeedRate, provider, effectiveId, pin, out lease,
+                                    out busyCurrent, out busyCachedRate, out externalsToUnload,
+                                    out postActivateSlot, ref dummyOwns,
+                                    usesExternalOverride: racedUsesExternal);
+                                racedBusy = busyCurrent is not null || racedResult.Value.NeedsIdle;
+                                extScope = EnterExternalUnloadScopeLocked(externalsToUnload);
+                            }
                         }
                     }
                     finally
                     {
                         Release(racedNeedRate.Synth, voice: null);
                     }
+                }
+
+                if (racedAborted)
+                {
+                    extScope?.Dispose();
+                    extScope = null;
+                    return new Selection(false, 0, null, NeedsIdle: true);
                 }
 
                 if (racedBusy)
@@ -1430,7 +1536,7 @@ public class EngineRegistry : IStreamingSynthesizer
                 }
                 if (racedResult is { } racedDone)
                 {
-                    UnloadExternals(externalsToUnload, extScope);
+                    UnloadExternals(externalsToUnload, extScope, targetSlotKey);
                     extScope = null;
                     if (postActivateSlot is not null)
                         RunPostSlotActivated(provider, postActivateSlot);
@@ -1464,6 +1570,16 @@ public class EngineRegistry : IStreamingSynthesizer
             bool ownsBuilt = provider.OwnsInstances;
             try
             {
+                if (shouldAbort?.Invoke() == true)
+                {
+                    if (ownsBuilt)
+                    {
+                        ownsBuilt = false;
+                        DisposeOutsideGate(built, $"preempted {targetSlotKey}");
+                    }
+                    return new Selection(false, 0, null, NeedsIdle: true);
+                }
+
                 if (Volatile.Read(ref _storeMutationGeneration) != genBeforeLoad && !provider.OwnsVoice(effectiveId))
                 {
                     if (ownsBuilt)
@@ -1472,7 +1588,7 @@ public class EngineRegistry : IStreamingSynthesizer
                         DisposeOutsideGate(built, $"removed {targetSlotKey}");
                     }
                     return new Selection(false, 0,
-                        $"{provider.Descriptor.DisplayName} voice '{effectiveId.Bare}' is no longer installed.");
+                        $"{provider.Descriptor.DisplayName} voice '{effectiveId.Bare}' is not installed.");
                 }
 
                 int builtRate = built.SampleRate;
@@ -1501,11 +1617,18 @@ public class EngineRegistry : IStreamingSynthesizer
                 externalsToUnload = null;
                 postActivateSlot = null;
                 bool disposedDuringLoad = false;
+                bool abortedBeforeCommit = false;
                 bool exhaustedRetries = false;
                 Selection committed = default;
 
                 for (int attempt = 0; attempt < MaxCommitStoreRetries; attempt++)
                 {
+                    if (shouldAbort?.Invoke() == true)
+                    {
+                        abortedBeforeCommit = true;
+                        break;
+                    }
+
                     long currentGen = Volatile.Read(ref _storeMutationGeneration);
                     if (currentGen != genBeforeLoad)
                     {
@@ -1517,7 +1640,7 @@ public class EngineRegistry : IStreamingSynthesizer
                                 DisposeOutsideGate(built, $"removed {targetSlotKey}");
                             }
                             return new Selection(false, 0,
-                                $"{provider.Descriptor.DisplayName} voice '{effectiveId.Bare}' is no longer installed.");
+                                $"{provider.Descriptor.DisplayName} voice '{effectiveId.Bare}' is not installed.");
                         }
                         genBeforeLoad = currentGen;
                     }
@@ -1528,6 +1651,10 @@ public class EngineRegistry : IStreamingSynthesizer
                         if (_disposed)
                         {
                             disposedDuringLoad = true;
+                        }
+                        else if (shouldAbort?.Invoke() == true)
+                        {
+                            abortedBeforeCommit = true;
                         }
                         else if (Volatile.Read(ref _storeMutationGeneration) != genBeforeLoad)
                         {
@@ -1553,6 +1680,16 @@ public class EngineRegistry : IStreamingSynthesizer
                         break;
                     if (attempt + 1 == MaxCommitStoreRetries)
                         exhaustedRetries = true;
+                }
+
+                if (abortedBeforeCommit)
+                {
+                    if (ownsBuilt)
+                    {
+                        ownsBuilt = false;
+                        DisposeOutsideGate(built, $"preempted {slot.SlotKey}");
+                    }
+                    return new Selection(false, 0, null, NeedsIdle: true);
                 }
 
                 if (disposedDuringLoad)
@@ -1585,7 +1722,7 @@ public class EngineRegistry : IStreamingSynthesizer
                 if (busyCurrent is not null || committed.NeedsIdle)
                     return NeedsIdleSelection(busyCurrent, busyCachedRate, requestedId);
 
-                UnloadExternals(externalsToUnload);
+                UnloadExternals(externalsToUnload, protectedSlotKey: slot.SlotKey);
                 if (postActivateSlot is not null)
                     RunPostSlotActivated(provider, postActivateSlot);
                 return committed;
@@ -1838,7 +1975,7 @@ public class EngineRegistry : IStreamingSynthesizer
 
             if (lease is not null)
             {
-                UnloadExternals(externalsToUnload, extScope);
+                UnloadExternals(externalsToUnload, extScope, slotKey);
                 extScope = null;
                 if (warmActivated is not null)
                     RunPostSlotActivated(provider, warmActivated);
@@ -1925,7 +2062,7 @@ public class EngineRegistry : IStreamingSynthesizer
 
                 if (lease is not null)
                 {
-                    UnloadExternals(externalsToUnload, extScope);
+                    UnloadExternals(externalsToUnload, extScope, slotKey);
                     extScope = null;
                     if (racedActivated is not null)
                         RunPostSlotActivated(provider, racedActivated);
@@ -1954,7 +2091,7 @@ public class EngineRegistry : IStreamingSynthesizer
                         DisposeOutsideGate(built, $"removed {slotKey}");
                     }
                     throw new InvalidOperationException(
-                        $"{provider.Descriptor.DisplayName} voice '{voice.Bare}' is no longer installed.");
+                        $"{provider.Descriptor.DisplayName} voice '{voice.Bare}' is not installed.");
                 }
 
                 int rate = built.SampleRate;
@@ -1996,7 +2133,7 @@ public class EngineRegistry : IStreamingSynthesizer
                                 DisposeOutsideGate(built, $"removed {slotKey}");
                             }
                             throw new InvalidOperationException(
-                                $"{provider.Descriptor.DisplayName} voice '{voice.Bare}' is no longer installed.");
+                                $"{provider.Descriptor.DisplayName} voice '{voice.Bare}' is not installed.");
                         }
                         genBeforeLoad = currentGen;
                     }
@@ -2052,7 +2189,7 @@ public class EngineRegistry : IStreamingSynthesizer
                         $"The voice store kept changing while loading '{voice.Bare}'; please retry.");
                 }
 
-                UnloadExternals(externalsToUnload);
+                UnloadExternals(externalsToUnload, protectedSlotKey: slotKey);
                 if (committedSlot is not null)
                     RunPostSlotActivated(provider, committedSlot);
                 return lease!;
@@ -2193,23 +2330,67 @@ public class EngineRegistry : IStreamingSynthesizer
     private IDisposable? EnterExternalUnloadScopeLocked(List<ExternalUnloadRequest>? externals) =>
         externals is { Count: > 0 } ? _backgroundWork.EnterScope() : null;
 
-    private void UnloadExternals(List<ExternalUnloadRequest>? externals, IDisposable? scope = null)
+    private void UnloadExternals(
+        List<ExternalUnloadRequest>? externals,
+        IDisposable? scope = null,
+        string? protectedSlotKey = null)
     {
+        HashSet<VoiceEngine>? failedExternals = null;
         try
         {
             if (externals is null) return;
             foreach (var req in externals)
-                TryUnloadExternalGuarded(req);
+            {
+                if (!TryUnloadExternalGuarded(req) && req.Provider.IsExternalResident())
+                {
+                    failedExternals ??= new HashSet<VoiceEngine>();
+                    failedExternals.Add(req.Provider.Engine);
+                }
+            }
         }
         finally
         {
             scope?.Dispose();
         }
+
+        if (failedExternals is not null)
+        {
+            List<ExternalUnloadRequest>? retryExternals = null;
+            IDisposable? retryScope = null;
+            lock (_gate)
+            {
+                if (!_disposed)
+                {
+                    EnforceRamBudgetLocked(
+                        protectedSlotKey: protectedSlotKey ?? _currentSlotKey,
+                        out retryExternals,
+                        skipExternals: failedExternals);
+                    retryScope = EnterExternalUnloadScopeLocked(retryExternals);
+                }
+            }
+            if (retryExternals is not null)
+            {
+                try
+                {
+                    foreach (var req in retryExternals)
+                        TryUnloadExternalGuarded(req);
+                }
+                finally
+                {
+                    retryScope?.Dispose();
+                }
+            }
+            else
+            {
+                retryScope?.Dispose();
+            }
+        }
     }
 
     private void EnforceRamBudgetLocked(
         string? protectedSlotKey,
-        out List<ExternalUnloadRequest>? externalsToUnload)
+        out List<ExternalUnloadRequest>? externalsToUnload,
+        IReadOnlySet<VoiceEngine>? skipExternals = null)
     {
         externalsToUnload = null;
         int budget = Math.Max(0, _maxResidentModelMb());
@@ -2231,6 +2412,26 @@ public class EngineRegistry : IStreamingSynthesizer
 
         while (total > budget)
         {
+            // Reclaim any already-unused external resources before evicting another resident slot.
+            bool reclaimedExternal = false;
+            foreach (var p in _providers.Values)
+            {
+                if (total <= budget) break;
+                if (skipExternals is not null && skipExternals.Contains(p.Engine)) continue;
+                if (!p.IsExternalResident() || scheduledExternals.Contains(p.Engine)) continue;
+                if (IsExternalResourceInUseLocked(p.Engine, protectedSlotKey)) continue;
+
+                scheduledExternals.Add(p.Engine);
+                externalsToUnload ??= new List<ExternalUnloadRequest>(2);
+                externalsToUnload.Add(CreateEvictionUnloadRequestLocked(p));
+                int extMb = Math.Max(0, p.ExternalResidentRamMb);
+                total -= extMb;
+                reclaimedExternal = true;
+                _log($"engine: scheduling unload of '{p.ExternalResidentName}' (~{extMb} MB) to stay within {budget} MB budget");
+            }
+            if (total <= budget)
+                break;
+
             LoadedSlot? victim = null;
             foreach (var slot in _slots.Values)
             {
@@ -2257,6 +2458,7 @@ public class EngineRegistry : IStreamingSynthesizer
                 _log($"engine: evicted '{victim.SlotKey}' (~{victim.EstimatedRamMb} MB) to stay within {budget} MB budget");
 
                 if (victim.UsesExternalResource
+                    && (skipExternals is null || !skipExternals.Contains(victim.Engine))
                     && _providers.TryGetValue(victim.Engine, out var victimProv)
                     && victimProv.IsExternalResident()
                     && !IsExternalResourceInUseLocked(victim.Engine, protectedSlotKey)
@@ -2269,22 +2471,6 @@ public class EngineRegistry : IStreamingSynthesizer
                     _log($"engine: scheduling unload of '{victimProv.ExternalResidentName}' (~{extMb} MB) to stay within {budget} MB budget");
                 }
                 continue;
-            }
-
-            bool reclaimedExternal = false;
-            foreach (var p in _providers.Values)
-            {
-                if (total <= budget) break;
-                if (!p.IsExternalResident() || scheduledExternals.Contains(p.Engine)) continue;
-                if (IsExternalResourceInUseLocked(p.Engine, protectedSlotKey)) continue;
-
-                scheduledExternals.Add(p.Engine);
-                externalsToUnload ??= new List<ExternalUnloadRequest>(2);
-                externalsToUnload.Add(CreateEvictionUnloadRequestLocked(p));
-                int extMb = Math.Max(0, p.ExternalResidentRamMb);
-                total -= extMb;
-                reclaimedExternal = true;
-                _log($"engine: scheduling unload of '{p.ExternalResidentName}' (~{extMb} MB) to stay within {budget} MB budget");
             }
 
             if (!reclaimedExternal)
@@ -2388,18 +2574,86 @@ public class EngineRegistry : IStreamingSynthesizer
             {
                 try
                 {
-                    if (_disposeCts.Token.WaitHandle.WaitOne(150) || Volatile.Read(ref _disposed))
+                    if (Volatile.Read(ref _disposed))
                         return;
-                    GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-                    GC.WaitForPendingFinalizers();
-                    if (Volatile.Read(ref _disposed)) return;
-                    GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                    GC.Collect(2, GCCollectionMode.Optimized, blocking: false);
                     if (!Volatile.Read(ref _disposed))
                         TrimLinuxMallocArena();
                 }
                 catch { /* best-effort OS memory return */ }
             });
         }
+    }
+
+    /// <summary>
+    /// Current process resident memory (RSS) in MiB. On Linux reads
+    /// <c>/proc/self/statm</c> (<c>fields[1] * SystemPageSize / 1 MiB</c>) in O(1);
+    /// falls back to <see cref="Process.WorkingSet64"/> on non-Linux or unreadable procfs.
+    /// </summary>
+    public static double ProcessResidentMb() => ProcessResidentMb(readStatmLine: null);
+
+    internal static double ProcessResidentMb(Func<string?>? readStatmLine)
+    {
+        if (readStatmLine is not null || OperatingSystem.IsLinux())
+        {
+            try
+            {
+                string? line = readStatmLine is not null
+                    ? readStatmLine()
+                    : ReadProcSelfStatmLine();
+                if (TryParseProcStatmResidentMb(line, Environment.SystemPageSize, out double mb))
+                    return mb;
+            }
+            catch { /* fall back to WorkingSet64 */ }
+        }
+
+        try
+        {
+            using var process = Process.GetCurrentProcess();
+            return process.WorkingSet64 / (1024.0 * 1024.0);
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    internal static bool TryParseProcStatmResidentMb(string? line, long pageSizeBytes, out double residentMb)
+    {
+        residentMb = 0;
+        if (string.IsNullOrWhiteSpace(line) || pageSizeBytes <= 0)
+            return false;
+
+        string[] fields = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (fields.Length < 2 || !long.TryParse(fields[1], out long residentPages) || residentPages < 0)
+            return false;
+
+        residentMb = residentPages * (double)pageSizeBytes / (1024.0 * 1024.0);
+        return true;
+    }
+
+    private static string? ReadProcSelfStatmLine()
+    {
+        using var reader = new StreamReader("/proc/self/statm");
+        return reader.ReadLine();
+    }
+
+    internal static bool TryConfigureGlobalOrtThreadPoolIfOptedIn(
+        int intraOpThreads,
+        int interOpThreads = 1,
+        bool allowSpinning = true,
+        Action<string>? log = null)
+    {
+        string? raw = Environment.GetEnvironmentVariable("VST_ORT_GLOBAL_POOL");
+        if (!string.Equals(raw?.Trim(), "1", StringComparison.Ordinal))
+            return false;
+
+        bool ok = OrtSessionFactory.TryInitializeGlobalThreadPool(
+            intraOpThreads, Math.Max(1, interOpThreads), allowSpinning);
+        log?.Invoke(ok
+            ? $"ort: initialized global thread pool (intra={intraOpThreads}, inter={Math.Max(1, interOpThreads)})"
+            : "ort: global thread pool opt-in requested (VST_ORT_GLOBAL_POOL=1), but OrtEnv was already created");
+        return ok;
     }
 
     private static void TrimLinuxMallocArena()

@@ -12,9 +12,9 @@ namespace VibeSuperTonic.Core.Synthesis.Kokoro;
 /// and <c>EspeakG2P</c> for <c>es</c>, <c>fr-fr</c>, <c>hi</c>, <c>it</c>, <c>pt-br</c>)
 /// and preserves exact chunk-local UTF-16 word spans for dynamic duration mapping.</para>
 /// </summary>
-public static class KokoroTextNormalizer
+public static partial class KokoroTextNormalizer
 {
-    private static readonly TimeSpan RegexTimeout = TimeSpan.FromSeconds(2);
+    private const int RegexTimeoutMs = 2000;
 
     /// <summary>Punctuation symbols kept as explicit boundary tokens around spoken phrases.</summary>
     public const string PunctuationChars = ";:,.!?¡¿—…\"«»“”()[]";
@@ -78,14 +78,14 @@ public static class KokoroTextNormalizer
         ("ɔɪ", "Y"),
     ];
 
-    private static readonly Regex SyllabicConsonantRx = new(
-        @"(\S)\u0329", RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
+    [GeneratedRegex(@"(\S)\u0329", RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex SyllabicConsonantRx();
 
-    private static readonly Regex LanguageFlagRx = new(
-        @"\([^)]+\)", RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
+    [GeneratedRegex(@"\([^)]+\)", RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex LanguageFlagRx();
 
-    private static readonly Regex MultiSpaceRx = new(
-        @"\s+", RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
+    [GeneratedRegex(@"\s+", RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex MultiSpaceRx();
 
     /// <summary>
     /// Normalize Unicode forms coming out of <c>EspeakPhonemizer</c> (which applies NFD):
@@ -126,7 +126,7 @@ public static class KokoroTextNormalizer
         string lang = KokoroVocab.NormalizeLanguage(kokoroLanguage);
         string ps = NormalizeIpaUnicode(espeakIpa);
         if (ps.Contains('('))
-            ps = LanguageFlagRx.Replace(ps, "");
+            ps = LanguageFlagRx().Replace(ps, "");
 
         ps = ps.Trim();
         if (ps.Length == 0) return "";
@@ -150,7 +150,7 @@ public static class KokoroTextNormalizer
             if (applyDiphthongMap)
                 ps = ps.Replace("e", "A", StringComparison.Ordinal);
 
-            ps = SyllabicConsonantRx.Replace(ps, "ᵊ$1").Replace("\u0329", "", StringComparison.Ordinal);
+            ps = SyllabicConsonantRx().Replace(ps, "ᵊ$1").Replace("\u0329", "", StringComparison.Ordinal);
 
             if (british)
             {
@@ -200,7 +200,7 @@ public static class KokoroTextNormalizer
             ps = ps.Replace("ˈ", "", StringComparison.Ordinal).Replace("ˌ", "", StringComparison.Ordinal);
 
         // Collapse runs of whitespace to single ASCII spaces and filter to Kokoro's vocabulary.
-        ps = MultiSpaceRx.Replace(ps, " ").Trim();
+        ps = MultiSpaceRx().Replace(ps, " ").Trim();
         return KokoroVocab.FilterToVocab(ps);
     }
 

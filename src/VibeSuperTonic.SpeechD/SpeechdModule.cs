@@ -1,8 +1,10 @@
 using System.Buffers;
 using System.Diagnostics;
 using System.IO.Pipes;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
+using VibeSuperTonic.Core.Ipc;
 using VibeSuperTonic.Core.SpeechD;
 using VibeSuperTonic.Core.Text;
 
@@ -25,13 +27,16 @@ namespace VibeSuperTonic.SpeechD;
 /// from a machine that has died. So every failure of the neural voice falls back
 /// to the espeak this archive ships — docs/SPEECHD-PLAN.md, trap 16.</para>
 /// </summary>
-internal sealed class SpeechdModule
+internal sealed class SpeechdModule : IDisposable
 {
     private readonly Stream _out;
     private readonly LineReader _in;
     private readonly Voices _voices;
     private readonly InstalledVoices _installed;
     private readonly Action<string> _log;
+    private Socket? _activeSocket;
+    private CancellationTokenSource? _activeCts;
+    private bool _disposed;
 
     /// <summary>Set by a STOP that arrives while audio is being written.</summary>
     private bool _stopRequested;
@@ -450,10 +455,13 @@ internal sealed class SpeechdModule
                 _log($"no installed voice matches '{_synthesisVoice}'; using the daemon's default");
             }
 
-            spoke = SpeakWith(
-                () => _voices.StartNeural(
-                    text, pick?.RenderVoice, pick?.RenderLanguage, _rate, _volume, wantsMarks, _pitch),
-                "neural");
+            spoke = _voices.UseDirectUds
+                ? SpeakWithDirectUds(
+                    text, pick?.RenderVoice, pick?.RenderLanguage, wantsMarks)
+                : SpeakWith(
+                    () => _voices.StartNeural(
+                        text, pick?.RenderVoice, pick?.RenderLanguage, _rate, _volume, wantsMarks, _pitch),
+                    "neural");
         }
         else if (!echoChosen && !string.IsNullOrWhiteSpace(_synthesisVoice))
         {
@@ -628,6 +636,268 @@ internal sealed class SpeechdModule
     /// </summary>
     private bool SpeakWith(Func<Process> start, string what) =>
         Render(start, what, checkLanguage: false, out _) == RenderOutcome.Spoke;
+
+    private bool SpeakWithDirectUds(string text, string? voice, string? language, bool wantsMarks) =>
+        RenderDirectUds(text, voice, language, wantsMarks) == RenderOutcome.Spoke;
+
+    private RenderOutcome RenderDirectUds(string text, string? voice, string? language, bool wantsMarks)
+    {
+        if (_disposed || DrainCommandsAndCheckInterrupt())
+            return RenderOutcome.Silent;
+
+        Socket? socket = _voices.ConnectNeuralDaemon(
+            out string? connectError,
+            out string? appImageHint,
+            DrainCommandsAndCheckInterrupt);
+
+        if (socket is null)
+        {
+            if (!Interrupted)
+            {
+                _log($"neural: {connectError ?? "could not connect to daemon"}");
+                if (appImageHint is { } hint)
+                    _log(hint);
+            }
+            return RenderOutcome.Silent;
+        }
+
+        using var cts = new CancellationTokenSource();
+        Volatile.Write(ref _activeCts, cts);
+        Volatile.Write(ref _activeSocket, socket);
+
+        long sent = 0;
+        try
+        {
+            if (_disposed || Interrupted)
+            {
+                InterruptActiveSocket();
+                return RenderOutcome.Silent;
+            }
+
+            socket.SendTimeout = 10_000;
+            var request = new Request
+            {
+                Verb = RequestVerb.Render,
+                ClientKind = Request.ClientKindSpeechd,
+                BinaryAudio = true,
+                Text = text,
+                Voice = voice,
+                Language = language,
+                Rate = _rate != 0 ? _rate : null,
+                Volume = _volume != 0 ? _volume : null,
+                Pitch = _pitch != 0 ? _pitch : null,
+                Marks = wantsMarks ? true : null,
+            };
+
+            byte[] reqBytes = Encoding.UTF8.GetBytes(Protocol.Encode(request) + "\n");
+            SendAll(socket, reqBytes);
+
+            using var netStream = new NetworkStream(socket, ownsSocket: false);
+            Stream readStream = _in.HasFd
+                ? new PollReadStream(netStream, socket.SafeHandle, this)
+                : new AsideReadStream(netStream, this);
+
+            byte[] frameBuf = new byte[AudioBlock.MaxChunkBytes * 2];
+
+            if (DrainCommandsAndCheckInterrupt())
+                return RenderOutcome.Silent;
+
+            if (!RenderBinaryProtocol.ReadFrame(readStream, ref frameBuf, out var kind, out int len))
+            {
+                if (!Interrupted && !_disposed)
+                    _log("neural: daemon closed connection before header");
+                return RenderOutcome.Silent;
+            }
+
+            if (_disposed || Interrupted)
+                return RenderOutcome.Silent;
+
+            if (kind != RenderFrameKind.HeaderJson)
+            {
+                _log($"neural: expected header frame, got {kind}");
+                return RenderOutcome.Silent;
+            }
+
+            if (!RenderBinaryProtocol.TryParseHeader(
+                    frameBuf.AsSpan(0, len),
+                    out int sampleRate,
+                    out int channels,
+                    out string? headerError))
+            {
+                _log($"neural: {headerError ?? "invalid render header"}");
+                return RenderOutcome.Silent;
+            }
+
+            if (sampleRate <= 0)
+            {
+                _log("neural: a header and no samples");
+                return RenderOutcome.Silent;
+            }
+
+            if (channels <= 0 || channels > 64)
+            {
+                _log($"neural: invalid channel count {channels}");
+                return RenderOutcome.Silent;
+            }
+
+            _streamRate = sampleRate;
+            int frameBytes = channels * sizeof(short);
+            int maxBlockBytes = AudioBlock.MaxChunkBytes - (AudioBlock.MaxChunkBytes % frameBytes);
+            if (maxBlockBytes <= 0) maxBlockBytes = frameBytes;
+
+            while (true)
+            {
+                if (DrainCommandsAndCheckInterrupt())
+                    return sent > 0 ? RenderOutcome.Spoke : RenderOutcome.Silent;
+
+                if (!RenderBinaryProtocol.ReadFrame(readStream, ref frameBuf, out kind, out len))
+                {
+                    if (!Interrupted && !_disposed)
+                        _log("neural: daemon closed connection mid-render");
+                    return sent > 0 ? RenderOutcome.Spoke : RenderOutcome.Silent;
+                }
+
+                if (_disposed || Interrupted)
+                    return sent > 0 ? RenderOutcome.Spoke : RenderOutcome.Silent;
+
+                switch (kind)
+                {
+                    case RenderFrameKind.Pcm16:
+                    {
+                        if (len % frameBytes != 0)
+                        {
+                            _log($"neural: Pcm16 frame length {len} is not whole {frameBytes}-byte frames");
+                            return sent > 0 ? RenderOutcome.Spoke : RenderOutcome.Silent;
+                        }
+
+                        int offset = 0;
+                        while (offset < len)
+                        {
+                            if (DrainCommandsAndCheckInterrupt())
+                                return sent > 0 ? RenderOutcome.Spoke : RenderOutcome.Silent;
+
+                            int chunkBytes = Math.Min(maxBlockBytes, len - offset);
+                            long blockEnd = _samplesSent + chunkBytes / frameBytes;
+                            ReportMarks(before: blockEnd);
+
+                            WriteAudioBlock(frameBuf.AsSpan(offset, chunkBytes), sampleRate, channels, 16);
+                            sent += chunkBytes;
+                            _samplesSent = blockEnd;
+                            offset += chunkBytes;
+                        }
+                        break;
+                    }
+
+                    case RenderFrameKind.MarkJson:
+                    {
+                        if (RenderBinaryProtocol.TryParseMarks(frameBuf.AsSpan(0, len)) is { } marks)
+                        {
+                            foreach (var mark in marks)
+                                _dueMarks.Add(mark);
+                        }
+                        break;
+                    }
+
+                    case RenderFrameKind.FinalJson:
+                    {
+                        if (!RenderBinaryProtocol.TryParseFinal(
+                                frameBuf.AsSpan(0, len),
+                                out bool finalOk,
+                                out string? finalError,
+                                out var trailingMarks))
+                        {
+                            _log("neural: unparseable final frame");
+                            return sent > 0 ? RenderOutcome.Spoke : RenderOutcome.Silent;
+                        }
+
+                        if (trailingMarks is not null)
+                        {
+                            foreach (var mark in trailingMarks)
+                                _dueMarks.Add(mark);
+                        }
+
+                        if (!finalOk)
+                        {
+                            _log($"neural: {finalError ?? "render failed"}");
+                            return sent > 0 ? RenderOutcome.Spoke : RenderOutcome.Silent;
+                        }
+
+                        if (sent == 0)
+                        {
+                            _log("neural: a header and no samples");
+                            return RenderOutcome.Silent;
+                        }
+
+                        ReportMarks(before: long.MaxValue);
+                        return RenderOutcome.Spoke;
+                    }
+
+                    default:
+                        _log($"neural: unexpected frame kind {kind}");
+                        return sent > 0 ? RenderOutcome.Spoke : RenderOutcome.Silent;
+                }
+            }
+        }
+        catch (OutputBrokenException)
+        {
+            throw;
+        }
+        catch (Exception) when (Interrupted || _disposed)
+        {
+            return sent > 0 ? RenderOutcome.Spoke : RenderOutcome.Silent;
+        }
+        catch (Exception ex)
+        {
+            _log($"neural: {ex.GetType().Name}: {ex.Message}");
+            return sent > 0 ? RenderOutcome.Spoke : RenderOutcome.Silent;
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _activeSocket, null);
+            Interlocked.Exchange(ref _activeCts, null);
+            try { socket.Shutdown(SocketShutdown.Both); } catch { }
+            socket.Dispose();
+        }
+    }
+
+    private static void SendAll(Socket socket, ReadOnlySpan<byte> data)
+    {
+        int offset = 0;
+        while (offset < data.Length)
+        {
+            int n = socket.Send(data[offset..]);
+            if (n <= 0) throw new IOException("socket closed while sending render request");
+            offset += n;
+        }
+    }
+
+    private void InterruptActiveSocket()
+    {
+        var cts = Volatile.Read(ref _activeCts);
+        if (cts is not null)
+        {
+            try { cts.Cancel(); }
+            catch (ObjectDisposedException) { }
+        }
+
+        // Shutdown only (never Dispose here): WaitForAudioOrInterrupt may hold
+        // socket.SafeHandle via DangerousAddRef on this same thread, and on Linux
+        // SafeSocketHandle.Dispose() waits for that refcount to hit 0, which would
+        // self-deadlock. RenderDirectUds's finally disposes the socket after release.
+        var sock = Volatile.Read(ref _activeSocket);
+        if (sock is not null)
+        {
+            try { sock.Shutdown(SocketShutdown.Both); }
+            catch (SocketException) { }
+            catch (ObjectDisposedException) { }
+        }
+    }
+
+    public void Dispose()
+    {
+        _disposed = true;
+        InterruptActiveSocket();
+    }
 
     /// <summary>
     /// Run one renderer and forward its WAV as audio blocks.
@@ -929,6 +1199,41 @@ internal sealed class SpeechdModule
         return read.GetAwaiter().GetResult();
     }
 
+    private sealed class AsideReadStream(Stream inner, SpeechdModule owner) : Stream
+    {
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (count == 0) return 0;
+            byte[] owned = new byte[count];
+            var task = Task.Run(() => inner.Read(owned, 0, count));
+            if (!owner.AwaitAside(task)) return 0;
+            int n = task.GetAwaiter().GetResult();
+            if (n > 0) Buffer.BlockCopy(owned, 0, buffer, offset, n);
+            return n;
+        }
+
+        public override int Read(Span<byte> buffer)
+        {
+            if (buffer.IsEmpty) return 0;
+            byte[] owned = new byte[buffer.Length];
+            var task = Task.Run(() => inner.Read(owned, 0, owned.Length));
+            if (!owner.AwaitAside(task)) return 0;
+            int n = task.GetAwaiter().GetResult();
+            if (n > 0) owned.AsSpan(0, n).CopyTo(buffer);
+            return n;
+        }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
     /// <summary>Wraps a renderer stdout pipe so <see cref="WavHeader.Read"/> wakes on stdin STOP/PAUSE via poll(2).</summary>
     private sealed class PollReadStream(Stream inner, SafeHandle handle, SpeechdModule owner) : Stream
     {
@@ -1073,10 +1378,12 @@ internal sealed class SpeechdModule
                 {
                     case "STOP":
                         _stopRequested = true;
+                        InterruptActiveSocket();
                         return true;
 
                     case "PAUSE":
                         _pauseRequested = true;
+                        InterruptActiveSocket();
                         return true;
 
                     case "QUIT":
@@ -1084,6 +1391,7 @@ internal sealed class SpeechdModule
                         // server sent before it are still answered before it.
                         _stopRequested = true;
                         _in.PushBack("QUIT");
+                        InterruptActiveSocket();
                         return true;
                 }
             }

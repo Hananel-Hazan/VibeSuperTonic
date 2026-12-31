@@ -407,6 +407,7 @@ public sealed class Batch1DaemonFixesTests : IDisposable
         var resp = server.Invoke(new Request { Verb = RequestVerb.Speak, Text = "\u200B\u200C" });
         Assert.True(resp.Ok);
         await session.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+        DaemonLog.Flush();
 
         string logText = File.ReadAllText(logPath);
         Assert.Contains("no speakable characters", logText);

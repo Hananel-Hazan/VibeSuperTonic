@@ -25,6 +25,7 @@ internal sealed class PortalBackground
     private readonly Action<string> _log;
     private readonly string? _busAddressOverride;
     private readonly string? _portalStatePath;
+    private readonly DbusSessionHub? _dbusHub;
     private volatile bool _portalAutostartGranted;
 
     public PortalBackground(
@@ -33,13 +34,15 @@ internal sealed class PortalBackground
         Func<string>? homeDir = null,
         Func<string>? execCommand = null,
         string? busAddress = null,
-        string? dataDir = null)
+        string? dataDir = null,
+        DbusSessionHub? dbusHub = null)
     {
         _log = log;
         _sandbox = sandbox ?? (() => LinuxDataPaths.Sandbox);
         _homeDir = homeDir ?? (() => LinuxDataPaths.RealHome);
         _execCommand = execCommand ?? DefaultExecCommand;
         _busAddressOverride = busAddress;
+        _dbusHub = dbusHub;
         _portalStatePath = string.IsNullOrWhiteSpace(dataDir) ? null : Path.Combine(dataDir, PortalStateFileName);
         if (_portalStatePath is not null)
             _portalAutostartGranted = File.Exists(_portalStatePath);
@@ -147,14 +150,27 @@ internal sealed class PortalBackground
 
     private async Task<(bool Ok, bool Enabled, string Message)> SetPortalAutostartAsync(bool enable, CancellationToken ct)
     {
-        string? address = _busAddressOverride ?? Environment.GetEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS");
-        if (string.IsNullOrEmpty(address))
-            return (false, _portalAutostartGranted, "no session bus is available for Background portal.");
-
+        Connection? ownedConnection = null;
         try
         {
-            using var connection = new Connection(address);
-            await connection.ConnectAsync().ConfigureAwait(false);
+            Connection? connection;
+            if (_dbusHub is not null)
+            {
+                connection = await _dbusHub.GetConnectionAsync(ct).ConfigureAwait(false);
+                if (connection is null)
+                    return (false, _portalAutostartGranted, "no session bus is available for Background portal.");
+            }
+            else
+            {
+                string? address = _busAddressOverride ?? Environment.GetEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS");
+                if (string.IsNullOrEmpty(address))
+                    return (false, _portalAutostartGranted, "no session bus is available for Background portal.");
+
+                ownedConnection = new Connection(address);
+                await ownedConnection.ConnectAsync().ConfigureAwait(false);
+                connection = ownedConnection;
+            }
+
             var sandbox = _sandbox();
 
             var (code, results) = await PortalDbus.RequestAsync(
@@ -183,6 +199,10 @@ internal sealed class PortalBackground
         {
             _log($"autostart: Background portal failed: {ex.GetType().Name}: {ex.Message}");
             return (false, _portalAutostartGranted, $"Background portal failed: {ex.Message}");
+        }
+        finally
+        {
+            ownedConnection?.Dispose();
         }
     }
 

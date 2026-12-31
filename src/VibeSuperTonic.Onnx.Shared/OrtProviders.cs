@@ -34,34 +34,42 @@ public static class OrtProviders
         ExecutionProviders.IsKnown(provider);
 #endif
 
+    private static readonly object ProviderAppendGate = new();
+
     /// <summary>
     /// Ask <paramref name="options"/> to run on <paramref name="provider"/>.
     /// The CPU needs no call (it is ORT's default), so it appends nothing.
+    /// GPU execution provider registration is synchronized so parallel multi-graph
+    /// session loads never race lazy provider-pack initialization.
     /// </summary>
     public static void Append(SessionOptions options, string provider, int device = 0)
     {
         ArgumentNullException.ThrowIfNull(options);
-        switch (provider)
+        if (string.Equals(provider, ExecutionProviders.Cpu, StringComparison.Ordinal))
+            return;
+
+        lock (ProviderAppendGate)
         {
-            case ExecutionProviders.Cpu:
-                return;
+            switch (provider)
+            {
 #if ORT_DIRECTML
-            case ExecutionProviders.DirectMl:
-                options.AppendExecutionProvider_DML(device);
-                return;
+                case ExecutionProviders.DirectMl:
+                    options.AppendExecutionProvider_DML(device);
+                    return;
 #else
-            case ExecutionProviders.Cuda:
-                options.AppendExecutionProvider_CUDA(device);
-                return;
-            case ExecutionProviders.OpenVino:
-                options.AppendExecutionProvider("OpenVINO", OpenVinoOptions(device));
-                return;
-            case ExecutionProviders.WebGpu:
-                options.AppendExecutionProvider("WebGPU", WebGpuOptions());
-                return;
+                case ExecutionProviders.Cuda:
+                    options.AppendExecutionProvider_CUDA(device);
+                    return;
+                case ExecutionProviders.OpenVino:
+                    options.AppendExecutionProvider("OpenVINO", OpenVinoOptions(device));
+                    return;
+                case ExecutionProviders.WebGpu:
+                    options.AppendExecutionProvider("WebGPU", WebGpuOptions());
+                    return;
 #endif
-            default:
-                throw new ArgumentException($"unknown execution provider '{provider}'", nameof(provider));
+                default:
+                    throw new ArgumentException($"unknown execution provider '{provider}'", nameof(provider));
+            }
         }
     }
 

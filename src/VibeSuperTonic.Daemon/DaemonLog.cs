@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Text;
 using VibeSuperTonic.Core.Diagnostics;
@@ -21,16 +22,31 @@ namespace VibeSuperTonic.Daemon;
 /// during development must keep behaving as it did, and a log that is only on
 /// disk is one nobody reads while working.</para>
 ///
-/// <para>The counterpart of the Windows launcher's <c>DiagLog</c> and the
-/// engine's trace, deliberately down to the file layout: <c>data/logs/</c> is the
-/// same directory on both platforms, so a portable folder that has been used on
-/// both has one place to look.</para>
+/// <para><b>Non-blocking file writes.</b> Disk appends and <see cref="LogRotation"/>
+/// run on a single dedicated background writer thread fed by a bounded lock-free
+/// queue, so TTS synthesis and IPC handlers never stall on disk I/O.</para>
 /// </summary>
 internal static class DaemonLog
 {
+    internal const int MaxQueueLines = 4096;
+
+    private readonly record struct LogEntry(string Path, string Line);
+
     private static readonly object Gate = new();
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+    private static readonly ConcurrentQueue<LogEntry> Queue = new();
+    private static readonly ConcurrentQueue<ManualResetEventSlim> FlushWaiters = new();
+    private static readonly AutoResetEvent WorkSignal = new(initialState: false);
+
     private static string? _path;
+    private static int _queuedCount;
+    private static long _droppedCount;
+    private static Thread? _writerThread;
+    private static StreamWriter? _writer;
+    private static string? _writerPath;
+
+    internal static bool SynchronousModeForTest { get; set; }
+    internal static long DroppedLinesCount => Volatile.Read(ref _droppedCount);
 
     /// <summary>
     /// Point the log at this install's data directory. Until this is called —
@@ -47,6 +63,7 @@ internal static class DaemonLog
     /// </remarks>
     public static void Initialize(string dataDir)
     {
+        Flush();
         try
         {
             string dir = LinuxDataPaths.LogsDir(dataDir);
@@ -57,7 +74,11 @@ internal static class DaemonLog
             // directory exists, not that we may write in it, and discovering
             // otherwise on the first real line would lose that line.
             File.AppendAllText(path, "");
-            lock (Gate) _path = path;
+            lock (Gate)
+            {
+                Volatile.Write(ref _path, path);
+                EnsureWriterStartedLocked();
+            }
         }
         catch
         {
@@ -69,7 +90,11 @@ internal static class DaemonLog
             {
                 string fallback = Path.Combine(Path.GetTempPath(), $"vibesupertonicd-{geteuid()}.log");
                 File.AppendAllText(fallback, "");
-                lock (Gate) _path = fallback;
+                lock (Gate)
+                {
+                    Volatile.Write(ref _path, fallback);
+                    EnsureWriterStartedLocked();
+                }
                 Write($"data directory is not writable; logging to {fallback}");
             }
             catch { /* stderr only, then */ }
@@ -80,38 +105,190 @@ internal static class DaemonLog
     private static extern uint geteuid();
 
     /// <summary>The file being written, or null when only stderr is available.</summary>
-    public static string? LogPath { get { lock (Gate) return _path; } }
+    public static string? LogPath => Volatile.Read(ref _path);
 
     public static void Write(string message)
     {
         Console.Error.WriteLine($"[vibesupertonicd] {message}");
 
-        string? path;
-        lock (Gate) path = _path;
+        string? path = Volatile.Read(ref _path);
         if (path is null) return;
 
+        string line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] {message}{Environment.NewLine}";
+        if (SynchronousModeForTest)
+        {
+            WriteDirectSafe(path, line);
+            return;
+        }
+
+        EnqueueEntry(new LogEntry(path, line));
+    }
+
+    /// <summary>
+    /// Wait for all currently queued log lines to be written and flushed to disk.
+    /// Called during daemon shutdown before exit so tail diagnostic lines are never lost.
+    /// </summary>
+    public static void Flush(TimeSpan? timeout = null)
+    {
+        if (Volatile.Read(ref _writerThread) is null)
+            return;
+
+        using var done = new ManualResetEventSlim(false);
+        FlushWaiters.Enqueue(done);
+        WorkSignal.Set();
+        done.Wait(timeout ?? TimeSpan.FromSeconds(2));
+    }
+
+    private static void EnqueueEntry(LogEntry entry)
+    {
+        // Bound memory under disk stalls by shedding the oldest queued lines.
+        while (Volatile.Read(ref _queuedCount) >= MaxQueueLines)
+        {
+            if (Queue.TryDequeue(out _))
+            {
+                Interlocked.Decrement(ref _queuedCount);
+                Interlocked.Increment(ref _droppedCount);
+            }
+            else
+            {
+                break;
+            }
+        }
+
+        Queue.Enqueue(entry);
+        Interlocked.Increment(ref _queuedCount);
+        WorkSignal.Set();
+    }
+
+    private static void EnsureWriterStartedLocked()
+    {
+        if (_writerThread is not null) return;
+        var thread = new Thread(WriterLoop)
+        {
+            IsBackground = true,
+            Name = "vst-daemon-log",
+        };
+        Volatile.Write(ref _writerThread, thread);
+        thread.Start();
+    }
+
+    private static void WriterLoop()
+    {
+        while (true)
+        {
+            WorkSignal.WaitOne(250);
+            DrainBatch();
+        }
+    }
+
+    private static void DrainBatch()
+    {
+        bool wroteAny = false;
         try
         {
-            string line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] {message}{Environment.NewLine}";
+            while (Queue.TryDequeue(out var entry))
+            {
+                Interlocked.Decrement(ref _queuedCount);
+                WriteToStream(entry);
+                wroteAny = true;
+            }
+
+            if (wroteAny)
+            {
+                try { _writer?.Flush(); }
+                catch { CloseWriter(); }
+            }
+        }
+        catch
+        {
+            CloseWriter();
+        }
+
+        while (FlushWaiters.TryDequeue(out var waiter))
+        {
+            try
+            {
+                if (!wroteAny)
+                {
+                    try { _writer?.Flush(); }
+                    catch { CloseWriter(); }
+                }
+            }
+            finally
+            {
+                try { waiter.Set(); } catch (ObjectDisposedException) { }
+            }
+        }
+    }
+
+    private static void WriteToStream(LogEntry entry)
+    {
+        try
+        {
+            if (!string.Equals(_writerPath, entry.Path, StringComparison.Ordinal))
+                OpenWriter(entry.Path);
+
+            if (_writer is null)
+                OpenWriter(entry.Path);
+
+            if (_writer is not null && _writer.BaseStream.Position >= LogRotation.DefaultMaxBytes)
+            {
+                CloseWriter();
+                LogRotation.RollIfNeeded(entry.Path);
+                OpenWriter(entry.Path);
+            }
+
+            _writer?.Write(entry.Line);
+        }
+        catch
+        {
+            CloseWriter();
+        }
+    }
+
+    private static void OpenWriter(string path)
+    {
+        CloseWriter();
+        try
+        {
+            LogRotation.RollIfNeeded(path);
+            var fs = new FileStream(
+                path,
+                FileMode.Append,
+                FileAccess.Write,
+                FileShare.ReadWrite | FileShare.Delete);
+            _writer = new StreamWriter(fs, Utf8NoBom) { AutoFlush = false };
+            _writerPath = path;
+        }
+        catch
+        {
+            CloseWriter();
+        }
+    }
+
+    private static void CloseWriter()
+    {
+        if (_writer is not null)
+        {
+            try { _writer.Dispose(); } catch { }
+            _writer = null;
+        }
+        _writerPath = null;
+    }
+
+    private static void WriteDirectSafe(string path, string line)
+    {
+        try
+        {
             lock (Gate)
             {
-                // Rolls at 4 MB keeping one generation, the same bound the
-                // Windows logs have. Checked per write: this opens and closes
-                // the file every line anyway, so one extra stat is noise, and
-                // the daemon has no shutdown it can rely on reaching — SIGKILL
-                // and a hard logout both skip it.
                 LogRotation.RollIfNeeded(path);
-                // UTF8Encoding(false), not Encoding.UTF8: the latter emits a byte
-                // order mark when it creates the file, and a log that starts with
-                // an invisible three bytes is one that greps oddly on its first
-                // line and looks corrupt when pasted into a report.
                 File.AppendAllText(path, line, Utf8NoBom);
             }
         }
         catch
         {
-            // A logging failure must never become the visible failure. The line
-            // has already reached stderr, which is the half a developer sees.
+            // Logging failures must never surface to callers.
         }
     }
 }

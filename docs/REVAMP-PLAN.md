@@ -177,7 +177,11 @@ The following runtime checks cannot execute on Linux and must be verified on Win
 
 ---
 
-### Phase 2 — Performance, Latency & Memory Optimization (Benchmark-Gated)
+### Phase 2 — Performance, Latency & Memory Optimization (Benchmark-Gated) — COMPLETED (2026-12-31)
+
+> **Status: COMPLETED (2026-12-31).**
+> - **Benchmarks & Verified Results (`docs/PHASE2-BENCHMARKS.md`):** Cold OptCache TTFA reductions `-10.4%` to `-23.0%` across Supertonic/Piper/Phonon/BlueTTS; Kokoro Short TTFA `-12.0%`; `vst-speechd` direct binary UDS TTFA `99.75 -> 85.85 ms` (`-13.9%`), `STOP` `1.17 -> 0.21 ms` (`-82.1%`); `vst-ctl --version` `2.92 ms` (`-13.4%`); `0` `RegexOptions.Compiled` across `src/`; `0` `.write-probe-*` on hot reload; non-blocking GC + `malloc_trim`; `FinishUtteranceLaunch` `EngineLease` + `_current` re-confirm; reverted regressive `allow_spinning="0"` and default `VST_ORT_GLOBAL_POOL=1` experiments (retained opt-in).
+> - **Gate 1:** `3,296/3,296` Linux tests passing (`Core.Tests` 2,325, `Daemon.Tests` 607, `SpeechD.Tests` 162, `Ui.Tests` 202; `0` warnings, `0` failures); `pack-tar.sh -v 0.4.0` + `check-budgets.sh` + `check-speechd-payload.sh` PASS; cross-targeted Release `VibeSuperTonic.slnx` and `VibeSuperTonic.Engine x86` PASS (`0` warnings).
 
 **Goal:** Faster time-to-first-audio, lower idle CPU/RAM/VRAM, zero LOH churn, zero hot-path filesystem thrashing. Every ORT/runtime change is gated by before/after measurements on real models.
 
@@ -202,6 +206,15 @@ The following runtime checks cannot execute on Linux and must be verified on Win
    - Fix `BlueTtsIpaText.ChunkPhonemes` O(N²) normalization, `WordPieceTokenizer.EncodeCharLevel` per-char normalization, `RenikudPlus` double-NFD & `ExactMap` scratch pooling, `HebrewTextNormalizer` fast-path guards + shared Hebrew normalizer with `PhonikudG2p`, `KokoroCjkDictPhonemizer` `GetAlternateLookup<ReadOnlySpan<char>>()` + idle-unloadable lexicons, `EspeakPhonemizer` IPA char cache, and `Polyg2pLibrary` stackalloc/cached UTF-8 lang pointers.
 
 **Exit gate:** Measurable improvements recorded in `docs/` for TTFA, daemon idle CPU/RSS, SpeechD interrupt latency, long export LOH bytes, and `vst-ctl` startup (<10 ms preserved).
+
+#### Windows-Only Runtime Verification Checklist (Phase 2)
+
+The following runtime checks cannot execute on Linux and must be verified on Windows / `windows-latest` (plus quiet-host Linux follow-up):
+
+- [ ] Run `dotnet test src/VibeSuperTonic.Launcher.Tests/VibeSuperTonic.Launcher.Tests.csproj` (specifically `Phase2WindowsBenchAndExportTests`, persistent `RenderHost` STA reuse, and `VST_SETTINGS_OVERRIDE` non-mutation).
+- [ ] Verify typed `[ComImport]` SAPI dispatch, `ISpStream.BindToFile` + `WAVEFORMATEX` native sample rates (`16000/22050/24000/44100`), and `MfAudioEncoder` native-rate MP3/AAC export on native Windows.
+- [ ] Verify `SapiEngine` async bounded trace queue flush and DirectML GPU `EnableCpuMemArena` + `EnableMemoryPattern = false` (`ORT 1.22.1`) stability on Windows hardware.
+- [ ] Run quiet-host post-M4 Linux `Cold Uncached`, `Long (~1,491w)` RTF, and steady RSS re-check when external host load (`7z`) is idle.
 
 ---
 

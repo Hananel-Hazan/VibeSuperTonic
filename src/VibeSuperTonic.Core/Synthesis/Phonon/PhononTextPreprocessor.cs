@@ -13,38 +13,28 @@ namespace VibeSuperTonic.Core.Synthesis.Phonon;
 /// HuggingFace <c>tokenizer.json</c> normalizer from <c>onnx-community/phonon-31m-en-ONNX</c>
 /// so <see cref="UnigramTokenizer"/> produces 100% token-ID parity with upstream Python.</para>
 /// </summary>
-public static class PhononTextPreprocessor
+public static partial class PhononTextPreprocessor
 {
-    private static readonly TimeSpan RegexTimeout = TimeSpan.FromSeconds(1);
+    private const int RegexTimeoutMs = 1000;
 
     private static readonly Dictionary<char, char> CharFoldMap = BuildCharFoldMap();
     private static readonly Dictionary<char, char> CapitalizeMap = BuildCapitalizeMap();
 
     // Rules 81..86 from onnx-community/phonon-31m-en-ONNX tokenizer.json
-    private static readonly Regex ColonSemiParenRx = new(
-        @"(?<!\S):|:(?!\S)|[;()]",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant,
-        RegexTimeout);
+    [GeneratedRegex(@"(?<!\S):|:(?!\S)|[;()]", RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex ColonSemiParenRx();
 
-    private static readonly Regex PunctBeforeDotCommaRx = new(
-        @"(?:\s|[!()*,\-./:;<=>?\[\\\]^_`{|}~]|(?<![0-9])\$)+(?=[.,])",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant,
-        RegexTimeout);
+    [GeneratedRegex(@"(?:\s|[!()*,\-./:;<=>?\[\\\]^_`{|}~]|(?<![0-9])\$)+(?=[.,])", RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex PunctBeforeDotCommaRx();
 
-    private static readonly Regex MultiSpaceRx = new(
-        @"\s+",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant,
-        RegexTimeout);
+    [GeneratedRegex(@"\s+", RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex MultiSpaceRx();
 
-    private static readonly Regex TrailingQuotesRx = new(
-        "\"+$",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant,
-        RegexTimeout);
+    [GeneratedRegex("\"+$", RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex TrailingQuotesRx();
 
-    private static readonly Regex TrailingApostropheAfterPunctRx = new(
-        @"(?<=[.!?,;])'$",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant,
-        RegexTimeout);
+    [GeneratedRegex(@"(?<=[.!?,;])'$", RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex TrailingApostropheAfterPunctRx();
 
     /// <summary>
     /// Prepare English text for Phonon tokenization: strips reserved audio marker strings,
@@ -116,15 +106,15 @@ public static class PhononTextPreprocessor
             return "";
 
         // Rules 81..87
-        s = ColonSemiParenRx.Replace(s, ", ");
-        s = PunctBeforeDotCommaRx.Replace(s, "");
-        s = MultiSpaceRx.Replace(s, " ");
+        s = ColonSemiParenRx().Replace(s, ", ");
+        s = PunctBeforeDotCommaRx().Replace(s, "");
+        s = MultiSpaceRx().Replace(s, " ");
         s = s.Trim();
         if (s.Length == 0)
             return "";
 
-        s = TrailingQuotesRx.Replace(s, "");
-        s = TrailingApostropheAfterPunctRx.Replace(s, "");
+        s = TrailingQuotesRx().Replace(s, "");
+        s = TrailingApostropheAfterPunctRx().Replace(s, "");
         s = s.Trim();
         if (s.Length == 0)
             return "";

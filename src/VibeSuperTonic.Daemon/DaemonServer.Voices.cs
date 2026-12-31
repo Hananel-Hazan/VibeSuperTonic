@@ -766,7 +766,41 @@ public sealed partial class DaemonServer
             && (_engines?.IsEngineRendering(provider.Engine) == true
                 || (_engines?.ActiveEngine == provider.Engine && _session.State != SpeechState.Idle));
 
-        if (speakingThisVoice || speakingLastShared)
+        bool loadingThisVoice = false;
+        bool loadingLastShared = false;
+        string? loadingSlotSnapshot;
+        lock (_gateLock) loadingSlotSnapshot = _loadingSlot;
+        if (!string.IsNullOrWhiteSpace(loadingSlotSnapshot))
+        {
+            if (string.Equals(loadingSlotSnapshot, displayId, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(loadingSlotSnapshot, qualifiedForEngine, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(loadingSlotSnapshot, canonicalBare, StringComparison.OrdinalIgnoreCase))
+            {
+                loadingThisVoice = true;
+            }
+            else if (VoiceId.TryParse(loadingSlotSnapshot, out var loadingVid))
+            {
+                VoiceEngine loadingEngine;
+                if (loadingVid.Engine != VoiceEngine.Unspecified)
+                {
+                    loadingEngine = loadingVid.Engine;
+                }
+                else
+                {
+                    lock (_configGate) loadingEngine = _config.ResolveEngine(loadingSlotSnapshot);
+                }
+
+                if (loadingEngine == provider.Engine)
+                {
+                    if (string.Equals(loadingVid.Bare, canonicalBare, StringComparison.OrdinalIgnoreCase))
+                        loadingThisVoice = true;
+                    else if (isSharedEngine && isLastVoice)
+                        loadingLastShared = true;
+                }
+            }
+        }
+
+        if (speakingThisVoice || speakingLastShared || loadingThisVoice || loadingLastShared)
             return Response.Fail($"'{displayId}' is speaking right now — stop it first");
 
         _engines?.NotifyBeforeVoiceRemove(provider.Engine, canonicalBare);

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -33,7 +34,7 @@ namespace VibeSuperTonic.Onnx.Shared.BlueTts;
 /// The ~297 MB INT8 model loads lazily on first Hebrew utterance outside <c>_gate</c>
 /// and unloads cleanly via <see cref="TryUnloadWhenIdle"/>.</para>
 /// </summary>
-public sealed class RenikudPlusPhonemizer : IBlueTtsHebrewPhonemizer
+public sealed partial class RenikudPlusPhonemizer : IBlueTtsHebrewPhonemizer
 {
     public const int SafeChunkChars = 2046; // 2048 - [CLS] - [SEP]
     public const int DefaultEstimatedRamMb = BlueTtsAssets.RenikudEstimatedRamMb;
@@ -60,16 +61,16 @@ public sealed class RenikudPlusPhonemizer : IBlueTtsHebrewPhonemizer
     private const char PointShinDot = '\u05C1';
     private const char PointSinDot = '\u05C2';
 
-    private static readonly TimeSpan RegexTimeout = TimeSpan.FromSeconds(2);
+    private const int RegexTimeoutMs = 2000;
 
-    private static readonly Regex GereshNormRx = new(
-        @"[׳'`´]", RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
+    [GeneratedRegex(@"[׳'`´]", RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex GereshNormRx();
 
-    private static readonly Regex GershayimNormRx = new(
-        @"[״""“”]", RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
+    [GeneratedRegex(@"[״""“”]", RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex GershayimNormRx();
 
-    private static readonly Regex NonWhitespaceRx = new(
-        @"\S+", RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
+    [GeneratedRegex(@"\S+", RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex NonWhitespaceRx();
 
     private static readonly Dictionary<char, string[]> PointVowels = new()
     {
@@ -335,8 +336,8 @@ public sealed class RenikudPlusPhonemizer : IBlueTtsHebrewPhonemizer
     public static string NormalizeGraphemes(string text)
     {
         if (string.IsNullOrEmpty(text)) return string.Empty;
-        string s = GereshNormRx.Replace(text, "'");
-        s = GershayimNormRx.Replace(s, "\"");
+        string s = GereshNormRx().Replace(text, "'");
+        s = GershayimNormRx().Replace(s, "\"");
         return s;
     }
 
@@ -550,9 +551,82 @@ public sealed class RenikudPlusPhonemizer : IBlueTtsHebrewPhonemizer
 
     // -------------------------------------------------------- window inference
 
+    [ThreadStatic]
+    private static DecodeScratch? t_scratch;
+
+    private sealed class DecodeScratch
+    {
+        public (int Start, int End)[] Offsets = [];
+        public int[] ArgU = [];
+        public int[] ArgS = [];
+        public float[] BestU = [];
+        public float[] BestS = [];
+        public float[] Gain = [];
+        public float[] CondC = [];
+        public float[] CondV = [];
+        public float[] BaseV = [];
+        public float[] BaseS = [];
+        public float[] LogC = [];
+        public float[] TmpV = [];
+        public float[] TmpS = [];
+        public float[] EU = [];
+        public float[] ES = [];
+        public float[] SavedU = [];
+        public float[] SavedS = [];
+        public bool[] KeepC = [];
+        public bool[] KeepV = [];
+        public int[] CharToTok = [];
+        public int[] ConsPreds = [];
+        public int[] VowPreds = [];
+        public readonly Dictionary<int, NiqqudConstraint> TokConstraints = new();
+        public readonly HashSet<int> Stressed = new();
+
+        public void PrepareWindow(int seqLen, int textLen, int numC, int numV, int numS)
+        {
+            EnsureCapacity(ref Offsets, seqLen);
+            EnsureCapacity(ref ConsPreds, seqLen);
+            EnsureCapacity(ref VowPreds, seqLen);
+            EnsureCapacity(ref CharToTok, textLen);
+            Array.Fill(CharToTok, -1, 0, textLen);
+            Stressed.Clear();
+
+            EnsureCapacity(ref ArgU, seqLen);
+            EnsureCapacity(ref ArgS, seqLen);
+            EnsureCapacity(ref BestU, seqLen);
+            EnsureCapacity(ref BestS, seqLen);
+            EnsureCapacity(ref Gain, seqLen);
+
+            EnsureCapacity(ref CondC, numC);
+            EnsureCapacity(ref CondV, numV);
+            EnsureCapacity(ref BaseV, numV);
+            EnsureCapacity(ref BaseS, numS);
+            EnsureCapacity(ref LogC, numC);
+            EnsureCapacity(ref TmpV, numV);
+            EnsureCapacity(ref TmpS, numS);
+            EnsureCapacity(ref KeepC, numC);
+            EnsureCapacity(ref KeepV, numV);
+
+            int cvCount = numC * numV;
+            EnsureCapacity(ref EU, cvCount);
+            EnsureCapacity(ref ES, cvCount);
+            EnsureCapacity(ref SavedU, cvCount);
+            EnsureCapacity(ref SavedS, cvCount);
+
+            TokConstraints.Clear();
+        }
+
+        private static void EnsureCapacity<T>(ref T[] arr, int needed)
+        {
+            if (arr.Length < needed)
+                arr = new T[needed];
+        }
+    }
+
+    private static DecodeScratch GetScratch() => t_scratch ??= new DecodeScratch();
+
     private string PhonemizeWindow(
         LoadedModel model,
-        string normalized,
+        string nfd,
         Dictionary<int, NiqqudConstraint>? constraints,
         int speaker,
         int targetSpeaker,
@@ -561,151 +635,161 @@ public sealed class RenikudPlusPhonemizer : IBlueTtsHebrewPhonemizer
         CancellationToken cancellationToken)
     {
         ModelMetadataCache meta = model.Meta;
-        // Tokenize char-by-char matching renikud_onnx._tokenize (already NFD).
-        string nfd = normalized.Normalize(NormalizationForm.FormD);
+        // Caller guarantees input is already NFD (normalized once at Phonemize entry).
         int n = nfd.Length;
         int seqLen = n + 2;
-        var inputIds = new long[seqLen];
-        var attentionMask = new long[seqLen];
-        var offsets = new (int Start, int End)[seqLen];
+        DecodeScratch scratch = GetScratch();
+        scratch.PrepareWindow(seqLen, n, meta.NumConsonants, meta.NumVowels, meta.NumStress);
 
-        inputIds[0] = meta.ClsId;
-        attentionMask[0] = 1;
-        offsets[0] = (0, 0);
-
-        for (int i = 0; i < n; i++)
+        long[] inputIds = ArrayPool<long>.Shared.Rent(seqLen);
+        long[] attentionMask = ArrayPool<long>.Shared.Rent(seqLen);
+        try
         {
-            string key = nfd[i].ToString();
-            inputIds[i + 1] = meta.Vocab.TryGetValue(key, out int id) ? id : meta.UnkId;
-            attentionMask[i + 1] = 1;
-            offsets[i + 1] = (i, i + 1);
-        }
+            var offsets = scratch.Offsets;
 
-        inputIds[seqLen - 1] = meta.SepId;
-        attentionMask[seqLen - 1] = 1;
-        offsets[seqLen - 1] = (0, 0);
+            inputIds[0] = meta.ClsId;
+            attentionMask[0] = 1;
+            offsets[0] = (0, 0);
 
-        var feeds = new List<NamedOnnxValue>(4)
-        {
-            NamedOnnxValue.CreateFromTensor("input_ids", new DenseTensor<long>(inputIds, [1, seqLen])),
-            NamedOnnxValue.CreateFromTensor("attention_mask", new DenseTensor<long>(attentionMask, [1, seqLen])),
-        };
-        if (meta.SupportsGender)
-        {
-            feeds.Add(NamedOnnxValue.CreateFromTensor("speaker", new DenseTensor<long>(new long[] { speaker }, new[] { 1 })));
-            feeds.Add(NamedOnnxValue.CreateFromTensor("target_speaker", new DenseTensor<long>(new long[] { targetSpeaker }, new[] { 1 })));
-        }
-
-        cancellationToken.ThrowIfCancellationRequested();
-        using var results = model.Session.Run(feeds, model.OutputNames, runOptions);
-        cancellationToken.ThrowIfCancellationRequested();
-
-        var consTensor = results[model.ConsonantIndex].AsTensor<float>();
-        var vowTensor = results[model.VowelIndex].AsTensor<float>();
-        var strTensor = results[model.StressIndex].AsTensor<float>();
-
-        int numC = consTensor.Dimensions[2];
-        int numV = vowTensor.Dimensions[2];
-        int numS = strTensor.Dimensions[2];
-
-        ReadOnlySpan<float> consLogits = GetSpan(consTensor);
-        ReadOnlySpan<float> vowLogits = GetSpan(vowTensor);
-        ReadOnlySpan<float> strLogits = GetSpan(strTensor);
-
-        bool useExact = exactMap ?? meta.SupportsExactMap;
-        if (constraints is not null && constraints.Count > 0 && !useExact)
-            throw new InvalidOperationException("niqqud=\"use\" requires exact_map decoding.");
-        if (useExact && !meta.SupportsExactMap)
-            useExact = false;
-
-        int[] consPreds;
-        int[] vowPreds;
-        HashSet<int> stressed;
-
-        if (useExact)
-        {
-            (consPreds, vowPreds, stressed) = ExactMap(
-                meta, offsets, nfd, seqLen, numC, numV, numS, consLogits, vowLogits, strLogits, constraints);
-        }
-        else
-        {
-            consPreds = new int[seqLen];
-            vowPreds = new int[seqLen];
-            for (int t = 0; t < seqLen; t++)
+            var vocabLookup = meta.Vocab.GetAlternateLookup<ReadOnlySpan<char>>();
+            for (int i = 0; i < n; i++)
             {
-                consPreds[t] = ArgMax(consLogits.Slice(t * numC, numC));
-                vowPreds[t] = ArgMax(vowLogits.Slice(t * numV, numV));
-            }
-            stressed = BestStressPerWord(meta, offsets, nfd, strLogits, numS, vowPreds);
-        }
-
-        var sb = new StringBuilder(n * 2);
-        int prevEnd = 0;
-        for (int tokIdx = 0; tokIdx < seqLen; tokIdx++)
-        {
-            var (start, end) = offsets[tokIdx];
-            if (end - start != 1)
-            {
-                if (end > start) prevEnd = end;
-                continue;
-            }
-            if (start > prevEnd)
-                sb.Append(nfd, prevEnd, start - prevEnd);
-
-            char ch = nfd[start];
-            prevEnd = end;
-
-            if (!IsHebrewLetter(ch))
-            {
-                if (ch != '\'' && ch != '"')
-                    sb.Append(ch);
-                continue;
+                inputIds[i + 1] = vocabLookup.TryGetValue(nfd.AsSpan(i, 1), out int id) ? id : meta.UnkId;
+                attentionMask[i + 1] = 1;
+                offsets[i + 1] = (i, i + 1);
             }
 
-            int cid = consPreds[tokIdx];
-            if (meta.LetterConstraints.TryGetValue(ch, out int[]? allowed) && allowed.Length > 0
-                && Array.IndexOf(allowed, cid) < 0)
+            inputIds[seqLen - 1] = meta.SepId;
+            attentionMask[seqLen - 1] = 1;
+            offsets[seqLen - 1] = (0, 0);
+
+            var feeds = new List<NamedOnnxValue>(4)
             {
-                int best = allowed[0];
-                float bestScore = consLogits[tokIdx * numC + best];
-                for (int a = 1; a < allowed.Length; a++)
-                {
-                    float sc = consLogits[tokIdx * numC + allowed[a]];
-                    if (sc > bestScore) { bestScore = sc; best = allowed[a]; }
-                }
-                cid = best;
+                NamedOnnxValue.CreateFromTensor("input_ids", new DenseTensor<long>(inputIds.AsMemory(0, seqLen), [1, seqLen])),
+                NamedOnnxValue.CreateFromTensor("attention_mask", new DenseTensor<long>(attentionMask.AsMemory(0, seqLen), [1, seqLen])),
+            };
+            if (meta.SupportsGender)
+            {
+                feeds.Add(NamedOnnxValue.CreateFromTensor("speaker", new DenseTensor<long>(new long[] { speaker }, new[] { 1 })));
+                feeds.Add(NamedOnnxValue.CreateFromTensor("target_speaker", new DenseTensor<long>(new long[] { targetSpeaker }, new[] { 1 })));
             }
 
-            string consonant = meta.ConsonantVocab.GetValueOrDefault(cid, "∅");
-            string vowel = meta.VowelVocab.GetValueOrDefault(vowPreds[tokIdx], "∅");
+            cancellationToken.ThrowIfCancellationRequested();
+            using var results = model.Session.Run(feeds, model.OutputNames, runOptions);
+            cancellationToken.ThrowIfCancellationRequested();
 
-            if (meta.GereshMap.TryGetValue(ch, out string? gCons) && end < nfd.Length && nfd[end] == '\'')
-                consonant = gCons;
+            var consTensor = results[model.ConsonantIndex].AsTensor<float>();
+            var vowTensor = results[model.VowelIndex].AsTensor<float>();
+            var strTensor = results[model.StressIndex].AsTensor<float>();
 
-            bool stress = stressed.Contains(tokIdx);
-            bool wordFinal = end >= nfd.Length || !char.IsLetter(nfd[end]);
+            int numC = consTensor.Dimensions[2];
+            int numV = vowTensor.Dimensions[2];
+            int numS = strTensor.Dimensions[2];
 
-            if (ch == 'ח' && wordFinal && vowel == "a")
+            ReadOnlySpan<float> consLogits = GetSpan(consTensor);
+            ReadOnlySpan<float> vowLogits = GetSpan(vowTensor);
+            ReadOnlySpan<float> strLogits = GetSpan(strTensor);
+
+            bool useExact = exactMap ?? meta.SupportsExactMap;
+            if (constraints is not null && constraints.Count > 0 && !useExact)
+                throw new InvalidOperationException("niqqud=\"use\" requires exact_map decoding.");
+            if (useExact && !meta.SupportsExactMap)
+                useExact = false;
+
+            int[] consPreds = scratch.ConsPreds;
+            int[] vowPreds = scratch.VowPreds;
+            HashSet<int> stressed = scratch.Stressed;
+
+            if (useExact)
             {
-                if (stress) sb.Append(StressMark);
-                sb.Append("aχ");
+                ExactMap(
+                    meta, scratch, offsets, nfd, seqLen, numC, numV, numS,
+                    consLogits, vowLogits, strLogits, constraints);
             }
             else
             {
-                if (consonant != "∅") sb.Append(consonant);
-                if (stress && vowel != "∅") sb.Append(StressMark);
-                if (vowel != "∅") sb.Append(vowel);
+                for (int t = 0; t < seqLen; t++)
+                {
+                    consPreds[t] = ArgMax(consLogits.Slice(t * numC, numC));
+                    vowPreds[t] = ArgMax(vowLogits.Slice(t * numV, numV));
+                }
+                BestStressPerWord(meta, scratch, offsets, seqLen, nfd, strLogits, numS, vowPreds);
             }
+
+            var sb = new StringBuilder(n * 2);
+            int prevEnd = 0;
+            for (int tokIdx = 0; tokIdx < seqLen; tokIdx++)
+            {
+                var (start, end) = offsets[tokIdx];
+                if (end - start != 1)
+                {
+                    if (end > start) prevEnd = end;
+                    continue;
+                }
+                if (start > prevEnd)
+                    sb.Append(nfd, prevEnd, start - prevEnd);
+
+                char ch = nfd[start];
+                prevEnd = end;
+
+                if (!IsHebrewLetter(ch))
+                {
+                    if (ch != '\'' && ch != '"')
+                        sb.Append(ch);
+                    continue;
+                }
+
+                int cid = consPreds[tokIdx];
+                if (meta.LetterConstraints.TryGetValue(ch, out int[]? allowed) && allowed.Length > 0
+                    && Array.IndexOf(allowed, cid) < 0)
+                {
+                    int best = allowed[0];
+                    float bestScore = consLogits[tokIdx * numC + best];
+                    for (int a = 1; a < allowed.Length; a++)
+                    {
+                        float sc = consLogits[tokIdx * numC + allowed[a]];
+                        if (sc > bestScore) { bestScore = sc; best = allowed[a]; }
+                    }
+                    cid = best;
+                }
+
+                string consonant = meta.ConsonantVocab.GetValueOrDefault(cid, "∅");
+                string vowel = meta.VowelVocab.GetValueOrDefault(vowPreds[tokIdx], "∅");
+
+                if (meta.GereshMap.TryGetValue(ch, out string? gCons) && end < nfd.Length && nfd[end] == '\'')
+                    consonant = gCons;
+
+                bool stress = stressed.Contains(tokIdx);
+                bool wordFinal = end >= nfd.Length || !char.IsLetter(nfd[end]);
+
+                if (ch == 'ח' && wordFinal && vowel == "a")
+                {
+                    if (stress) sb.Append(StressMark);
+                    sb.Append("aχ");
+                }
+                else
+                {
+                    if (consonant != "∅") sb.Append(consonant);
+                    if (stress && vowel != "∅") sb.Append(StressMark);
+                    if (vowel != "∅") sb.Append(vowel);
+                }
+            }
+
+            if (prevEnd < nfd.Length)
+                sb.Append(nfd, prevEnd, nfd.Length - prevEnd);
+
+            return sb.ToString();
         }
-
-        if (prevEnd < nfd.Length)
-            sb.Append(nfd, prevEnd, nfd.Length - prevEnd);
-
-        return sb.ToString();
+        finally
+        {
+            ArrayPool<long>.Shared.Return(inputIds);
+            ArrayPool<long>.Shared.Return(attentionMask);
+        }
     }
 
-    private static (int[] ConsPreds, int[] VowPreds, HashSet<int> Stressed) ExactMap(
+    private static void ExactMap(
         ModelMetadataCache meta,
+        DecodeScratch scratch,
         (int Start, int End)[] offsets,
         string text,
         int seqLen,
@@ -717,51 +801,48 @@ public sealed class RenikudPlusPhonemizer : IBlueTtsHebrewPhonemizer
         ReadOnlySpan<float> strLogits,
         Dictionary<int, NiqqudConstraint>? constraints)
     {
-        var argU = new int[seqLen];
-        var argS = new int[seqLen];
-        var bestU = new float[seqLen];
-        var bestS = new float[seqLen];
-        var gain = new float[seqLen];
+        int[] argU = scratch.ArgU;
+        int[] argS = scratch.ArgS;
+        float[] bestU = scratch.BestU;
+        float[] bestS = scratch.BestS;
+        float[] gain = scratch.Gain;
 
-        var condC = new float[numC];
-        var condV = new float[numV];
-        var baseV = new float[numV];
-        var baseS = new float[numS];
-        var logC = new float[numC];
-        var tmpV = new float[numV];
-        var tmpS = new float[numS];
+        float[] condC = scratch.CondC;
+        float[] condV = scratch.CondV;
+        float[] baseV = scratch.BaseV;
+        float[] baseS = scratch.BaseS;
+        float[] logC = scratch.LogC;
+        float[] tmpV = scratch.TmpV;
+        float[] tmpS = scratch.TmpS;
 
-        // Map bare char index -> token index for Hebrew letters and constraints.
-        var charToTok = new Dictionary<int, int>(text.Length);
-        var hebrewCharToTok = new Dictionary<int, int>(text.Length);
+        int[] charToTok = scratch.CharToTok;
         for (int t = 0; t < seqLen; t++)
         {
             var (start, end) = offsets[t];
             if (end - start == 1)
-            {
                 charToTok[start] = t;
-                if (IsHebrewLetter(text[start]))
-                    hebrewCharToTok[start] = t;
-            }
         }
 
-        // Token-indexed niqqud constraint lookup.
         Dictionary<int, NiqqudConstraint>? tokConstraints = null;
         if (constraints is not null && constraints.Count > 0)
         {
-            tokConstraints = new Dictionary<int, NiqqudConstraint>(constraints.Count);
+            tokConstraints = scratch.TokConstraints;
             foreach (var (idx, c) in constraints)
             {
-                if (charToTok.TryGetValue(idx, out int tok))
-                    tokConstraints[tok] = c;
+                if ((uint)idx < (uint)text.Length)
+                {
+                    int tok = charToTok[idx];
+                    if (tok >= 0)
+                        tokConstraints[tok] = c;
+                }
             }
         }
 
         int cvCount = numC * numV;
-        var eU = new float[cvCount];
-        var eS = new float[cvCount];
-        var savedU = new float[cvCount];
-        var savedS = new float[cvCount];
+        float[] eU = scratch.EU;
+        float[] eS = scratch.ES;
+        float[] savedU = scratch.SavedU;
+        float[] savedS = scratch.SavedS;
 
         for (int t = 0; t < seqLen; t++)
         {
@@ -771,14 +852,14 @@ public sealed class RenikudPlusPhonemizer : IBlueTtsHebrewPhonemizer
 
             if (meta.CondSoftmax)
             {
-                Softmax(cRow, condC);
-                Softmax(vRow, condV);
+                Softmax(cRow, condC.AsSpan(0, numC));
+                Softmax(vRow, condV.AsSpan(0, numV));
             }
             else
             {
-                Array.Clear(condC);
+                Array.Clear(condC, 0, numC);
                 condC[ArgMax(cRow)] = 1f;
-                Array.Clear(condV);
+                Array.Clear(condV, 0, numV);
                 condV[ArgMax(vRow)] = 1f;
             }
 
@@ -802,7 +883,7 @@ public sealed class RenikudPlusPhonemizer : IBlueTtsHebrewPhonemizer
                 baseS[s] = sRow[s] - dot;
             }
 
-            LogSoftmax(cRow, logC);
+            LogSoftmax(cRow, logC.AsSpan(0, numC));
 
             bool isHeb = offsets[t].End - offsets[t].Start == 1 && IsHebrewLetter(text[offsets[t].Start]);
             int hebRow = isHeb ? (text[offsets[t].Start] - Alef) * numC : -1;
@@ -825,20 +906,42 @@ public sealed class RenikudPlusPhonemizer : IBlueTtsHebrewPhonemizer
                 int wvcBase = c * numV;
                 for (int v = 0; v < numV; v++)
                     tmpV[v] = baseV[v] + meta.WvC[wvcBase + v];
-                LogSoftmaxInPlace(tmpV);
+                LogSoftmaxInPlace(tmpV.AsSpan(0, numV));
 
                 int wscBase = c * numS;
                 int rowOff = c * numV;
-                for (int v = 0; v < numV; v++)
+                if (numS == 2)
                 {
-                    int wsvBase = v * numS;
-                    for (int s = 0; s < numS; s++)
-                        tmpS[s] = baseS[s] + meta.WsC[wscBase + s] + meta.WsV[wsvBase + s];
-                    LogSoftmaxInPlace(tmpS);
+                    float baseS0 = baseS[0] + meta.WsC[wscBase];
+                    float baseS1 = baseS[1] + meta.WsC[wscBase + 1];
+                    for (int v = 0; v < numV; v++)
+                    {
+                        int wsvBase = v * 2;
+                        float a = baseS0 + meta.WsV[wsvBase];
+                        float b = baseS1 + meta.WsV[wsvBase + 1];
+                        float m = MathF.Max(a, b);
+                        float logZ = m + MathF.Log(MathF.Exp(a - m) + MathF.Exp(b - m));
+                        float s0 = a - logZ;
+                        float s1 = b - logZ;
 
-                    float baseE = logC[c] + tmpV[v];
-                    eU[rowOff + v] = baseE + tmpS[0];
-                    eS[rowOff + v] = v == 0 ? NegInf : (baseE + tmpS[1]); // E[:, :, 0, 1] = NEG
+                        float baseE = logC[c] + tmpV[v];
+                        eU[rowOff + v] = baseE + s0;
+                        eS[rowOff + v] = v == 0 ? NegInf : (baseE + s1); // E[:, :, 0, 1] = NEG
+                    }
+                }
+                else
+                {
+                    for (int v = 0; v < numV; v++)
+                    {
+                        int wsvBase = v * numS;
+                        for (int s = 0; s < numS; s++)
+                            tmpS[s] = baseS[s] + meta.WsC[wscBase + s] + meta.WsV[wsvBase + s];
+                        LogSoftmaxInPlace(tmpS.AsSpan(0, numS));
+
+                        float baseE = logC[c] + tmpV[v];
+                        eU[rowOff + v] = baseE + tmpS[0];
+                        eS[rowOff + v] = v == 0 ? NegInf : (baseE + tmpS[1]); // E[:, :, 0, 1] = NEG
+                    }
                 }
             }
 
@@ -850,7 +953,8 @@ public sealed class RenikudPlusPhonemizer : IBlueTtsHebrewPhonemizer
 
                 if (constraint.Consonants is not null)
                 {
-                    var keepC = new bool[numC];
+                    bool[] keepC = scratch.KeepC;
+                    Array.Clear(keepC, 0, numC);
                     foreach (string cname in constraint.Consonants)
                         if (meta.ConsonantIds.TryGetValue(cname, out int cid) && cid >= 0 && cid < numC)
                             keepC[cid] = true;
@@ -866,7 +970,8 @@ public sealed class RenikudPlusPhonemizer : IBlueTtsHebrewPhonemizer
 
                 if (constraint.Vowels is not null)
                 {
-                    var keepV = new bool[numV];
+                    bool[] keepV = scratch.KeepV;
+                    Array.Clear(keepV, 0, numV);
                     foreach (string vname in constraint.Vowels)
                         if (meta.VowelIds.TryGetValue(vname, out int vid) && vid >= 0 && vid < numV)
                             keepV[vid] = true;
@@ -909,14 +1014,16 @@ public sealed class RenikudPlusPhonemizer : IBlueTtsHebrewPhonemizer
             gain[t] = bSVal - bUVal;
         }
 
-        var stressed = new HashSet<int>();
-        foreach (Match m in NonWhitespaceRx.Matches(text))
+        HashSet<int> stressed = scratch.Stressed;
+        foreach (ValueMatch m in NonWhitespaceRx().EnumerateMatches(text))
         {
             int bestTok = -1;
             float bestGain = float.NegativeInfinity;
-            for (int i = m.Index; i < m.Index + m.Length; i++)
+            int end = m.Index + m.Length;
+            for (int i = m.Index; i < end; i++)
             {
-                if (hebrewCharToTok.TryGetValue(i, out int tok) && bestS[tok] > NegInf / 2f)
+                int tok = charToTok[i];
+                if (tok >= 0 && IsHebrewLetter(text[i]) && bestS[tok] > NegInf / 2f)
                 {
                     if (gain[tok] > bestGain)
                     {
@@ -929,40 +1036,43 @@ public sealed class RenikudPlusPhonemizer : IBlueTtsHebrewPhonemizer
                 stressed.Add(bestTok);
         }
 
-        var consPreds = new int[seqLen];
-        var vowPreds = new int[seqLen];
+        int[] consPreds = scratch.ConsPreds;
+        int[] vowPreds = scratch.VowPreds;
         for (int t = 0; t < seqLen; t++)
         {
             int flat = stressed.Contains(t) ? argS[t] : argU[t];
             consPreds[t] = flat / numV;
             vowPreds[t] = flat % numV;
         }
-        return (consPreds, vowPreds, stressed);
     }
 
-    private static HashSet<int> BestStressPerWord(
+    private static void BestStressPerWord(
         ModelMetadataCache meta,
+        DecodeScratch scratch,
         (int Start, int End)[] offsets,
+        int seqLen,
         string text,
         ReadOnlySpan<float> stressLogits,
         int numS,
         int[] vowelPreds)
     {
-        var charToTok = new Dictionary<int, int>(text.Length);
-        for (int t = 0; t < offsets.Length; t++)
+        int[] charToTok = scratch.CharToTok;
+        for (int t = 0; t < seqLen; t++)
         {
             if (offsets[t].End - offsets[t].Start == 1)
                 charToTok[offsets[t].Start] = t;
         }
 
-        var stressed = new HashSet<int>();
-        foreach (Match m in NonWhitespaceRx.Matches(text))
+        HashSet<int> stressed = scratch.Stressed;
+        foreach (ValueMatch m in NonWhitespaceRx().EnumerateMatches(text))
         {
             int bestTok = -1;
             float bestMargin = float.NegativeInfinity;
-            for (int i = m.Index; i < m.Index + m.Length; i++)
+            int end = m.Index + m.Length;
+            for (int i = m.Index; i < end; i++)
             {
-                if (!charToTok.TryGetValue(i, out int tok)) continue;
+                int tok = charToTok[i];
+                if (tok < 0) continue;
                 if (meta.VowelVocab.GetValueOrDefault(vowelPreds[tok], "∅") == "∅") continue;
                 float margin = stressLogits[tok * numS + 1] - stressLogits[tok * numS];
                 if (margin > bestMargin) { bestMargin = margin; bestTok = tok; }
@@ -970,7 +1080,6 @@ public sealed class RenikudPlusPhonemizer : IBlueTtsHebrewPhonemizer
             if (bestTok >= 0)
                 stressed.Add(bestTok);
         }
-        return stressed;
     }
 
     // -------------------------------------------------------- session loading & metadata
@@ -1008,8 +1117,9 @@ public sealed class RenikudPlusPhonemizer : IBlueTtsHebrewPhonemizer
                 ? v
                 : throw new InvalidDataException($"RenikudPlus ONNX metadata missing required key '{key}'.");
 
-        var vocab = JsonSerializer.Deserialize<Dictionary<string, int>>(Require("vocab"))
+        var rawVocab = JsonSerializer.Deserialize<Dictionary<string, int>>(Require("vocab"))
             ?? throw new InvalidDataException("RenikudPlus vocab metadata is null.");
+        var vocab = new Dictionary<string, int>(rawVocab, StringComparer.Ordinal);
 
         var consRaw = JsonSerializer.Deserialize<Dictionary<string, string>>(Require("consonant_vocab"))
             ?? throw new InvalidDataException("RenikudPlus consonant_vocab metadata is null.");
@@ -1148,7 +1258,7 @@ public sealed class RenikudPlusPhonemizer : IBlueTtsHebrewPhonemizer
         return best;
     }
 
-    private static void Softmax(ReadOnlySpan<float> x, float[] dest)
+    private static void Softmax(ReadOnlySpan<float> x, Span<float> dest)
     {
         float max = x[0];
         for (int i = 1; i < x.Length; i++)
@@ -1165,7 +1275,7 @@ public sealed class RenikudPlusPhonemizer : IBlueTtsHebrewPhonemizer
             dest[i] *= inv;
     }
 
-    private static void LogSoftmax(ReadOnlySpan<float> x, float[] dest)
+    private static void LogSoftmax(ReadOnlySpan<float> x, Span<float> dest)
     {
         float max = x[0];
         for (int i = 1; i < x.Length; i++)
@@ -1178,7 +1288,7 @@ public sealed class RenikudPlusPhonemizer : IBlueTtsHebrewPhonemizer
             dest[i] = (x[i] - max) - logSum;
     }
 
-    private static void LogSoftmaxInPlace(float[] x)
+    private static void LogSoftmaxInPlace(Span<float> x)
     {
         float max = x[0];
         for (int i = 1; i < x.Length; i++)

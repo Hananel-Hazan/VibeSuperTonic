@@ -3,11 +3,80 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Launcher.Export; // ExportFormat + MfAudioEncoder (linked sources)
 using VibeSuperTonic.Windows.Common;
 
 namespace VibeSuperTonic.RenderHost;
+
+internal sealed record PersistentRenderRequest
+{
+    [JsonPropertyName("cmd")]
+    public string Cmd { get; init; } = "";
+
+    [JsonPropertyName("voice")]
+    public string? Voice { get; init; }
+
+    [JsonPropertyName("text")]
+    public string? Text { get; init; }
+
+    [JsonPropertyName("textPath")]
+    public string? TextPath { get; init; }
+
+    [JsonPropertyName("outPath")]
+    public string? OutPath { get; init; }
+
+    [JsonPropertyName("format")]
+    public string? Format { get; init; }
+
+    [JsonPropertyName("bitrate")]
+    public int? Bitrate { get; init; }
+
+    [JsonPropertyName("controlPath")]
+    public string? ControlPath { get; init; }
+
+    [JsonPropertyName("telemetryDir")]
+    public string? TelemetryDir { get; init; }
+
+    [JsonPropertyName("runs")]
+    public int? Runs { get; init; }
+
+    [JsonPropertyName("warmups")]
+    public int? Warmups { get; init; }
+
+    [JsonPropertyName("unpaced")]
+    public bool? Unpaced { get; init; }
+
+    [JsonPropertyName("noProfile")]
+    public bool? NoProfile { get; init; }
+
+    [JsonPropertyName("overrideSettings")]
+    public JsonElement? OverrideSettings { get; init; }
+}
+
+internal sealed record PersistentRenderResponse
+{
+    [JsonPropertyName("ok")]
+    public bool Ok { get; init; }
+
+    [JsonPropertyName("cmd")]
+    public string Cmd { get; init; } = "";
+
+    [JsonPropertyName("error")]
+    public string? Error { get; init; }
+
+    [JsonPropertyName("lines")]
+    public IReadOnlyList<string> Lines { get; init; } = Array.Empty<string>();
+}
+
+[JsonSourceGenerationOptions(
+    WriteIndented = false,
+    DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    PropertyNameCaseInsensitive = true)]
+[JsonSerializable(typeof(PersistentRenderRequest))]
+[JsonSerializable(typeof(PersistentRenderResponse))]
+internal partial class PersistentRenderJsonContext : JsonSerializerContext { }
 
 /// <summary>
 /// Out-of-process SAPI host for everything the Control Panel needs the neural
@@ -27,6 +96,7 @@ namespace VibeSuperTonic.RenderHost;
 /// the machine a breather. Cancellation is the parent killing this process.
 ///
 /// Args: --mode &lt;render|speak|bench&gt; --voice &lt;id&gt; --text &lt;utf8 file&gt;
+///       --persistent (NDJSON stdin/stdout loop reusing one STA COM host)
 ///       bench:  [--telemetry &lt;sessions dir&gt;] [--runs N] [--warmups N] [--unpaced] [--no-profile]
 ///       render: --out &lt;path&gt; --format &lt;wav|mp3|aac&gt; [--bitrate &lt;bps&gt;]
 ///       any:    [--control &lt;file&gt;]
@@ -35,17 +105,30 @@ namespace VibeSuperTonic.RenderHost;
 /// </summary>
 internal static class Program
 {
-    private const int SpeechAudioFormatType44kHz16BitMono = 35;
-    private const int SSFMCreateForWrite = 3;
-    private const int SVSFlagsAsync = 1;
-    private const int SVSFPurgeBeforeSpeak = 2;
+    private const string SettingsOverrideEnvVar = "VST_SETTINGS_OVERRIDE";
+    private const int SPFM_CREATE_ALWAYS = 3;
+    private const ushort WAVE_FORMAT_PCM = 1;
+    private const uint SVSFlagsAsync = 1;
+    private const uint SVSFPurgeBeforeSpeak = 2;
+    private const uint SpeechRunStateDone = 1; // SRSEDone
 
+    private static readonly Guid CLSID_SpVoice = new("96749377-3391-11D2-9EE3-00C04F797396");
+    private static readonly Guid CLSID_SpFileStream = new("947812B3-2AE1-4644-BA86-9E90DED7EC91");
+    private static readonly Guid CLSID_SpObjectTokenCategory = new("A9101871-F9C0-41DB-A531-30D009ACE09B");
+    private static readonly Guid SPDFID_WaveFormatEx = new("C31ADBAE-527F-4FF5-A230-F62BB61FF70C");
+    private const string SPCAT_VOICES = @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Speech\Voices";
+
+    [STAThread]
     private static int Main(string[] args)
     {
         // Match the encoding the parent decodes with. Left at the console code
         // page, every non-ASCII character in our own progress lines is silently
         // dropped on the way through the pipe.
+        try { Console.InputEncoding = new UTF8Encoding(false); } catch { /* no console attached */ }
         try { Console.OutputEncoding = new UTF8Encoding(false); } catch { /* no console attached */ }
+
+        if (HasFlag(args, "--persistent"))
+            return RunPersistent();
 
         string mode = (GetArg(args, "--mode") ?? "render").ToLowerInvariant();
         try
@@ -60,15 +143,219 @@ internal static class Program
         }
         catch (Exception ex)
         {
-            var sb = new StringBuilder($"{ex.GetType().Name}: {ex.Message}");
-            for (var inner = ex.InnerException; inner is not null; inner = inner.InnerException)
-                sb.Append($" | inner: {inner.GetType().Name}: {inner.Message}");
-            Console.Error.WriteLine(sb.ToString());
+            Console.Error.WriteLine(FormatException(ex));
             return 1;
         }
     }
 
     // ------------------------------------------------------------------ modes
+
+    private static int RunPersistent()
+    {
+        TextWriter realStdout = Console.Out;
+        string overridePath = Path.Combine(
+            Path.GetTempPath(),
+            $"vst_renderhost_override_{Environment.ProcessId}_{Guid.NewGuid():N}.json");
+        long lastOverrideTicks = 0;
+
+        using var session = new PersistentVoiceHost();
+        try
+        {
+            string? line;
+            while ((line = Console.In.ReadLine()) is not null)
+            {
+                if (string.IsNullOrWhiteSpace(line)) continue;
+
+                PersistentRenderRequest? req;
+                try
+                {
+                    req = JsonSerializer.Deserialize(line, PersistentRenderJsonContext.Default.PersistentRenderRequest);
+                }
+                catch (Exception ex)
+                {
+                    WritePersistentResponse(realStdout, new PersistentRenderResponse
+                    {
+                        Ok = false,
+                        Cmd = "",
+                        Error = $"Invalid JSON request: {ex.Message}",
+                    });
+                    continue;
+                }
+
+                if (req is null)
+                {
+                    WritePersistentResponse(realStdout, new PersistentRenderResponse
+                    {
+                        Ok = false,
+                        Cmd = "",
+                        Error = "Null JSON request.",
+                    });
+                    continue;
+                }
+
+                string cmd = (req.Cmd ?? "").Trim().ToLowerInvariant();
+                if (cmd == "quit")
+                {
+                    WritePersistentResponse(realStdout, new PersistentRenderResponse
+                    {
+                        Ok = true,
+                        Cmd = "quit",
+                    });
+                    break;
+                }
+
+                var capture = new StringWriter(CultureInfo.InvariantCulture);
+                Console.SetOut(capture);
+                try
+                {
+                    ApplyPersistentOverride(req, overridePath, ref lastOverrideTicks);
+                    int code = ExecutePersistentCommand(cmd, req, session, out string? failureReason);
+                    var lines = SplitCapturedLines(capture.ToString());
+                    WritePersistentResponse(realStdout, new PersistentRenderResponse
+                    {
+                        Ok = code == 0,
+                        Cmd = cmd,
+                        Error = code == 0 ? null : (failureReason ?? $"Command '{cmd}' failed with exit code {code}."),
+                        Lines = lines,
+                    });
+                }
+                catch (Exception ex)
+                {
+                    // Reset cached voice on unexpected COM/engine error so the next
+                    // candidate starts with a clean ISpVoice RCW.
+                    session.ResetVoice();
+                    var lines = SplitCapturedLines(capture.ToString());
+                    WritePersistentResponse(realStdout, new PersistentRenderResponse
+                    {
+                        Ok = false,
+                        Cmd = cmd,
+                        Error = FormatException(ex),
+                        Lines = lines,
+                    });
+                }
+                finally
+                {
+                    Console.SetOut(realStdout);
+                }
+            }
+            return 0;
+        }
+        finally
+        {
+            Console.SetOut(realStdout);
+            Environment.SetEnvironmentVariable(SettingsOverrideEnvVar, null);
+            Environment.SetEnvironmentVariable(BenchSwitches.UnpacedVariable, null);
+            Environment.SetEnvironmentVariable(BenchSwitches.NoProfileVariable, null);
+            try { File.Delete(overridePath); } catch { }
+        }
+    }
+
+    private static void ApplyPersistentOverride(
+        PersistentRenderRequest req,
+        string overridePath,
+        ref long lastOverrideTicks)
+    {
+        if (req.OverrideSettings is { ValueKind: JsonValueKind.Object } ov)
+        {
+            File.WriteAllText(overridePath, ov.GetRawText(), new UTF8Encoding(false));
+            long nowTicks = DateTime.UtcNow.Ticks;
+            if (nowTicks <= lastOverrideTicks)
+                nowTicks = lastOverrideTicks + TimeSpan.TicksPerMillisecond;
+            lastOverrideTicks = nowTicks;
+            try { File.SetLastWriteTimeUtc(overridePath, new DateTime(nowTicks, DateTimeKind.Utc)); } catch { }
+            Environment.SetEnvironmentVariable(SettingsOverrideEnvVar, overridePath);
+        }
+        else
+        {
+            Environment.SetEnvironmentVariable(SettingsOverrideEnvVar, null);
+        }
+
+        string cmd = (req.Cmd ?? "").Trim().ToLowerInvariant();
+        bool unpaced = req.Unpaced == true || cmd == "render";
+        Environment.SetEnvironmentVariable(
+            BenchSwitches.UnpacedVariable,
+            unpaced ? BenchSwitches.TokenFor(Environment.ProcessId) : null);
+
+        Environment.SetEnvironmentVariable(
+            BenchSwitches.NoProfileVariable,
+            req.NoProfile == true ? BenchSwitches.TokenFor(Environment.ProcessId) : null);
+    }
+
+    private static int ExecutePersistentCommand(
+        string cmd,
+        PersistentRenderRequest req,
+        PersistentVoiceHost session,
+        out string? failureReason)
+    {
+        failureReason = null;
+        string? voiceId = req.Voice;
+        string? text = req.Text;
+        if (text is null && !string.IsNullOrWhiteSpace(req.TextPath))
+            text = File.ReadAllText(req.TextPath);
+
+        switch (cmd)
+        {
+            case "bench":
+                if (string.IsNullOrWhiteSpace(voiceId) || text is null)
+                {
+                    failureReason = "bench needs voice and text";
+                    return 2;
+                }
+                int runs = Math.Clamp(req.Runs ?? 1, 1, 15);
+                int warmups = Math.Clamp(req.Warmups ?? 0, 0, 5);
+                return RunBenchCore(
+                    voiceId!, text, req.TelemetryDir, runs, warmups,
+                    req.ControlPath, req.Unpaced == true, req.NoProfile == true,
+                    session, out failureReason);
+
+            case "render":
+                string format = (req.Format ?? "wav").ToLowerInvariant();
+                if (string.IsNullOrWhiteSpace(voiceId) || string.IsNullOrWhiteSpace(req.OutPath) || text is null)
+                {
+                    failureReason = "render needs voice, outPath, and text";
+                    return 2;
+                }
+                if (format is not ("wav" or "mp3" or "aac"))
+                {
+                    failureReason = $"unknown format '{format}' (expected wav, mp3, or aac)";
+                    return 2;
+                }
+                return RunRenderCore(
+                    voiceId!, text, req.OutPath!, format,
+                    req.Bitrate ?? 192_000, req.ControlPath, session, out failureReason);
+
+            case "speak":
+                if (string.IsNullOrWhiteSpace(voiceId) || text is null)
+                {
+                    failureReason = "speak needs voice and text";
+                    return 2;
+                }
+                return RunSpeakCore(voiceId!, text, req.ControlPath, session, out failureReason);
+
+            default:
+                failureReason = $"unknown cmd '{cmd}'";
+                return 2;
+        }
+    }
+
+    private static void WritePersistentResponse(TextWriter stdout, PersistentRenderResponse resp)
+    {
+        stdout.WriteLine(JsonSerializer.Serialize(resp, PersistentRenderJsonContext.Default.PersistentRenderResponse));
+        stdout.Flush();
+    }
+
+    private static string[] SplitCapturedLines(string captured)
+    {
+        if (string.IsNullOrEmpty(captured)) return Array.Empty<string>();
+        var list = new List<string>();
+        using var sr = new StringReader(captured);
+        string? ln;
+        while ((ln = sr.ReadLine()) is not null)
+        {
+            if (ln.Length > 0) list.Add(ln);
+        }
+        return list.ToArray();
+    }
 
     private static int RunRender(string[] args)
     {
@@ -85,26 +372,42 @@ internal static class Program
             return Usage($"unknown --format '{format}' (expected wav, mp3, or aac)");
         if (!TryReadText(textPath!, out string text, out int code)) return code;
 
-        // Offline file export has no hardware speaker draining at 44.1 kHz, so
+        // Offline file export has no hardware speaker draining at real-time speed, so
         // real-time write pacing would force every export to take 1.0x real time
         // instead of rendering at hardware speed.
         Environment.SetEnvironmentVariable(
             BenchSwitches.UnpacedVariable, BenchSwitches.TokenFor(Environment.ProcessId));
 
+        int rc = RunRenderCore(voiceId!, text, outPath!, format, bitrate, controlPath, host: null, out string? err);
+        if (rc != 0 && err is not null) Console.Error.WriteLine(err);
+        return rc;
+    }
+
+    private static int RunRenderCore(
+        string voiceId,
+        string text,
+        string outPath,
+        string format,
+        int bitrate,
+        string? controlPath,
+        PersistentVoiceHost? host,
+        out string? failureReason)
+    {
+        failureReason = null;
         // For wav we render straight to the final path; otherwise to a temp WAV
         // that we then encode to the requested format.
         bool encode = format is "mp3" or "aac";
         string wavPath = encode
             ? Path.Combine(Path.GetTempPath(), $"vst_renderhost_{Guid.NewGuid():N}.wav")
-            : outPath!;
+            : outPath;
 
         try
         {
-            var timing = Synthesize(voiceId!, text, wavPath, controlPath);
+            var timing = Synthesize(voiceId, text, wavPath, controlPath, host: host);
             if (timing.Stopped)
             {
-                if (!encode) { try { File.Delete(outPath!); } catch { } }
-                Console.Error.WriteLine("RenderHost: render stopped by control signal.");
+                if (!encode) { try { File.Delete(outPath); } catch { } }
+                failureReason = "RenderHost: render stopped by control signal.";
                 return 1;
             }
 
@@ -113,7 +416,7 @@ internal static class Program
                 Console.Out.WriteLine($"RenderHost: encoding {format.ToUpperInvariant()} @ {bitrate / 1000} kbps…");
                 var fmt = format == "aac" ? ExportFormat.Aac : ExportFormat.Mp3;
                 var log = new Progress<string>(Console.Out.WriteLine);
-                MfAudioEncoder.TranscodeWavToOutput(wavPath, outPath!, fmt, bitrate, log, CancellationToken.None);
+                MfAudioEncoder.TranscodeWavToOutput(wavPath, outPath, fmt, bitrate, log, CancellationToken.None);
             }
 
             Console.Out.WriteLine("PROGRESS 100");
@@ -134,10 +437,23 @@ internal static class Program
             return Usage("speak needs --voice and --text");
         if (!TryReadText(textPath!, out string text, out int code)) return code;
 
-        var t = Synthesize(voiceId!, text, wavPath: null, GetArg(args, "--control"));
+        int rc = RunSpeakCore(voiceId!, text, GetArg(args, "--control"), host: null, out string? err);
+        if (rc != 0 && err is not null) Console.Error.WriteLine(err);
+        return rc;
+    }
+
+    private static int RunSpeakCore(
+        string voiceId,
+        string text,
+        string? controlPath,
+        PersistentVoiceHost? host,
+        out string? failureReason)
+    {
+        failureReason = null;
+        var t = Synthesize(voiceId, text, wavPath: null, controlPath, host: host);
         if (t.Stopped)
         {
-            Console.Error.WriteLine("RenderHost: speak stopped by control signal.");
+            failureReason = "RenderHost: speak stopped by control signal.";
             return 1;
         }
         Console.Out.WriteLine($"RenderHost: spoke in {t.SpeakSeconds:F2}s (startup {t.StartupSeconds:F2}s).");
@@ -152,81 +468,53 @@ internal static class Program
             return Usage("bench needs --voice and --text");
         if (!TryReadText(textPath!, out string text, out int code)) return code;
 
-        // How many TIMED runs after the warm-up. One is the historical behaviour
-        // and what the preset sweep still asks for; the thread sweep asks for
-        // three and takes the median, because 8a measured 15-18% run-to-run
-        // variation on identical configurations and a single run therefore ranks
-        // configurations on luck. Every run emits its own BENCH lines and the
-        // parent decides what to do with the set.
         int runs = int.TryParse(GetArg(args, "--runs"), out int r) ? Math.Clamp(r, 1, 15) : 1;
-
-        // Untimed renders of the REAL text before timing starts, on top of the
-        // short warm-up phrase below.
-        //
-        // Measured 2026-08-19 on an i7-12800H, seven consecutive timed runs of the
-        // same 4.9 s sample in one process after the existing warm-up:
-        //
-        //     0.287  0.261  0.250  0.248  0.233  0.248  0.232   (engine RTF)
-        //
-        // The first two are still warming — the short phrase pays COM activation
-        // and the model load, but not the arena growth and clock ramp that a
-        // full-length utterance provokes. Steady state starts at run 3 and holds
-        // to ~7%. A median of three taken from run 1 would therefore be measuring
-        // the decay curve, identically in every row, which looks exactly like a
-        // measurement and orders the rows by nothing.
-        //
-        // Default 0, so the preset benchmark is unchanged: its text can be 100 000
-        // words, and warming with that would double a run that is already long.
         int warmups = int.TryParse(GetArg(args, "--warmups"), out int w) ? Math.Clamp(w, 0, 5) : 0;
+        bool unpaced = HasFlag(args, "--unpaced");
+        bool noProfile = HasFlag(args, "--no-profile");
 
-        // Opt in to unpaced rendering, BEFORE the first COM activation loads the
-        // engine into this process — the engine reads the variable at Speak, but
-        // setting it after the helper had already started speaking would leave
-        // some runs paced and some not, which is worse than either.
-        //
-        // Opt-IN rather than always-on for --mode bench, because the two callers
-        // want different things. The thread sweep wants the machine measured as
-        // fast as it can be measured. The preset Benchmark tab reports
-        // cpuPercent as "will this bog my box down while it reads to me", and
-        // that question is only meaningful about a run that is paced the way
-        // playback is — unpaced, the same field becomes "CPU while sprinting",
-        // near 100% for every preset. Changing that surface is W3's call to
-        // make deliberately, not this change's to make as a side effect.
-        if (HasFlag(args, "--unpaced"))
+        if (unpaced)
         {
             Environment.SetEnvironmentVariable(
                 BenchSwitches.UnpacedVariable, BenchSwitches.TokenFor(Environment.ProcessId));
-            Console.Out.WriteLine("RenderHost: requesting unpaced render (real-time write pacing off).");
         }
-
-        // Measure the settings as written. Separate from --unpaced because the
-        // preset benchmark wants the profile applied — it answers "what will my
-        // machine do for me", and the profile is part of that answer — while the
-        // thread sweep must not measure its own previous output.
-        if (HasFlag(args, "--no-profile"))
+        if (noProfile)
         {
             Environment.SetEnvironmentVariable(
                 BenchSwitches.NoProfileVariable, BenchSwitches.TokenFor(Environment.ProcessId));
-            Console.Out.WriteLine("RenderHost: ignoring any stored benchmark profile.");
         }
 
-        // Render to a throwaway WAV rather than to the speakers. A benchmark that
-        // waits on an audio device measures the device — playback runs at 1.0x
-        // real time by definition, so every preset would score RTF ≈ 1.00 and the
-        // whole tab would be useless. It also means a 10 000-word sweep does not
-        // have to be sat through.
+        int rc = RunBenchCore(
+            voiceId!, text, GetArg(args, "--telemetry"), runs, warmups,
+            GetArg(args, "--control"), unpaced, noProfile, host: null, out string? err);
+        if (rc != 0 && err is not null) Console.Error.WriteLine(err);
+        return rc;
+    }
+
+    private static int RunBenchCore(
+        string voiceId,
+        string text,
+        string? telemetryDir,
+        int runs,
+        int warmups,
+        string? controlPath,
+        bool unpaced,
+        bool noProfile,
+        PersistentVoiceHost? host,
+        out string? failureReason)
+    {
+        failureReason = null;
+        if (unpaced)
+            Console.Out.WriteLine("RenderHost: requesting unpaced render (real-time write pacing off).");
+        if (noProfile)
+            Console.Out.WriteLine("RenderHost: ignoring any stored benchmark profile.");
+
         string warmPath = Path.Combine(Path.GetTempPath(), $"vst_warm_{Guid.NewGuid():N}.wav");
         string wavPath = Path.Combine(Path.GetTempPath(), $"vst_bench_{Guid.NewGuid():N}.wav");
         try
         {
-            // The first utterance in a fresh process pays ONNX session creation and
-            // model load — measured at ~9s on a mid-range box, dwarfing the actual
-            // synthesis of a short sample. A SAPI client pays that once per session
-            // and then streams, so charging it to the measured run reports "will not
-            // keep up" for an engine that keeps up comfortably. Burn it here, report
-            // it separately, and measure steady-state throughput below.
             Console.Out.WriteLine("RenderHost: warming up (COM activation + model load)…");
-            var warm = Synthesize(voiceId!, WarmUpPhraseFor(voiceId!), warmPath, controlPath: null, reportProgress: false);
+            var warm = Synthesize(voiceId, WarmUpPhraseFor(voiceId), warmPath, controlPath: null, reportProgress: false, host: host);
             double startupSeconds = warm.StartupSeconds + warm.SpeakSeconds;
             Console.Out.WriteLine($"RenderHost: warm after {startupSeconds:F2}s — measuring.");
 
@@ -235,31 +523,24 @@ internal static class Program
             for (int i = 1; i <= warmups; i++)
             {
                 Console.Out.WriteLine($"RenderHost: settling run {i} of {warmups} (untimed)…");
-                var settle = Synthesize(voiceId!, text, wavPath, GetArg(args, "--control"), reportProgress: false);
+                var settle = Synthesize(voiceId, text, wavPath, controlPath, reportProgress: false, host: host);
                 if (settle.Stopped)
                 {
-                    Console.Error.WriteLine("RenderHost: benchmark stopped by control signal.");
+                    failureReason = "RenderHost: benchmark stopped by control signal.";
                     return 1;
                 }
             }
 
-            string? telemetryDir = GetArg(args, "--telemetry");
             for (int run = 1; run <= runs; run++)
             {
                 if (runs > 1) Console.Out.WriteLine($"RenderHost: timed run {run} of {runs}…");
 
-                // A fresh probe per run. The probe keeps the WORST RollingRtf it
-                // saw, which is the right reduction inside one utterance and
-                // exactly the wrong one across several — reusing it would make
-                // every run after the first report run 1's peak, and a sweep whose
-                // three runs are identical by construction has a spread of zero
-                // and looks more trustworthy than it is.
                 var probe = new TelemetryProbe(telemetryDir);
-                var t = Synthesize(voiceId!, text, wavPath, GetArg(args, "--control"),
-                    reportProgress: runs == 1, probe: probe);
+                var t = Synthesize(voiceId, text, wavPath, controlPath,
+                    reportProgress: runs == 1, probe: probe, host: host);
                 if (t.Stopped)
                 {
-                    Console.Error.WriteLine("RenderHost: benchmark stopped by control signal.");
+                    failureReason = "RenderHost: benchmark stopped by control signal.";
                     return 1;
                 }
 
@@ -267,31 +548,15 @@ internal static class Program
                 proc.Refresh();
 
                 Emit("synthSeconds", t.SpeakSeconds);
-                // Measured off the rendered WAV's data chunk, not SAPI's
-                // RealtimePosition (which this engine does not populate) and not the
-                // old "14 chars/sec" guess — those made RTF a rough estimate of a
-                // number the tab presents to three significant figures.
                 Emit("audioSeconds", WavAudioSeconds(wavPath));
                 Emit("peakRssMb", proc.PeakWorkingSet64 / (1024.0 * 1024.0));
-                // Wall-clock CPU across a paced run: what the machine actually spends
-                // while streaming, which is the "will this bog my box down" question
-                // the tab asks. Not a throughput figure — that is engineRtf.
                 Emit("cpuPercent", t.SpeakSeconds > 0 ? t.CpuSecondsDuringSpeak / t.SpeakSeconds * 100.0 : 0);
                 Emit("cpuSeconds", t.CpuSecondsDuringSpeak);
                 Emit("engineRtf", probe.Rtf);
                 Emit("sustainRtf", probe.SustainRtf);
                 Emit("firstByteMs", probe.FirstByteMs);
                 Emit("underruns", probe.Underruns);
-                // What the engine ACTUALLY built its session with, straight from
-                // its own telemetry. The thread sweep asks for a thread count by
-                // writing settings.json and spawning this process; without reading
-                // back what the engine did, a sweep whose settings did not take
-                // effect produces a full, plausible, entirely fictional table. See
-                // the shared-session note in SupertonicAdapter.
                 Emit("onnxThreads", probe.OnnxThreads);
-                // Only meaningful when we asked; emitted unconditionally so the
-                // caller never has to distinguish "did not ask" from "asked and
-                // the line is missing because the engine is old".
                 Emit("unpaced", probe.Unpaced ? 1 : 0);
                 Emit("profileApplied", probe.ProfileApplied ? 1 : 0);
                 if (probe.ProviderSeen)
@@ -341,49 +606,103 @@ internal static class Program
         double CpuSecondsDuringSpeak,
         bool Stopped = false);
 
-    private const int SpeechRunStateDone = 1; // SRSEDone
+    private sealed class PersistentVoiceHost : IDisposable
+    {
+        public ISpVoice? Voice { get; set; }
+        public string? BoundVoiceId { get; set; }
+        public int BoundSampleRate { get; set; }
+
+        public void ResetVoice()
+        {
+            if (Voice is not null)
+            {
+                try { Voice.SetOutput(null, true); } catch { }
+                try { Marshal.FinalReleaseComObject(Voice); } catch { }
+                Voice = null;
+            }
+            BoundVoiceId = null;
+            BoundSampleRate = 0;
+        }
+
+        public void Dispose() => ResetVoice();
+    }
 
     /// <summary>
-    /// Binds the voice token and speaks. <paramref name="wavPath"/> null means
-    /// "to the default audio device"; otherwise output is captured to that WAV.
+    /// Binds the voice token and speaks using typed <c>[ComImport]</c> SAPI COM
+    /// interfaces (zero <c>dynamic</c> / DLR dispatch). <paramref name="wavPath"/>
+    /// null means "to the default audio device"; otherwise output is captured to
+    /// that WAV at the voice's native sample rate.
     /// </summary>
-    private static SpeakTiming Synthesize(string voiceId, string text, string? wavPath, string? controlPath,
-        bool reportProgress = true, TelemetryProbe? probe = null)
+    private static SpeakTiming Synthesize(
+        string voiceId,
+        string text,
+        string? wavPath,
+        string? controlPath,
+        bool reportProgress = true,
+        TelemetryProbe? probe = null,
+        PersistentVoiceHost? host = null)
     {
         long t0 = Stopwatch.GetTimestamp();
 
-        Type? sapiType = Type.GetTypeFromProgID("SAPI.SpVoice");
-        if (sapiType is null)
-            throw new InvalidOperationException("SAPI not registered (SAPI.SpVoice ProgID missing).");
+        bool ownsVoice = host is null;
+        ISpVoice voice;
+        int nativeSampleRate;
 
-        Console.Out.WriteLine($"RenderHost: creating COM instances (text len={text.Length}).");
-        dynamic voice = Activator.CreateInstance(sapiType)!;
-        dynamic? stream = null;
+        if (host?.Voice is not null)
+        {
+            voice = host.Voice;
+            if (string.Equals(host.BoundVoiceId, voiceId, StringComparison.OrdinalIgnoreCase)
+                && host.BoundSampleRate > 0)
+            {
+                nativeSampleRate = host.BoundSampleRate;
+            }
+            else
+            {
+                nativeSampleRate = BindVoice(voice, voiceId);
+                host.BoundVoiceId = voiceId;
+                host.BoundSampleRate = nativeSampleRate;
+            }
+        }
+        else
+        {
+            Console.Out.WriteLine($"RenderHost: creating COM instances (text len={text.Length}).");
+            voice = CreateSpVoice();
+            if (host is not null) host.Voice = voice;
+            try
+            {
+                nativeSampleRate = BindVoice(voice, voiceId);
+                if (host is not null)
+                {
+                    host.BoundVoiceId = voiceId;
+                    host.BoundSampleRate = nativeSampleRate;
+                }
+            }
+            catch
+            {
+                if (ownsVoice)
+                {
+                    try { Marshal.FinalReleaseComObject(voice); } catch { }
+                }
+                else
+                {
+                    host?.ResetVoice();
+                }
+                throw;
+            }
+        }
 
+        ISpStream? stream = null;
         try
         {
             if (wavPath is not null)
             {
-                Type? streamType = Type.GetTypeFromProgID("SAPI.SpFileStream");
-                if (streamType is null)
-                    throw new InvalidOperationException("SAPI.SpFileStream ProgID missing — SAPI runtime is incomplete.");
-                stream = Activator.CreateInstance(streamType)!;
-                dynamic? fmt = null;
-                try
-                {
-                    fmt = stream.Format;
-                    fmt.Type = SpeechAudioFormatType44kHz16BitMono;
-                }
-                finally
-                {
-                    if (fmt is not null) { try { Marshal.FinalReleaseComObject(fmt); } catch { } }
-                }
-                Console.Out.WriteLine($"RenderHost: opening file stream → {wavPath}");
-                stream.Open(wavPath, SSFMCreateForWrite, false);
-                voice.AudioOutputStream = stream;
+                stream = CreateSpFileStream();
+                var wfx = BuildPcmWaveFormat(nativeSampleRate);
+                var fmtId = SPDFID_WaveFormatEx;
+                Console.Out.WriteLine($"RenderHost: opening file stream ({nativeSampleRate} Hz 16-bit mono) → {wavPath}");
+                CheckHr(stream.BindToFile(wavPath, SPFM_CREATE_ALWAYS, ref fmtId, ref wfx, 0), "ISpStream.BindToFile");
+                CheckHr(voice.SetOutput(stream, fAllowFormatChanges: false), "ISpVoice.SetOutput");
             }
-
-            BindVoice(voice, voiceId);
 
             long t1 = Stopwatch.GetTimestamp();
             using var proc = Process.GetCurrentProcess();
@@ -393,7 +712,7 @@ internal static class Program
             Console.Out.WriteLine("RenderHost: calling Speak (async)…");
             // Everything the engine has written so far belongs to a previous run.
             probe?.Arm();
-            voice.Speak(text, SVSFlagsAsync);
+            CheckHr(voice.Speak(text, SVSFlagsAsync, IntPtr.Zero), "ISpVoice.Speak");
 
             int total = Math.Max(1, text.Length);
             int lastPct = -1;
@@ -404,12 +723,12 @@ internal static class Program
                 if (controlPath is not null)
                 {
                     string cmd = ReadControl(controlPath);
-                    if (cmd == "pause" && !paused) { try { voice.Pause(); paused = true; Console.Out.WriteLine("RenderHost: paused."); } catch { } }
-                    else if (cmd == "resume" && paused) { try { voice.Resume(); paused = false; Console.Out.WriteLine("RenderHost: resumed."); } catch { } }
+                    if (cmd == "pause" && !paused) { try { CheckHr(voice.Pause(), "ISpVoice.Pause"); paused = true; Console.Out.WriteLine("RenderHost: paused."); } catch { } }
+                    else if (cmd == "resume" && paused) { try { CheckHr(voice.Resume(), "ISpVoice.Resume"); paused = false; Console.Out.WriteLine("RenderHost: resumed."); } catch { } }
                     else if (cmd == "stop")
                     {
                         if (paused) { try { voice.Resume(); paused = false; } catch { } }
-                        try { voice.Speak("", SVSFPurgeBeforeSpeak); } catch { }
+                        try { voice.Speak("", SVSFPurgeBeforeSpeak, IntPtr.Zero); } catch { }
                         try { voice.WaitUntilDone(2000); } catch { }
                         stopped = true;
                         Console.Out.WriteLine("RenderHost: stopped.");
@@ -419,21 +738,18 @@ internal static class Program
 
                 if (reportProgress)
                 {
-                    dynamic? status = null;
                     try
                     {
-                        status = voice.Status;
-                        int pos = (int)status.InputWordPosition;
-                        // Reserve the top 2% for the encode phase so the bar doesn't
-                        // sit at 100% during transcode.
-                        int pct = Math.Clamp(pos * 98 / total, 0, 98);
-                        if (pct != lastPct) { lastPct = pct; Console.Out.WriteLine($"PROGRESS {pct}"); }
+                        if (voice.GetStatus(out var status, IntPtr.Zero) >= 0)
+                        {
+                            int pos = (int)status.ulInputWordPos;
+                            // Reserve the top 2% for the encode phase so the bar doesn't
+                            // sit at 100% during transcode.
+                            int pct = Math.Clamp(pos * 98 / total, 0, 98);
+                            if (pct != lastPct) { lastPct = pct; Console.Out.WriteLine($"PROGRESS {pct}"); }
+                        }
                     }
                     catch { /* Status unavailable this tick */ }
-                    finally
-                    {
-                        if (status is not null) { try { Marshal.FinalReleaseComObject(status); } catch { } }
-                    }
                 }
 
                 // Sample BEFORE waiting: the engine zeroes its live figures when it
@@ -442,25 +758,26 @@ internal static class Program
                 probe?.Sample();
 
                 bool done;
-                try { done = (bool)voice.WaitUntilDone(200); }
+                try
+                {
+                    // S_OK (0) = done, S_FALSE (1) = timeout elapsed and still speaking.
+                    int waitHr = voice.WaitUntilDone(200);
+                    done = waitHr != 1;
+                }
                 catch { done = true; }
+
                 if (done)
                 {
                     if (!paused) break;
                     // Guard against pause arriving after Speak already finished (#140):
                     // if SAPI reports SRSEDone, resume and exit instead of spinning forever.
                     bool alreadyFinished = false;
-                    dynamic? status = null;
                     try
                     {
-                        status = voice.Status;
-                        alreadyFinished = (int)status.RunningState == SpeechRunStateDone;
+                        alreadyFinished = voice.GetStatus(out var status, IntPtr.Zero) < 0
+                            || status.dwRunningState == SpeechRunStateDone;
                     }
                     catch { alreadyFinished = true; }
-                    finally
-                    {
-                        if (status is not null) { try { Marshal.FinalReleaseComObject(status); } catch { } }
-                    }
                     if (alreadyFinished)
                     {
                         try { voice.Resume(); } catch { }
@@ -469,21 +786,6 @@ internal static class Program
                 }
             }
 
-            // One more, AFTER the loop — and it is the reading that matters.
-            //
-            // The in-loop sample runs on a 200 ms cadence and exists to catch the
-            // worst rate during a long render. It cannot catch a short one: the
-            // engine publishes its rate when a chunk completes, and the sweep's
-            // sample is 85 characters, which is below minChunkChars and therefore
-            // ONE chunk. Paced, the ~5 s of real-time writing after that publish
-            // gave the loop twenty-odd chances to read it. Unpaced, the writes and
-            // the drain take no time at all, so Speak returns within milliseconds
-            // of the only publish there will ever be and the loop breaks having
-            // seen nothing but idle.
-            //
-            // This is safe to read late because the engine leaves its last
-            // snapshot on disk — the heartbeat timer only touches the mtime — and
-            // safe against reading the PREVIOUS run's because of Arm().
             probe?.Sample();
 
             long t2 = Stopwatch.GetTimestamp();
@@ -496,72 +798,154 @@ internal static class Program
         {
             if (stream is not null)
             {
-                try { voice.AudioOutputStream = null; } catch { }
+                try { voice.SetOutput(null, fAllowFormatChanges: true); } catch { }
                 try { stream.Close(); } catch { }
                 try { Marshal.FinalReleaseComObject(stream); } catch { }
             }
-            try { Marshal.FinalReleaseComObject(voice); } catch { }
+            if (ownsVoice)
+            {
+                try { Marshal.FinalReleaseComObject(voice); } catch { }
+            }
         }
     }
 
-    private static void BindVoice(dynamic voice, string voiceId)
+    private static ISpVoice CreateSpVoice()
+    {
+        Type? sapiType = Type.GetTypeFromProgID("SAPI.SpVoice") ?? Type.GetTypeFromCLSID(CLSID_SpVoice);
+        if (sapiType is null)
+            throw new InvalidOperationException("SAPI not registered (SAPI.SpVoice ProgID missing).");
+        return (ISpVoice)Activator.CreateInstance(sapiType)!;
+    }
+
+    private static ISpStream CreateSpFileStream()
+    {
+        Type? streamType = Type.GetTypeFromProgID("SAPI.SpFileStream") ?? Type.GetTypeFromCLSID(CLSID_SpFileStream);
+        if (streamType is null)
+            throw new InvalidOperationException("SAPI.SpFileStream ProgID missing — SAPI runtime is incomplete.");
+        return (ISpStream)Activator.CreateInstance(streamType)!;
+    }
+
+    private static ISpObjectTokenCategory CreateSpTokenCategory()
+    {
+        Type? catType = Type.GetTypeFromProgID("SAPI.SpObjectTokenCategory")
+            ?? Type.GetTypeFromCLSID(CLSID_SpObjectTokenCategory);
+        if (catType is null)
+            throw new InvalidOperationException("SAPI.SpObjectTokenCategory ProgID missing — SAPI runtime is incomplete.");
+        return (ISpObjectTokenCategory)Activator.CreateInstance(catType)!;
+    }
+
+    internal static WAVEFORMATEX BuildPcmWaveFormat(int sampleRate)
+    {
+        int rate = sampleRate is >= 8000 and <= 192000 ? sampleRate : 44100;
+        return new WAVEFORMATEX
+        {
+            wFormatTag = WAVE_FORMAT_PCM,
+            nChannels = 1,
+            nSamplesPerSec = (uint)rate,
+            wBitsPerSample = 16,
+            nBlockAlign = 2,
+            nAvgBytesPerSec = (uint)(rate * 2),
+            cbSize = 0,
+        };
+    }
+
+    internal static int? SpeechAudioFormatTypeForRate(int sampleRate) => sampleRate switch
+    {
+        16000 => 18, // SAFT16kHz16BitMono
+        22050 => 22, // SAFT22kHz16BitMono
+        44100 => 34, // SAFT44kHz16BitMono
+        _ => null,   // e.g. 24000 Hz uses explicit WAVEFORMATEX
+    };
+
+    internal static int ResolveVoiceSampleRate(string voiceId, string? baseDir = null)
+    {
+        string trimmed = (voiceId ?? "").Trim();
+        string tokenName = WindowsSapiVoices.TokenNameFor(trimmed);
+        string? root = string.IsNullOrWhiteSpace(baseDir)
+            ? (WindowsDataPaths.RegisteredBaseDir() ?? WindowsDataPaths.BaseDir)
+            : baseDir;
+
+        if (!string.IsNullOrWhiteSpace(root))
+        {
+            try
+            {
+                foreach (var v in WindowsSapiVoices.DiscoverInstalled(root))
+                {
+                    if ((v.QualifiedId.Equals(trimmed, StringComparison.OrdinalIgnoreCase)
+                         || v.Id.Equals(trimmed, StringComparison.OrdinalIgnoreCase)
+                         || v.TokenName.Equals(tokenName, StringComparison.OrdinalIgnoreCase))
+                        && v.SampleRate is >= 8000 and <= 192000)
+                    {
+                        return v.SampleRate;
+                    }
+                }
+            }
+            catch { /* fall back to engine descriptor default */ }
+        }
+
+        var engine = WindowsSapiVoices.ResolveVoiceEngine(trimmed, root);
+        return EngineCapabilities.ForOrNull(engine)?.DefaultSampleRate ?? 44100;
+    }
+
+    private static int BindVoice(ISpVoice voice, string voiceId)
     {
         string trimmed = voiceId.Trim();
         string tokenName = WindowsSapiVoices.TokenNameFor(trimmed);
         string tokenSuffix = $"\\{tokenName}";
         string legacyTokenName = $"VibeSuperTonic_{trimmed}";
         string legacySuffix = $"\\{legacyTokenName}";
-        dynamic? tokens = null;
+
+        ISpObjectTokenCategory? category = null;
+        IEnumSpObjectTokens? tokens = null;
         try
         {
-            tokens = voice.GetVoices(string.Empty, string.Empty);
-            int n = tokens.Count;
-            for (int i = 0; i < n; i++)
+            category = CreateSpTokenCategory();
+            CheckHr(category.SetId(SPCAT_VOICES, fCreateIfNotExist: false), "ISpObjectTokenCategory.SetId");
+            CheckHr(category.EnumTokens(null, null, out tokens), "ISpObjectTokenCategory.EnumTokens");
+            CheckHr(tokens.GetCount(out uint count), "IEnumSpObjectTokens.GetCount");
+
+            for (uint i = 0; i < count; i++)
             {
-                dynamic tok = tokens.Item(i);
-                bool matched = false;
+                CheckHr(tokens.Item(i, out var tok), "IEnumSpObjectTokens.Item");
+                ISpDataKey? attrsKey = null;
                 try
                 {
-                    string id = (string)tok.Id;
+                    string id = ReadTokenId(tok);
                     bool idMatch = id.EndsWith(tokenSuffix, StringComparison.OrdinalIgnoreCase)
                         || string.Equals(id, tokenName, StringComparison.OrdinalIgnoreCase)
                         || id.EndsWith(legacySuffix, StringComparison.OrdinalIgnoreCase)
                         || string.Equals(id, legacyTokenName, StringComparison.OrdinalIgnoreCase);
 
-                    if (!idMatch)
+                    if (tok.OpenKey("Attributes", out attrsKey) < 0)
+                        attrsKey = null;
+
+                    if (!idMatch && attrsKey is not null)
                     {
                         // Match by VibeSuperTonicVoiceId / SupertonicVoiceId attribute so qualified
                         // or bare voice IDs across all 5 engines always resolve cleanly.
-                        try
+                        string? attrId = ReadDataKeyString(attrsKey, "VibeSuperTonicVoiceId");
+                        if (string.Equals(attrId, trimmed, StringComparison.OrdinalIgnoreCase))
+                            idMatch = true;
+                        else
                         {
-                            string attrId = (string)tok.GetAttribute("VibeSuperTonicVoiceId");
-                            if (string.Equals(attrId, trimmed, StringComparison.OrdinalIgnoreCase))
-                                idMatch = true;
-                        }
-                        catch { }
-                    }
-                    if (!idMatch)
-                    {
-                        try
-                        {
-                            string legacyAttr = (string)tok.GetAttribute("SupertonicVoiceId");
+                            string? legacyAttr = ReadDataKeyString(attrsKey, "SupertonicVoiceId");
                             if (string.Equals(legacyAttr, trimmed, StringComparison.OrdinalIgnoreCase))
                                 idMatch = true;
                         }
-                        catch { }
                     }
 
                     if (idMatch)
                     {
-                        voice.Voice = tok;
-                        matched = true;
-                        Console.Out.WriteLine($"RenderHost: bound voice token {voiceId}.");
-                        return;
+                        CheckHr(voice.SetVoice(tok), "ISpVoice.SetVoice");
+                        int sampleRate = ResolveMatchedTokenSampleRate(trimmed, attrsKey);
+                        Console.Out.WriteLine($"RenderHost: bound voice token {voiceId} ({sampleRate} Hz).");
+                        return sampleRate;
                     }
                 }
                 finally
                 {
-                    if (!matched) { try { Marshal.FinalReleaseComObject(tok); } catch { } }
+                    if (attrsKey is not null) { try { Marshal.FinalReleaseComObject(attrsKey); } catch { } }
+                    try { Marshal.FinalReleaseComObject(tok); } catch { }
                 }
             }
             throw new InvalidOperationException($"SAPI voice token for '{voiceId}' ('{tokenName}') was not found. Sync voices on the Voices or Status tab.");
@@ -569,7 +953,71 @@ internal static class Program
         finally
         {
             if (tokens is not null) { try { Marshal.FinalReleaseComObject(tokens); } catch { } }
+            if (category is not null) { try { Marshal.FinalReleaseComObject(category); } catch { } }
         }
+    }
+
+    private static int ResolveMatchedTokenSampleRate(string voiceId, ISpDataKey? attrsKey)
+    {
+        if (attrsKey is not null)
+        {
+            string? rawAttr = ReadDataKeyString(attrsKey, "SampleRate");
+            if (int.TryParse(rawAttr, NumberStyles.Integer, CultureInfo.InvariantCulture, out int attrRate)
+                && attrRate is >= 8000 and <= 192000)
+            {
+                return attrRate;
+            }
+            if (attrsKey.GetDWORD("SampleRate", out uint dwordRate) >= 0
+                && dwordRate is >= 8000 and <= 192000)
+            {
+                return (int)dwordRate;
+            }
+        }
+        return ResolveVoiceSampleRate(voiceId);
+    }
+
+    private static string ReadTokenId(ISpObjectToken token)
+    {
+        IntPtr idPtr = IntPtr.Zero;
+        try
+        {
+            if (token.GetId(out idPtr) < 0 || idPtr == IntPtr.Zero)
+                return string.Empty;
+            return Marshal.PtrToStringUni(idPtr) ?? string.Empty;
+        }
+        finally
+        {
+            if (idPtr != IntPtr.Zero) Marshal.FreeCoTaskMem(idPtr);
+        }
+    }
+
+    private static string? ReadDataKeyString(ISpDataKey key, string valueName)
+    {
+        IntPtr valPtr = IntPtr.Zero;
+        try
+        {
+            if (key.GetStringValue(valueName, out valPtr) < 0 || valPtr == IntPtr.Zero)
+                return null;
+            return Marshal.PtrToStringUni(valPtr);
+        }
+        finally
+        {
+            if (valPtr != IntPtr.Zero) Marshal.FreeCoTaskMem(valPtr);
+        }
+    }
+
+    private static void CheckHr(int hr, string op)
+    {
+        if (hr < 0)
+            Marshal.ThrowExceptionForHR(hr);
+    }
+
+    private static string FormatException(Exception ex)
+    {
+        var sb = new StringBuilder($"{ex.GetType().Name}: {ex.Message}");
+        for (var inner = ex.InnerException; inner is not null; inner = inner.InnerException)
+            sb.Append($" | inner: {inner.GetType().Name}: {inner.Message}");
+        return sb.ToString();
     }
 
     /// <summary>
@@ -838,6 +1286,7 @@ internal static class Program
         if (problem is not null) Console.Error.WriteLine(problem);
         Console.Error.WriteLine(
             "usage: --mode <render|speak|bench> --voice <id> --text <utf8 file> [--control <file>]\n" +
+            "       --persistent  NDJSON stdin/stdout loop reusing one STA COM host\n" +
             "       render: --out <path> --format <wav|mp3|aac> [--bitrate <bps>]\n" +
             "       speak:  plays through the default audio device\n" +
             "       bench:  renders to a temp WAV, metrics on stdout as 'BENCH key=value'\n" +
@@ -875,4 +1324,182 @@ internal static class Program
         try { return File.Exists(path) ? File.ReadAllText(path).Trim().ToLowerInvariant() : ""; }
         catch { return ""; } // file mid-write — retry next tick
     }
+}
+
+[StructLayout(LayoutKind.Sequential, Pack = 2)]
+internal struct WAVEFORMATEX
+{
+    public ushort wFormatTag;
+    public ushort nChannels;
+    public uint nSamplesPerSec;
+    public uint nAvgBytesPerSec;
+    public ushort nBlockAlign;
+    public ushort wBitsPerSample;
+    public ushort cbSize;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct SPVOICESTATUS
+{
+    public uint ulCurrentStream;
+    public uint ulLastStreamQueued;
+    public int hrLastResult;
+    public uint dwRunningState;
+    public uint ulInputWordPos;
+    public uint ulInputWordLen;
+    public uint ulInputSentPos;
+    public uint ulInputSentLen;
+    public int lBookmarkId;
+    public ushort PhonemeId;
+    public int VisemeId;
+    public uint dwReserved1;
+    public uint dwReserved2;
+}
+
+[ComImport, Guid("14056581-E16C-11D2-BB90-00C04F8EE6C0"),
+ InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface ISpDataKey
+{
+    [PreserveSig] int Unused03_SetData();
+    [PreserveSig] int Unused04_GetData();
+    [PreserveSig] int Unused05_SetStringValue();
+    [PreserveSig] int GetStringValue([In, MarshalAs(UnmanagedType.LPWStr)] string pszValueName, out IntPtr ppszValue);
+    [PreserveSig] int Unused07_SetDWORD();
+    [PreserveSig] int GetDWORD([In, MarshalAs(UnmanagedType.LPWStr)] string pszValueName, out uint pdwValue);
+    [PreserveSig] int OpenKey([In, MarshalAs(UnmanagedType.LPWStr)] string pszSubKeyName, out ISpDataKey ppSubKey);
+    [PreserveSig] int Unused10_CreateKey();
+    [PreserveSig] int Unused11_DeleteKey();
+    [PreserveSig] int Unused12_DeleteValue();
+    [PreserveSig] int Unused13_EnumKeys();
+    [PreserveSig] int Unused14_EnumValues();
+}
+
+[ComImport, Guid("14056589-E16C-11D2-BB90-00C04F8EE6C0"),
+ InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface ISpObjectToken
+{
+    // ISpDataKey (slots 3..14)
+    [PreserveSig] int Unused03_SetData();
+    [PreserveSig] int Unused04_GetData();
+    [PreserveSig] int Unused05_SetStringValue();
+    [PreserveSig] int GetStringValue([In, MarshalAs(UnmanagedType.LPWStr)] string pszValueName, out IntPtr ppszValue);
+    [PreserveSig] int Unused07_SetDWORD();
+    [PreserveSig] int GetDWORD([In, MarshalAs(UnmanagedType.LPWStr)] string pszValueName, out uint pdwValue);
+    [PreserveSig] int OpenKey([In, MarshalAs(UnmanagedType.LPWStr)] string pszSubKeyName, out ISpDataKey ppSubKey);
+    [PreserveSig] int Unused10_CreateKey();
+    [PreserveSig] int Unused11_DeleteKey();
+    [PreserveSig] int Unused12_DeleteValue();
+    [PreserveSig] int Unused13_EnumKeys();
+    [PreserveSig] int Unused14_EnumValues();
+    // ISpObjectToken (slots 15+)
+    [PreserveSig] int Unused15_SetId();
+    [PreserveSig] int GetId(out IntPtr ppszCoMemTokenId);
+}
+
+[ComImport, Guid("2D3D3845-39AF-4850-BBF9-40B49780011D"),
+ InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface ISpObjectTokenCategory
+{
+    // ISpDataKey (slots 3..14)
+    [PreserveSig] int Unused03_SetData();
+    [PreserveSig] int Unused04_GetData();
+    [PreserveSig] int Unused05_SetStringValue();
+    [PreserveSig] int Unused06_GetStringValue();
+    [PreserveSig] int Unused07_SetDWORD();
+    [PreserveSig] int Unused08_GetDWORD();
+    [PreserveSig] int Unused09_OpenKey();
+    [PreserveSig] int Unused10_CreateKey();
+    [PreserveSig] int Unused11_DeleteKey();
+    [PreserveSig] int Unused12_DeleteValue();
+    [PreserveSig] int Unused13_EnumKeys();
+    [PreserveSig] int Unused14_EnumValues();
+    // ISpObjectTokenCategory (slots 15..18)
+    [PreserveSig] int SetId([In, MarshalAs(UnmanagedType.LPWStr)] string pszCategoryId, [MarshalAs(UnmanagedType.Bool)] bool fCreateIfNotExist);
+    [PreserveSig] int Unused16_GetId();
+    [PreserveSig] int Unused17_GetDataKey();
+    [PreserveSig] int EnumTokens(
+        [In, MarshalAs(UnmanagedType.LPWStr)] string? pszReqAttribs,
+        [In, MarshalAs(UnmanagedType.LPWStr)] string? pszOptAttribs,
+        out IEnumSpObjectTokens ppEnum);
+}
+
+[ComImport, Guid("06B64F9E-7FDA-11D2-B4F2-00C04F797396"),
+ InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IEnumSpObjectTokens
+{
+    [PreserveSig] int Unused03_Next();
+    [PreserveSig] int Unused04_Skip();
+    [PreserveSig] int Unused05_Reset();
+    [PreserveSig] int Unused06_Clone();
+    [PreserveSig] int Item(uint Index, out ISpObjectToken ppToken);
+    [PreserveSig] int GetCount(out uint pCount);
+}
+
+[ComImport, Guid("12E3CCA9-7518-44C5-A5E7-BA5A79CB929E"),
+ InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface ISpStream
+{
+    // ISequentialStream + IStream (slots 3..13)
+    [PreserveSig] int Unused03_Read();
+    [PreserveSig] int Unused04_Write();
+    [PreserveSig] int Unused05_Seek();
+    [PreserveSig] int Unused06_SetSize();
+    [PreserveSig] int Unused07_CopyTo();
+    [PreserveSig] int Unused08_Commit();
+    [PreserveSig] int Unused09_Revert();
+    [PreserveSig] int Unused10_LockRegion();
+    [PreserveSig] int Unused11_UnlockRegion();
+    [PreserveSig] int Unused12_Stat();
+    [PreserveSig] int Unused13_Clone();
+    // ISpStreamFormat (slot 14)
+    [PreserveSig] int Unused14_GetFormat();
+    // ISpStream (slots 15..18)
+    [PreserveSig] int Unused15_SetBaseStream();
+    [PreserveSig] int Unused16_GetBaseStream();
+    [PreserveSig] int BindToFile(
+        [In, MarshalAs(UnmanagedType.LPWStr)] string pszFileName,
+        int eMode,
+        [In] ref Guid pFormatId,
+        [In] ref WAVEFORMATEX pWaveFormatEx,
+        ulong ullEventInterest);
+    [PreserveSig] int Close();
+}
+
+[ComImport, Guid("6C44DF74-72B9-4992-A1EC-EF996E0422D4"),
+ InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface ISpVoice
+{
+    // ISpNotifySource (slots 3..9)
+    [PreserveSig] int Unused03_SetNotifySink();
+    [PreserveSig] int Unused04_SetNotifyWindowMessage();
+    [PreserveSig] int Unused05_SetNotifyCallbackFunction();
+    [PreserveSig] int Unused06_SetNotifyCallbackInterface();
+    [PreserveSig] int Unused07_SetNotifyWin32Event();
+    [PreserveSig] int Unused08_WaitForNotifyEvent();
+    [PreserveSig] int Unused09_GetNotifyEventHandle();
+    // ISpEventSource (slots 10..12)
+    [PreserveSig] int Unused10_SetInterest();
+    [PreserveSig] int Unused11_GetEvents();
+    [PreserveSig] int Unused12_GetInfo();
+    // ISpVoice (slots 13..32)
+    [PreserveSig] int SetOutput([In, MarshalAs(UnmanagedType.IUnknown)] object? pUnkOutput, [MarshalAs(UnmanagedType.Bool)] bool fAllowFormatChanges);
+    [PreserveSig] int Unused14_GetOutputObjectToken();
+    [PreserveSig] int Unused15_GetOutputStream();
+    [PreserveSig] int Pause();
+    [PreserveSig] int Resume();
+    [PreserveSig] int SetVoice([In] ISpObjectToken? pToken);
+    [PreserveSig] int Unused19_GetVoice();
+    [PreserveSig] int Speak([In, MarshalAs(UnmanagedType.LPWStr)] string? pwcs, uint dwFlags, IntPtr pulStreamNumber);
+    [PreserveSig] int Unused21_SpeakStream();
+    [PreserveSig] int GetStatus(out SPVOICESTATUS pStatus, IntPtr ppszLastBookmark);
+    [PreserveSig] int Unused23_Skip();
+    [PreserveSig] int Unused24_SetPriority();
+    [PreserveSig] int Unused25_GetPriority();
+    [PreserveSig] int Unused26_SetAlertBoundary();
+    [PreserveSig] int Unused27_GetAlertBoundary();
+    [PreserveSig] int Unused28_SetRate();
+    [PreserveSig] int Unused29_GetRate();
+    [PreserveSig] int Unused30_SetVolume();
+    [PreserveSig] int Unused31_GetVolume();
+    [PreserveSig] int WaitUntilDone(uint msTimeout);
 }

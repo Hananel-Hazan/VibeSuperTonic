@@ -43,30 +43,6 @@ using VibeSuperTonic.Core.Telemetry;
 // ssh, on a server, and before any window exists — and because the Tune and
 // Voices tabs call these same verbs rather than having paths of their own.
 
-// HOW LONG TO WAIT FOR A DAEMON WE JUST STARTED.
-//
-// This was a flat 5000 ms, and it was losing presses. Measured across 81 launches
-// in a real install's log: p50 0.85 s, but every morning's first start re-execs
-// for the CUDA provider pack and takes 4.07-4.67 s — nine of the 81 landed inside
-// one second of the budget, on an operation observed to vary by 2.6 s between
-// identical runs. When it blew, the client printed to a stderr the desktop
-// shortcut discards, exited 1, and the press was simply lost; the daemon then
-// finished starting, so the NEXT press worked. That is a hotkey that "sometimes
-// does nothing" with nothing anywhere recording it.
-//
-// The number was never the right lever. What the client actually wants to know is
-// "is the thing I started still coming?", so it now waits WHILE THE PROCESS IS
-// ALIVE and gives up early when it dies — a crash is reported in about a second
-// instead of after five, and a slow honest start is waited out instead of being
-// abandoned 300 ms short.
-const int AutoStartCeilingMs = 30000;
-
-// How long to keep trying after the process we started has exited. It is not
-// necessarily a failure: a daemon is free to fork and let its parent go, and
-// giving up the instant the parent exits would break that arrangement for a
-// saving of one second.
-const int AfterExitGraceMs = 1500;
-
 var parsed = CtlArgs.Parse(args);
 switch (parsed.Outcome)
 {
@@ -266,7 +242,7 @@ if (verb == RequestVerb.Render && outPath != "-")
 
 string path = Protocol.SocketPath();
 
-Socket? socket = Connect(path);
+Socket? socket = UdsDaemonClient.Connect(path);
 if (socket is null)
 {
     // Asking a daemon how it is doing is not a reason to start one: the model
@@ -299,22 +275,15 @@ if (socket is null)
         return 1;
     }
 
-    if (!TryStartDaemon(out string startError, out string? startedFrom, out var started))
-    {
-        Console.Error.WriteLine($"no daemon listening on {path} and could not start one: {startError}");
-        return 1;
-    }
-
-    using var startedProcess = started;
-    socket = WaitForDaemon(path, startedProcess, out string waitOutcome);
+    socket = UdsDaemonClient.ConnectOrStart(
+        path,
+        autoStart: true,
+        out string? connectError,
+        out string? appImageHint);
     if (socket is null)
     {
-        Console.Error.WriteLine($"started a daemon but it never accepted a connection: {waitOutcome}");
-
-        // The AppImage case has one failure this sentence cannot name, and it is
-        // the one a user cannot diagnose: no FUSE means the image never mounted,
-        // so nothing inside it ran at all. See AppImageStartHint.
-        if (startedFrom is { } image) Console.Error.WriteLine(AppImageStartHint(image));
+        Console.Error.WriteLine(connectError);
+        if (appImageHint is { } hint) Console.Error.WriteLine(hint);
         return 1;
     }
 }
@@ -745,227 +714,6 @@ static void PrintTable(BenchmarkPayload result)
 }
 
 /// <summary>
-/// Connect, or return null to mean "there is genuinely no daemon there".
-///
-/// <para>The distinction matters more than it looks. Returning null is what
-/// makes the caller start a daemon (R-5), so treating every failure as "nothing
-/// is listening" turns a busy daemon into a second daemon — and the second one
-/// would go on to unlink the first one's socket. A unix socket with a full
-/// accept queue fails connect() with EAGAIN immediately rather than waiting,
-/// and under stress that was 158 failures in 400 calls, so this is a transient
-/// worth riding out rather than an absence worth acting on.</para>
-/// </summary>
-static Socket? Connect(string path)
-{
-    // An abstract name (a snap's) is not a file, so there is nothing to look
-    // for: a connect that nobody answers is ECONNREFUSED, handled below.
-    if (!Protocol.IsAbstract(path) && !File.Exists(path)) return null;
-
-    // Short and bounded: this sits in front of every hotkey press, so the
-    // budget here is tens of milliseconds, not seconds. Only reached at all
-    // when the daemon is too busy to accept.
-    const int TransientRetries = 5;
-
-    for (int attempt = 0; ; attempt++)
-    {
-        var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
-        try
-        {
-            socket.Connect(Protocol.EndPoint(path));
-            return socket;
-        }
-        catch (SocketException ex)
-        {
-            socket.Dispose();
-
-            // Nobody is listening: the file outlived the daemon — a crash, or a
-            // kill -9. The daemon clears it on its next start. This is the one
-            // error that means "start one".
-            if (ex.SocketErrorCode == SocketError.ConnectionRefused) return null;
-
-            // Busy, not absent. Back off briefly and ask again.
-            if (attempt >= TransientRetries) return null;
-            Thread.Sleep(10 * (attempt + 1));
-        }
-    }
-}
-
-/// <summary>
-/// Wait for the daemon we just started to accept a connection.
-///
-/// <para><b>Bounded by the process, not by a stopwatch.</b> See
-/// <c>AutoStartCeilingMs</c> for the presses the old flat budget lost. Polling
-/// the socket is unchanged; what is new is that the wait ends for a REASON — the
-/// daemon answered, the daemon died, or it is still not listening after the
-/// ceiling — and the reason is reported instead of a bare number.</para>
-/// </summary>
-static Socket? WaitForDaemon(string path, Process? started, out string outcome)
-{
-    long begin = Environment.TickCount64;
-    long ceiling = begin + AutoStartCeilingMs;
-    long? exitedAt = null;
-
-    while (true)
-    {
-        if (Connect(path) is { } socket) { outcome = ""; return socket; }
-
-        long now = Environment.TickCount64;
-
-        // It died. Say so quickly rather than sitting out the ceiling: a daemon
-        // that cannot start is a different problem from one that is slow, and the
-        // sentence a user needs is different too.
-        if (started is not null && started.HasExited)
-        {
-            exitedAt ??= now;
-            if (now - exitedAt.Value >= AfterExitGraceMs)
-            {
-                outcome = $"it exited with code {started.ExitCode} after " +
-                          $"{(exitedAt.Value - begin) / 1000.0:0.0} s without listening on {path}";
-                return null;
-            }
-        }
-
-        if (now >= ceiling)
-        {
-            outcome = $"still not listening on {path} after {AutoStartCeilingMs / 1000} s";
-            return null;
-        }
-
-        Thread.Sleep(50);
-    }
-}
-
-/// <summary>
-/// One absolute path, written by <c>&lt;AppImage&gt; bind</c> beside this binary.
-/// Absent for a tarball install, which is the common case and needs nothing.
-/// </summary>
-static string SidecarPath() => Path.Combine(AppContext.BaseDirectory, "vst-ctl.appimage");
-
-static string? ReadAppImageSidecar()
-{
-    try
-    {
-        string path = SidecarPath();
-        if (!File.Exists(path)) return null;
-        string value = File.ReadAllText(path).Trim();
-        return value.Length > 0 ? value : null;
-    }
-    catch { return null; }
-}
-
-/// <summary>
-/// Why an AppImage-hosted daemon might have gone nowhere, in the one case the
-/// generic message cannot name.
-///
-/// <para>Without <c>/dev/fuse</c> the image never mounts, so <c>AppRun</c> never
-/// runs and neither does anything inside it — <c>Process.Start</c> still
-/// succeeds, the child exits immediately, and all this process can honestly say
-/// is that nothing connected. A hotkey press has no terminal to print any of
-/// this to, which is why the sentence has to be worth reading when someone
-/// finally runs the verb by hand.</para>
-/// </summary>
-static string AppImageStartHint(string image)
-{
-    if (File.Exists("/dev/fuse"))
-        return $"The daemon is started from {image}. Run `{image} daemon` in a terminal to see why it stopped.";
-
-    return $"/dev/fuse is not present, so {image} cannot be mounted and nothing inside it can run.\n" +
-           "Install FUSE — libfuse2 on Debian and Ubuntu — or start the daemon once with:\n" +
-           $"    {image} --appimage-extract-and-run daemon &\n" +
-           "which unpacks to /tmp instead. That is four times slower to start and leaves\n" +
-           "about 125 MB there, so it is a way through rather than a way to live.";
-}
-
-/// <param name="startedFrom">
-/// The AppImage the daemon was launched from, or null for an ordinary install.
-/// Carried out so the caller can say something useful when nothing connects.
-/// </param>
-static bool TryStartDaemon(out string error, out string? startedFrom, out Process? started)
-{
-    startedFrom = null;
-    started = null;
-    // Three places, in order of how specific they are.
-    //
-    //   1. $VST_DAEMON, which is a person overriding everything.
-    //   2. An AppImage recorded beside this binary. This client was copied out
-    //      of an image to ~/.local/bin so the hotkey would not pay a squashfs
-    //      mount per press, which means there is no vibesupertonicd next to it —
-    //      and starting one on the first press is R-5, the rule that keeps a
-    //      hotkey from silently doing nothing.
-    //   3. Next to this executable, which is what the tarball ships.
-    string exe = Environment.GetEnvironmentVariable("VST_DAEMON") ?? "";
-    string? appImage = exe.Length == 0 ? ReadAppImageSidecar() : null;
-    var arguments = new List<string>();
-
-    if (exe.Length == 0 && appImage is not null)
-    {
-        exe = appImage;
-        startedFrom = appImage;
-        arguments.Add("daemon");
-    }
-    else if (exe.Length == 0)
-    {
-        exe = Path.Combine(AppContext.BaseDirectory, "vibesupertonicd");
-    }
-
-    if (!File.Exists(exe))
-    {
-        // The sidecar case gets its own sentence: the file it names has been
-        // moved or deleted since the hotkeys were bound, and re-binding is the
-        // fix. "vibesupertonicd not found" would send the user looking for a
-        // binary that was never supposed to be there.
-        error = appImage is not null
-            ? $"{exe} is recorded in {SidecarPath()} but is not there any more — " +
-              "the AppImage was moved or deleted. Run `<AppImage> bind` again from where it is now."
-            : $"{exe} not found (set VST_DAEMON to override)";
-        return false;
-    }
-
-    // A Flatpak install cannot start the daemon as a plain child: the child
-    // would die with this process's sandbox, which for a hotkey press is a few
-    // milliseconds from now. DaemonLaunch says how instead. Not for an override
-    // or an AppImage, which name exactly what to run.
-    bool named = Environment.GetEnvironmentVariable("VST_DAEMON") is { Length: > 0 } || appImage is not null;
-    var (fileName, launchArguments) = named
-        ? (exe, (IReadOnlyList<string>)arguments)
-        : DaemonLaunch.Plan(exe, arguments, FlatpakPeer.Current);
-
-    try
-    {
-        var psi = new ProcessStartInfo(fileName)
-        {
-            UseShellExecute = false,
-            // The daemon outlives this process, so its output cannot go to a
-            // terminal that is about to disappear. Discarded rather than
-            // captured: a client that held the pipe would keep the daemon's
-            // stderr blocked once the buffer filled, which is a hang hours
-            // later with no apparent cause.
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        };
-
-        foreach (string argument in launchArguments) psi.ArgumentList.Add(argument);
-
-        var proc = Process.Start(psi);
-        if (proc is null) { error = "Process.Start returned null"; return false; }
-        started = proc;
-
-        proc.OutputDataReceived += (_, _) => { };
-        proc.ErrorDataReceived += (_, _) => { };
-        proc.BeginOutputReadLine();
-        proc.BeginErrorReadLine();
-
-        error = "";
-        return true;
-    }
-    catch (Exception ex)
-    {
-        error = $"{ex.GetType().Name}: {ex.Message}";
-        return false;
-    }
-}
-
-/// <summary>
 /// Print the voice list for a person: what is installed, then what the catalog
 /// offers, grouped by language.
 ///
@@ -1153,7 +901,7 @@ static int RunChapterRender(
         var ch = chapters[i];
         string chapterPath = ChapterSplitter.BuildChapterPath(baseOutPath, ch.Index, chapters.Count);
         Console.Error.WriteLine($"chapter {ch.Index}/{chapters.Count}: {chapterPath}");
-        using var sock = Connect(socketPath);
+        using var sock = UdsDaemonClient.Connect(socketPath);
         if (sock is null)
         {
             Console.Error.WriteLine($"lost connection to daemon at {socketPath} on chapter {ch.Index}");

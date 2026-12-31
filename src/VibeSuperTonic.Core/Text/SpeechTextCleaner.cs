@@ -25,97 +25,115 @@ public static partial class SpeechTextCleaner
         int[]? InnerOrigins = null,
         int LinearOriginStart = -1);
 
-    private static readonly TimeSpan RegexTimeout = TimeSpan.FromSeconds(1);
+    private const int RegexTimeoutMs = 1000;
 
     // 1. Fenced code blocks: ```lang\n...\n``` or ~~~lang\n...\n~~~
-    private static readonly Regex FencedCodeRegex = new(
+    [GeneratedRegex(
         @"(?m)^[ \t]*(```|~~~)[ \t]*([A-Za-z0-9_+#.-]*)[ \t]*\r?\n[\s\S]*?^[ \t]*\1[ \t]*\r?$",
-        RegexOptions.Compiled, RegexTimeout);
+        RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex FencedCodeRx();
 
     // 2a. Quoted email thread separator + trailing quoted block
-    private static readonly Regex EmailReplyHeaderRegex = new(
+    [GeneratedRegex(
         @"(?im)^[ \t]*-{2,}[ \t]*Original Message[ \t]*-{2,}[\s\S]*$",
-        RegexOptions.Compiled, RegexTimeout);
+        RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex EmailReplyHeaderRx();
 
-    private static readonly Regex EmailOnWroteRegex = new(
+    [GeneratedRegex(
         @"(?im)^[ \t]*On [^\r\n]{4,120} wrote:[ \t]*(?:\r?\n[ \t]*>[^\r\n]*)*",
-        RegexOptions.Compiled, RegexTimeout);
+        RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex EmailOnWroteRx();
 
-    private static readonly Regex QuotedLinesRegex = new(
+    [GeneratedRegex(
         @"(?m)(?:^[ \t]*>[^\r\n]*(?:\r?\n|$))+",
-        RegexOptions.Compiled, RegexTimeout);
+        RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex QuotedLinesRx();
 
     // 2b. ISO timestamps & bracketed chat timestamps
-    private static readonly Regex TimestampRegex = new(
+    [GeneratedRegex(
         @"(?:\[\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\]|\[\d{1,2}:\d{2}(?::\d{2})?(?:[ \t]*[AP]M)?\]|\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b|\b\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\b)",
-        RegexOptions.Compiled, RegexTimeout);
+        RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex TimestampRx();
 
     // 3a. Markdown links: [label](url) (allowing one level of balanced parens in url)
-    private static readonly Regex MarkdownLinkRegex = new(
+    [GeneratedRegex(
         @"!?\[([^\[\]\r\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)",
-        RegexOptions.Compiled, RegexTimeout);
+        RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex MarkdownLinkRx();
 
     // 3b. Inline code `code`
-    private static readonly Regex InlineCodeRegex = new(
+    [GeneratedRegex(
         @"`([^`\r\n]+)`",
-        RegexOptions.Compiled, RegexTimeout);
+        RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex InlineCodeRx();
 
     // 3c. Bold **text** or __text__, strikethrough ~~text~~, italic *text* or _text_
     // Math guard: never match `*` surrounded by spaces (`2 * 3 * 4`); never match `_` inside snake_case.
-    private static readonly Regex MarkdownInlineRegex = new(
+    [GeneratedRegex(
         @"\*\*(?=\S)([^\r\n]+?)(?<=\S)\*\*|(?<!\w)__(?=\S)([^\r\n]+?)(?<=\S)__(?!\w)|~~(?=\S)([^\r\n]+?)(?<=\S)~~|(?<!\*)\*(?=\S)([^*\r\n]+?)(?<=\S)\*(?!\*)|(?<!\w)_(?=\S)([^_\r\n]+?)(?<=\S)_(?!\w)",
-        RegexOptions.Compiled, RegexTimeout);
+        RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex MarkdownInlineRx();
 
     // 3d. Line-start Markdown headings (### ) and blockquotes (> )
-    private static readonly Regex MarkdownLinePrefixRegex = new(
+    [GeneratedRegex(
         @"(?m)^[ \t]*(?:#{1,6}[ \t]+|(?:>[ \t]?)+)",
-        RegexOptions.Compiled, RegexTimeout);
+        RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex MarkdownLinePrefixRx();
 
     // 4. URLs: http(s)://, ftp://, mailto:, bare www.<host>
-    private static readonly Regex UrlRegex = new(
+    [GeneratedRegex(
         @"(?i)\b(?:(?:https?|ftp)://[^\s<>""'`]+|mailto:[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,12}\b|www\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?:[/#?][^\s<>""'`]*)?)",
-        RegexOptions.Compiled, RegexTimeout);
+        RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex UrlRx();
 
     // 5. Email addresses (conservative TLD so @handles stay untouched)
-    private static readonly Regex EmailRegex = new(
+    [GeneratedRegex(
         @"(?<![\w.+-])([A-Za-z0-9._%+-]+)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,12})\b",
-        RegexOptions.Compiled, RegexTimeout);
+        RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex EmailRx();
 
     // 6a. Markdown table separator line |---|---|
-    private static readonly Regex TableBorderRegex = new(
+    [GeneratedRegex(
         @"(?m)^[ \t]*\|?(?:[ \t]*:?-{2,}:?[ \t]*\|)+[ \t]*:?-{2,}:?[ \t]*\|?[ \t]*$",
-        RegexOptions.Compiled, RegexTimeout);
+        RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex TableBorderRx();
 
     // 6b. 4+ repeated symbol runs (never touching --, ---, or ...)
-    private static readonly Regex DividerRunRegex = new(
+    [GeneratedRegex(
         @"([=\-*_~#])\1{3,}",
-        RegexOptions.Compiled, RegexTimeout);
+        RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex DividerRunRx();
 
     // 7a. UUID (8-4-4-4-12 hex)
-    private static readonly Regex UuidRegex = new(
+    [GeneratedRegex(
         @"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
-        RegexOptions.Compiled, RegexTimeout);
+        RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex UuidRx();
 
     // 7b. >=16-char pure hex hash OR >=24-char opaque token (filtered further in code)
-    private static readonly Regex HashOrTokenRegex = new(
+    [GeneratedRegex(
         @"\b(?:[0-9a-fA-F]{16,}|[A-Za-z0-9_-]{24,})\b",
-        RegexOptions.Compiled, RegexTimeout);
+        RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex HashOrTokenRx();
 
     // 7c. Deep Unix (>=3 segments) or Windows drive path (>=2 backslashes).
     // Negative lookbehind includes '/' so it never matches inside `https://host/a/b` when Urls == "literal".
-    private static readonly Regex DeepPathRegex = new(
+    [GeneratedRegex(
         @"(?:(?<![A-Za-z0-9_:/])/(?:[A-Za-z0-9._-]+/){2,}[A-Za-z0-9._-]+|(?<![A-Za-z0-9_:/])(?:[A-Za-z0-9._-]+/){3,}[A-Za-z0-9._-]+|\b[A-Za-z]:\\(?:[^\\\s:*?""<>|]+\\){2,}[^\\\s:*?""<>|]+)",
-        RegexOptions.Compiled, RegexTimeout);
+        RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex DeepPathRx();
 
     // 8. Wikipedia / academic citations
-    private static readonly Regex CitationRegex = new(
+    [GeneratedRegex(
         @"(?:\[\s*(?:\d+(?:\s*[-–,]\s*\d+)*|citation needed|note\s+\d+)\s*\]|\(\s*[A-Z][A-Za-z'-]+(?:\s+(?:et\s+al\.|&\s*[A-Z][A-Za-z'-]+))?,\s*\d{4}[a-z]?(?:\s*;\s*[A-Z][A-Za-z'-]+(?:\s+(?:et\s+al\.|&\s*[A-Z][A-Za-z'-]+))?,\s*\d{4}[a-z]?)*\s*\))",
-        RegexOptions.Compiled, RegexTimeout);
+        RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex CitationRx();
 
     // 10. Code identifiers (snake_case, camelCase, PascalCase incl. acronyms like HTMLParser)
-    private static readonly Regex IdentifierTokenRegex = new(
+    [GeneratedRegex(
         @"\b[A-Za-z][A-Za-z0-9_]*\b",
-        RegexOptions.Compiled, RegexTimeout);
+        RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex IdentifierTokenRx();
 
     private sealed record LocalizedLabels(
         string CodeBlock,
@@ -217,7 +235,7 @@ public static partial class SpeechTextCleaner
         if (codeMode != "literal" && HasPairedFence(current))
         {
             string label = ResolveLabel(options.CodeBlockLabel, EnglishLabels.CodeBlock, labels.CodeBlock);
-            ApplyPass(s => ApplyRegexEdits(s, FencedCodeRegex, m =>
+            ApplyPass(s => ApplyRegexEdits(s, FencedCodeRx(), m =>
             {
                 if (codeMode == "skip") return new SpanEdit(m.Index, m.Length, "");
                 string lang = m.Groups[2].Value.Trim();
@@ -230,13 +248,13 @@ public static partial class SpeechTextCleaner
         if (options.TimestampsAndQuotes)
         {
             if (current.Contains("Original Message", StringComparison.OrdinalIgnoreCase))
-                ApplyPass(s => ApplyRegexEdits(s, EmailReplyHeaderRegex, m => new SpanEdit(m.Index, m.Length, "")));
+                ApplyPass(s => ApplyRegexEdits(s, EmailReplyHeaderRx(), m => new SpanEdit(m.Index, m.Length, "")));
             if (current.Contains("wrote:", StringComparison.OrdinalIgnoreCase))
-                ApplyPass(s => ApplyRegexEdits(s, EmailOnWroteRegex, m => new SpanEdit(m.Index, m.Length, "")));
+                ApplyPass(s => ApplyRegexEdits(s, EmailOnWroteRx(), m => new SpanEdit(m.Index, m.Length, "")));
             if (current.Contains('>'))
-                ApplyPass(s => ApplyRegexEdits(s, QuotedLinesRegex, m => new SpanEdit(m.Index, m.Length, "")));
+                ApplyPass(s => ApplyRegexEdits(s, QuotedLinesRx(), m => new SpanEdit(m.Index, m.Length, "")));
             if (current.Contains(':'))
-                ApplyPass(s => ApplyRegexEdits(s, TimestampRegex, m => new SpanEdit(m.Index, m.Length, "")));
+                ApplyPass(s => ApplyRegexEdits(s, TimestampRx(), m => new SpanEdit(m.Index, m.Length, "")));
         }
 
         // 3. Inline Markdown (links first, BEFORE URL rule)
@@ -244,7 +262,7 @@ public static partial class SpeechTextCleaner
         {
             if (current.Contains("](", StringComparison.Ordinal))
             {
-                ApplyPass(s => ApplyRegexEdits(s, MarkdownLinkRegex, m =>
+                ApplyPass(s => ApplyRegexEdits(s, MarkdownLinkRx(), m =>
                 {
                     var labelGroup = m.Groups[1];
                     return new SpanEdit(m.Index, m.Length, labelGroup.Value, LinearOriginStart: labelGroup.Index);
@@ -252,7 +270,7 @@ public static partial class SpeechTextCleaner
             }
             if (current.Contains('`'))
             {
-                ApplyPass(s => ApplyRegexEdits(s, InlineCodeRegex, m =>
+                ApplyPass(s => ApplyRegexEdits(s, InlineCodeRx(), m =>
                 {
                     var g = m.Groups[1];
                     return new SpanEdit(m.Index, m.Length, g.Value, LinearOriginStart: g.Index);
@@ -260,7 +278,7 @@ public static partial class SpeechTextCleaner
             }
             if (current.Contains('*') || current.Contains('_') || current.Contains('~'))
             {
-                ApplyPass(s => ApplyRegexEdits(s, MarkdownInlineRegex, m =>
+                ApplyPass(s => ApplyRegexEdits(s, MarkdownInlineRx(), m =>
                 {
                     Group g = m.Groups[1].Success ? m.Groups[1]
                             : m.Groups[2].Success ? m.Groups[2]
@@ -272,7 +290,7 @@ public static partial class SpeechTextCleaner
             }
             if (current.Contains('#') || current.Contains('>'))
             {
-                ApplyPass(s => ApplyRegexEdits(s, MarkdownLinePrefixRegex, m => new SpanEdit(m.Index, m.Length, "")));
+                ApplyPass(s => ApplyRegexEdits(s, MarkdownLinePrefixRx(), m => new SpanEdit(m.Index, m.Length, "")));
             }
         }
 
@@ -289,7 +307,7 @@ public static partial class SpeechTextCleaner
         if (emailMode != "literal" && current.Contains('@'))
         {
             string emailLabel = ResolveLabel(options.EmailLabel, EnglishLabels.Email, labels.Email);
-            ApplyPass(s => ApplyRegexEdits(s, EmailRegex, m =>
+            ApplyPass(s => ApplyRegexEdits(s, EmailRx(), m =>
             {
                 string rep = emailMode switch
                 {
@@ -305,8 +323,8 @@ public static partial class SpeechTextCleaner
         if (options.Dividers && MightContainDivider(current))
         {
             if (current.Contains('|') && current.Contains("--", StringComparison.Ordinal))
-                ApplyPass(s => ApplyRegexEdits(s, TableBorderRegex, m => new SpanEdit(m.Index, m.Length, "")));
-            ApplyPass(s => ApplyRegexEdits(s, DividerRunRegex, m => new SpanEdit(m.Index, m.Length, "")));
+                ApplyPass(s => ApplyRegexEdits(s, TableBorderRx(), m => new SpanEdit(m.Index, m.Length, "")));
+            ApplyPass(s => ApplyRegexEdits(s, DividerRunRx(), m => new SpanEdit(m.Index, m.Length, "")));
         }
 
         // 7. Long hashes, UUIDs, opaque tokens & deep file paths
@@ -318,13 +336,13 @@ public static partial class SpeechTextCleaner
 
             if (current.Contains('-'))
             {
-                ApplyPass(s => ApplyRegexEdits(s, UuidRegex, m =>
+                ApplyPass(s => ApplyRegexEdits(s, UuidRx(), m =>
                     new SpanEdit(m.Index, m.Length, hashMode == "skip" ? "" : uuidLabel)));
             }
 
             if (current.Length >= 16 && ContainsDigit(current))
             {
-                ApplyPass(s => ApplyRegexEdits(s, HashOrTokenRegex, m =>
+                ApplyPass(s => ApplyRegexEdits(s, HashOrTokenRx(), m =>
                 {
                     if (!IsHashOrOpaqueToken(m.Value)) return null;
                     return new SpanEdit(m.Index, m.Length, hashMode == "skip" ? "" : hashLabel);
@@ -333,7 +351,7 @@ public static partial class SpeechTextCleaner
 
             if (current.Contains('/') || current.Contains('\\'))
             {
-                ApplyPass(s => ApplyRegexEdits(s, DeepPathRegex, m =>
+                ApplyPass(s => ApplyRegexEdits(s, DeepPathRx(), m =>
                 {
                     string raw = m.Value;
                     if (IsDateLikePath(raw)) return null;
@@ -351,7 +369,7 @@ public static partial class SpeechTextCleaner
         // 8. Wikipedia / academic citations (opt-in)
         if (options.Citations && (current.Contains('[') || current.Contains('(')))
         {
-            ApplyPass(s => ApplyRegexEdits(s, CitationRegex, m => new SpanEdit(m.Index, m.Length, "")));
+            ApplyPass(s => ApplyRegexEdits(s, CitationRx(), m => new SpanEdit(m.Index, m.Length, "")));
         }
 
         // 9. Emojis & PDF ligatures
@@ -378,7 +396,7 @@ public static partial class SpeechTextCleaner
         var edits = new List<SpanEdit>();
         try
         {
-            foreach (Match m in UrlRegex.Matches(input))
+            foreach (Match m in UrlRx().Matches(input))
             {
                 int start = m.Index;
                 int len = TrimUrlLength(input, start, m.Length);
@@ -593,7 +611,7 @@ public static partial class SpeechTextCleaner
     private static (string Next, TextOffsetMap PassMap) SplitCodeIdentifiers(string input)
     {
         var edits = new List<SpanEdit>();
-        foreach (Match m in IdentifierTokenRegex.Matches(input))
+        foreach (Match m in IdentifierTokenRx().Matches(input))
         {
             string tok = m.Value;
             if (!NeedsIdentifierSplit(tok)) continue;

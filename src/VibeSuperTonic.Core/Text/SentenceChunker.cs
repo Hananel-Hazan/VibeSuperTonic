@@ -51,7 +51,7 @@ public readonly record struct TextChunk(string Text, int Start, int Length, Text
 /// original by a reference-oracle test — this had to reproduce the existing
 /// output exactly, including its quirks, because chunk boundaries are audible.
 /// </summary>
-public static class SentenceChunker
+public static partial class SentenceChunker
 {
     public const int MaxChunkChars = 200;
     public const int MinChunkChars = 100;
@@ -89,12 +89,16 @@ public static class SentenceChunker
     // 言った goes on — and a run of them ("？！") is not split in the middle.
     private const string FullwidthTerminators = "\u3002\uFF01\uFF1F";
     private const string CjkClosers = "\u300D\u300F\uFF09\u3015\u3011\u300B\u3009\u201D\u2019\uFF3D\uFF5D";
-    private static readonly Regex ParagraphBreak = new(@"\n\s*\n+", RegexOptions.Compiled);
-    private static readonly Regex SentenceBreak = new(
+
+    [GeneratedRegex(@"\n\s*\n+", RegexOptions.CultureInvariant)]
+    private static partial Regex ParagraphBreakRx();
+
+    [GeneratedRegex(
         @"(?<!Mr\.|Mrs\.|Ms\.|Dr\.|Prof\.|Sr\.|Jr\.|Ph\.D\.|etc\.|e\.g\.|i\.e\.|vs\.|Inc\.|Ltd\.|Co\.|Corp\.|St\.|Ave\.|Blvd\.)(?<!\b[A-Z]\.)" +
         @"(?:(?<=[.!?\u0964\u061F])\s+" +
         $@"|(?<=[{FullwidthTerminators}])\s*(?![{FullwidthTerminators}{CjkClosers}]))",
-        RegexOptions.Compiled);
+        RegexOptions.CultureInvariant)]
+    private static partial Regex SentenceBreakRx();
 
     /// <summary>
     /// What goes between two pieces the chunker glues back together: a space,
@@ -401,14 +405,14 @@ public static class SentenceChunker
         var chunks = new List<string>();
         if (text is null) return chunks;
 
-        var paragraphs = ParagraphBreak.Split(text.Trim())
+        var paragraphs = ParagraphBreakRx().Split(text.Trim())
             .Select(p => p.Trim())
             .Where(p => !string.IsNullOrEmpty(p))
             .ToList();
 
         foreach (var paragraph in paragraphs)
         {
-            var sentences = SentenceBreak.Split(paragraph);
+            var sentences = SentenceBreakRx().Split(paragraph);
             string current = "";
 
             foreach (var sentence in sentences)

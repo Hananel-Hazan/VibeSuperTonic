@@ -239,16 +239,17 @@ public sealed class KokoroCjkDictPhonemizer : IKokoroPhonemizer
                 {
                     int maxTry = Math.Min(zhMaxPhraseLen, n - i);
                     bool matchedPhrase = false;
+                    var phraseLookup = zhPhrasePinyin.GetAlternateLookup<ReadOnlySpan<char>>();
                     for (int len = maxTry; len >= 2; len--)
                     {
-                        string sub = text.Substring(i, len);
-                        if (zhPhrasePinyin.TryGetValue(sub, out var syllables))
+                        ReadOnlySpan<char> sub = text.AsSpan(i, len);
+                        if (phraseLookup.TryGetValue(sub, out var syllables))
                         {
                             string ipa = PinyinSyllablesToIpa(syllables);
                             if (ipa.Length > 0)
                             {
                                 tokens.Add(new KokoroPhonemeToken(
-                                    sub, i, len, ipa, HasTrailingSpace: i + len < n, IsWord: true));
+                                    sub.ToString(), i, len, ipa, HasTrailingSpace: i + len < n, IsWord: true));
                             }
                             i += len;
                             matchedPhrase = true;
@@ -785,14 +786,15 @@ public sealed class KokoroCjkDictPhonemizer : IKokoroPhonemizer
             {
                 int maxTry = Math.Min(jaMaxWordLen, n - i);
                 bool matchedWord = false;
+                var wordLookup = jaWordReadings.GetAlternateLookup<ReadOnlySpan<char>>();
                 for (int len = maxTry; len >= 2; len--)
                 {
-                    string sub = text.Substring(i, len);
-                    if (jaWordReadings.TryGetValue(sub, out string? kana))
+                    ReadOnlySpan<char> sub = text.AsSpan(i, len);
+                    if (wordLookup.TryGetValue(sub, out string? kana))
                     {
                         string ipa = KanaToKokoroIpa(kana);
                         if (ipa.Length > 0)
-                            tokens.Add(new KokoroPhonemeToken(sub, i, len, ipa, HasTrailingSpace: i + len < n, IsWord: true));
+                            tokens.Add(new KokoroPhonemeToken(sub.ToString(), i, len, ipa, HasTrailingSpace: i + len < n, IsWord: true));
                         i += len;
                         matchedWord = true;
                         break;

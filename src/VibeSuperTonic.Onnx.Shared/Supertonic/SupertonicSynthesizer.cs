@@ -116,7 +116,7 @@ public sealed class SupertonicStyle
     }
 }
 
-internal sealed class SupertonicTextProcessor
+internal sealed partial class SupertonicTextProcessor
 {
     public static readonly string[] AvailableLanguages =
     [
@@ -126,10 +126,11 @@ internal sealed class SupertonicTextProcessor
     ];
 
     private static readonly HashSet<string> AvailableLangSet = new(AvailableLanguages, StringComparer.Ordinal);
-    private static readonly Regex CollapseSpacesRegex = new(@"\s+", RegexOptions.Compiled);
-    private static readonly Regex EndsWithPunctuationRegex = new(
-        @"[.!?;:,'\u0022\u201C\u201D\u2018\u2019)\]}…。」』】〉》›»]$",
-        RegexOptions.Compiled);
+    [GeneratedRegex(@"\s+", RegexOptions.CultureInvariant)]
+    private static partial Regex CollapseSpacesRegex();
+
+    [GeneratedRegex(@"[.!?;:,'\u0022\u201C\u201D\u2018\u2019)\]}…。」』】〉》›»]$", RegexOptions.CultureInvariant)]
+    private static partial Regex EndsWithPunctuationRegex();
 
     private readonly long[] _indexer;
 
@@ -232,9 +233,9 @@ internal sealed class SupertonicTextProcessor
             sb.Append(ch);
         }
 
-        text = CollapseSpacesRegex.Replace(sb.ToString(), " ").Trim();
+        text = CollapseSpacesRegex().Replace(sb.ToString(), " ").Trim();
 
-        if (!EndsWithPunctuationRegex.IsMatch(text))
+        if (!EndsWithPunctuationRegex().IsMatch(text))
             text += ".";
 
         return $"<{lang}>{text}</{lang}>";
@@ -272,25 +273,32 @@ internal sealed class SupertonicTextProcessor
     }
 }
 
-public sealed class SupertonicPipeline : IDisposable
+public sealed partial class SupertonicPipeline : IDisposable
 {
     private static readonly string[] ModelNames =
         ["duration_predictor", "text_encoder", "vector_estimator", "vocoder"];
 
-    private static readonly Regex ParagraphRegex = new(@"\n\s*\n+", RegexOptions.Compiled);
-    private static readonly Regex SentenceRegex = new(
+    [GeneratedRegex(@"\n\s*\n+", RegexOptions.CultureInvariant)]
+    private static partial Regex ParagraphRegex();
+
+    [GeneratedRegex(
         @"(?<!Mr\.|Mrs\.|Ms\.|Dr\.|Prof\.|Sr\.|Jr\.|Ph\.D\.|etc\.|e\.g\.|i\.e\.|vs\.|Inc\.|Ltd\.|Co\.|Corp\.|St\.|Ave\.|Blvd\.)(?<!\b[A-Z]\.)(?<=[.!?])\s+",
-        RegexOptions.Compiled);
+        RegexOptions.CultureInvariant)]
+    private static partial Regex SentenceRegex();
 
     private readonly SupertonicTextProcessor _textProcessor;
     private readonly InferenceSession _dpOrt;
     private readonly InferenceSession _textEncOrt;
     private readonly InferenceSession _vectorEstOrt;
     private readonly InferenceSession _vocoderOrt;
-    private readonly IReadOnlyCollection<string> _dpOutputNames;
-    private readonly IReadOnlyCollection<string> _textEncOutputNames;
-    private readonly IReadOnlyCollection<string> _vectorEstOutputNames;
-    private readonly IReadOnlyCollection<string> _vocoderOutputNames;
+    private readonly string[] _dpOutputNames;
+    private readonly string[] _textEncOutputNames;
+    private readonly string[] _vectorEstOutputNames;
+    private readonly string[] _vocoderOutputNames;
+    private readonly int _dpDurationIndex;
+    private readonly int _textEncEmbIndex;
+    private readonly int _vectorEstLatentIndex;
+    private readonly int _vocoderWavIndex;
     private readonly int _baseChunkSize;
     private readonly int _chunkCompressFactor;
     private readonly int _ldim;
@@ -311,10 +319,14 @@ public sealed class SupertonicPipeline : IDisposable
         _textEncOrt = textEncOrt;
         _vectorEstOrt = vectorEstOrt;
         _vocoderOrt = vocoderOrt;
-        _dpOutputNames = dpOrt.OutputMetadata.Keys.ToList();
-        _textEncOutputNames = textEncOrt.OutputMetadata.Keys.ToList();
-        _vectorEstOutputNames = vectorEstOrt.OutputMetadata.Keys.ToList();
-        _vocoderOutputNames = vocoderOrt.OutputMetadata.Keys.ToList();
+        _dpOutputNames = dpOrt.OutputMetadata.Keys.ToArray();
+        _textEncOutputNames = textEncOrt.OutputMetadata.Keys.ToArray();
+        _vectorEstOutputNames = vectorEstOrt.OutputMetadata.Keys.ToArray();
+        _vocoderOutputNames = vocoderOrt.OutputMetadata.Keys.ToArray();
+        _dpDurationIndex = Array.IndexOf(_dpOutputNames, "duration");
+        _textEncEmbIndex = Array.IndexOf(_textEncOutputNames, "text_emb");
+        _vectorEstLatentIndex = Array.IndexOf(_vectorEstOutputNames, "denoised_latent");
+        _vocoderWavIndex = Array.IndexOf(_vocoderOutputNames, "wav_tts");
         SampleRate = cfgs.SampleRate;
         _baseChunkSize = cfgs.BaseChunkSize;
         _chunkCompressFactor = cfgs.ChunkCompressFactor;
@@ -328,8 +340,20 @@ public sealed class SupertonicPipeline : IDisposable
         int intraOpThreads,
         int interOpThreads,
         string? optCacheDir,
-        long maxOptCacheBytes)
+        long maxOptCacheBytes) =>
+        Load(onnxDir, provider, deviceId, intraOpThreads, interOpThreads, optCacheDir, maxOptCacheBytes, CancellationToken.None);
+
+    internal static SupertonicPipeline Load(
+        string onnxDir,
+        string provider,
+        int deviceId,
+        int intraOpThreads,
+        int interOpThreads,
+        string? optCacheDir,
+        long maxOptCacheBytes,
+        CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (!Directory.Exists(onnxDir))
             throw new DirectoryNotFoundException(
                 $"ONNX model directory not found: {onnxDir}. Models download on first run.");
@@ -350,14 +374,25 @@ public sealed class SupertonicPipeline : IDisposable
             CacheOwnerTag: EngineCapabilities.Supertonic.OptCacheOwnerPrefix,
             MaxOptCacheBytes: maxOptCacheBytes);
 
-        InferenceSession? dp = null, enc = null, vf = null, voc = null;
+        string[] paths =
+        [
+            Path.Combine(onnxDir, ModelNames[0] + ".onnx"),
+            Path.Combine(onnxDir, ModelNames[1] + ".onnx"),
+            Path.Combine(onnxDir, ModelNames[2] + ".onnx"),
+            Path.Combine(onnxDir, ModelNames[3] + ".onnx"),
+        ];
+        OrtSessionConfig[] configs = [sessionConfig, sessionConfig, sessionConfig, sessionConfig];
+        var sessions = new InferenceSession?[4];
+        var hits = new bool[4];
+
+        OrtSessionFactory.CreateParallel(paths, configs, sessions, hits, cancellationToken);
+
+        InferenceSession dp = sessions[0]!;
+        InferenceSession enc = sessions[1]!;
+        InferenceSession vf = sessions[2]!;
+        InferenceSession voc = sessions[3]!;
         try
         {
-            dp = OrtSessionFactory.Create(Path.Combine(onnxDir, ModelNames[0] + ".onnx"), sessionConfig);
-            enc = OrtSessionFactory.Create(Path.Combine(onnxDir, ModelNames[1] + ".onnx"), sessionConfig);
-            vf = OrtSessionFactory.Create(Path.Combine(onnxDir, ModelNames[2] + ".onnx"), sessionConfig);
-            voc = OrtSessionFactory.Create(Path.Combine(onnxDir, ModelNames[3] + ".onnx"), sessionConfig);
-
             if (isCpu)
                 CleanupLegacyOptimizedDir(onnxDir);
 
@@ -366,10 +401,10 @@ public sealed class SupertonicPipeline : IDisposable
         }
         catch
         {
-            try { voc?.Dispose(); } catch { }
-            try { vf?.Dispose(); } catch { }
-            try { enc?.Dispose(); } catch { }
-            try { dp?.Dispose(); } catch { }
+            try { voc.Dispose(); } catch { }
+            try { vf.Dispose(); } catch { }
+            try { enc.Dispose(); } catch { }
+            try { dp.Dispose(); } catch { }
             throw;
         }
     }
@@ -458,6 +493,76 @@ public sealed class SupertonicPipeline : IDisposable
         return (wavCat.ToArray(), [durCat]);
     }
 
+    internal (short[] Pcm, float[] Duration) CallPcm16(
+        string text,
+        string lang,
+        SupertonicStyle style,
+        int totalStep,
+        float speed = 1.05f,
+        float silenceDuration = 0.3f,
+        CancellationToken cancellationToken = default,
+        RunOptions? runOptions = null)
+    {
+        if (style.TtlShape[0] != 1)
+            throw new ArgumentException("Single speaker text to speech only supports single style");
+
+        int maxLen = (lang == "ko" || lang == "ja") ? 120 : 300;
+        var textList = ChunkText(text, maxLen);
+        if (textList.Count == 1)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return InferPcm16(textList, [lang], style, totalStep, speed, cancellationToken, runOptions);
+        }
+
+        float clampedSilence = float.IsFinite(silenceDuration) && silenceDuration > 0f ? silenceDuration : 0f;
+        int silenceLen = (int)(clampedSilence * SampleRate);
+
+        var pieces = new List<short[]>(textList.Count);
+        int totalSamples = 0;
+        float durCat = 0.0f;
+        var singleText = new List<string>(1) { "" };
+        var singleLang = new List<string>(1) { lang };
+
+        foreach (var chunk in textList)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            singleText[0] = chunk;
+            var (pcm, duration) = InferPcm16(singleText, singleLang, style, totalStep, speed, cancellationToken, runOptions);
+
+            if (pieces.Count == 0)
+            {
+                pieces.Add(pcm);
+                totalSamples = pcm.Length;
+                durCat = duration[0];
+            }
+            else
+            {
+                if (silenceLen > 0)
+                    totalSamples += silenceLen;
+                pieces.Add(pcm);
+                totalSamples += pcm.Length;
+                durCat += duration[0] + clampedSilence;
+            }
+        }
+
+        if (pieces.Count == 0)
+            return ([], [durCat]);
+        if (pieces.Count == 1)
+            return (pieces[0], [durCat]);
+
+        var combined = new short[totalSamples];
+        int offset = 0;
+        for (int i = 0; i < pieces.Count; i++)
+        {
+            if (i > 0 && silenceLen > 0)
+                offset += silenceLen;
+            short[] piece = pieces[i];
+            piece.CopyTo(combined.AsSpan(offset));
+            offset += piece.Length;
+        }
+        return (combined, [durCat]);
+    }
+
     private (float[] Wav, float[] Duration) Infer(
         List<string> textList,
         List<string> langList,
@@ -466,6 +571,47 @@ public sealed class SupertonicPipeline : IDisposable
         float speed,
         CancellationToken cancellationToken,
         RunOptions? runOptions)
+    {
+        using var vocoderOutputs = RunPipelineToVocoder(
+            textList, langList, style, totalStep, speed, cancellationToken, runOptions, out float[] durOnnx);
+        var wavTensor = GetOutputTensor(vocoderOutputs, _vocoderWavIndex, "wav_tts");
+
+        float[] wavOut = wavTensor is DenseTensor<float> denseWav
+            ? denseWav.Buffer.ToArray()
+            : wavTensor.ToArray();
+
+        return (wavOut, durOnnx);
+    }
+
+    private (short[] Pcm, float[] Duration) InferPcm16(
+        List<string> textList,
+        List<string> langList,
+        SupertonicStyle style,
+        int totalStep,
+        float speed,
+        CancellationToken cancellationToken,
+        RunOptions? runOptions)
+    {
+        using var vocoderOutputs = RunPipelineToVocoder(
+            textList, langList, style, totalStep, speed, cancellationToken, runOptions, out float[] durOnnx);
+        var wavTensor = GetOutputTensor(vocoderOutputs, _vocoderWavIndex, "wav_tts");
+
+        short[] pcmOut = wavTensor is DenseTensor<float> denseWav
+            ? AudioBuffer.FloatToPcm16(denseWav.Buffer.Span)
+            : AudioBuffer.FloatToPcm16(wavTensor.ToArray());
+
+        return (pcmOut, durOnnx);
+    }
+
+    private IDisposableReadOnlyCollection<DisposableNamedOnnxValue> RunPipelineToVocoder(
+        List<string> textList,
+        List<string> langList,
+        SupertonicStyle style,
+        int totalStep,
+        float speed,
+        CancellationToken cancellationToken,
+        RunOptions? runOptions,
+        out float[] durOnnx)
     {
         cancellationToken.ThrowIfCancellationRequested();
         int bsz = textList.Count;
@@ -492,7 +638,7 @@ public sealed class SupertonicPipeline : IDisposable
         using var dpOutputs = runOptions is null
             ? _dpOrt.Run(dpInputs)
             : _dpOrt.Run(dpInputs, _dpOutputNames, runOptions);
-        var durOnnx = dpOutputs.First(o => o.Name == "duration").AsTensor<float>().ToArray();
+        durOnnx = GetOutputTensor(dpOutputs, _dpDurationIndex, "duration").ToArray();
 
         for (int i = 0; i < durOnnx.Length; i++)
             durOnnx[i] /= speed;
@@ -506,7 +652,7 @@ public sealed class SupertonicPipeline : IDisposable
         using var textEncOutputs = runOptions is null
             ? _textEncOrt.Run(textEncInputs)
             : _textEncOrt.Run(textEncInputs, _textEncOutputNames, runOptions);
-        var textEmbTensor = textEncOutputs.First(o => o.Name == "text_emb").AsTensor<float>();
+        var textEmbTensor = GetOutputTensor(textEncOutputs, _textEncEmbIndex, "text_emb");
 
         var (xtFlat, latentMaskFlat, latentDim, latentLen) = SampleNoisyLatentFlat(durOnnx);
         var noisyLatentTensor = new DenseTensor<float>(xtFlat, [bsz, latentDim, latentLen]);
@@ -530,12 +676,14 @@ public sealed class SupertonicPipeline : IDisposable
         for (int step = 0; step < totalStep; step++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            Array.Fill(currentStepArray, (float)step);
+            float stepF = step;
+            for (int b = 0; b < bsz; b++)
+                currentStepArray[b] = stepF;
 
             using var vectorEstOutputs = runOptions is null
                 ? _vectorEstOrt.Run(vectorEstInputs)
                 : _vectorEstOrt.Run(vectorEstInputs, _vectorEstOutputNames, runOptions);
-            var denoisedLatent = vectorEstOutputs.First(o => o.Name == "denoised_latent").AsTensor<float>();
+            var denoisedLatent = GetOutputTensor(vectorEstOutputs, _vectorEstLatentIndex, "denoised_latent");
 
             if (denoisedLatent is DenseTensor<float> dense)
             {
@@ -553,16 +701,19 @@ public sealed class SupertonicPipeline : IDisposable
         {
             NamedOnnxValue.CreateFromTensor("latent", noisyLatentTensor),
         };
-        using var vocoderOutputs = runOptions is null
+        return runOptions is null
             ? _vocoderOrt.Run(vocoderInputs)
             : _vocoderOrt.Run(vocoderInputs, _vocoderOutputNames, runOptions);
-        var wavTensor = vocoderOutputs.First(o => o.Name == "wav_tts").AsTensor<float>();
+    }
 
-        float[] wavOut = wavTensor is DenseTensor<float> denseWav
-            ? denseWav.Buffer.ToArray()
-            : wavTensor.ToArray();
-
-        return (wavOut, durOnnx);
+    private static Tensor<float> GetOutputTensor(
+        IDisposableReadOnlyCollection<DisposableNamedOnnxValue> outputs,
+        int index,
+        string name)
+    {
+        if ((uint)index >= (uint)outputs.Count)
+            throw new InvalidOperationException($"Supertonic ONNX model is missing expected output '{name}'.");
+        return outputs[index].AsTensor<float>();
     }
 
     private (float[] NoisyLatent, float[] LatentMask, int LatentDim, int LatentLen) SampleNoisyLatentFlat(float[] duration)
@@ -600,11 +751,24 @@ public sealed class SupertonicPipeline : IDisposable
             for (int d = 0; d < latentDim; d++)
             {
                 int rowBase = batchBase + d * latentLen;
-                for (int t = 0; t < active; t++)
+                int t = 0;
+                for (; t + 1 < active; t += 2)
                 {
-                    double u1 = 1.0 - random.NextDouble();
-                    double u2 = 1.0 - random.NextDouble();
-                    noisyLatent[rowBase + t] = (float)(Math.Sqrt(-2.0 * Math.Log(u1)) * Math.Cos(2.0 * Math.PI * u2));
+                    float u1 = MathF.Max(1e-7f, 1.0f - (float)random.NextDouble());
+                    float u2 = (float)random.NextDouble();
+                    float r = MathF.Sqrt(-2.0f * MathF.Log(u1));
+                    float theta = 2.0f * MathF.PI * u2;
+                    var (sin, cos) = MathF.SinCos(theta);
+                    noisyLatent[rowBase + t] = r * cos;
+                    noisyLatent[rowBase + t + 1] = r * sin;
+                }
+                if (t < active)
+                {
+                    float u1 = MathF.Max(1e-7f, 1.0f - (float)random.NextDouble());
+                    float u2 = (float)random.NextDouble();
+                    float r = MathF.Sqrt(-2.0f * MathF.Log(u1));
+                    float theta = 2.0f * MathF.PI * u2;
+                    noisyLatent[rowBase + t] = r * MathF.Cos(theta);
                 }
             }
         }
@@ -619,13 +783,13 @@ public sealed class SupertonicPipeline : IDisposable
             return [trimmed];
 
         var chunks = new List<string>();
-        var paragraphs = ParagraphRegex.Split(trimmed)
+        var paragraphs = ParagraphRegex().Split(trimmed)
             .Select(p => p.Trim())
             .Where(p => !string.IsNullOrEmpty(p));
 
         foreach (var paragraph in paragraphs)
         {
-            var sentences = SentenceRegex.Split(paragraph);
+            var sentences = SentenceRegex().Split(paragraph);
             string currentChunk = "";
 
             foreach (var sentence in sentences)
@@ -779,13 +943,13 @@ public sealed class SupertonicSynthesizer : ISynthesizer
             return _session.RunWithSession((pipeline, runOptions) =>
             {
                 SupertonicStyle style = LoadStyle(opts.VoiceId);
-                var (wav, _) = pipeline.Call(
+                var (pcm, _) = pipeline.CallPcm16(
                     text, opts.Language, style,
                     opts.TotalStep, opts.Speed, opts.SilenceSeconds,
                     cancellationToken, runOptions);
 
                 cancellationToken.ThrowIfCancellationRequested();
-                return AudioBuffer.FloatToPcm16(wav);
+                return pcm;
             }, cancellationToken);
         }
         catch (OnnxRuntimeException) when (cancellationToken.IsCancellationRequested)
@@ -841,7 +1005,8 @@ public sealed class SupertonicSynthesizer : ISynthesizer
             _intraOpThreads,
             _interOpThreads,
             _optCacheDir,
-            _maxOptCacheBytes);
+            _maxOptCacheBytes,
+            cancellationToken);
         Volatile.Write(ref _sampleRate, pipeline.SampleRate);
         return pipeline;
     }

@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using VibeSuperTonic.Core.Models;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Synthesis.Kokoro;
@@ -14,19 +15,26 @@ public sealed class KokoroEngineProvider : IEngineProvider
     private readonly Func<string, string, string, int, int, ISynthesizer>? _buildKokoroForBenchmark;
     private readonly Func<string?, ExecutionDecision>? _resolveExecution;
     private readonly Func<int>? _resolveInterOp;
+    private readonly IKokoroPhonemizer? _phonemizer;
+    private readonly Action? _onSlotUnloaded;
+    private int _activeSlots;
 
     public KokoroEngineProvider(
         KokoroVoiceStore store,
         Func<string, string, ISynthesizer> buildKokoro,
         Func<string?, ExecutionDecision>? resolveExecution = null,
         Func<int>? resolveInterOp = null,
-        Func<string, string, string, int, int, ISynthesizer>? buildKokoroForBenchmark = null)
+        Func<string, string, string, int, int, ISynthesizer>? buildKokoroForBenchmark = null,
+        IKokoroPhonemizer? phonemizer = null,
+        Action? onSlotUnloaded = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _buildKokoro = buildKokoro ?? throw new ArgumentNullException(nameof(buildKokoro));
         _buildKokoroForBenchmark = buildKokoroForBenchmark;
         _resolveExecution = resolveExecution;
         _resolveInterOp = resolveInterOp;
+        _phonemizer = phonemizer;
+        _onSlotUnloaded = onSlotUnloaded;
     }
 
     public KokoroVoiceStore Store => _store;
@@ -102,16 +110,39 @@ public sealed class KokoroEngineProvider : IEngineProvider
             ?? throw new InvalidOperationException(
                 $"No Kokoro ONNX model is installed under '{_store.Root}'.");
 
-        return _buildKokoro(resolved.ModelPath, resolved.Precision);
+        ISynthesizer built = _buildKokoro(resolved.ModelPath, resolved.Precision);
+        if (_phonemizer is null && _onSlotUnloaded is null)
+            return built;
+
+        Interlocked.Increment(ref _activeSlots);
+        return built is IExecutionDecisionSource execSrc
+            ? new DecisionSlotLifecycleSynthesizer(built, execSrc, OnSlotDisposed)
+            : new SlotLifecycleSynthesizer(built, OnSlotDisposed);
     }
 
-    public void InvalidateStore() => _store.Invalidate();
+    private void OnSlotDisposed()
+    {
+        if (Interlocked.Decrement(ref _activeSlots) <= 0)
+        {
+            _phonemizer?.Invalidate();
+            _onSlotUnloaded?.Invoke();
+        }
+    }
+
+    public void InvalidateStore()
+    {
+        _store.Invalidate();
+        _phonemizer?.Invalidate();
+    }
 
     public void OnPostInstall(string voiceId, Action<string>? progress = null, Func<bool, IDisposable?>? pinExternal = null) =>
         _store.Invalidate();
 
-    public void OnAfterRemove(string voiceId, ISynthesizer? residentSlotSynth) =>
+    public void OnAfterRemove(string voiceId, ISynthesizer? residentSlotSynth)
+    {
         _store.Invalidate();
+        _phonemizer?.Invalidate();
+    }
 
     public ExecutionDecision? ResolveExecution(string? precision) =>
         _resolveExecution?.Invoke(_store.ResolvePrecision(precision));
@@ -131,5 +162,78 @@ public sealed class KokoroEngineProvider : IEngineProvider
                 $"No Kokoro ONNX model is installed under '{_store.Root}'.");
         int interOp = _resolveInterOp?.Invoke() is > 0 and var v ? v : 1;
         return _buildKokoroForBenchmark(resolved.ModelPath, resolved.Precision, provider, intraOpThreads, interOp);
+    }
+
+    private class SlotLifecycleSynthesizer : IStreamingSynthesizer
+    {
+        private readonly ISynthesizer _inner;
+        private readonly Action _onDisposed;
+        private int _disposed;
+
+        public SlotLifecycleSynthesizer(ISynthesizer inner, Action onDisposed)
+        {
+            _inner = inner;
+            _onDisposed = onDisposed;
+        }
+
+        public int SampleRate => _inner.SampleRate;
+
+        public Task PreloadAsync(CancellationToken cancellationToken = default) =>
+            _inner.PreloadAsync(cancellationToken);
+
+        public short[] Synthesize(string text, SynthesisOptions options, CancellationToken cancellationToken = default) =>
+            _inner.Synthesize(text, options, cancellationToken);
+
+        public SynthesisResult SynthesizeDetailed(string text, SynthesisOptions options, CancellationToken cancellationToken = default) =>
+            _inner.SynthesizeDetailed(text, options, cancellationToken);
+
+        public bool CanStream(SynthesisOptions options) =>
+            _inner is IStreamingSynthesizer s && s.CanStream(options);
+
+        public async IAsyncEnumerable<StreamingAudioBlock> SynthesizeStreamAsync(
+            string text,
+            SynthesisOptions options,
+            [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            if (_inner is IStreamingSynthesizer s && s.CanStream(options))
+            {
+                await foreach (var block in s.SynthesizeStreamAsync(text, options, cancellationToken)
+                                   .WithCancellation(cancellationToken))
+                {
+                    yield return block;
+                }
+                yield break;
+            }
+
+            var result = _inner.SynthesizeDetailed(text, options, cancellationToken);
+            yield return new StreamingAudioBlock(result.Pcm, result.SampleRate, IsFinal: true, result.WordTimings);
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return;
+
+            try { _inner.Dispose(); }
+            finally { _onDisposed(); }
+        }
+    }
+
+    private sealed class DecisionSlotLifecycleSynthesizer : SlotLifecycleSynthesizer, IExecutionDecisionSource
+    {
+        private readonly IExecutionDecisionSource _execSrc;
+
+        public DecisionSlotLifecycleSynthesizer(
+            ISynthesizer inner,
+            IExecutionDecisionSource execSrc,
+            Action onDisposed)
+            : base(inner, onDisposed)
+        {
+            _execSrc = execSrc;
+        }
+
+        public ExecutionDecision CurrentDecision => _execSrc.CurrentDecision;
+        public int InterOpThreads => _execSrc.InterOpThreads;
+        public ISynthesizer InnerSynthesizer => _execSrc.InnerSynthesizer;
     }
 }

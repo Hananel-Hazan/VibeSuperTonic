@@ -1,7 +1,7 @@
 using System.Globalization;
-using System.Numerics;
 using System.Text;
 using System.Text.RegularExpressions;
+using VibeSuperTonic.Core.Text;
 
 namespace VibeSuperTonic.Core.Synthesis.Piper;
 
@@ -21,7 +21,7 @@ namespace VibeSuperTonic.Core.Synthesis.Piper;
 /// <see cref="Phonemize"/> produces IPA phoneme strings matching Python
 /// <c>phonikud.phonemize()</c> character-for-character.</para>
 /// </summary>
-public static class PhonikudG2p
+public static partial class PhonikudG2p
 {
     // --------------------------------------------------------- non-standard marks
     public const char VocalShvaDiacritic = '\u05BD'; // Meteg
@@ -44,32 +44,33 @@ public static class PhonikudG2p
     private const char Sin = '\u05C2';
     private const char HatafKamatz = '\u05B3';
 
+    private const int RegexTimeoutMs = 2000;
     private static readonly TimeSpan RegexTimeout = TimeSpan.FromSeconds(2);
 
-    private static readonly Regex SortDiacriticsRx = new(
-        @"(\p{L})(\p{M}+)", RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
+    [GeneratedRegex(@"(\p{L})(\p{M}+)", RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex SortDiacriticsRx();
 
-    private static readonly Regex LettersRx = new(
-        @"(\p{L})([\p{M}'|]*)", RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
+    [GeneratedRegex(@"(\p{L})([\p{M}'|]*)", RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex LettersRx();
 
-    private static readonly Regex HePatternRx = new(
-        "[\u05b0-\u05ea\u05bd\u05ab|\u05af'\"]+", RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
+    [GeneratedRegex("[\u05b0-\u05ea\u05bd\u05ab|\u05af'\"]+", RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex HePatternRx();
 
-    private static readonly Regex HeNikudPatternRx = new(
-        "[\u05b0-\u05c7\u05bd\u05ab|\u05af']", RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
+    [GeneratedRegex("[\u05b0-\u05c7\u05bd\u05ab|\u05af']", RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex HeNikudPatternRx();
 
-    private static readonly Regex NonWhitespaceRx = new(
-        @"\S+", RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
+    [GeneratedRegex(@"\S+", RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex NonWhitespaceRx();
 
     // NonBacktracking guarantees linear O(N) runtime even on hostile unclosed markup like "[a](/" * N.
     private static readonly Regex HyperPhonemesRx = new(
         @"\[(.+?)\]\(\/(.+?)\/\)", RegexOptions.NonBacktracking | RegexOptions.CultureInvariant, RegexTimeout);
 
-    private static readonly Regex TimeRx = new(
-        @"(\d{1,2})([apm]{2})|(\d{1,2}):(\d{2})", RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
+    [GeneratedRegex(@"(\d{1,2})([apm]{2})|(\d{1,2}):(\d{2})", RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex TimeRx();
 
-    private static readonly Regex NumberInWordRx = new(
-        @"[^\d\-]?-?\d+(?:[\.,]\d+)?[^\d]?", RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
+    [GeneratedRegex(@"[^\d\-]?-?\d+(?:[\.,]\d+)?[^\d]?", RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex NumberInWordRx();
 
     private static readonly HashSet<char> Punctuation = ['.', ',', '!', '?', ' '];
 
@@ -189,15 +190,17 @@ public static class PhonikudG2p
     public static string Normalize(string text)
     {
         if (string.IsNullOrEmpty(text)) return "";
+        if (Ascii.IsValid(text)) return text;
 
         string s = SafeNormalizeFormD(text);
-        s = SortDiacriticsRx.Replace(s, static m =>
+        s = SortDiacriticsRx().Replace(s, static m =>
         {
             char[] marks = m.Groups[2].Value.ToCharArray();
             Array.Sort(marks);
             return m.Groups[1].Value + new string(marks);
         });
-        s = s.Replace("״", "\"").Replace("׳", "'").Replace("־", "-");
+        if (s.AsSpan().ContainsAny('״', '׳', '־'))
+            s = s.Replace("״", "\"").Replace("׳", "'").Replace("־", "-");
         return s;
     }
 
@@ -255,8 +258,32 @@ public static class PhonikudG2p
     }
 
     /// <summary>Remove standard Hebrew nikud and Phonikud non-standard diacritics.</summary>
-    public static string RemoveNikud(string text) =>
-        string.IsNullOrEmpty(text) ? "" : HeNikudPatternRx.Replace(text, "");
+    public static string RemoveNikud(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return "";
+        if (!ContainsHebrewOrNikudMark(text)) return text;
+        return HeNikudPatternRx().Replace(text, "");
+    }
+
+    private static bool ContainsHebrewOrNikudMark(ReadOnlySpan<char> span)
+    {
+        foreach (char c in span)
+        {
+            if (c is (>= '\u05B0' and <= '\u05C7') or HatamaDiacritic or NikudHaserDiacritic or '|' or '\'')
+                return true;
+        }
+        return false;
+    }
+
+    private static bool ContainsHePatternChar(ReadOnlySpan<char> span)
+    {
+        foreach (char c in span)
+        {
+            if (c is (>= '\u05B0' and <= '\u05EA') or HatamaDiacritic or NikudHaserDiacritic or '|' or '\'' or '"')
+                return true;
+        }
+        return false;
+    }
 
     /// <summary>
     /// Convert vocalized Hebrew text (output of Phonikud ONNX diacritization)
@@ -277,38 +304,44 @@ public static class PhonikudG2p
         if (useExpander)
             s = ExpandText(s);
 
-        string snapshot = s;
-        s = HePatternRx.Replace(s, match =>
+        if (ContainsHePatternChar(s))
         {
-            string word = match.Value;
-            if (match.Index > 0 && snapshot[match.Index - 1] == '[')
-                return word;
+            string snapshot = s;
+            s = HePatternRx().Replace(s, match =>
+            {
+                string word = match.Value;
+                if (match.Index > 0 && snapshot[match.Index - 1] == '[')
+                    return word;
 
-            if (predictStress && !word.Contains(HatamaDiacritic))
-                word = AddMilraHatama(word);
+                if (predictStress && !word.Contains(HatamaDiacritic))
+                    word = AddMilraHatama(word);
 
-            var letters = GetLetters(word);
-            SortHatama(letters);
-            var phonemesList = PhonemizeWord(letters);
-            string phonemes = string.Concat(phonemesList);
+                var letters = GetLetters(word);
+                SortHatama(letters);
+                var phonemesList = PhonemizeWord(letters);
+                string phonemes = string.Concat(phonemesList);
 
-            if (usePostNormalize)
-                phonemes = PostNormalize(phonemes);
+                if (usePostNormalize)
+                    phonemes = PostNormalize(phonemes);
 
-            if (modernSchema)
-                phonemes = phonemes.Replace('x', 'χ').Replace('r', 'ʁ').Replace('g', 'ɡ');
+                if (modernSchema)
+                    phonemes = phonemes.Replace('x', 'χ').Replace('r', 'ʁ').Replace('g', 'ɡ');
 
-            return phonemes;
-        });
+                return phonemes;
+            });
+        }
 
         HashSet<char>? extraPhonemes = null;
-        s = HyperPhonemesRx.Replace(s, match =>
+        if (s.Contains("(/", StringComparison.Ordinal))
         {
-            string matchedPhonemes = match.Groups[2].Value;
-            extraPhonemes ??= new HashSet<char>();
-            foreach (char c in matchedPhonemes) extraPhonemes.Add(c);
-            return matchedPhonemes;
-        });
+            s = HyperPhonemesRx.Replace(s, match =>
+            {
+                string matchedPhonemes = match.Groups[2].Value;
+                extraPhonemes ??= new HashSet<char>();
+                foreach (char c in matchedPhonemes) extraPhonemes.Add(c);
+                return matchedPhonemes;
+            });
+        }
 
         if (!preservePunctuation)
         {
@@ -403,7 +436,7 @@ public static class PhonikudG2p
 
     private static List<Letter> GetLetters(string word)
     {
-        var matches = LettersRx.Matches(word);
+        var matches = LettersRx().Matches(word);
         var letters = new List<Letter>(matches.Count);
         foreach (Match m in matches)
             letters.Add(new Letter(m.Groups[1].Value, m.Groups[2].Value));
@@ -746,12 +779,24 @@ public static class PhonikudG2p
 
     private static string ExpandText(string text)
     {
+        if (!HebrewNumberExpander.HasAsciiDigit(text))
+        {
+            string normalizedWs = NormalizeWhitespaceTokens(text);
+            return ExpandDictionary(normalizedWs);
+        }
+
         string[] sourceWords = text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
         var expanded = new string[sourceWords.Length];
 
         for (int i = 0; i < sourceWords.Length; i++)
         {
             string sourceWord = sourceWords[i];
+            if (!HebrewNumberExpander.HasAsciiDigit(sourceWord))
+            {
+                expanded[i] = sourceWord;
+                continue;
+            }
+
             try
             {
                 string word = DateToWord(sourceWord);
@@ -771,8 +816,42 @@ public static class PhonikudG2p
         return ExpandDictionary(joined);
     }
 
-    private static string ExpandDictionary(string text) =>
-        NonWhitespaceRx.Replace(text, static match =>
+    private static string NormalizeWhitespaceTokens(string text)
+    {
+        if (text.Length == 0) return "";
+        bool needsSplit = char.IsWhiteSpace(text[0]) || char.IsWhiteSpace(text[^1]);
+        if (!needsSplit)
+        {
+            bool prevSpace = false;
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (char.IsWhiteSpace(c))
+                {
+                    if (c != ' ' || prevSpace)
+                    {
+                        needsSplit = true;
+                        break;
+                    }
+                    prevSpace = true;
+                }
+                else
+                {
+                    prevSpace = false;
+                }
+            }
+        }
+        return needsSplit
+            ? string.Join(' ', text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
+            : text;
+    }
+
+    private static string ExpandDictionary(string text)
+    {
+        if (text.AsSpan().IndexOfAny('₪', '$', '%') < 0 && !ContainsHePatternChar(text))
+            return text;
+
+        return NonWhitespaceRx().Replace(text, static match =>
         {
             string rawSource = match.Value;
             if (IsAllNumeric(rawSource)) return rawSource;
@@ -780,7 +859,7 @@ public static class PhonikudG2p
             if (BuiltInDictionary.TryGetValue(rawSource, out string? rawLookup))
                 return rawLookup;
 
-            return HePatternRx.Replace(rawSource, static heMatch =>
+            return HePatternRx().Replace(rawSource, static heMatch =>
             {
                 string source = SafeNormalizeFormD(heMatch.Value);
                 if (BuiltInDictionary.TryGetValue(source, out string? direct))
@@ -792,6 +871,7 @@ public static class PhonikudG2p
                 return source;
             });
         });
+    }
 
     private static bool IsAllNumeric(string s)
     {
@@ -803,96 +883,31 @@ public static class PhonikudG2p
 
     // --------------------------------------------------------- dates expander
 
-    private static readonly string[] Months =
-    [
-        "",
-        "יָ֫נוּאָר", "פֶ֫בְרוּאָר", "מֵ֫רְץ", "אֵפְרִיל", "מַאי", "י֫וּנִי",
-        "י֫וּלִי", "א֫וֹגֻסְט", "סֶפְּטֶ֫מְבֶּר", "אוֹקְט֫וֹבֶּר", "נוֹבֶ֫מְבֶּר", "דֶּצֶ֫מְבֶּר",
-    ];
-
     private static string DateToWord(string word)
     {
         foreach (char sep in (ReadOnlySpan<char>)['-', '.', '/'])
         {
-            if (TryParseDateParts(word, sep, yearFirst: true, out int y, out int m, out int d))
-                return $"{NumToWord(d.ToString(CultureInfo.InvariantCulture))} בֵּ{Months[m]} {NumToWord(y.ToString(CultureInfo.InvariantCulture))}";
+            if (HebrewNumberExpander.TryParseDateParts(word, sep, yearFirst: true, out int y, out int m, out int d))
+                return $"{NumToWord(d.ToString(CultureInfo.InvariantCulture))} בֵּ{HebrewNumberExpander.GetMonthName(m, vocalized: true)} {NumToWord(y.ToString(CultureInfo.InvariantCulture))}";
         }
         foreach (char sep in (ReadOnlySpan<char>)['-', '.', '/'])
         {
-            if (TryParseDateParts(word, sep, yearFirst: false, out int y, out int m, out int d))
-                return $"{NumToWord(d.ToString(CultureInfo.InvariantCulture))} בֵּ{Months[m]} {NumToWord(y.ToString(CultureInfo.InvariantCulture))}";
+            if (HebrewNumberExpander.TryParseDateParts(word, sep, yearFirst: false, out int y, out int m, out int d))
+                return $"{NumToWord(d.ToString(CultureInfo.InvariantCulture))} בֵּ{HebrewNumberExpander.GetMonthName(m, vocalized: true)} {NumToWord(y.ToString(CultureInfo.InvariantCulture))}";
         }
         return word;
     }
 
-    private static bool TryParseDateParts(string word, char sep, bool yearFirst, out int year, out int month, out int day)
-    {
-        year = month = day = 0;
-        int first = word.IndexOf(sep);
-        if (first <= 0) return false;
-        int second = word.IndexOf(sep, first + 1);
-        if (second <= first + 1 || second >= word.Length - 1) return false;
-        if (word.IndexOf(sep, second + 1) >= 0) return false;
-
-        ReadOnlySpan<char> p0 = word.AsSpan(0, first);
-        ReadOnlySpan<char> p1 = word.AsSpan(first + 1, second - first - 1);
-        ReadOnlySpan<char> p2 = word.AsSpan(second + 1);
-
-        if (!IsAsciiDigits(p0) || !IsAsciiDigits(p1) || !IsAsciiDigits(p2))
-            return false;
-
-        ReadOnlySpan<char> ySpan = yearFirst ? p0 : p2;
-        ReadOnlySpan<char> mSpan = p1;
-        ReadOnlySpan<char> dSpan = yearFirst ? p2 : p0;
-
-        // Python strptime("%Y") requires 4 digits (or 1..4 on Linux); specifically on glibc/Python %Y accepts 1..4 digits,
-        // %m and %d accept 1..2 digits.
-        if (ySpan.Length is < 1 or > 4 || mSpan.Length is < 1 or > 2 || dSpan.Length is < 1 or > 2)
-            return false;
-
-        if (!int.TryParse(ySpan, NumberStyles.None, CultureInfo.InvariantCulture, out year)
-            || !int.TryParse(mSpan, NumberStyles.None, CultureInfo.InvariantCulture, out month)
-            || !int.TryParse(dSpan, NumberStyles.None, CultureInfo.InvariantCulture, out day))
-            return false;
-
-        if (year < 1 || year > 9999 || month < 1 || month > 12)
-            return false;
-
-        return day >= 1 && day <= DateTime.DaysInMonth(year, month);
-    }
-
-    private static bool IsAsciiDigits(ReadOnlySpan<char> span)
-    {
-        if (span.IsEmpty) return false;
-        foreach (char c in span)
-            if (c < '0' || c > '9') return false;
-        return true;
-    }
-
     // ---------------------------------------------------------- time expander
 
-    private static readonly string[] TimeHours =
-    [
-        "אֶפֶס", "אַחַת", "שְׁנַיִם", "שָׁלוֹשׁ", "אַ֫רְבַּע", "חָמֵשׁ",
-        "שֵׁשׁ", "שֶׁ֫בַע", "שְׁמ֫וֹנֵה", "תֵּ֫שַׁע", "עֵ֫שֵׂר", "אַחַת עֶשְׂרֵה", "שְׁתֵּים עֶשְׂרֵה",
-    ];
-
-    private static readonly string[] TimeTens = ["", "עֵשֵׂר", "עֶשְׂרִים", "שְׁלוֹשִׁים", "אַרְבָּעִים", "חֲמִשִּׁים"];
-
-    private static readonly string[] TimeTenToTwenty =
-    [
-        "עֵ֫שֵׂר", "אַחַת עֶשְׂרֵה", "שְׁתֵּים עֶשְׂרֵה", "שְׁלוֹשׁ עֶשְׂרֵה", "אַרְבַּע עֶשְׂרֵה",
-        "חֲמֵשׁ עֶשְׂרֵה", "שֵׁשׁ עֶשְׂרֵה", "שְׁבַע עֶשְׂרֵה", "שְׁמוֹנֶה עֶשְׂרֵה", "תְּשַׁע עֶשְׂרֵה",
-    ];
-
     private static string TimeToWord(string text) =>
-        TimeRx.Replace(text, static match =>
+        TimeRx().Replace(text, static match =>
         {
             if (match.Groups[3].Success)
             {
                 int h = int.Parse(match.Groups[3].Value, CultureInfo.InvariantCulture);
                 int m = int.Parse(match.Groups[4].Value, CultureInfo.InvariantCulture);
-                return ConvertTimeToWord(h, m);
+                return HebrewNumberExpander.ConvertVocalizedTimeToWord(h, m);
             }
 
             if (match.Groups[1].Success)
@@ -901,107 +916,16 @@ public static class PhonikudG2p
                 string period = match.Groups[2].Value.ToLowerInvariant();
                 if (period == "am" && h == 12) h = 0;
                 else if (period == "pm" && h != 12) h += 12;
-                return ConvertTimeToWord(h, 0);
+                return HebrewNumberExpander.ConvertVocalizedTimeToWord(h, 0);
             }
 
             return match.Value;
         });
 
-    private static string ConvertTimeToWord(int h, int m)
-    {
-        if (h == 0) h = 12;
-        else if (h > 12) h -= 12;
-
-        // Bounds match Python indexing into TimeHours/TimeTens (throws on out-of-range, caught by ExpandText).
-        string hourWord = TimeHours[h];
-
-        if (m == 0)
-            return hourWord;
-
-        if (m >= 1 && m <= 9)
-        {
-            string minuteWord = m == 2 ? "שְׁתֵּי" : TimeHours[m];
-            return $"{hourWord} וֵ{minuteWord} דַּקּוֹת";
-        }
-
-        if (m >= 10 && m <= 19)
-            return $"{hourWord} וֵ{TimeTenToTwenty[m - 10]} דַּקּוֹת";
-
-        string tensPart = $"וֵ{TimeTens[m / 10]}";
-        string unitsPart = m % 10 != 0 ? $"וֵ{TimeHours[m % 10]}" : "";
-        return $"{hourWord} {tensPart} {unitsPart} דַּקּוֹת".Trim();
-    }
-
     // -------------------------------------------------------- numbers expander
 
-    private static readonly Dictionary<string, string> NumberNames = new(StringComparer.Ordinal)
-    {
-        // ZERO
-        ["אפס"] = "אֶ֫פֶס",
-        // ONES
-        ["אחת"] = "אַחַת", ["אחד"] = "אֶחָד", ["ראשונה"] = "רִאשׁוֹנָה", ["ראשון"] = "רִאשׁוֹן",
-        ["ראשונות"] = "רִאשׁוֹנוֹת", ["ראשונים"] = "רִאשׁוֹנִים",
-        ["שתיים"] = "שְׁתַּ֫יִם", ["שניים"] = "שְׁנַ֫יִם", ["שתי"] = "שְׁתֵּי", ["שני"] = "שְׁנֵי",
-        ["שנייה"] = "שְׁנִיָּה", ["שניות"] = "שְׁנִיּוֹת",
-        ["שלוש"] = "שָׁלוֹשׁ", ["שלושה"] = "שְׁלוֹשָׁה", ["שלושת"] = "שְׁל֫וֹשֶׁת",
-        ["שלישית"] = "שְׁלִישִׁית", ["שלישי"] = "שְׁלִישִׁי", ["שלישיות"] = "שְׁלִישִׁיּוֹת", ["שלישיים"] = "שְׁלִישִׁיִּים",
-        ["ארבע"] = "אַ֫רְבַּע", ["ארבעה"] = "אַרְבַּעָה", ["ארבעת"] = "אַרְבַּ֫עַת",
-        ["רביעית"] = "רֵבִיעִית", ["רביעי"] = "רֵבִיעִי", ["רביעיות"] = "רֵבִיעִיוֹת", ["רביעיים"] = "רֵבִיעִיִּים",
-        ["חמש"] = "חָמֵשׁ", ["חמישה"] = "חֲמִשָּׁה", ["חמשת"] = "חֲמֵ֫שֶׁת",
-        ["חמישית"] = "חֲמִישִּׁית", ["חמישי"] = "חֲמִישִּׁי", ["חמישיות"] = "חֲמִישִּׁיוֹת", ["חמישיים"] = "חֲמִישִּׁיִּים",
-        ["שש"] = "שֵׁשׁ", ["שישה"] = "שִׁשָּׁה", ["ששת"] = "שֵׁ֫שֶׁת",
-        ["שישית"] = "שִׁשִּׁית", ["שישי"] = "שִׁשִּׁי", ["שישיות"] = "שִׁשִּׁיוֹת", ["שישיים"] = "שִׁשִּׁיִּים",
-        ["שבע"] = "שֶׁ֫בַע", ["שבעה"] = "שִׁבְעָה", ["שבעת"] = "שִׁבְעַת",
-        ["שביעית"] = "שְׁבִיעִית", ["שביעי"] = "שְׁבִיעִי", ["שביעיות"] = "שְׁבִיעִיוֹת", ["שביעיים"] = "שְׁבִיעִיִּים",
-        ["שמונה"] = "שְׁמ֫וֹנֶה", ["שמונת"] = "שְׁמוֹנַת",
-        ["שמינית"] = "שְׁמִינִית", ["שמיני"] = "שְׁמִינִי", ["שמיניות"] = "שְׁמִינִיוֹת", ["שמיניים"] = "שְׁמִינִיִּים",
-        ["תשע"] = "תֵּשַׁע", ["תשעה"] = "תִּשְׁעָה", ["תשעת"] = "תִּשְׁעַת",
-        ["תשיעית"] = "תְּשִׁיעִית", ["תשיעי"] = "תְּשִׁיעִי", ["תשיעיות"] = "תְּשִׁיעִיּוֹת", ["תשיעיים"] = "תְּשִׁיעִיִּים",
-        // TENS
-        ["עשר"] = "עֶ֫שֶׂר", ["עשרה"] = "עֶשְׂרֵה", ["עשרת"] = "עֲשֶׂ֫רֶת",
-        ["עשירית"] = "עֲשִׂירִית", ["עשירי"] = "עֲשִׂירִי", ["עשיריות"] = "עֲשִׂירִיּוֹת", ["עשיריים"] = "עֲשִׂירִיִּים",
-        ["שתים עשרה"] = "שְׁתֵּ֫ים עֶשְׂרֵה", ["שנים עשר"] = "שְׁנֵים עָשָׂר",
-        // TWENTIES
-        ["עשרים"] = "עֶשְׂרִ֫ים", ["שלושים"] = "שְׁלוֹשִׁים", ["ארבעים"] = "אַרְבָּעִים",
-        ["חמישים"] = "חֲמִשִּׁים", ["שישים"] = "שִׁשִּׁים", ["שבעים"] = "שִׁבְעִים",
-        ["שמונים"] = "שְׁמוֹנִים", ["תשעים"] = "תִּשְׁעִים",
-        // HUNDREDS
-        ["מאה"] = "מֵ֫אָה", ["מאת"] = "מֵאַת", ["מאתיים"] = "מָאתַ֫יִם", ["מאות"] = "מֵאוֹת",
-        // THOUSANDS
-        ["אלף"] = "אֶ֫לֶף", ["אלפיים"] = "אַלְפַּ֫יִם", ["אלפים"] = "אֲלָפִים", ["אלפי"] = "אַלְפִּי",
-        // LARGE
-        ["מיליון"] = "מִילְיוֹן", ["מיליוני"] = "מִילְיוֹנִי",
-        ["מיליארד"] = "מִילְיַארְד", ["מיליארדי"] = "מִילְיַ֫ארְדִּי",
-        ["טריליון"] = "טְרִילְיוֹן", ["טריליוני"] = "טְרִילְיוֹנִי",
-        ["קוודריליון"] = "קוֹוַדְרִילְיוֹן", ["קוודריליוני"] = "קוֹוַדְרִילְיוֹנִי",
-        ["קווינטיליון"] = "קוִוִּנְטִילְיוֹן", ["קווינטיליוני"] = "קוִוִּנְטִילְיוֹנִי",
-        ["סקסטיליון"] = "סְקֶסְטִילְיוֹן", ["סקסטיליוני"] = "סְקֶסְטִילְיוֹנִי",
-        ["ספטיליון"] = "סְפֶּטִילְיוֹן", ["ספטיליוני"] = "סְפֶּטִילְיוֹנִי",
-        ["אוקטיליון"] = "אוֹקְטִילְיוֹן", ["אוקטיליוני"] = "אוֹקְטִילְיוֹנִי",
-        ["נוניליון"] = "נוּנִילְיוֹן", ["נוניליוני"] = "נוּנִילְיוֹנִי",
-        ["דסיליון"] = "דֶּסִילְיוֹן", ["דסיליוני"] = "דֶּסִילְיוֹנִי",
-        ["אונדסיליון"] = "אוּנְדְסִילְיוֹן", ["אונדסיליוני"] = "אוּנְדְסִילְיוֹנִי",
-        ["דואודסיליון"] = "דוּאודְסִילְיוֹן", ["דואודסיליוני"] = "דוּאודְסִילְיוֹנִי",
-        ["טרדסיליון"] = "טֶרְדְסִילְיוֹן", ["טרדסיליוני"] = "טֶרְדְסִילְיוֹנִי",
-        ["קווטואורדסיליון"] = "קוּוטְוָאורְדְסִילְיוֹן", ["קווטואורדסיליוני"] = "קוּוטְוָאורְדְסִילְיוֹנִי",
-        ["קווינדסיליון"] = "קוִוִּנְדְסִילְיוֹן", ["קווינדסיליוני"] = "קוִוִּנְדְסִילְיוֹנִי",
-        ["סקסדסיליון"] = "סֶקְסְדְסִילְיוֹן", ["סקסדסיליוני"] = "סֶקְסְדְסִילְיוֹנִי",
-        ["ספטנדסיליון"] = "סְפֶּטַנְדְסִילְיוֹן", ["ספטנדסיליוני"] = "סְפֶּטַנְדְסִילְיוֹנִי",
-        ["אוקטודסיליון"] = "אוֹקְטוֹדְסִילְיוֹן", ["אוקטודסיליוני"] = "אוֹקְטוֹדְסִילְיוֹנִי",
-        ["נובמדסיליון"] = "נוֹבְמַדְסִילְיוֹן", ["נובמדסיליוני"] = "נוֹבְמַדְסִילְיוֹנִי",
-        ["ויגינטיליון"] = "וִיגִּינְטִילְיוֹן", ["ויגינטיליוני"] = "וִיגִּינְטִילְיוֹנִי",
-        // LETTERS
-        ["ו"] = "וֵ", ["ה"] = "הַ",
-        // CURRENCY
-        ["שקל"] = "שֵׁ֫קֶל", ["שקלים"] = "שְׁקָלִים", ["אגורה"] = "אֲגוֹרָה", ["אגורות"] = "אֲגוֹרוֹת",
-        ["אירו"] = "אֵ֫ירוֹ", ["סנט"] = "סֵנְט", ["סנטים"] = "סֵ֫נְטִים",
-        ["דולר"] = "ד֫וֹלָר", ["דולרים"] = "דוֹלָ֫רִים",
-        // POINTS
-        ["מינוס"] = "מִ֫ינּוּס", ["נקודה"] = "נְֽקֻדָּה",
-    };
-
     private static string NumToWord(string maybeNumber) =>
-        NumberInWordRx.Replace(maybeNumber, static match =>
+        NumberInWordRx().Replace(maybeNumber, static match =>
         {
             string num = match.Value;
             string prefix = "";
@@ -1018,229 +942,7 @@ public static class PhonikudG2p
                 num = num[..^1];
             }
 
-            string words = SpellHebrewNumber(num);
-            string withDiacritics = AddNumberDiacritics(words);
+            string withDiacritics = HebrewNumberExpander.SpellVocalizedNumberWithDiacritics(num);
             return $"{prefix.Trim()} {withDiacritics.Trim()} {suffix.Trim()}".Trim();
         });
-
-    private static string AddNumberDiacritics(string words)
-    {
-        string[] parts = words.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-        for (int i = 0; i < parts.Length; i++)
-        {
-            string w = parts[i];
-            if (NumberNames.TryGetValue(w, out string? direct))
-            {
-                parts[i] = direct;
-            }
-            else if (w.Length > 1
-                     && NumberNames.TryGetValue(w[1..], out string? tail)
-                     && NumberNames.TryGetValue(w[..1], out string? head))
-            {
-                parts[i] = head + tail;
-            }
-        }
-        return string.Join(' ', parts);
-    }
-
-    // ----------------------------- Clean-room MIT Modern Hebrew number speller
-
-    private static readonly string[] FeminineUnits =
-        ["", "אחת", "שתיים", "שלוש", "ארבע", "חמש", "שש", "שבע", "שמונה", "תשע"];
-
-    private static readonly string[] MasculineUnits =
-        ["", "אחד", "שניים", "שלושה", "ארבעה", "חמישה", "שישה", "שבעה", "שמונה", "תשעה"];
-
-    private static readonly string[] MasculineConstructUnits =
-        ["", "אחד", "שני", "שלושת", "ארבעת", "חמשת", "ששת", "שבעת", "שמונת", "תשעת", "עשרת"];
-
-    private static readonly string[] TensNames =
-        ["", "", "עשרים", "שלושים", "ארבעים", "חמישים", "שישים", "שבעים", "שמונים", "תשעים"];
-
-    private static readonly string[] LargeScaleNames =
-    [
-        "מיליון", "מיליארד", "טריליון", "קוודריליון", "קווינטיליון",
-        "סקסטיליון", "ספטיליון", "אוקטיליון", "נוניליון", "דסיליון",
-        "אונדסיליון", "דואודסיליון", "טרדסיליון", "קווטואורדסיליון", "קווינדסיליון",
-        "סקסדסיליון", "ספטנדסיליון", "אוקטודסיליון", "נובמדסיליון", "ויגינטיליון",
-    ];
-
-    private static readonly BigInteger MaxHebrewNumber = BigInteger.Pow(10, 66);
-
-    private static string SpellHebrewNumber(string raw)
-    {
-        if (string.IsNullOrEmpty(raw) || raw.Contains(','))
-            throw new FormatException($"Invalid Hebrew numeric literal: {raw}");
-
-        bool negative = raw.StartsWith('-');
-        ReadOnlySpan<char> body = negative ? raw.AsSpan(1) : raw.AsSpan();
-
-        int dot = body.IndexOf('.');
-        if (dot >= 0)
-        {
-            ReadOnlySpan<char> wholeSpan = body[..dot];
-            ReadOnlySpan<char> fracSpan = body[(dot + 1)..];
-            if (!IsAsciiDigits(wholeSpan) || !IsAsciiDigits(fracSpan))
-                throw new FormatException($"Invalid decimal literal: {raw}");
-
-            BigInteger whole = BigInteger.Parse(wholeSpan, CultureInfo.InvariantCulture);
-            if (whole >= MaxHebrewNumber)
-                throw new OverflowException($"Number out of range: {raw}");
-
-            ReadOnlySpan<char> trimmedFrac = fracSpan.TrimEnd('0');
-            if (trimmedFrac.IsEmpty)
-            {
-                string intSpelled = SpellHebrewInteger(whole);
-                return negative && whole > 0 ? "מינוס " + intSpelled : intSpelled;
-            }
-
-            var sb = new StringBuilder(64);
-            if (negative) sb.Append("מינוס ");
-            sb.Append(SpellHebrewInteger(whole));
-            sb.Append(" נקודה");
-            foreach (char d in trimmedFrac)
-            {
-                sb.Append(' ');
-                sb.Append(d == '0' ? "אפס" : FeminineUnits[d - '0']);
-            }
-            return sb.ToString();
-        }
-
-        if (!IsAsciiDigits(body))
-            throw new FormatException($"Invalid integer literal: {raw}");
-
-        BigInteger value = BigInteger.Parse(body, CultureInfo.InvariantCulture);
-        if (value >= MaxHebrewNumber)
-            throw new OverflowException($"Number out of range: {raw}");
-
-        string spelled = SpellHebrewInteger(value);
-        return negative && value > 0 ? "מינוס " + spelled : spelled;
-    }
-
-    private static string SpellHebrewInteger(BigInteger value)
-    {
-        if (value.IsZero) return "אפס";
-
-        string digits = value.ToString(CultureInfo.InvariantCulture);
-        int groupCount = (digits.Length + 2) / 3;
-        var tokens = new List<string>(groupCount * 3);
-        var triadTokens = new List<string>(4);
-        int nonZeroTriads = 0;
-        bool lastTriadHadConjunction = false;
-
-        int pos = 0;
-        int firstLen = digits.Length % 3;
-        if (firstLen == 0) firstLen = 3;
-
-        for (int g = 0; g < groupCount; g++)
-        {
-            int len = g == 0 ? firstLen : 3;
-            int triad = int.Parse(digits.AsSpan(pos, len), CultureInfo.InvariantCulture);
-            pos += len;
-            if (triad == 0) continue;
-
-            triadTokens.Clear();
-            int scaleIndex = groupCount - 1 - g;
-            AppendTriad(triadTokens, triad, scaleIndex);
-
-            // Within a multi-part triad (e.g. 21, 105, 125, 21000), Modern Hebrew attaches
-            // the conjunction ("ו") to the final component of that triad.
-            bool triadHasConjunction = triadTokens.Count > 1;
-            if (triadHasConjunction)
-                triadTokens[^1] = "ו" + triadTokens[^1];
-
-            tokens.AddRange(triadTokens);
-            nonZeroTriads++;
-            lastTriadHadConjunction = triadHasConjunction;
-        }
-
-        // Across multiple non-zero triads (e.g. 1,001 or 1,001,001 or 1,020,500), attach
-        // "ו" ONLY to the final triad when it did not already receive an internal conjunction,
-        // never to intermediate single-component triads ("מיליון אלף ואחת").
-        if (nonZeroTriads > 1 && !lastTriadHadConjunction && tokens.Count > 1)
-            tokens[^1] = "ו" + tokens[^1];
-
-        return string.Join(' ', tokens);
-    }
-
-    private static void AppendTriad(List<string> tokens, int triad, int scaleIndex)
-    {
-        if (scaleIndex == 0)
-        {
-            AppendUnderThousand(tokens, triad, masculine: false);
-            return;
-        }
-
-        if (scaleIndex == 1)
-        {
-            if (triad == 1)
-                tokens.Add("אלף");
-            else if (triad == 2)
-                tokens.Add("אלפיים");
-            else if (triad <= 10)
-                tokens.Add(MasculineConstructUnits[triad] + " אלפים");
-            else
-            {
-                AppendUnderThousand(tokens, triad, masculine: true);
-                tokens[^1] += " אלף";
-            }
-            return;
-        }
-
-        string scale = LargeScaleNames[scaleIndex - 2];
-        if (triad == 1)
-            tokens.Add(scale);
-        else if (triad == 2)
-            tokens.Add("שני " + scale);
-        else if (triad <= 9)
-            tokens.Add(MasculineUnits[triad] + " " + scale);
-        else if (triad == 10)
-            tokens.Add("עשרה " + scale);
-        else
-        {
-            AppendUnderThousand(tokens, triad, masculine: true);
-            tokens[^1] += " " + scale;
-        }
-    }
-
-    private static void AppendUnderThousand(List<string> tokens, int n, bool masculine)
-    {
-        int hundreds = n / 100;
-        int rem = n % 100;
-
-        if (hundreds == 1)
-            tokens.Add("מאה");
-        else if (hundreds == 2)
-            tokens.Add("מאתיים");
-        else if (hundreds >= 3)
-            tokens.Add(FeminineUnits[hundreds] + " מאות");
-
-        if (rem == 0) return;
-
-        string[] units = masculine ? MasculineUnits : FeminineUnits;
-        if (rem <= 9)
-        {
-            tokens.Add(units[rem]);
-        }
-        else if (rem == 10)
-        {
-            tokens.Add(masculine ? "עשרה" : "עשר");
-        }
-        else if (rem == 12)
-        {
-            tokens.Add(masculine ? "שנים עשר" : "שתים עשרה");
-        }
-        else if (rem < 20)
-        {
-            tokens.Add(units[rem - 10] + (masculine ? " עשר" : " עשרה"));
-        }
-        else
-        {
-            int tens = rem / 10;
-            int ones = rem % 10;
-            tokens.Add(TensNames[tens]);
-            if (ones > 0)
-                tokens.Add(units[ones]);
-        }
-    }
 }

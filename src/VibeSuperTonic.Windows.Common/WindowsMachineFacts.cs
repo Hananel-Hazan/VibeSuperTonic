@@ -86,7 +86,43 @@ public static class WindowsMachineFacts
         return name;
     }
 
+    private const long PowerStateCacheTtlMs = 3_000;
+    private static readonly object _powerGate = new();
+    private static string? _cachedPowerState;
+    private static long _cachedPowerTicks;
+
     public static string PowerState()
+    {
+        if (Environment.GetEnvironmentVariable("VST_POWER") is { Length: > 0 } forced)
+            return forced.Trim().ToLowerInvariant();
+
+        long now = Environment.TickCount64;
+        lock (_powerGate)
+        {
+            if (_cachedPowerState is not null && (now - _cachedPowerTicks) < PowerStateCacheTtlMs)
+                return _cachedPowerState;
+        }
+
+        string state = ReadPowerStateFromOs();
+        now = Environment.TickCount64;
+        lock (_powerGate)
+        {
+            _cachedPowerState = state;
+            _cachedPowerTicks = now;
+        }
+        return state;
+    }
+
+    internal static void ClearPowerStateCacheForTest()
+    {
+        lock (_powerGate)
+        {
+            _cachedPowerState = null;
+            _cachedPowerTicks = 0;
+        }
+    }
+
+    private static string ReadPowerStateFromOs()
     {
         try
         {

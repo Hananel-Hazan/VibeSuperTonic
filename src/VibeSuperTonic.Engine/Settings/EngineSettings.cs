@@ -225,6 +225,7 @@ internal partial class EngineSettingsJsonContext : JsonSerializerContext { }
 
 internal static class EngineSettingsCache
 {
+    internal const string SettingsOverrideEnvVar = "VST_SETTINGS_OVERRIDE";
     private const string LegacyRegRoot = @"SOFTWARE\VibeSuperTonic\Settings";
     private const string DefaultSub    = "Default";
     private const string PerVoiceSub   = "PerVoice";
@@ -232,22 +233,65 @@ internal static class EngineSettingsCache
     private sealed record CachedState(
         string Path,
         long MtimeTicks,
+        long Length,
         bool LoadedFromFile,
         EngineSettings Settings);
 
     private static readonly object _gate = new();
     private static CachedState? _state;
 
+    internal static string ResolveSettingsPath()
+    {
+        string? overridePath = Environment.GetEnvironmentVariable(SettingsOverrideEnvVar);
+        if (!string.IsNullOrWhiteSpace(overridePath))
+        {
+            string trimmed = overridePath.Trim();
+            try
+            {
+                if (File.Exists(trimmed))
+                    return Path.GetFullPath(trimmed);
+            }
+            catch
+            {
+                if (File.Exists(trimmed))
+                    return trimmed;
+            }
+        }
+        return DataPaths.SettingsFilePath;
+    }
+
+    internal static void ClearCacheForTest()
+    {
+        lock (_gate)
+        {
+            Volatile.Write(ref _state, null);
+        }
+    }
+
     public static EngineSettings Resolve()
     {
-        string path = DataPaths.SettingsFilePath;
-        long mtimeTicks;
-        try { mtimeTicks = File.Exists(path) ? File.GetLastWriteTimeUtc(path).Ticks : DateTime.MinValue.Ticks; }
-        catch { mtimeTicks = DateTime.MinValue.Ticks; }
+        string path = ResolveSettingsPath();
+        long mtimeTicks = DateTime.MinValue.Ticks;
+        long length = -1;
+        try
+        {
+            var info = new FileInfo(path);
+            if (info.Exists)
+            {
+                mtimeTicks = info.LastWriteTimeUtc.Ticks;
+                length = info.Length;
+            }
+        }
+        catch
+        {
+            mtimeTicks = DateTime.MinValue.Ticks;
+            length = -1;
+        }
 
         var snap = Volatile.Read(ref _state);
         if (snap is not null
             && snap.MtimeTicks == mtimeTicks
+            && snap.Length == length
             && string.Equals(snap.Path, path, StringComparison.OrdinalIgnoreCase))
             return snap.Settings;
 
@@ -256,6 +300,7 @@ internal static class EngineSettingsCache
             snap = _state;
             if (snap is not null
                 && snap.MtimeTicks == mtimeTicks
+                && snap.Length == length
                 && string.Equals(snap.Path, path, StringComparison.OrdinalIgnoreCase))
                 return snap.Settings;
 
@@ -266,20 +311,20 @@ internal static class EngineSettingsCache
                 {
                     if (snap is not null) return snap.Settings;
                     var fallback = ReadFromLegacyRegistry();
-                    Volatile.Write(ref _state, new CachedState(path, DateTime.MinValue.Ticks, false, fallback));
+                    Volatile.Write(ref _state, new CachedState(path, DateTime.MinValue.Ticks, -1, false, fallback));
                     return fallback;
                 }
                 if (snap is { LoadedFromFile: true }
                     && string.Equals(snap.Path, path, StringComparison.OrdinalIgnoreCase))
                 {
-                    var kept = snap with { MtimeTicks = mtimeTicks };
+                    var kept = snap with { MtimeTicks = mtimeTicks, Length = length };
                     Volatile.Write(ref _state, kept);
                     return kept.Settings;
                 }
             }
 
             var resolved = loaded ?? ReadFromLegacyRegistry();
-            var next = new CachedState(path, mtimeTicks, loaded is not null, resolved);
+            var next = new CachedState(path, mtimeTicks, length, loaded is not null, resolved);
             Volatile.Write(ref _state, next);
             return resolved;
         }

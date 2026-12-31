@@ -59,10 +59,16 @@ public sealed partial class DaemonServer : IDisposable
     /// </summary>
     private readonly object _configGate = new();
     private bool _utteranceStarted;
+    private long _utteranceEpoch;
+    private long _loadingEpoch;
+    private string? _loadingSlot;
+    private string? _loadingText;
     private string? _activeVoice;
     private string? _activeLanguage;
     private string? _pendingVoice;
     private string? _pendingLanguage;
+
+    internal long UtteranceEpoch => Volatile.Read(ref _utteranceEpoch);
 
     /// <summary>
     /// The hotkey speed step (<see cref="RequestVerb.Rate"/>, review item 92),
@@ -241,17 +247,17 @@ public sealed partial class DaemonServer : IDisposable
     {
         try
         {
-            lock (_utteranceGate)
+            if (Volatile.Read(ref _utteranceStarted) || _session.State != SpeechState.Idle) return;
+            if (_engines is { } engines)
             {
-                if (_utteranceStarted || _session.State != SpeechState.Idle) return;
-                if (_engines is { } engines)
-                {
-                    string startupVoice;
-                    lock (_configGate)
-                        startupVoice = EngineRegistry.StartupVoice(NonBlank(_options.VoiceOverride), _config);
-                    if (engines.SelectAtStartup(startupVoice) is { Error: { } engineError })
-                        Log($"engine: {engineError}");
-                }
+                string startupVoice;
+                lock (_configGate)
+                    startupVoice = EngineRegistry.StartupVoice(NonBlank(_options.VoiceOverride), _config);
+                if (Volatile.Read(ref _utteranceStarted) || _session.State != SpeechState.Idle) return;
+                if (engines.SelectAtStartup(
+                        startupVoice,
+                        () => Volatile.Read(ref _utteranceStarted) || _session.State != SpeechState.Idle) is { Error: { } engineError })
+                    Log($"engine: {engineError}");
             }
         }
         catch (Exception ex)
@@ -275,11 +281,18 @@ public sealed partial class DaemonServer : IDisposable
     /// <summary>Set right before shutdown when an AppImage self-update wants to relaunch the new daemon.</summary>
     public string? PendingRestartAppImage { get; private set; }
 
-    /// <summary>True when the daemon is speaking, installing a voice, or benchmarking.</summary>
-    public bool IsBusyForUpdate =>
-        _session.State != SpeechState.Idle
-        || Volatile.Read(ref _installing) != 0
-        || Volatile.Read(ref _benchmarking) != 0;
+    /// <summary>True when the daemon is speaking, loading a cold slot, installing a voice, or benchmarking.</summary>
+    public bool IsBusyForUpdate
+    {
+        get
+        {
+            if (_session.State != SpeechState.Idle
+                || Volatile.Read(ref _installing) != 0
+                || Volatile.Read(ref _benchmarking) != 0)
+                return true;
+            lock (_gateLock) return _loadingSlot is not null;
+        }
+    }
 
     /// <summary>Current in-memory hotkey speed factor (1.0 when at step 0).</summary>
     internal double CurrentRateScale
@@ -544,6 +557,8 @@ public sealed partial class DaemonServer : IDisposable
     /// </summary>
     private void RequestShutdown()
     {
+        Interlocked.Increment(ref _utteranceEpoch);
+        lock (_gateLock) ClearLoadingLocked();
         try { _stopping?.Cancel(); }
         catch (ObjectDisposedException) { /* already on the way out */ }
     }
@@ -720,8 +735,8 @@ public sealed partial class DaemonServer : IDisposable
                 if (request.Verb == RequestVerb.Render)
                 {
                     // The third multi-reply verb. Same contract: replies until
-                    // one carries Audio.Final, and the writer belongs to it for
-                    // the duration.
+                    // one carries Audio.Final (or binaryAudio frames end with FinalJson),
+                    // and the writer/stream belongs to it for the duration.
                     //
                     // A render comes from the Speech Dispatcher module, so the screen
                     // reader is on this voice again: the note saying otherwise goes.
@@ -730,7 +745,11 @@ public sealed partial class DaemonServer : IDisposable
                         try { File.Delete(note); Log("update: the screen reader is speaking through VibeSuperTonic again"); }
                         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
                     }
-                    await RenderAsync(writer, request, token);
+                    if (request.BinaryAudio == true)
+                        await writer.FlushAsync(token);
+                    await RenderAsync(writer, stream, request, token);
+                    if (request.BinaryAudio == true)
+                        break;
                     continue;
                 }
 
@@ -852,8 +871,11 @@ public sealed partial class DaemonServer : IDisposable
         // which ReadSelection turns into a stop, never has AutoCopy press Ctrl+C
         // first (review item 8). Null when idle: there is nothing to stop.
         if (_selection is WaylandSelectionSource wayland)
-            return wayland.Capture(display,
-                () => _session.State != SpeechState.Idle ? _session.CurrentText : null);
+            return wayland.Capture(display, () =>
+            {
+                if (_session.State != SpeechState.Idle) return _session.CurrentText;
+                lock (_gateLock) return _loadingSlot is not null ? _loadingText : null;
+            });
         return _selection.Capture(display);
     }
 
@@ -918,6 +940,8 @@ public sealed partial class DaemonServer : IDisposable
         }
 
         Log($"update: the user chose to update now; closing revision {own}");
+        Interlocked.Increment(ref _utteranceEpoch);
+        lock (_gateLock) ClearLoadingLocked();
         _session.Stop();
         OnSessionEvent(new SessionEvent { Kind = SessionEventKind.UpdateStarting });
         // A moment for the event to reach the window before the socket closes.
@@ -983,6 +1007,8 @@ public sealed partial class DaemonServer : IDisposable
 
     private async Task UpdateApplyAsync(StreamWriter writer, Request request, CancellationToken token)
     {
+        Interlocked.Increment(ref _utteranceEpoch);
+        lock (_gateLock) ClearLoadingLocked();
         RefreshConfig(force: false);
         if (UpdateService is not { } svc)
         {
@@ -1008,6 +1034,8 @@ public sealed partial class DaemonServer : IDisposable
     public void ScheduleAppImageRestart(string appImagePath)
     {
         PendingRestartAppImage = appImagePath;
+        Interlocked.Increment(ref _utteranceEpoch);
+        lock (_gateLock) ClearLoadingLocked();
         _session.Stop();
         OnSessionEvent(new SessionEvent { Kind = SessionEventKind.UpdateStarting });
         _ = Task.Delay(TimeSpan.FromMilliseconds(600))
@@ -1071,7 +1099,12 @@ public sealed partial class DaemonServer : IDisposable
                 return Seek(request);
 
             case RequestVerb.Stop:
-                lock (_gateLock) _gate.NoteState(SpeechState.Stopping);
+                Interlocked.Increment(ref _utteranceEpoch);
+                lock (_gateLock)
+                {
+                    ClearLoadingLocked();
+                    _gate.NoteState(SpeechState.Stopping);
+                }
                 _session.Stop();
                 return Response.Success();
 
@@ -1239,9 +1272,35 @@ public sealed partial class DaemonServer : IDisposable
     /// single most ordinary thing a user can do with two engines installed.
     /// </param>
     /// <returns>The options to speak with, or null when <paramref name="refusal"/> says why not.</returns>
-    private SynthesisOptions? PlanUtterance(
-        string? text, string? voice, string? language,
-        out Response? refusal, out string? note, out SpeechSessionOptions sessionOptions)
+    private sealed record PreparedUtterance(
+        long Epoch,
+        string Text,
+        bool StopFirst,
+        int StartOffset,
+        bool StartPaused,
+        ToggleAction? SuccessAction,
+        string? Notice,
+        string? RequestedVoice,
+        string? RequestedLanguage,
+        double RateScale,
+        HostConfig.UtterancePlan Plan,
+        SpeechSessionOptions BaseSessionOptions,
+        string EffectiveVoice,
+        bool MultiRun,
+        IReadOnlyList<HostConfig.ResolvedScriptRun>? InitialRuns);
+
+    private PreparedUtterance? ResolveUtterancePlanLocked(
+        long epoch,
+        string fullText,
+        string planSlice,
+        string? voice,
+        string? language,
+        bool stopFirst,
+        int startOffset,
+        bool startPaused,
+        ToggleAction? successAction,
+        string? notice,
+        out Response? refusal)
     {
         int rateSteps;
         lock (_gateLock) rateSteps = _rateSteps;
@@ -1263,10 +1322,10 @@ public sealed partial class DaemonServer : IDisposable
         {
             if (_config.Settings.AutoDetectLanguage
                 && requestedLanguage is null
-                && !string.IsNullOrEmpty(text))
+                && !string.IsNullOrEmpty(planSlice))
             {
                 initialRuns = _config.ResolveScriptRuns(
-                    text, requestedVoice, requestedLanguage, rateScale, out routeNotice);
+                    planSlice, requestedVoice, requestedLanguage, rateScale, out routeNotice);
                 if (!hasSupertonicOnnx)
                 {
                     foreach (var r in initialRuns)
@@ -1298,10 +1357,8 @@ public sealed partial class DaemonServer : IDisposable
                 }
             }
         }
-        note = Combine(routeNotice, plan.Note);
-        refusal = null;
-        sessionOptions = null!;
 
+        string? combinedNotice = Combine(notice, Combine(routeNotice, plan.Note));
         if (missingModels)
         {
             refusal = Refuse(
@@ -1310,44 +1367,34 @@ public sealed partial class DaemonServer : IDisposable
             return null;
         }
 
-        if (_engines is { } engines)
-        {
-            if (initialRuns is { Count: > 1 })
-            {
-                var checkedVoices = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var r in initialRuns)
-                {
-                    if (!checkedVoices.Add(r.Voice)) continue;
-                    if (engines.ValidateVoice(r.Voice) is { } runError)
-                    {
-                        refusal = Refuse(runError);
-                        return null;
-                    }
-                }
-            }
+        refusal = null;
+        return new PreparedUtterance(
+            Epoch: epoch,
+            Text: fullText,
+            StopFirst: stopFirst,
+            StartOffset: startOffset,
+            StartPaused: startPaused,
+            SuccessAction: successAction,
+            Notice: combinedNotice,
+            RequestedVoice: requestedVoice,
+            RequestedLanguage: requestedLanguage,
+            RateScale: rateScale,
+            Plan: plan,
+            BaseSessionOptions: baseSessionOptions,
+            EffectiveVoice: effectiveVoice,
+            MultiRun: multiRun,
+            InitialRuns: initialRuns);
+    }
 
-            var selection = engines.Select(effectiveVoice);
-
-            if (selection.NeedsIdle)
-            {
-                refusal = Refuse($"busy ({_session.State})");
-                return null;
-            }
-
-            if (selection.Error is { } error)
-            {
-                refusal = Refuse(error);
-                return null;
-            }
-
-            if (_sink is { } sink && sink.Retune(selection.SampleRate))
-                Log($"audio: re-tuned to {selection.SampleRate} Hz for {plan.Engine}");
-        }
-
+    private SpeechSessionOptions BuildSessionOptions(PreparedUtterance prep)
+    {
         Func<string, IReadOnlyList<SpeechUtteranceRun>>? planRuns = null;
-        if (multiRun)
+        if (prep.MultiRun)
         {
             bool useKnownRates = _engines is not null;
+            string? requestedVoice = prep.RequestedVoice;
+            string? requestedLanguage = prep.RequestedLanguage;
+            double rateScale = prep.RateScale;
             planRuns = activeSlice =>
             {
                 IReadOnlyList<HostConfig.ResolvedScriptRun> resolved;
@@ -1377,14 +1424,12 @@ public sealed partial class DaemonServer : IDisposable
             };
         }
 
-        sessionOptions = baseSessionOptions with
+        return prep.BaseSessionOptions with
         {
-            StretchFactor = plan.StretchFactor,
-            Language = requestedLanguage ?? baseSessionOptions.Language,
+            StretchFactor = prep.Plan.StretchFactor,
+            Language = prep.RequestedLanguage ?? prep.BaseSessionOptions.Language,
             PlanRuns = planRuns,
         };
-        _session.Options = sessionOptions;
-        return plan.Synthesis;
     }
 
     /// <summary>
@@ -1885,8 +1930,8 @@ public sealed partial class DaemonServer : IDisposable
 
         try
         {
+            snap.EngineRssMb = Math.Round(EngineRegistry.ProcessResidentMb(), 1);
             using var process = System.Diagnostics.Process.GetCurrentProcess();
-            snap.EngineRssMb = Math.Round(process.WorkingSet64 / (1024.0 * 1024.0), 1);
 
             // CPU share since the previous call, as the Windows writer does per
             // tick. The first call after start has no previous sample and reports
@@ -2020,28 +2065,52 @@ public sealed partial class DaemonServer : IDisposable
             // Only for a captured selection. An explicit `read <text>` is a
             // caller asking for something by name, and re-reading it is a
             // reasonable thing to have asked for.
-            if (_session.State != SpeechState.Idle &&
-                string.Equals(text, _session.CurrentText, StringComparison.Ordinal))
+            bool sameAsActiveOrLoading = false;
+            SpeechState currentState = _session.State;
+            if (currentState != SpeechState.Idle)
             {
-                lock (_gateLock) _gate.NoteState(SpeechState.Stopping);
-                Log($"press stops: already reading this selection ({text!.Length} chars, {_session.State})");
+                sameAsActiveOrLoading = string.Equals(text, _session.CurrentText, StringComparison.Ordinal);
+            }
+            else
+            {
+                lock (_gateLock)
+                {
+                    if (_loadingSlot is not null && string.Equals(text, _loadingText, StringComparison.Ordinal))
+                    {
+                        sameAsActiveOrLoading = true;
+                        currentState = SpeechState.Preparing;
+                    }
+                }
+            }
+            if (sameAsActiveOrLoading)
+            {
+                Interlocked.Increment(ref _utteranceEpoch);
+                lock (_gateLock)
+                {
+                    ClearLoadingLocked();
+                    _gate.NoteState(SpeechState.Stopping);
+                }
+                Log($"press stops: already reading this selection ({text!.Length} chars, {currentState})");
                 _session.Stop();
                 return Response.Success(ToggleAction.Stop);
             }
         }
 
         bool configReloaded;
-        Response reply;
+        PreparedUtterance? prep;
+        Response? earlyReply;
         lock (_utteranceGate)
         {
-            reply = LaunchUtteranceLocked(
+            prep = LaunchUtterancePrepareLocked(
                 text!, request, notice,
                 stopFirst: true, startOffset: 0, startPaused: false,
                 successAction: ToggleAction.Speak,
+                checkIdleBeforeReserve: false,
+                out earlyReply,
                 out configReloaded);
         }
         if (configReloaded) ConfigReloaded?.Invoke();
-        return reply;
+        return prep is not null ? FinishUtteranceLaunch(prep) : earlyReply!;
     }
 
     /// <summary>
@@ -2060,16 +2129,18 @@ public sealed partial class DaemonServer : IDisposable
     private Response Seek(Request request)
     {
         bool configReloaded = false;
-        Response reply;
+        PreparedUtterance? prep;
+        Response? earlyReply;
         lock (_utteranceGate)
         {
-            reply = SeekLocked(request, out configReloaded);
+            prep = SeekPrepareLocked(request, out earlyReply, out configReloaded);
         }
         if (configReloaded) ConfigReloaded?.Invoke();
-        return reply;
+        return prep is not null ? FinishUtteranceLaunch(prep) : earlyReply!;
     }
 
-    private Response SeekLocked(Request request, out bool configReloaded)
+    private PreparedUtterance? SeekPrepareLocked(
+        Request request, out Response? earlyReply, out bool configReloaded)
     {
         configReloaded = false;
         {
@@ -2103,7 +2174,10 @@ public sealed partial class DaemonServer : IDisposable
                 // being heard" mean nothing.
                 text = currentText ?? lastText;
                 if (string.IsNullOrEmpty(text))
-                    return Response.Fail("nothing has been read yet, so there is no sentence to skip to");
+                {
+                    earlyReply = Response.Fail("nothing has been read yet, so there is no sentence to skip to");
+                    return null;
+                }
                 if (SentenceTarget(
                         text,
                         idle ? null : position,
@@ -2111,24 +2185,40 @@ public sealed partial class DaemonServer : IDisposable
                         skip) is not int target)
                 {
                     if (SentenceStarts(text).Count == 0)
-                        return Response.Fail("no sentences in this text");
-                    return Response.Fail(skip > 0 ? "there is no sentence after this one" : "the reading has finished");
+                    {
+                        earlyReply = Response.Fail("no sentences in this text");
+                        return null;
+                    }
+                    earlyReply = Response.Fail(skip > 0 ? "there is no sentence after this one" : "the reading has finished");
+                    return null;
                 }
                 offset = target;
             }
             else
             {
                 if (request.Offset is not int at)
-                    return Response.Fail("seek needs an offset");
+                {
+                    earlyReply = Response.Fail("seek needs an offset");
+                    return null;
+                }
                 if (at < 0)
-                    return Response.Fail("offset cannot be negative");
+                {
+                    earlyReply = Response.Fail("offset cannot be negative");
+                    return null;
+                }
                 if (string.IsNullOrEmpty(text))
-                    return Response.Fail("nothing has been read yet, so there is nothing to seek in");
+                {
+                    earlyReply = Response.Fail("nothing has been read yet, so there is nothing to seek in");
+                    return null;
+                }
                 offset = at;
             }
 
             if (offset >= text.Length)
-                return Response.Fail($"offset {offset} is past the end of {text.Length} characters");
+            {
+                earlyReply = Response.Fail($"offset {offset} is past the end of {text.Length} characters");
+                return null;
+            }
 
             var effective = request;
             if (!idle && (request.Sentences is not null || request.Text is null) && NonBlank(request.Voice) is null)
@@ -2144,12 +2234,13 @@ public sealed partial class DaemonServer : IDisposable
             }
 
             int start = BoundaryPlanner.SnapToWordStart(text, offset);
-            var reply = LaunchUtteranceLocked(
+            return LaunchUtterancePrepareLocked(
                 text, effective, notice: null,
                 stopFirst: true, startOffset: start, startPaused: false,
                 successAction: ToggleAction.Speak,
+                checkIdleBeforeReserve: false,
+                out earlyReply,
                 out configReloaded);
-            return reply;
         }
     }
 
@@ -2274,7 +2365,8 @@ public sealed partial class DaemonServer : IDisposable
             PlayEarcon(delta > 0 ? EarconKind.RateUp : EarconKind.RateDown);
 
         bool configReloaded = false;
-        Response result;
+        PreparedUtterance? prep;
+        Response? earlyReply;
         lock (_utteranceGate)
         {
             SpeechState state;
@@ -2301,17 +2393,18 @@ public sealed partial class DaemonServer : IDisposable
             }
 
             int start = BoundaryPlanner.SnapToWordStart(text, offset);
-            var restarted = LaunchUtteranceLocked(
+            prep = LaunchUtterancePrepareLocked(
                 text,
                 new Request { Verb = RequestVerb.Seek, Voice = voice, Language = language },
                 notice: notice,
                 stopFirst: true, startOffset: start, startPaused: keepPaused,
                 successAction: null,
+                checkIdleBeforeReserve: false,
+                out earlyReply,
                 out configReloaded);
-            result = restarted;
         }
         if (configReloaded) ConfigReloaded?.Invoke();
-        return result;
+        return prep is not null ? FinishUtteranceLaunch(prep) : earlyReply!;
     }
 
     /// <summary>
@@ -2328,7 +2421,7 @@ public sealed partial class DaemonServer : IDisposable
         ToggleAction action;
         lock (_gateLock)
         {
-            _gate.NoteState(_session.State);
+            _gate.NoteState(EffectiveSpeechStateLocked());
             action = _gate.Press(Environment.TickCount64);
         }
 
@@ -2336,7 +2429,10 @@ public sealed partial class DaemonServer : IDisposable
         {
             case ToggleAction.Speak:
                 if (!string.IsNullOrWhiteSpace(request.Text))
-                    return StartSpeaking(request.Text, request) with { Action = action };
+                {
+                    var directSpeakReply = StartSpeaking(request.Text, request);
+                    return directSpeakReply.Action is not null ? directSpeakReply : directSpeakReply with { Action = action };
+                }
 
                 var selection = CaptureSelection(request);
                 if (!selection.Ok)
@@ -2344,7 +2440,7 @@ public sealed partial class DaemonServer : IDisposable
                     // Not a state change. An empty selection is a no-op with a
                     // tray blip, so the gate must go back to Idle or the next
                     // press would be read as a stop.
-                    lock (_gateLock) _gate.NoteState(_session.State);
+                    lock (_gateLock) _gate.NoteState(EffectiveSpeechStateLocked());
                     return Response.Fail(selection.Reason!);
                 }
                 // Notice rides along rather than replacing the outcome: a
@@ -2352,10 +2448,16 @@ public sealed partial class DaemonServer : IDisposable
                 // that it was cut is something to say afterwards, not instead.
                 // It is dropped if the speak itself failed, where it would only
                 // dilute the reason.
-                return StartSpeaking(selection.Text, request, selection.Notice)
-                    with { Action = action };
+                var speakReply = StartSpeaking(selection.Text, request, selection.Notice);
+                return speakReply.Action is not null ? speakReply : speakReply with { Action = action };
 
             case ToggleAction.Stop:
+                Interlocked.Increment(ref _utteranceEpoch);
+                lock (_gateLock)
+                {
+                    ClearLoadingLocked();
+                    _gate.NoteState(SpeechState.Stopping);
+                }
                 _session.Stop();
                 return Response.Success(ToggleAction.Stop);
 
@@ -2448,9 +2550,32 @@ public sealed partial class DaemonServer : IDisposable
     /// press, and one line in the log is the difference between a user who can
     /// report what happened and one who can only say "sometimes".</para>
     /// </summary>
+    private SpeechState EffectiveSpeechStateLocked()
+    {
+        SpeechState state = _session.State;
+        return state != SpeechState.Idle
+            ? state
+            : (_loadingSlot is not null ? SpeechState.Preparing : SpeechState.Idle);
+    }
+
+    private void ClearLoadingLocked()
+    {
+        _loadingSlot = null;
+        _loadingText = null;
+        _loadingEpoch = 0;
+    }
+
+    private bool ClearLoadingIfEpochLocked(long epoch)
+    {
+        if (_loadingEpoch != epoch)
+            return false;
+        ClearLoadingLocked();
+        return true;
+    }
+
     private Response Refuse(string message)
     {
-        lock (_gateLock) _gate.NoteState(_session.State);
+        lock (_gateLock) _gate.NoteState(EffectiveSpeechStateLocked());
         Log($"refused: {message}");
         _diagnostics.RecordError($"refused: {message}");
         return Response.Fail(message);
@@ -2464,85 +2589,244 @@ public sealed partial class DaemonServer : IDisposable
     private Response StartSpeaking(string text, Request request, string? notice = null)
     {
         bool configReloaded;
-        Response reply;
+        PreparedUtterance? prep;
+        Response? earlyReply;
         lock (_utteranceGate)
         {
-            if (_session.State != SpeechState.Idle)
-            {
-                lock (_gateLock) _gate.NoteState(_session.State);
-                return Response.Fail($"busy ({_session.State})");
-            }
-
-            reply = LaunchUtteranceLocked(
+            prep = LaunchUtterancePrepareLocked(
                 text, request, notice,
                 stopFirst: false, startOffset: 0, startPaused: false,
                 successAction: null,
+                checkIdleBeforeReserve: true,
+                out earlyReply,
                 out configReloaded);
         }
         if (configReloaded) ConfigReloaded?.Invoke();
-        return reply;
+        return prep is not null ? FinishUtteranceLaunch(prep) : earlyReply!;
     }
 
     /// <summary>
-    /// Unified utterance launch path shared by <c>speak</c>, <c>read</c>,
-    /// <c>seek</c>, and <c>rate</c>. Caller holds <c>_utteranceGate</c>.
+    /// Phase 1 of unified utterance launch: under short <c>_utteranceGate</c>,
+    /// optionally stops prior speech, validates model files, resolves config/plan,
+    /// and reserves an in-flight epoch before releasing <c>_utteranceGate</c> so
+    /// cold ONNX loads never block IPC.
     /// </summary>
-    private Response LaunchUtteranceLocked(
+    private PreparedUtterance? LaunchUtterancePrepareLocked(
         string text, Request request, string? notice,
         bool stopFirst, int startOffset, bool startPaused,
-        ToggleAction? successAction, out bool configReloaded)
+        ToggleAction? successAction, bool checkIdleBeforeReserve,
+        out Response? earlyReply, out bool configReloaded)
     {
-        _utteranceStarted = true;
+        configReloaded = false;
+        earlyReply = null;
+        Volatile.Write(ref _utteranceStarted, true);
+
+        if (checkIdleBeforeReserve)
+        {
+            SpeechState current = _session.State;
+            if (current != SpeechState.Idle)
+            {
+                lock (_gateLock) _gate.NoteState(current);
+                earlyReply = Response.Fail($"busy ({current})");
+                return null;
+            }
+            lock (_gateLock)
+            {
+                if (_loadingSlot is not null)
+                {
+                    _gate.NoteState(SpeechState.Preparing);
+                    earlyReply = Response.Fail("busy (Preparing)");
+                    return null;
+                }
+            }
+        }
+
+        long myEpoch = Interlocked.Increment(ref _utteranceEpoch);
         if (stopFirst)
         {
             _session.Stop();
             try { _session.Completion.Wait(3000); } catch { /* faulted or cancelled; it is done */ }
         }
 
+        if (Volatile.Read(ref _utteranceEpoch) != myEpoch)
+        {
+            earlyReply = Response.Success(ToggleAction.Ignored);
+            return null;
+        }
+
         if (CheckModelsReadyLocked(request.Voice, request.Language, out configReloaded) is { } refusal)
-            return refusal;
+        {
+            earlyReply = refusal;
+            return null;
+        }
 
         _engines?.RetireStaleSlotsWhenIdle();
 
         string planSlice = startOffset > 0 && startOffset < text.Length ? text[startOffset..] : text;
-        var options = PlanUtterance(planSlice, request.Voice, request.Language,
-            out var engineRefusal, out var engineNote, out var sessionOptions);
-        if (options is null) return engineRefusal!;
-        if (CheckSinkReady() is { } sinkRefusal) return sinkRefusal;
-        notice = Combine(notice, engineNote);
+        var prep = ResolveUtterancePlanLocked(
+            myEpoch,
+            text,
+            planSlice,
+            request.Voice,
+            request.Language,
+            stopFirst,
+            startOffset,
+            startPaused,
+            successAction,
+            notice,
+            out var planRefusal);
+        if (prep is null)
+        {
+            earlyReply = planRefusal!;
+            return null;
+        }
 
         lock (_gateLock)
         {
-            _pendingVoice = NonBlank(request.Voice);
-            _pendingLanguage = NonBlank(request.Language);
+            _loadingEpoch = myEpoch;
+            _loadingSlot = prep.EffectiveVoice;
+            _loadingText = text;
+            _gate.NoteState(SpeechState.Preparing);
         }
 
-        bool started;
+        return prep;
+    }
+
+    /// <summary>
+    /// Phase 2 (off <c>_utteranceGate</c>: cold ONNX load via <see cref="EngineRegistry.Select"/>)
+    /// + Phase 3 (briefly re-acquiring <c>_utteranceGate</c> to retune sink and start
+    /// <see cref="SpeechSession"/> if <see cref="_utteranceEpoch"/> has not advanced).
+    /// </summary>
+    private Response FinishUtteranceLaunch(PreparedUtterance prep)
+    {
+        EngineRegistry.EngineLease? utteranceLease = null;
         try
         {
-            started = stopFirst
-                ? _session.Restart(text, options, timeoutMs: 0, startOffset: startOffset,
-                    notice: notice, sessionOptions: sessionOptions, startPaused: startPaused)
-                : _session.Speak(text, options, notice: notice, sessionOptions: sessionOptions);
+            if (Volatile.Read(ref _utteranceEpoch) != prep.Epoch)
+                return Response.Success(ToggleAction.Ignored);
+
+            int selectedSampleRate = 0;
+            if (_engines is { } engines)
+            {
+                if (prep.InitialRuns is { Count: > 1 })
+                {
+                    var checkedVoices = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var r in prep.InitialRuns)
+                    {
+                        if (!checkedVoices.Add(r.Voice)) continue;
+                        if (engines.ValidateVoice(r.Voice) is { } runError)
+                        {
+                            lock (_gateLock) ClearLoadingIfEpochLocked(prep.Epoch);
+                            return Refuse(runError);
+                        }
+                    }
+                }
+
+                var selection = engines.Select(
+                    prep.EffectiveVoice,
+                    out utteranceLease,
+                    shouldAbort: () => Volatile.Read(ref _utteranceEpoch) != prep.Epoch);
+
+                if (Volatile.Read(ref _utteranceEpoch) != prep.Epoch)
+                    return Response.Success(ToggleAction.Ignored);
+
+                if (selection.NeedsIdle)
+                {
+                    lock (_gateLock) ClearLoadingIfEpochLocked(prep.Epoch);
+                    return Refuse($"busy ({_session.State})");
+                }
+
+                if (selection.Error is { } error)
+                {
+                    lock (_gateLock) ClearLoadingIfEpochLocked(prep.Epoch);
+                    return Refuse(error);
+                }
+
+                selectedSampleRate = selection.SampleRate;
+            }
+
+            lock (_utteranceGate)
+            {
+                if (Volatile.Read(ref _utteranceEpoch) != prep.Epoch)
+                    return Response.Success(ToggleAction.Ignored);
+
+                if (_engines is { } activeEngines)
+                {
+                    var reconfirm = activeEngines.Select(
+                        prep.EffectiveVoice,
+                        shouldAbort: () => Volatile.Read(ref _utteranceEpoch) != prep.Epoch);
+
+                    if (Volatile.Read(ref _utteranceEpoch) != prep.Epoch)
+                        return Response.Success(ToggleAction.Ignored);
+
+                    if (reconfirm.NeedsIdle)
+                    {
+                        lock (_gateLock) ClearLoadingIfEpochLocked(prep.Epoch);
+                        return Refuse($"busy ({_session.State})");
+                    }
+
+                    if (reconfirm.Error is { } error)
+                    {
+                        lock (_gateLock) ClearLoadingIfEpochLocked(prep.Epoch);
+                        return Refuse(error);
+                    }
+
+                    selectedSampleRate = reconfirm.SampleRate;
+                }
+
+                if (selectedSampleRate > 0 && _sink is { } sink && sink.Retune(selectedSampleRate))
+                    Log($"audio: re-tuned to {selectedSampleRate} Hz for {prep.Plan.Engine}");
+
+                var sessionOptions = BuildSessionOptions(prep);
+                _session.Options = sessionOptions;
+
+                if (CheckSinkReady() is { } sinkRefusal)
+                    return sinkRefusal;
+
+                lock (_gateLock)
+                {
+                    _pendingVoice = prep.RequestedVoice;
+                    _pendingLanguage = prep.RequestedLanguage;
+                    ClearLoadingIfEpochLocked(prep.Epoch);
+                }
+
+                bool started;
+                try
+                {
+                    started = prep.StopFirst
+                        ? _session.Restart(prep.Text, prep.Plan.Synthesis, timeoutMs: 0, startOffset: prep.StartOffset,
+                            notice: prep.Notice, sessionOptions: sessionOptions, startPaused: prep.StartPaused)
+                        : _session.Speak(prep.Text, prep.Plan.Synthesis, notice: prep.Notice, sessionOptions: sessionOptions);
+                }
+                finally
+                {
+                    lock (_gateLock)
+                    {
+                        _pendingVoice = null;
+                        _pendingLanguage = null;
+                    }
+                }
+                if (!started)
+                {
+                    if (prep.StopFirst) return Refuse($"busy ({_session.State})");
+                    lock (_gateLock) _gate.NoteState(_session.State);
+                    return Response.Fail($"busy ({_session.State})");
+                }
+
+                lock (_gateLock) _gate.NoteState(_session.State);
+                _modelLoaded = true;
+                return new Response { Ok = true, Action = prep.SuccessAction, Notice = prep.Notice };
+            }
         }
         finally
         {
+            try { utteranceLease?.Dispose(); } catch { }
             lock (_gateLock)
             {
-                _pendingVoice = null;
-                _pendingLanguage = null;
+                if (ClearLoadingIfEpochLocked(prep.Epoch) && _session.State == SpeechState.Idle)
+                    _gate.NoteState(SpeechState.Idle);
             }
         }
-        if (!started)
-        {
-            if (stopFirst) return Refuse($"busy ({_session.State})");
-            lock (_gateLock) _gate.NoteState(_session.State);
-            return Response.Fail($"busy ({_session.State})");
-        }
-
-        lock (_gateLock) _gate.NoteState(_session.State);
-        _modelLoaded = true;
-        return new Response { Ok = true, Action = successAction, Notice = notice };
     }
 
     // ------------------------------------------------------------------ events

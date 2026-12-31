@@ -14,41 +14,47 @@ namespace VibeSuperTonic.Core.Text;
 /// non-English (preventing English words from ever being injected into Hebrew or
 /// other-language text).</para>
 /// </summary>
-public static class SpeechNumberNormalizer
+public static partial class SpeechNumberNormalizer
 {
     private readonly record struct SpanEdit(int Start, int Length, string Replacement);
 
-    private static readonly TimeSpan RegexTimeout = TimeSpan.FromSeconds(1);
+    private const int RegexTimeoutMs = 1000;
 
     // 1. Currency: $12.50, $3.5M, €100, £1,200, ¥500, ₪45
-    private static readonly Regex CurrencyRegex = new(
+    [GeneratedRegex(
         @"(?<![A-Za-z0-9])(-?)([$€£¥₪])(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?([KMBTkmbt])?(?![A-Za-z0-9])",
-        RegexOptions.Compiled, RegexTimeout);
+        RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex CurrencyRx();
 
     // 2. Version numbers: v2.1.3, V1.0, or multi-dot 1.22.1 (never inside identifiers like v2_auth)
-    private static readonly Regex VersionRegex = new(
+    [GeneratedRegex(
         @"(?<![A-Za-z0-9_])(?:[vV](\d+(?:\.\d+)+)|(\d+\.\d+\.\d+(?:\.\d+)*))(?![A-Za-z0-9_])",
-        RegexOptions.Compiled, RegexTimeout);
+        RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex VersionRx();
 
     // 3. Percentages: 50%, 3.5%, -12.25%
-    private static readonly Regex PercentRegex = new(
+    [GeneratedRegex(
         @"(?<![A-Za-z0-9])(-?)(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?%",
-        RegexOptions.Compiled, RegexTimeout);
+        RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex PercentRx();
 
     // 4. Numbers with unambiguous units (ordered longest-first inside alternation)
-    private static readonly Regex UnitRegex = new(
+    [GeneratedRegex(
         @"(?<![A-Za-z0-9])(-?)(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?[ \t]*(dBFS|km/h|kHz|MHz|GHz|KiB|MiB|GiB|TiB|mAh|mph|fps|lbs|°C|°F|Hz|km|kg|mg|ml|cm|mm|ms|KB|MB|GB|TB|dB|kW|lb|oz|ft|px|°)(?![A-Za-z0-9])",
-        RegexOptions.Compiled, RegexTimeout);
+        RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex UnitRx();
 
     // 5. Ordinals: 1st, 2nd, 3rd, 4th, 21st
-    private static readonly Regex OrdinalRegex = new(
+    [GeneratedRegex(
         @"(?<![A-Za-z0-9])(\d+)(st|nd|rd|th)(?![A-Za-z0-9])",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase, RegexTimeout);
+        RegexOptions.CultureInvariant | RegexOptions.IgnoreCase, RegexTimeoutMs)]
+    private static partial Regex OrdinalRx();
 
     // 6. Standalone numbers: -5, 1,234, 3.14, 42 (guarded against identifiers like x64, mp3, v2_auth)
-    private static readonly Regex NumberRegex = new(
+    [GeneratedRegex(
         @"(?<![A-Za-z0-9_])(-?)(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?(?![A-Za-z0-9_])",
-        RegexOptions.Compiled, RegexTimeout);
+        RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex NumberRx();
 
     private static readonly string[] Ones =
     [
@@ -142,17 +148,17 @@ public static class SpeechNumberNormalizer
         }
 
         if (ContainsAny(current, '$', '€', '£', '¥', '₪'))
-            ApplyPass(CurrencyRegex, FormatCurrency);
+            ApplyPass(CurrencyRx(), FormatCurrency);
 
         if (current.Contains('.'))
-            ApplyPass(VersionRegex, FormatVersion);
+            ApplyPass(VersionRx(), FormatVersion);
 
         if (current.Contains('%'))
-            ApplyPass(PercentRegex, FormatPercent);
+            ApplyPass(PercentRx(), FormatPercent);
 
-        ApplyPass(UnitRegex, FormatUnit);
-        ApplyPass(OrdinalRegex, FormatOrdinal);
-        ApplyPass(NumberRegex, FormatNumber);
+        ApplyPass(UnitRx(), FormatUnit);
+        ApplyPass(OrdinalRx(), FormatOrdinal);
+        ApplyPass(NumberRx(), FormatNumber);
 
         map = combined;
         return current;

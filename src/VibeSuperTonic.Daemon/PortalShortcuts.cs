@@ -44,6 +44,8 @@ internal sealed class PortalShortcuts : IDisposable
     private readonly Func<string> _homeDir;
     private readonly Func<string?> _desktopEnv;
     private readonly string? _busAddressOverride;
+    private readonly DbusSessionHub _hub;
+    private readonly bool _ownsHub;
 
     private readonly object _lock = new();
     private readonly SemaphoreSlim _syncGate = new(1, 1);
@@ -69,7 +71,8 @@ internal sealed class PortalShortcuts : IDisposable
         Func<LinuxDataPaths.SandboxPick?>? sandbox = null,
         Func<string>? homeDir = null,
         Func<string?>? desktopEnv = null,
-        string? busAddress = null)
+        string? busAddress = null,
+        DbusSessionHub? dbusHub = null)
     {
         _invoke = invoke;
         _getMode = getMode;
@@ -79,6 +82,23 @@ internal sealed class PortalShortcuts : IDisposable
         _homeDir = homeDir ?? (() => LinuxDataPaths.RealHome);
         _desktopEnv = desktopEnv ?? (() => Environment.GetEnvironmentVariable("XDG_CURRENT_DESKTOP"));
         _busAddressOverride = busAddress;
+        _ownsHub = dbusHub is null;
+        _hub = dbusHub ?? new DbusSessionHub(log, busAddress);
+        _hub.Disconnected += OnHubDisconnected;
+        _hub.Reconnected += OnHubReconnected;
+    }
+
+    private void OnHubDisconnected(Exception? reason)
+    {
+        ClosePortalSession();
+    }
+
+    private void OnHubReconnected(Connection connection)
+    {
+        bool disposed;
+        lock (_lock) disposed = _disposed;
+        if (!disposed)
+            _ = SyncAsync();
     }
 
     public int PortalVersion { get { lock (_lock) return _portalVersion; } }
@@ -557,15 +577,10 @@ internal sealed class PortalShortcuts : IDisposable
 
     private async Task<int> ProbePortalVersionAsync(CancellationToken ct = default)
     {
-        string? address = _busAddressOverride ?? Environment.GetEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS");
-        if (string.IsNullOrEmpty(address)) return 0;
-
         try
         {
-            using var conn = new Connection(address);
-            var connectTask = conn.ConnectAsync().AsTask();
-            _ = connectTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
-            await connectTask.WaitAsync(ct).ConfigureAwait(false);
+            Connection? conn = await _hub.GetConnectionAsync(ct).ConfigureAwait(false);
+            if (conn is null) return 0;
 
             MessageBuffer Build()
             {
@@ -603,19 +618,13 @@ internal sealed class PortalShortcuts : IDisposable
                 return;
         }
 
-        string? address = _busAddressOverride ?? Environment.GetEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS");
-        if (string.IsNullOrEmpty(address)) return;
+        Connection? conn = await _hub.GetConnectionAsync(ct).ConfigureAwait(false);
+        if (conn is null) return;
 
-        Connection? conn = null;
         IDisposable? activatedSub = null;
         IDisposable? changedSub = null;
         try
         {
-            conn = new Connection(address);
-            var connectTask = conn.ConnectAsync().AsTask();
-            _ = connectTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
-            await connectTask.WaitAsync(ct).ConfigureAwait(false);
-
             // Unsandboxed apps on xdg-desktop-portal >= 1.20 must register their AppId first.
             if (!sandboxed)
             {
@@ -720,7 +729,6 @@ internal sealed class PortalShortcuts : IDisposable
                 _changedSub = changedSub;
                 _statusNote = $"Active via XDG GlobalShortcuts portal v{_portalVersion}.";
             }
-            conn = null;
             activatedSub = null;
             changedSub = null;
             _log($"shortcuts: active via GlobalShortcuts portal v{_portalVersion}");
@@ -729,7 +737,6 @@ internal sealed class PortalShortcuts : IDisposable
         {
             try { activatedSub?.Dispose(); } catch { }
             try { changedSub?.Dispose(); } catch { }
-            conn?.Dispose();
         }
     }
 
@@ -892,12 +899,10 @@ internal sealed class PortalShortcuts : IDisposable
 
     private void ClosePortalSession()
     {
-        Connection? conn;
         IDisposable? s1;
         IDisposable? s2;
         lock (_lock)
         {
-            conn = _connection;
             s1 = _activatedSub;
             s2 = _changedSub;
             _connection = null;
@@ -907,7 +912,6 @@ internal sealed class PortalShortcuts : IDisposable
         }
         try { s1?.Dispose(); } catch { }
         try { s2?.Dispose(); } catch { }
-        try { conn?.Dispose(); } catch { }
     }
 
     public void Dispose()
@@ -917,8 +921,12 @@ internal sealed class PortalShortcuts : IDisposable
             if (_disposed) return;
             _disposed = true;
         }
+        _hub.Disconnected -= OnHubDisconnected;
+        _hub.Reconnected -= OnHubReconnected;
         try { _stopping.Cancel(); } catch (ObjectDisposedException) { }
         ClosePortalSession();
+        if (_ownsHub)
+            _hub.Dispose();
         // Wait briefly for any in-flight SyncAsync to exit before releasing the
         // synchronization primitives so it never hits ObjectDisposedException on
         // _stopping.Token while mid-call.

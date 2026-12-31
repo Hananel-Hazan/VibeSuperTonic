@@ -86,7 +86,7 @@ public sealed partial class EspeakPhonemizer : IPhonemizer, IDisposable
 
     private static string[] BuildSingleCharCache()
     {
-        var table = new string[128];
+        var table = new string[1024]; // U+0000..U+03FF (ASCII, Latin, IPA Extensions, Combining Diacritics, Greek)
         for (int i = 0; i < table.Length; i++) table[i] = ((char)i).ToString();
         return table;
     }

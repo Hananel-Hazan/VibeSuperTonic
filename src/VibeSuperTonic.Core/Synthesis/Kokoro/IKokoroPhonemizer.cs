@@ -49,4 +49,7 @@ public interface IKokoroPhonemizer
 
     /// <summary>Convert chunk text to Kokoro IPA phonemes and UTF-16-aligned word tokens.</summary>
     KokoroPhonemization Phonemize(string text, string kokoroLanguage, CancellationToken cancellationToken = default);
+
+    /// <summary>Drop any cached on-disk lexicon tables so memory can be reclaimed on idle unload.</summary>
+    void Invalidate() { }
 }

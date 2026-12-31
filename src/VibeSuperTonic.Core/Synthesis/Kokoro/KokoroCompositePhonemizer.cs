@@ -47,6 +47,7 @@ public sealed class KokoroCompositePhonemizer : IKokoroPhonemizer
     {
         _englishDict.Invalidate();
         _cjkDict.Invalidate();
+        _espeak?.Invalidate();
     }
 
     public bool SupportsLanguage(string kokoroLanguage)

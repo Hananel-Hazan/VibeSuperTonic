@@ -18,6 +18,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\VibeSuperTonic.Launcher\VibeSuperTonic.Launcher.csproj" />
+    <ProjectReference Include="..\VibeSuperTonic.RenderHost\VibeSuperTonic.RenderHost.csproj" />
+    <ProjectReference Include="..\VibeSuperTonic.Engine\VibeSuperTonic.Engine.csproj" AdditionalProperties="Platform=x64" />
   </ItemGroup>
 
 </Project>

@@ -528,7 +528,7 @@ public sealed class UtterancePipelineTests : IDisposable
     }
 
     [Fact]
-    public async Task RunStartupSelection_serializes_with_concurrent_Speak()
+    public async Task RunStartupSelection_does_not_block_concurrent_Speak_and_is_preempted()
     {
         const string piperVoice = "en_US-lessac-medium";
         InstallPiperVoice(piperVoice);
@@ -566,14 +566,15 @@ public sealed class UtterancePipelineTests : IDisposable
             Text = "Hi.",
         }));
 
-        await Task.Delay(100);
-        Assert.False(speak.IsCompleted, "Speak must serialize behind RunStartupSelection via _utteranceGate");
+        // Phase 2 §2.2: RunStartupSelection runs outside _utteranceGate, so Speak(M1)
+        // completes promptly without blocking behind Piper's cold load and preempts it.
+        var reply = await speak.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.True(reply.Ok, reply.Error);
+        await session.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("supertonic", engines.Engine);
 
         proceed.Set();
         await startup.WaitAsync(TimeSpan.FromSeconds(5));
-        var reply = await speak.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.True(reply.Ok, reply.Error);
-        await session.Completion.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal("supertonic", engines.Engine);
 
         // Once an utterance has started, a late RunStartupSelection must not switch engines back to Piper.
@@ -884,21 +885,25 @@ public sealed class UtterancePipelineTests : IDisposable
         int sampleRate,
         bool piper,
         ConcurrentQueue<(bool Piper, string VoiceId, string Language, int SinkRate)> calls,
-        Func<int> sinkRate) : ISynthesizer
+        Func<int> sinkRate,
+        Func<string, bool>? recordPredicate = null) : ISynthesizer
     {
         public int SampleRate { get; } = sampleRate;
 
         public short[] Synthesize(string text, SynthesisOptions options, CancellationToken ct = default)
         {
+            bool record = recordPredicate is null || recordPredicate(text);
             if (piper)
             {
                 var po = options.Require<PiperOptions>("Piper");
-                calls.Enqueue((true, po.VoiceId, "", sinkRate()));
+                if (record)
+                    calls.Enqueue((true, po.VoiceId, "", sinkRate()));
             }
             else
             {
                 var so = options.Require<SupertonicOptions>("Supertonic");
-                calls.Enqueue((false, so.VoiceId, so.Language, sinkRate()));
+                if (record)
+                    calls.Enqueue((false, so.VoiceId, so.Language, sinkRate()));
             }
             return new short[64];
         }
@@ -925,11 +930,13 @@ public sealed class UtterancePipelineTests : IDisposable
         Func<SpeechStateProbe> idle = () =>
             sessionRef?.State == SpeechState.Idle ? SpeechStateProbe.Idle : SpeechStateProbe.Busy;
 
-        var supertonic = new MultiEngineTaggedSynth(44100, piper: false, calls, () => lazyRef!.SampleRate);
+        Func<string, bool> isSpokenChunk =
+            t => t.Contains("Piper_s", StringComparison.Ordinal) || t.Contains("Back to", StringComparison.Ordinal);
+        var supertonic = new MultiEngineTaggedSynth(44100, piper: false, calls, () => lazyRef!.SampleRate, isSpokenChunk);
         using var engines = TestRegistryFactory.Create(
             supertonic,
             config.PiperVoices,
-            _ => new MultiEngineTaggedSynth(22050, piper: true, calls, () => lazyRef!.SampleRate),
+            _ => new MultiEngineTaggedSynth(22050, piper: true, calls, () => lazyRef!.SampleRate, isSpokenChunk),
             idle,
             _ => { });
         using var session = sessionRef = new SpeechSession(engines, lazy, new SpeechSessionOptions(PrimeMs: 10));
@@ -961,9 +968,8 @@ public sealed class UtterancePipelineTests : IDisposable
                     {
                         errors.Enqueue($"Seek unexpected error: {r.Error}");
                     }
-                    int n = Interlocked.Increment(ref seeks);
-                    if ((n & 7) == 0) await Task.Delay(1, stop.Token);
-                    else await Task.Yield();
+                    Interlocked.Increment(ref seeks);
+                    await Task.Delay(1, stop.Token);
                 }
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested)
@@ -986,9 +992,8 @@ public sealed class UtterancePipelineTests : IDisposable
                     if (!r.Ok && r.Error?.StartsWith("busy", StringComparison.Ordinal) != true)
                         errors.Enqueue($"Rate unexpected error: {r.Error}");
                     step = -step;
-                    int n = Interlocked.Increment(ref rates);
-                    if ((n & 7) == 0) await Task.Delay(1, stop.Token);
-                    else await Task.Yield();
+                    Interlocked.Increment(ref rates);
+                    await Task.Delay(1, stop.Token);
                 }
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested)
@@ -1000,7 +1005,9 @@ public sealed class UtterancePipelineTests : IDisposable
             }
         });
 
-        for (int i = 0; i < 300; i++)
+        for (int i = 0;
+             i < 300 || (i < 2000 && (Volatile.Read(ref seeks) < 25 || Volatile.Read(ref rates) < 25 || calls.Count < 25));
+             i++)
         {
             var speak = server.Invoke(new Request
             {
@@ -1009,7 +1016,7 @@ public sealed class UtterancePipelineTests : IDisposable
                 Voice = $"piper:{piperVoice}",
             });
             try { await session.Completion.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
-            if (!speak.Ok) await Task.Yield();
+            if (!speak.Ok) await Task.Delay(1);
         }
 
         stop.Cancel();

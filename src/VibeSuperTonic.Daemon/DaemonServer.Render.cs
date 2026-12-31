@@ -1,3 +1,4 @@
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using VibeSuperTonic.Core.Audio;
 using VibeSuperTonic.Core.Ipc;
@@ -55,7 +56,7 @@ public sealed partial class DaemonServer
     /// carries the format and no samples, and a failure arrives as an ordinary
     /// <see cref="Response.Ok"/> <c>false</c> at any point.</para>
     /// </summary>
-    private async Task RenderAsync(StreamWriter writer, Request request, CancellationToken token)
+    private async Task RenderAsync(StreamWriter writer, Stream stream, Request request, CancellationToken token)
     {
         // TRAP 11, AND IT ARRIVES WHETHER ANYONE ASKED FOR IT. speechd clients
         // can set SSML mode, and the gate probe measured what that means here: a
@@ -116,13 +117,13 @@ public sealed partial class DaemonServer
         if (isSpeechdClient)
             _engines?.NotifySpeechdActivity();
 
+        string? renderVoice = null;
         lock (_utteranceGate)
         {
             RefreshConfigLocked(force: false, out configReloaded);
 
             string? requestedVoice = NonBlank(request.Voice) ?? NonBlank(_options.VoiceOverride);
             string? requestedLanguage = NonBlank(request.Language) ?? NonBlank(_options.LanguageOverride);
-            string renderVoice;
             lock (_configGate)
             {
                 renderOptions = _config.SessionOptionsFor(requestedVoice);
@@ -139,19 +140,17 @@ public sealed partial class DaemonServer
             chunkCount = steps.Count(x => x.Text is not null);
             if (chunkCount > 0)
             {
-                if (_engines is not { } engines)
+                if (_engines is null)
                 {
                     noEngines = true;
                 }
                 else
                 {
-                    _utteranceStarted = true;
-                    _engines?.RetireStaleSlotsWhenIdle();
+                    Volatile.Write(ref _utteranceStarted, true);
+                    _engines.RetireStaleSlotsWhenIdle();
 
-                    // Validate and collect auxiliary voices for multi-run renders before
-                    // mutating the active engine; cold secondary ONNX loads still happen
-                    // OUTSIDE _utteranceGate below so they never stall IPC.
-                    string? auxValidationError = null;
+                    // Collect auxiliary voices for multi-run renders; validation and
+                    // primary/auxiliary cold ONNX loads run OUTSIDE _utteranceGate below.
                     var seenVoices = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { renderVoice };
                     foreach (var s in steps)
                     {
@@ -159,24 +158,51 @@ public sealed partial class DaemonServer
                         if (!seenVoices.Add(s.Voice)) continue;
                         auxVoices ??= [];
                         auxVoices.Add(s.Voice);
-                        auxValidationError ??= engines.ValidateVoice(s.Voice);
-                    }
-
-                    if (auxValidationError is not null)
-                    {
-                        refusal = auxValidationError;
-                        auxVoices = null;
-                    }
-                    else
-                    {
-                        var selection = engines.Select(renderVoice, out lease);
-                        refusal = RenderAdmission.Refuse(_session.State, selection.NeedsIdle, selection.Error);
-                        if (refusal is not null || lease is null)
-                            auxVoices = null;
                     }
                 }
             }
         }
+        if (configReloaded) ConfigReloaded?.Invoke();
+        if (token.IsCancellationRequested)
+            return;
+
+        if (chunkCount > 0 && !noEngines && _engines is { } renderEngines && renderVoice is not null)
+        {
+            if (auxVoices is not null)
+            {
+                string? auxValidationError = null;
+                foreach (string auxVoice in auxVoices)
+                {
+                    auxValidationError = renderEngines.ValidateVoice(auxVoice);
+                    if (auxValidationError is not null)
+                        break;
+                }
+                if (auxValidationError is not null)
+                {
+                    refusal = auxValidationError;
+                    auxVoices = null;
+                }
+            }
+
+            if (refusal is null)
+            {
+                var selection = renderEngines.Select(renderVoice, out lease);
+                if (token.IsCancellationRequested)
+                {
+                    try { lease?.Dispose(); } catch { }
+                    return;
+                }
+
+                refusal = RenderAdmission.Refuse(_session.State, selection.NeedsIdle, selection.Error);
+                if (refusal is not null || lease is null)
+                {
+                    try { lease?.Dispose(); } catch { }
+                    lease = null;
+                    auxVoices = null;
+                }
+            }
+        }
+
         using var engine = lease;
         extraLeases = auxVoices is not null ? new List<EngineRegistry.EngineLease>(auxVoices.Count) : null;
         using var _auxDisposer = extraLeases is not null ? new LeaseGroupDisposer(extraLeases) : null;
@@ -184,6 +210,8 @@ public sealed partial class DaemonServer
         {
             foreach (string auxVoice in auxVoices)
             {
+                if (token.IsCancellationRequested)
+                    return;
                 if (pinEngines.PinVoice(auxVoice, out string? pinError) is { } auxLease)
                 {
                     extraLeases!.Add(auxLease);
@@ -195,23 +223,67 @@ public sealed partial class DaemonServer
                 }
             }
         }
-        if (configReloaded) ConfigReloaded?.Invoke();
+        if (token.IsCancellationRequested)
+            return;
         if (fallbackNotice is { Length: > 0 })
             Log($"render: {fallbackNotice}");
 
+        bool binaryAudio = request.BinaryAudio == true;
         bool wantMarks = request.Marks == true;
         bool hasSilenceOrMarks = steps.Any(s => s.SilenceMs > 0 || (wantMarks && s.Mark is not null));
+
+        async Task WriteFailureAsync(string error, bool afterHeader, int sampleRate)
+        {
+            if (!binaryAudio)
+            {
+                await WriteAsync(writer, Response.Fail(error));
+                return;
+            }
+
+            if (!afterHeader)
+            {
+                await RenderBinaryProtocol.WriteJsonFrameAsync(
+                    stream,
+                    RenderFrameKind.HeaderJson,
+                    RenderBinaryProtocol.BuildHeaderError(error),
+                    token);
+            }
+            else
+            {
+                await RenderBinaryProtocol.WriteJsonFrameAsync(
+                    stream,
+                    RenderFrameKind.FinalJson,
+                    RenderBinaryProtocol.BuildFinalError(error, sampleRate, 1),
+                    token);
+            }
+        }
 
         if (chunkCount == 0 && !hasSilenceOrMarks)
         {
             // Not an error. A screen reader sends whatever the focused widget
             // held, and an empty label is a real thing that happens dozens of
             // times a session. It renders to no audio and says so.
-            await WriteAsync(writer, new Response
+            if (binaryAudio)
             {
-                Ok = true,
-                Audio = new AudioChunk(0, 1, null, Final: true),
-            });
+                await RenderBinaryProtocol.WriteJsonFrameAsync(
+                    stream,
+                    RenderFrameKind.HeaderJson,
+                    RenderBinaryProtocol.BuildHeaderSuccess(0, 1),
+                    token);
+                await RenderBinaryProtocol.WriteJsonFrameAsync(
+                    stream,
+                    RenderFrameKind.FinalJson,
+                    RenderBinaryProtocol.BuildFinalSuccess(0, 1),
+                    token);
+            }
+            else
+            {
+                await WriteAsync(writer, new Response
+                {
+                    Ok = true,
+                    Audio = new AudioChunk(0, 1, null, Final: true),
+                });
+            }
             return;
         }
 
@@ -219,19 +291,19 @@ public sealed partial class DaemonServer
         {
             if (noEngines)
             {
-                await WriteAsync(writer, Response.Fail("this daemon has no engine"));
+                await WriteFailureAsync("this daemon has no engine", afterHeader: false, sampleRate: 0);
                 return;
             }
 
             if (refusal is not null)
             {
-                await WriteAsync(writer, Response.Fail(refusal));
+                await WriteFailureAsync(refusal, afterHeader: false, sampleRate: 0);
                 return;
             }
 
             if (engine is null)
             {
-                await WriteAsync(writer, Response.Fail("the engine could not be held for this render"));
+                await WriteFailureAsync("the engine could not be held for this render", afterHeader: false, sampleRate: 0);
                 return;
             }
         }
@@ -240,11 +312,22 @@ public sealed partial class DaemonServer
 
         // The format, before any audio. A caller writing a WAV header needs the
         // rate and cannot wait for the first samples to guess it.
-        await WriteAsync(writer, new Response
+        if (binaryAudio)
         {
-            Ok = true,
-            Audio = new AudioChunk(rate, 1, null, Final: false),
-        });
+            await RenderBinaryProtocol.WriteJsonFrameAsync(
+                stream,
+                RenderFrameKind.HeaderJson,
+                RenderBinaryProtocol.BuildHeaderSuccess(rate, 1),
+                token);
+        }
+        else
+        {
+            await WriteAsync(writer, new Response
+            {
+                Ok = true,
+                Audio = new AudioChunk(rate, 1, null, Final: false),
+            });
+        }
 
         float speechdGain = request.Volume is { } speechdVolume
             ? SpeechRate.SpeechdVolumeScale(speechdVolume)
@@ -264,7 +347,6 @@ public sealed partial class DaemonServer
             for (int at = 0; at < pcm.Length; at += RenderChunkSamples)
             {
                 int count = Math.Min(RenderChunkSamples, pcm.Length - at);
-                string b64 = Convert.ToBase64String(MemoryMarshal.AsBytes(pcm.Span.Slice(at, count)));
 
                 IReadOnlyList<RenderMark>? marks = null;
                 if (pendingMarks.Count > 0)
@@ -273,11 +355,28 @@ public sealed partial class DaemonServer
                     pendingMarks.Clear();
                 }
 
-                await WriteAsync(writer, new Response
+                if (binaryAudio)
                 {
-                    Ok = true,
-                    Audio = new AudioChunk(rate, 1, b64, Final: false, marks),
-                });
+                    if (marks is not null)
+                    {
+                        await RenderBinaryProtocol.WriteJsonFrameAsync(
+                            stream,
+                            RenderFrameKind.MarkJson,
+                            RenderBinaryProtocol.BuildMark(rate, marks, 1),
+                            token);
+                    }
+
+                    await RenderBinaryProtocol.WritePcm16Async(stream, pcm.Slice(at, count), token);
+                }
+                else
+                {
+                    string b64 = Convert.ToBase64String(MemoryMarshal.AsBytes(pcm.Span.Slice(at, count)));
+                    await WriteAsync(writer, new Response
+                    {
+                        Ok = true,
+                        Audio = new AudioChunk(rate, 1, b64, Final: false, marks),
+                    });
+                }
 
                 emitted += count;
             }
@@ -401,7 +500,7 @@ public sealed partial class DaemonServer
             // about to close.
             return;
         }
-        catch (IOException)
+        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
         {
             return;
         }
@@ -409,19 +508,33 @@ public sealed partial class DaemonServer
         {
             string why = $"{ex.GetType().Name}: {ex.Message.Split('\n')[0].Trim()}";
             Log($"render: failed after {renderedChunks}/{chunkCount} chunk(s): {why}");
-            try { await WriteAsync(writer, Response.Fail($"render failed — {why}")); }
-            catch (IOException) { /* the client went away first */ }
+            try { await WriteFailureAsync($"render failed — {why}", afterHeader: true, sampleRate: rate); }
+            catch (Exception writeEx) when (writeEx is IOException or SocketException or ObjectDisposedException)
+            {
+                /* the client went away first */
+            }
             return;
         }
 
         // A bookmark after the last word is still a bookmark. It rides on the
         // final reply, which has no samples of its own.
-        await WriteAsync(writer, new Response
+        IReadOnlyList<RenderMark>? trailingMarks = pendingMarks.Count > 0 ? pendingMarks.ToArray() : null;
+        if (binaryAudio)
         {
-            Ok = true,
-            Audio = new AudioChunk(rate, 1, null, Final: true,
-                pendingMarks.Count > 0 ? pendingMarks.ToArray() : null),
-        });
+            await RenderBinaryProtocol.WriteJsonFrameAsync(
+                stream,
+                RenderFrameKind.FinalJson,
+                RenderBinaryProtocol.BuildFinalSuccess(rate, 1, trailingMarks),
+                token);
+        }
+        else
+        {
+            await WriteAsync(writer, new Response
+            {
+                Ok = true,
+                Audio = new AudioChunk(rate, 1, null, Final: true, trailingMarks),
+            });
+        }
     }
 
     /// <summary>One thing for the render loop to do: speak a chunk, pause, or note a mark.</summary>

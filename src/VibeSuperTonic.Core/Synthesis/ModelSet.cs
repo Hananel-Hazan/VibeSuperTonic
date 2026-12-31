@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using VibeSuperTonic.Core.Models;
@@ -22,6 +23,24 @@ namespace VibeSuperTonic.Core.Synthesis;
 /// </summary>
 public static class ModelSet
 {
+    private const int MaxCacheEntries = 256;
+
+    private readonly record struct CacheKey(string CanonicalRoot, string DescriptorKey, string VoiceId);
+
+    private readonly record struct WatchedFile(string Path, long Length, long WriteTicks);
+
+    private sealed record CachedFingerprint(
+        string Fingerprint,
+        long DirWriteTicksHash,
+        string[] Dirs,
+        WatchedFile[] Files);
+
+    private static readonly ConcurrentDictionary<CacheKey, CachedFingerprint> FingerprintCache = new();
+
+    /// <summary>
+    /// Clear the in-process mtime fingerprint cache (e.g. after model install/uninstall or in tests).
+    /// </summary>
+    public static void InvalidateFingerprintCache() => FingerprintCache.Clear();
     /// <summary>
     /// A short fingerprint of the ONNX files under <paramref name="modelsRoot"/>.
     ///
@@ -72,7 +91,126 @@ public static class ModelSet
             ? ResolvePerVoiceDir(baseDir, voiceId)
             : baseDir;
 
-        return FingerprintDirectory(targetDir);
+        string canonicalRoot;
+        try { canonicalRoot = Path.GetFullPath(modelsRoot); }
+        catch { canonicalRoot = modelsRoot; }
+
+        var key = new CacheKey(canonicalRoot, desc.Key, voiceId ?? "");
+        if (TryGetCachedFingerprint(key, targetDir, out string cached))
+            return cached;
+
+        var computed = ComputeFingerprintWithStamp(targetDir);
+        if (computed.Fingerprint != "unknown")
+        {
+            if (FingerprintCache.Count >= MaxCacheEntries)
+                FingerprintCache.Clear();
+            FingerprintCache[key] = computed;
+        }
+        return computed.Fingerprint;
+    }
+
+    private static bool TryGetCachedFingerprint(CacheKey key, string targetDir, out string fingerprint)
+    {
+        fingerprint = "";
+        if (!FingerprintCache.TryGetValue(key, out var entry))
+            return false;
+
+        try
+        {
+            bool exists = Directory.Exists(targetDir);
+            if (!exists)
+            {
+                if (entry.Dirs.Length == 0)
+                {
+                    fingerprint = entry.Fingerprint;
+                    return true;
+                }
+                return false;
+            }
+
+            if (entry.Dirs.Length == 0)
+                return false;
+
+            long dirHash = ComputeDirWriteTicksHash(entry.Dirs, out bool allExist);
+            if (!allExist || dirHash != entry.DirWriteTicksHash)
+                return false;
+
+            foreach (var wf in entry.Files)
+            {
+                var fi = new FileInfo(wf.Path);
+                if (!fi.Exists || fi.Length != wf.Length || fi.LastWriteTimeUtc.Ticks != wf.WriteTicks)
+                    return false;
+            }
+
+            fingerprint = entry.Fingerprint;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static long ComputeDirWriteTicksHash(string[] dirs, out bool allExist)
+    {
+        long h = 17;
+        for (int i = 0; i < dirs.Length; i++)
+        {
+            var di = new DirectoryInfo(dirs[i]);
+            if (!di.Exists)
+            {
+                allExist = false;
+                return 0;
+            }
+            h = unchecked(h * 31 + di.LastWriteTimeUtc.Ticks);
+        }
+        allExist = true;
+        return h;
+    }
+
+    private static CachedFingerprint ComputeFingerprintWithStamp(string dir)
+    {
+        try
+        {
+            if (!Directory.Exists(dir))
+                return new CachedFingerprint("none", 0, [], []);
+
+            var dirList = new List<string> { dir };
+            foreach (string sub in Directory.EnumerateDirectories(dir, "*", SearchOption.AllDirectories))
+                dirList.Add(sub);
+            string[] dirs = dirList.ToArray();
+            long dirHash = ComputeDirWriteTicksHash(dirs, out bool allExist);
+            if (!allExist)
+                return new CachedFingerprint("unknown", 0, [], []);
+
+            var entries = new List<string>();
+            var watched = new List<WatchedFile>();
+            foreach (string file in Directory.EnumerateFiles(dir, "*.onnx", SearchOption.AllDirectories))
+            {
+                // Skip cached ORT-optimized copies if a caller placed them alongside models.
+                string name = Path.GetFileName(file);
+                if (name.Contains(".optimized-", StringComparison.OrdinalIgnoreCase)) continue;
+                var fi = new FileInfo(file);
+                long len = fi.Length;
+                entries.Add($"{name}:{len}");
+                watched.Add(new WatchedFile(file, len, fi.LastWriteTimeUtc.Ticks));
+            }
+
+            if (entries.Count == 0)
+                return new CachedFingerprint("none", dirHash, dirs, []);
+
+            // Ordinal sort so the fingerprint does not depend on directory
+            // enumeration order, which differs between filesystems and therefore
+            // between the two platforms reading the same USB stick.
+            entries.Sort(StringComparer.Ordinal);
+            byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n', entries)));
+            string fp = Convert.ToHexString(hash, 0, 6).ToLowerInvariant();
+            return new CachedFingerprint(fp, dirHash, dirs, watched.ToArray());
+        }
+        catch
+        {
+            return new CachedFingerprint("unknown", 0, [], []);
+        }
     }
 
     private static string ResolvePerVoiceDir(string storeRoot, string? voiceId)
@@ -82,32 +220,5 @@ public static class ModelSet
         if (!StorePath.IsSafeVoiceId(name)) return storeRoot;
         string? voiceDir = StorePath.Under(storeRoot, name);
         return voiceDir is not null && Directory.Exists(voiceDir) ? voiceDir : storeRoot;
-    }
-
-    private static string FingerprintDirectory(string dir)
-    {
-        try
-        {
-            if (!Directory.Exists(dir)) return "none";
-
-            var entries = new List<string>();
-            foreach (string file in Directory.EnumerateFiles(dir, "*.onnx", SearchOption.AllDirectories))
-            {
-                // Skip cached ORT-optimized copies if a caller placed them alongside models.
-                string name = Path.GetFileName(file);
-                if (name.Contains(".optimized-", StringComparison.OrdinalIgnoreCase)) continue;
-                entries.Add($"{name}:{new FileInfo(file).Length}");
-            }
-
-            if (entries.Count == 0) return "none";
-
-            // Ordinal sort so the fingerprint does not depend on directory
-            // enumeration order, which differs between filesystems and therefore
-            // between the two platforms reading the same USB stick.
-            entries.Sort(StringComparer.Ordinal);
-            byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n', entries)));
-            return Convert.ToHexString(hash, 0, 6).ToLowerInvariant();
-        }
-        catch { return "unknown"; }
     }
 }

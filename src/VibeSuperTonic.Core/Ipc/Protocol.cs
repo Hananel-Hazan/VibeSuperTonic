@@ -366,6 +366,14 @@ public sealed record Request
     public bool? Marks { get; init; }
 
     /// <summary>
+    /// <see cref="RequestVerb.Render"/> only: when true, switch the connection
+    /// into <see cref="RenderBinaryProtocol"/> framing after this request line
+    /// and close the connection when the render finishes.
+    /// </summary>
+    [JsonPropertyName("binaryAudio")]
+    public bool? BinaryAudio { get; init; }
+
+    /// <summary>
     /// Where to start, for <see cref="RequestVerb.Seek"/>. A character index into
     /// the text being read, in the same coordinates every reported boundary uses.
     /// Ignored by every other verb.

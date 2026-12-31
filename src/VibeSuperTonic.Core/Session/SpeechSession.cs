@@ -152,6 +152,9 @@ public sealed class SpeechSession : IDisposable
     // the part that actually matters.
     private volatile SpeechSessionOptions _options;
 
+    private const long LatencyQueryIntervalMs = 100;
+    private int _latencyResetEpoch;
+
     private CancellationTokenSource? _cts;
     private Task _worker = Task.CompletedTask;
     private SpeechState _state = SpeechState.Idle;
@@ -384,6 +387,7 @@ public sealed class SpeechSession : IDisposable
                 }
             }
             try { _sink.RequestFlush(); } catch { /* the worker's teardown covers it */ }
+            Interlocked.Increment(ref _latencyResetEpoch);
         }
         return worker;
     }
@@ -403,6 +407,7 @@ public sealed class SpeechSession : IDisposable
                 AfterPauseCheck?.Invoke();
                 _unpaused.Reset();
                 _paused = true;
+                Interlocked.Increment(ref _latencyResetEpoch);
             }
             Emit(SessionEvent.Of(SessionEventKind.Paused));
         }
@@ -447,6 +452,7 @@ public sealed class SpeechSession : IDisposable
                 if (_unpaused.IsSet) return;
                 _unpaused.Set();
                 _paused = false;
+                Interlocked.Increment(ref _latencyResetEpoch);
             }
             Emit(SessionEvent.Of(SessionEventKind.Resumed));
         }
@@ -777,10 +783,13 @@ public sealed class SpeechSession : IDisposable
                                 try { enumerator.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
                                 catch (OperationCanceledException) { }
                                 catch when (streamFailed) { /* preserve the primary synthesis failure */ }
+                                if (streamFailed || token.IsCancellationRequested)
+                                    streamDsp?.Dispose();
                             }
 
                             token.ThrowIfCancellationRequested();
                             short[] tail = streamDsp is not null ? streamDsp.Flush() : [];
+                            streamDsp?.Dispose();
                             List<WordTiming>? tailTimings = null;
                             if (pendingRawTimings is { Count: > 0 })
                             {
@@ -846,6 +855,48 @@ public sealed class SpeechSession : IDisposable
             int blockFrames = (int)Math.Clamp((long)sinkRate * options.WriteBlockMs / 1000, 1, 1 << 20);
             var planned = new List<BoundaryEvent>();
 
+            bool hasLatencySample = false;
+            long lastMeasuredUsec = 0;
+            long lastLatencyTickMs = 0;
+            long lastLatencyTimestamp = 0;
+            long framesSinceMeasure = 0;
+            int seenLatencyEpoch = Volatile.Read(ref _latencyResetEpoch);
+
+            long RefreshLatencyUsec()
+            {
+                lastMeasuredUsec = _sink.LatencyUsec;
+                lastLatencyTickMs = Environment.TickCount64;
+                lastLatencyTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
+                framesSinceMeasure = 0;
+                hasLatencySample = true;
+                return lastMeasuredUsec;
+            }
+
+            long QueryOrInterpolateLatencyUsec(bool forceFreshIfUnprimed)
+            {
+                int epochNow = Volatile.Read(ref _latencyResetEpoch);
+                if (epochNow != seenLatencyEpoch)
+                {
+                    seenLatencyEpoch = epochNow;
+                    hasLatencySample = false;
+                }
+
+                long nowTickMs = Environment.TickCount64;
+                if (!hasLatencySample
+                    || (forceFreshIfUnprimed && !clock.IsPrimed)
+                    || nowTickMs - lastLatencyTickMs >= LatencyQueryIntervalMs)
+                {
+                    return RefreshLatencyUsec();
+                }
+
+                long elapsedUsec = (long)System.Diagnostics.Stopwatch.GetElapsedTime(lastLatencyTimestamp).TotalMicroseconds;
+                long recentlyWrittenUsec = framesSinceMeasure * 1_000_000L / sinkRate;
+                if (recentlyWrittenUsec - elapsedUsec > 40_000)
+                    return RefreshLatencyUsec();
+
+                return Math.Max(0L, lastMeasuredUsec - elapsedUsec + recentlyWrittenUsec);
+            }
+
             short[]? silence = null;
 
             void WriteSilence(long frames)
@@ -866,12 +917,16 @@ public sealed class SpeechSession : IDisposable
                 for (int offset = 0; offset < buffer.Length; offset += blockFrames)
                 {
                     token.ThrowIfCancellationRequested();
+                    bool wasPaused = !_unpaused.IsSet;
                     _unpaused.Wait(token);
+                    if (wasPaused) hasLatencySample = false;
 
                     int count = Math.Min(blockFrames, buffer.Length - offset);
                     long before = _sink.WrittenFrames;
                     _sink.Write(buffer.Slice(offset, count));
-                    clock.AddWritten(_sink.WrittenFrames - before);
+                    long deltaFrames = _sink.WrittenFrames - before;
+                    clock.AddWritten(deltaFrames);
+                    framesSinceMeasure += deltaFrames;
 
                     if (!started)
                     {
@@ -879,7 +934,7 @@ public sealed class SpeechSession : IDisposable
                         PromoteToSpeaking();
                     }
 
-                    if (clock.Update(_sink.LatencyUsec))
+                    if (clock.Update(QueryOrInterpolateLatencyUsec(forceFreshIfUnprimed: true)))
                         Release(scheduler, clock);
                 }
             }
@@ -889,12 +944,15 @@ public sealed class SpeechSession : IDisposable
             int streamChunkIndex = -1;
             while (true)
             {
-                double bufferedMs = taken > 0 ? _sink.LatencyUsec / 1000.0 : 0;
+                double bufferedMs = taken > 0 ? RefreshLatencyUsec() / 1000.0 : 0;
                 long waitStart = System.Diagnostics.Stopwatch.GetTimestamp();
                 if (!rendered.TryTake(out var item, Timeout.Infinite, token)) break;
                 if (taken++ > 0 && UnderrunPolicy.IsUnderrun(
                         System.Diagnostics.Stopwatch.GetElapsedTime(waitStart).TotalMilliseconds, bufferedMs))
+                {
                     Interlocked.Increment(ref _underruns);
+                    hasLatencySample = false;
+                }
 
                 var current = chunks[item.Index];
                 planned.Clear();

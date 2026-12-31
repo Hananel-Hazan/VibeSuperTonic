@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Text;
 using VibeSuperTonic.Core.Audio;
@@ -18,7 +19,7 @@ namespace VibeSuperTonic.Engine;
 [ComVisible(true)]
 [Guid(EngineClsid)]
 [ClassInterface(ClassInterfaceType.None)]
-public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
+public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken, IDisposable
 {
     public const string EngineClsid = "F2A8C7B1-1234-5678-9ABC-DEF012345678";
 
@@ -59,6 +60,7 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
         // 641 MB of Supertonic weights in static init causes 32-bit win-x86 OOM
         // even when the user chose Phonon (~140 MB) or Kokoro INT8 (~215 MB).
         // SetObjectToken preloads ONLY the active voice's engine instead.
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => FlushTrace(1000);
         Trace("static-ctor", "engine assembly loaded (lazy per-voice preload deferred to SetObjectToken)");
         SupertonicSynthesizer.Diagnostic = msg =>
         {
@@ -70,6 +72,8 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
     }
 
     public SapiEngine() { Trace("ctor", "instance created"); }
+
+    public void Dispose() => FlushTrace(500);
 
     public int SetObjectToken(object pToken)
     {
@@ -1522,30 +1526,31 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
         return singleLine.Length <= max ? singleLine : singleLine.Substring(0, max) + "…";
     }
 
-    private static readonly object _logLock = new();
+    private const int MaxTraceQueueLines = 4096;
+    private static readonly ConcurrentQueue<string> _traceQueue = new();
+    private static readonly AutoResetEvent _traceSignal = new(false);
+    private static readonly object _flushGate = new();
+    private static int _traceQueueCount;
+    private static int _traceWriterStarted;
+    private static int _traceWriterWriting;
     private static string? _logPath;
 
-    private static string LogPath
+    private static string ResolveLogPath()
     {
-        get
-        {
-            if (_logPath != null) return _logPath;
-            string dir = Settings.DataPaths.LogsDir;
-            try { Directory.CreateDirectory(dir); } catch { }
-            _logPath = Path.Combine(dir, "engine.log");
-            return _logPath;
-        }
+        string? cached = Volatile.Read(ref _logPath);
+        if (cached is not null) return cached;
+        string dir = Settings.DataPaths.LogsDir;
+        try { Directory.CreateDirectory(dir); } catch { }
+        string resolved = Path.Combine(dir, "engine.log");
+        Volatile.Write(ref _logPath, resolved);
+        return resolved;
     }
 
     private static void Trace(string where, string msg)
     {
         try
         {
-            lock (_logLock)
-            {
-                LogRotation.RollIfNeeded(LogPath);
-                File.AppendAllText(LogPath, $"[{DateTime.Now:HH:mm:ss.fff}] {where}: {msg}\n");
-            }
+            EnqueueTraceLine($"[{DateTime.Now:HH:mm:ss.fff}] {where}: {msg}\n");
         }
         catch { }
     }
@@ -1560,12 +1565,99 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
             for (var inner = ex.InnerException; inner is not null && depth < 8; inner = inner.InnerException, depth++)
                 sb.Append($"  ---> Inner [{depth}] {inner.GetType().FullName}: {inner.Message}\n{inner.StackTrace}\n");
             sb.Append('\n');
-            lock (_logLock)
-            {
-                LogRotation.RollIfNeeded(LogPath);
-                File.AppendAllText(LogPath, sb.ToString());
-            }
+            EnqueueTraceLine(sb.ToString());
         }
         catch { }
+    }
+
+    private static void EnqueueTraceLine(string formattedLine)
+    {
+        _traceQueue.Enqueue(formattedLine);
+        if (Interlocked.Increment(ref _traceQueueCount) > MaxTraceQueueLines)
+        {
+            if (_traceQueue.TryDequeue(out _))
+                Interlocked.Decrement(ref _traceQueueCount);
+        }
+        EnsureTraceWriterStarted();
+        _traceSignal.Set();
+    }
+
+    private static void EnsureTraceWriterStarted()
+    {
+        if (Volatile.Read(ref _traceWriterStarted) != 0) return;
+        if (Interlocked.CompareExchange(ref _traceWriterStarted, 1, 0) != 0) return;
+
+        var thread = new Thread(TraceWriterLoop)
+        {
+            IsBackground = true,
+            Name = "VibeSuperTonic.SapiEngine.TraceWriter",
+        };
+        thread.Start();
+    }
+
+    private static void TraceWriterLoop()
+    {
+        while (true)
+        {
+            if (!_traceQueue.IsEmpty)
+            {
+                Volatile.Write(ref _traceWriterWriting, 1);
+                try
+                {
+                    DrainTraceBatch();
+                }
+                finally
+                {
+                    Volatile.Write(ref _traceWriterWriting, 0);
+                    lock (_flushGate) { Monitor.PulseAll(_flushGate); }
+                }
+            }
+            _traceSignal.WaitOne(250);
+        }
+    }
+
+    private static void DrainTraceBatch()
+    {
+        try
+        {
+            string path = ResolveLogPath();
+            LogRotation.RollIfNeeded(path);
+            using var fs = new FileStream(path, FileMode.Append, FileAccess.Write,
+                FileShare.ReadWrite | FileShare.Delete);
+            using var writer = new StreamWriter(fs, new UTF8Encoding(false)) { AutoFlush = false };
+            while (_traceQueue.TryDequeue(out string? line))
+            {
+                Interlocked.Decrement(ref _traceQueueCount);
+                writer.Write(line);
+            }
+            writer.Flush();
+        }
+        catch
+        {
+            // Never stall or retain unbounded lines if log path is unwritable.
+            while (_traceQueue.TryDequeue(out _))
+                Interlocked.Decrement(ref _traceQueueCount);
+        }
+    }
+
+    internal static void FlushTraceForTest() => FlushTrace(2000);
+
+    private static void FlushTrace(int timeoutMs)
+    {
+        if (_traceQueue.IsEmpty && Volatile.Read(ref _traceWriterWriting) == 0)
+            return;
+
+        EnsureTraceWriterStarted();
+        long deadline = Environment.TickCount64 + Math.Max(1, timeoutMs);
+        lock (_flushGate)
+        {
+            while (!_traceQueue.IsEmpty || Volatile.Read(ref _traceWriterWriting) != 0)
+            {
+                long remaining = deadline - Environment.TickCount64;
+                if (remaining <= 0) break;
+                _traceSignal.Set();
+                Monitor.Wait(_flushGate, (int)Math.Min(remaining, 50));
+            }
+        }
     }
 }

@@ -73,6 +73,8 @@ internal sealed class PortalCopyKey : ICopyKey, IDisposable
     private readonly string _tokenFile;
     private readonly Action<string> _log;
     private readonly Func<Task>? _setUpOverride;
+    private readonly DbusSessionHub _hub;
+    private readonly bool _ownsHub;
     private readonly object _lock = new();
     private readonly CancellationTokenSource _stopping = new();
     private Task? _setup;
@@ -82,11 +84,27 @@ internal sealed class PortalCopyKey : ICopyKey, IDisposable
     private bool _disposed;
     private int _sessionCounter;
 
-    public PortalCopyKey(string dataDir, Action<string> log, Func<Task>? setUpOverride = null)
+    public PortalCopyKey(
+        string dataDir,
+        Action<string> log,
+        Func<Task>? setUpOverride = null,
+        DbusSessionHub? dbusHub = null)
     {
         _tokenFile = Path.Combine(dataDir, "remotedesktop.token");
         _log = log;
         _setUpOverride = setUpOverride;
+        _ownsHub = dbusHub is null;
+        _hub = dbusHub ?? new DbusSessionHub(log);
+        _hub.Disconnected += OnHubDisconnected;
+    }
+
+    private void OnHubDisconnected(Exception? reason)
+    {
+        lock (_lock)
+        {
+            _session = null;
+            _connection = null;
+        }
     }
 
     internal void RecordSetupFailureForTest(string why)
@@ -113,17 +131,17 @@ internal sealed class PortalCopyKey : ICopyKey, IDisposable
 
     public void Dispose()
     {
-        Connection? conn;
         lock (_lock)
         {
             if (_disposed) return;
             _disposed = true;
-            conn = _connection;
             _connection = null;
             _session = null;
         }
+        _hub.Disconnected -= OnHubDisconnected;
         try { _stopping.Cancel(); } catch (ObjectDisposedException) { }
-        conn?.Dispose();
+        if (_ownsHub)
+            _hub.Dispose();
     }
 
     public CopyKeyResult Send()
@@ -202,36 +220,34 @@ internal sealed class PortalCopyKey : ICopyKey, IDisposable
         }
         catch (Exception ex)
         {
-            // The session is gone (the desktop revoked it, or restarted). Drop and
-            // dispose the dead D-Bus connection so fds never leak (#132).
+            // The session is gone (the desktop revoked it, or restarted). Clear our
+            // session state; only invalidate the shared connection if the transport died.
             _log($"auto-copy: sending Ctrl+C failed: {ex.GetType().Name}: {ex.Message}");
-            bool disposeConn = false;
             lock (_lock)
             {
                 if (ReferenceEquals(_connection, connection))
                 {
                     _session = null;
                     _connection = null;
-                    disposeConn = true;
                 }
             }
-            if (disposeConn) connection?.Dispose();
+            if (ex is DisconnectedException or ObjectDisposedException)
+                _hub.InvalidateConnection(connection);
             return new CopyKeyResult(false, "the desktop refused the Ctrl+C key press; press the hotkey again to set it up again.");
         }
     }
 
     private async Task SetUpAsync()
     {
-        Connection? connection = null;
         string? saved = null;
         try
         {
-            string? address = Environment.GetEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS");
-            if (string.IsNullOrEmpty(address))
+            Connection? connection = await _hub.GetConnectionAsync(_stopping.Token).ConfigureAwait(false);
+            if (connection is null)
+            {
+                if (_disposed) return;
                 throw new InvalidOperationException("no session bus, so the daemon was started outside the desktop session");
-
-            connection = new Connection(address);
-            await connection.ConnectAsync().ConfigureAwait(false);
+            }
             string sessionToken = $"vst_{Environment.ProcessId}_{Interlocked.Increment(ref _sessionCounter)}";
 
             var created = await RequestAsync(connection, "CreateSession",
@@ -248,35 +264,21 @@ internal sealed class PortalCopyKey : ICopyKey, IDisposable
             if (started.TryGetValue("restore_token", out var fresh))
                 WriteToken(fresh.GetString());
 
-            bool keep;
             lock (_lock)
             {
                 if (_disposed)
-                {
-                    keep = false;
-                }
-                else
-                {
-                    _connection = connection;
-                    _session = session;
-                    keep = true;
-                }
+                    return;
+
+                _connection = connection;
+                _session = session;
             }
-            if (!keep)
-            {
-                connection.Dispose();
-                return;
-            }
-            connection = null;
             _log("auto-copy: the desktop granted keyboard access");
         }
         catch (OperationCanceledException) when (_disposed)
         {
-            connection?.Dispose();
         }
         catch (Exception ex)
         {
-            connection?.Dispose();
             if (ex is PortalDeniedException && saved is not null)
                 DeleteToken();
             string why = ex is PortalDeniedException

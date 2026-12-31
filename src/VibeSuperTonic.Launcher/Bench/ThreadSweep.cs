@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Text.Json;
 using VibeSuperTonic.Core.Settings;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Launcher.Host;
@@ -55,14 +57,15 @@ internal sealed record SweepOutcome(
 /// staleness rules, the median and the spread, and the file the answer is written
 /// to. Those are Core's, unchanged.</para>
 ///
-/// <para><b>One process per candidate, and that is not laziness.</b> The engine's
-/// ONNX session is a process-wide singleton built once from <c>settings.json</c>
-/// at first activation (<c>SupertonicAdapter._sharedTts</c>). A sweep that rewrote
-/// the thread count between rows inside one host would measure the first
-/// configuration seven times and produce a complete, plausible, entirely fictional
-/// table — with a timestamp on it. A fresh process per row cannot do that, and the
-/// engine's reported thread count is checked against the request anyway, because
-/// the cost of being wrong here is a wrong answer that looks like a measurement.</para>
+/// <para><b>One persistent host, per-candidate in-memory overrides.</b> Previously
+/// the sweep mutated live <c>settings.json</c> and spawned a fresh
+/// <c>VibeSuperTonic.RenderHost.exe</c> per candidate row. Now
+/// <see cref="RunAsync"/> drives all candidates over a single
+/// <c>RenderHost --persistent</c> child session, passing each candidate's
+/// configuration in-memory via <c>OverrideSettings</c> (which the child applies
+/// through its private <c>VST_SETTINGS_OVERRIDE</c> temp file) without ever
+/// mutating live <c>settings.json</c>. The engine's reported <c>onnxThreads</c>
+/// and provider are still verified against the request on every row.</para>
 /// </summary>
 internal static class ThreadSweep
 {
@@ -194,10 +197,9 @@ internal static class ThreadSweep
     /// <summary>
     /// Measure every candidate, pick one, and write the profile.
     ///
-    /// <para>The caller owns settings restoration — see
-    /// <see cref="EngineSettingsRegistry.BeginTemporaryChange"/> — because a sweep
-    /// applies each candidate in turn and a per-row restore would snapshot an
-    /// already-modified state and put back the wrong values.</para>
+    /// <para>Candidate configurations are sent to a single persistent
+    /// <c>RenderHost --persistent</c> session via per-request overrides without
+    /// mutating live <c>settings.json</c>.</para>
     /// </summary>
     public static async Task<SweepOutcome> RunAsync(
         string voiceId,
@@ -251,12 +253,13 @@ internal static class ThreadSweep
         double sampleSeconds = 0;
         bool anyPacedRow = false;
 
+        using var hostState = new PersistentSweepState();
         for (int i = 0; i < candidates.Count; i++)
         {
             ct.ThrowIfCancellationRequested();
 
             var (row, seconds, unpaced) = await Task.Run(
-                () => Measure(candidates[i], voiceId, sampleText, log, ct), ct);
+                () => Measure(candidates[i], settings, voiceId, sampleText, hostState, log, ct), ct);
 
             rows.Add(row);
             if (seconds > 0) sampleSeconds = seconds;
@@ -324,26 +327,13 @@ internal static class ThreadSweep
         return new SweepOutcome(profile, notes);
     }
 
-    /// <summary>
-    /// One configuration, measured in its own render-helper process.
-    /// </summary>
-    /// <returns>
-    /// The row, the sample's audio duration, and whether the engine confirmed it
-    /// rendered unpaced — <c>null</c> where the run never got far enough to say,
-    /// which is a different thing from saying no.
-    /// </returns>
-    private static (BenchmarkRow Row, double SampleSeconds, bool? Unpaced) Measure(
-        SweepCandidate candidate, string voiceId, string sampleText, IProgress<string>? log, CancellationToken ct)
+    internal static EngineSettings BuildCandidateSettings(
+        EngineSettings baseline, SweepCandidate candidate, string voiceId)
     {
-        log?.Report($"— {candidate.Label} ({candidate.Provider}) …");
+        ArgumentNullException.ThrowIfNull(baseline);
+        ArgumentNullException.ThrowIfNull(candidate);
 
-        // Apply the candidate. The engine re-reads settings.json on mtime and
-        // builds its session from it at first activation, so this is how a thread
-        // count reaches ORT at all. Every SAPI host on the machine sees these
-        // values for the duration of the sweep, which is why the caller holds a
-        // restore scope and why that scope also writes a sidecar the next launch
-        // reconciles.
-        var settings = EngineSettingsRegistry.Load();
+        var settings = baseline.Clone();
         settings.OnnxThreads = candidate.Threads;
         settings.UseDirectML = candidate.IsGpu;
         var parsedVoice = VoiceId.Parse(voiceId);
@@ -361,8 +351,126 @@ internal static class ThreadSweep
                 pv.TotalStep = null;
             }
         }
-        EngineSettingsRegistry.Save(settings);
+        return settings;
+    }
 
+    internal static PersistentRenderRequest BuildPersistentBenchRequest(
+        string voiceId,
+        string sampleText,
+        string? telemetryDir,
+        int runs,
+        int warmups,
+        EngineSettings candidateSettings)
+    {
+        var overrideElem = JsonSerializer.SerializeToElement(
+            candidateSettings, EngineSettingsJsonContext.Default.EngineSettings);
+        return new PersistentRenderRequest
+        {
+            Cmd = "bench",
+            Voice = voiceId,
+            Text = sampleText,
+            TelemetryDir = telemetryDir,
+            Runs = runs,
+            Warmups = warmups,
+            Unpaced = true,
+            NoProfile = true,
+            OverrideSettings = overrideElem,
+        };
+    }
+
+    private sealed class PersistentSweepState : IDisposable
+    {
+        public PersistentRenderHostSession? Session { get; set; }
+        public bool Disabled { get; set; }
+
+        public PersistentRenderHostSession? EnsureSession(IProgress<string>? log)
+        {
+            if (Disabled) return null;
+            if (Session is not null && Session.IsAlive) return Session;
+            ResetSession();
+            try
+            {
+                Session = RenderHostProcess.StartPersistent(log);
+                return Session;
+            }
+            catch (Exception ex)
+            {
+                log?.Report($"Persistent render helper unavailable ({ex.Message}); falling back to one-shot override mode.");
+                Disabled = true;
+                return null;
+            }
+        }
+
+        public void ResetSession()
+        {
+            try { Session?.Dispose(); } catch { }
+            Session = null;
+        }
+
+        public void Dispose() => ResetSession();
+    }
+
+    private static void RunOneShotWithOverride(
+        EngineSettings candidateSettings,
+        string voiceId,
+        string sampleText,
+        IProgress<string>? log,
+        CancellationToken ct,
+        Action<string> onLine)
+    {
+        string overridePath = Path.Combine(
+            Path.GetTempPath(), $"vst_sweep_override_{Guid.NewGuid():N}.json");
+        try
+        {
+            byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(
+                candidateSettings, EngineSettingsJsonContext.Default.EngineSettings);
+            File.WriteAllBytes(overridePath, bytes);
+            var env = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["VST_SETTINGS_OVERRIDE"] = overridePath,
+            };
+
+            RenderHostProcess.RunWithText(
+                new[]
+                {
+                    "--mode", "bench",
+                    "--voice", voiceId,
+                    "--telemetry", DataPaths.SessionsDir,
+                    "--runs", RunsPerCandidate.ToString(CultureInfo.InvariantCulture),
+                    "--warmups", WarmupsPerCandidate.ToString(CultureInfo.InvariantCulture),
+                    "--unpaced",
+                    "--no-profile",
+                },
+                sampleText, log, ct, progress: null, onLine: onLine, envOverrides: env);
+        }
+        finally
+        {
+            try { File.Delete(overridePath); } catch { }
+        }
+    }
+
+    /// <summary>
+    /// One configuration, measured over the persistent render-helper session
+    /// (falling back cleanly to one-shot with <c>VST_SETTINGS_OVERRIDE</c> if
+    /// needed) without mutating live <c>settings.json</c>.
+    /// </summary>
+    /// <returns>
+    /// The row, the sample's audio duration, and whether the engine confirmed it
+    /// rendered unpaced — <c>null</c> where the run never got far enough to say,
+    /// which is a different thing from saying no.
+    /// </returns>
+    private static (BenchmarkRow Row, double SampleSeconds, bool? Unpaced) Measure(
+        SweepCandidate candidate,
+        EngineSettings baselineSettings,
+        string voiceId,
+        string sampleText,
+        PersistentSweepState hostState,
+        IProgress<string>? log,
+        CancellationToken ct)
+    {
+        log?.Report($"— {candidate.Label} ({candidate.Provider}) …");
+
+        var candidateSettings = BuildCandidateSettings(baselineSettings, candidate, voiceId);
         var metrics = new Benchmark.Metrics();
         bool dmlAppended = false;
         bool dmlFellBack = false;
@@ -391,30 +499,29 @@ internal static class ThreadSweep
 
         try
         {
-            RenderHostProcess.RunWithText(
-                new[]
+            var session = hostState.EnsureSession(log);
+            if (session is not null)
+            {
+                try
                 {
-                    "--mode", "bench",
-                    "--voice", voiceId,
-                    "--telemetry", DataPaths.SessionsDir,
-                    "--runs", RunsPerCandidate.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                    "--warmups", WarmupsPerCandidate.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                    // Measure the machine, not the sample's playing time. The
-                    // engine paces its writes to real time and cannot tell a
-                    // file from a speaker, so a paced row spends ~6 s of wall
-                    // clock on ~1.2 s of compute — and the sweep's own duration
-                    // is what lets the machine's load drift underneath it
-                    // between the first row and the last.
-                    "--unpaced",
-                    // Measure the configuration asked for, not the one the last
-                    // sweep saved. The "auto" candidate is selected by writing
-                    // OnnxThreads = 0, which is the same value that tells the
-                    // engine to apply benchmark.json — so without this the sweep's
-                    // baseline row is its own previous output, and no two sweeps
-                    // can agree.
-                    "--no-profile",
-                },
-                sampleText, log, ct, progress: null, onLine: OnLine);
+                    var req = BuildPersistentBenchRequest(
+                        voiceId, sampleText, DataPaths.SessionsDir,
+                        RunsPerCandidate, WarmupsPerCandidate, candidateSettings);
+                    session.Execute(req, log, ct, progress: null, onLine: OnLine);
+                }
+                catch (PersistentRenderHostTransportException tex)
+                {
+                    hostState.ResetSession();
+                    if (tex.ExitCode == 2)
+                        hostState.Disabled = true;
+                    log?.Report($"Persistent render helper interrupted ({tex.Message}); retrying row with one-shot override.");
+                    RunOneShotWithOverride(candidateSettings, voiceId, sampleText, log, ct, OnLine);
+                }
+            }
+            else
+            {
+                RunOneShotWithOverride(candidateSettings, voiceId, sampleText, log, ct, OnLine);
+            }
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception ex)

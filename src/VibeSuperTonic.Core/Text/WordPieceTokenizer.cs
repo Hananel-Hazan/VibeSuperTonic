@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -37,6 +38,9 @@ public sealed class WordPieceTokenizer
     private static readonly TimeSpan ReplaceRegexTimeout = TimeSpan.FromSeconds(2);
 
     private readonly Dictionary<string, int> _vocab;
+    private readonly Dictionary<string, int>.AlternateLookup<ReadOnlySpan<char>> _vocabSpanLookup;
+    private readonly int[] _asciiTokenIds;
+    private static readonly string[] AsciiStrings = BuildAsciiStrings();
     private readonly string[] _idToToken;
     private readonly HashSet<int> _specialIds;
     private readonly (string Token, int Id)[] _specialTokensLongestFirst;
@@ -97,6 +101,11 @@ public sealed class WordPieceTokenizer
 
         if (!_vocab.TryGetValue(unkToken, out int unkId))
             throw new ArgumentException($"Vocabulary does not contain unknown token '{unkToken}'.", nameof(unkToken));
+
+        _vocabSpanLookup = _vocab.GetAlternateLookup<ReadOnlySpan<char>>();
+        _asciiTokenIds = new int[128];
+        for (int c = 0; c < 128; c++)
+            _asciiTokenIds[c] = _vocab.TryGetValue(AsciiStrings[c], out int cid) ? cid : -1;
 
         _idToToken = new string[maxId + 1];
         foreach (var (token, id) in _vocab)
@@ -363,7 +372,7 @@ public sealed class WordPieceTokenizer
             {
                 replaceRules.Add(new NormalizerReplaceRule(
                     null,
-                    new Regex(regexText, RegexOptions.Compiled | RegexOptions.CultureInvariant, ReplaceRegexTimeout),
+                    new Regex(regexText, RegexOptions.CultureInvariant, ReplaceRegexTimeout),
                     content));
             }
             return;
@@ -614,6 +623,14 @@ public sealed class WordPieceTokenizer
         return sb.ToString();
     }
 
+    private static string[] BuildAsciiStrings()
+    {
+        var arr = new string[128];
+        for (int i = 0; i < arr.Length; i++)
+            arr[i] = ((char)i).ToString();
+        return arr;
+    }
+
     private void EncodeCharLevel(string text, List<WordPieceToken> output)
     {
         // Step 1: character-wise NFKC -> Lowercase -> StripAccents with exact UTF-16 source spans.
@@ -624,8 +641,33 @@ public sealed class WordPieceTokenizer
         int i = 0;
         while (i < text.Length)
         {
-            int step = char.IsHighSurrogate(text[i]) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]) ? 2 : 1;
-            bool loneSurrogate = step == 1 && char.IsSurrogate(text[i]);
+            char c = text[i];
+            if (c < 0x80)
+            {
+                // ASCII is invariant under NFKC and FormD and is never NonSpacingMark.
+                char outChar = Lowercase && (uint)(c - 'A') <= ('Z' - 'A') ? (char)(c + 32) : c;
+                chars.Add(outChar);
+                starts.Add(i);
+                ends.Add(i + 1);
+                i++;
+                continue;
+            }
+
+            if (c is >= '\u0590' and <= '\u05FF')
+            {
+                // Hebrew block U+0590..U+05FF is invariant under NFKC, ToLowerInvariant, and FormD.
+                if (!StripAccents || CharUnicodeInfo.GetUnicodeCategory(c) != UnicodeCategory.NonSpacingMark)
+                {
+                    chars.Add(c);
+                    starts.Add(i);
+                    ends.Add(i + 1);
+                }
+                i++;
+                continue;
+            }
+
+            int step = char.IsHighSurrogate(c) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]) ? 2 : 1;
+            bool loneSurrogate = step == 1 && char.IsSurrogate(c);
             string piece = loneSurrogate ? "\uFFFD" : text.Substring(i, step);
             if (_nfkc) piece = piece.Normalize(NormalizationForm.FormKC);
             if (Lowercase) piece = piece.ToLowerInvariant();
@@ -667,15 +709,20 @@ public sealed class WordPieceTokenizer
             i += step;
         }
 
-        string norm = new(chars.ToArray());
-        int[] normStarts = starts.ToArray();
-        int[] normEnds = ends.ToArray();
+        string norm = new(CollectionsMarshal.AsSpan(chars));
+        int[]? normStarts = null;
+        int[]? normEnds = null;
 
         // Step 2: apply Replace normalizer rules in order, preserving source offset spans.
-        for (int r = 0; r < _replaceRules.Count && norm.Length > 0; r++)
+        if (_replaceRules.Count > 0 && norm.Length > 0)
         {
-            var rule = _replaceRules[r];
-            (norm, normStarts, normEnds) = ApplyReplaceRule(norm, normStarts, normEnds, rule);
+            normStarts = starts.ToArray();
+            normEnds = ends.ToArray();
+            for (int r = 0; r < _replaceRules.Count && norm.Length > 0; r++)
+            {
+                var rule = _replaceRules[r];
+                (norm, normStarts, normEnds) = ApplyReplaceRule(norm, normStarts, normEnds, rule);
+            }
         }
 
         // Step 3: Split into atomic special tokens or single Unicode scalar characters.
@@ -700,23 +747,45 @@ public sealed class WordPieceTokenizer
 
                 if (matchedTok is not null)
                 {
-                    int tokStart = normStarts[pos];
-                    int tokEnd = normEnds[pos + matchedTok.Length - 1];
+                    int tokStart = normStarts is not null ? normStarts[pos] : starts[pos];
+                    int tokEnd = normEnds is not null ? normEnds[pos + matchedTok.Length - 1] : ends[pos + matchedTok.Length - 1];
                     output.Add(new WordPieceToken(matchedId, matchedTok, tokStart, tokEnd, IsContinuation: false));
                     pos += matchedTok.Length;
                     continue;
                 }
             }
 
-            int step = char.IsHighSurrogate(norm[pos]) && pos + 1 < norm.Length && char.IsLowSurrogate(norm[pos + 1]) ? 2 : 1;
-            string ch = norm.Substring(pos, step);
-            int chStart = normStarts[pos];
-            int chEnd = normEnds[pos + step - 1];
+            char c0 = norm[pos];
+            if (c0 < 0x80)
+            {
+                int id = _asciiTokenIds[c0];
+                int chStart = normStarts is not null ? normStarts[pos] : starts[pos];
+                int chEnd = normEnds is not null ? normEnds[pos] : ends[pos];
+                if (id >= 0)
+                    output.Add(new WordPieceToken(id, AsciiStrings[c0], chStart, chEnd, IsContinuation: false));
+                else
+                    output.Add(new WordPieceToken(UnkId, UnkToken, chStart, chEnd, IsContinuation: false));
+                pos++;
+                continue;
+            }
 
-            if (_vocab.TryGetValue(ch, out int id))
-                output.Add(new WordPieceToken(id, ch, chStart, chEnd, IsContinuation: false));
+            int step = char.IsHighSurrogate(c0) && pos + 1 < norm.Length && char.IsLowSurrogate(norm[pos + 1]) ? 2 : 1;
+            ReadOnlySpan<char> span = norm.AsSpan(pos, step);
+            int nStart = normStarts is not null ? normStarts[pos] : starts[pos];
+            int nEnd = normEnds is not null ? normEnds[pos + step - 1] : ends[pos + step - 1];
+
+            if (_vocabSpanLookup.TryGetValue(span, out int nonAsciiId))
+            {
+                string tokStr = (uint)nonAsciiId < (uint)_idToToken.Length
+                    && _idToToken[nonAsciiId].AsSpan().SequenceEqual(span)
+                    ? _idToToken[nonAsciiId]
+                    : span.ToString();
+                output.Add(new WordPieceToken(nonAsciiId, tokStr, nStart, nEnd, IsContinuation: false));
+            }
             else
-                output.Add(new WordPieceToken(UnkId, UnkToken, chStart, chEnd, IsContinuation: false));
+            {
+                output.Add(new WordPieceToken(UnkId, UnkToken, nStart, nEnd, IsContinuation: false));
+            }
 
             pos += step;
         }

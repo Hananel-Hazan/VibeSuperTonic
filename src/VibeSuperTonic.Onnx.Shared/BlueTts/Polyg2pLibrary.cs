@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Collections.Frozen;
 using System.Runtime.InteropServices;
 using System.Text;
 using VibeSuperTonic.Core.Synthesis.BlueTts;
@@ -119,6 +121,16 @@ public sealed class Polyg2pLibrary : IBlueTtsNonHebrewPhonemizer
     private static readonly object BindingGate = new();
     private static readonly Dictionary<string, Polyg2pNativeBinding> LoadedBindings =
         new(StringComparer.Ordinal);
+    private static readonly FrozenDictionary<string, nint> KnownLanguagePtrs = BuildKnownLanguagePtrs();
+
+    private static FrozenDictionary<string, nint> BuildKnownLanguagePtrs()
+    {
+        string[] tags = ["en", "ru", "de", "es", "es-419", "it", "he", "ge", "fr", "pt", "en-us", "en-gb"];
+        var map = new Dictionary<string, nint>(tags.Length, StringComparer.Ordinal);
+        foreach (string tag in tags)
+            map[tag] = AllocUtf8CString(tag);
+        return map.ToFrozenDictionary(StringComparer.Ordinal);
+    }
 
     private readonly Polyg2pNativeBinding _binding;
     private readonly Polyg2pSafeHandle _handle;
@@ -211,8 +223,8 @@ public sealed class Polyg2pLibrary : IBlueTtsNonHebrewPhonemizer
         ArgumentException.ThrowIfNullOrWhiteSpace(lang);
 
         bool addedRef = false;
-        nint textPtr = nint.Zero;
-        nint langPtr = nint.Zero;
+        byte[]? rentedText = null;
+        byte[]? rentedLang = null;
         nint resultPtr = nint.Zero;
         try
         {
@@ -221,10 +233,47 @@ public sealed class Polyg2pLibrary : IBlueTtsNonHebrewPhonemizer
             if (rawHandle == nint.Zero)
                 throw new ObjectDisposedException(nameof(Polyg2pLibrary));
 
-            textPtr = AllocUtf8CString(text);
-            langPtr = AllocUtf8CString(lang);
+            string cleanText = text.Contains('\0')
+                ? text.Replace("\0", string.Empty, StringComparison.Ordinal)
+                : text;
+            int maxTextBytes = Encoding.UTF8.GetMaxByteCount(cleanText.Length) + 1;
+            Span<byte> textBuf = maxTextBytes <= 1024
+                ? stackalloc byte[1024]
+                : (rentedText = ArrayPool<byte>.Shared.Rent(maxTextBytes));
+            int textByteLen = Encoding.UTF8.GetBytes(cleanText, textBuf);
+            textBuf[textByteLen] = 0;
 
-            resultPtr = _binding.Phonemize(rawHandle, textPtr, langPtr);
+            nint cachedLangPtr = KnownLanguagePtrs.TryGetValue(lang, out nint lp) ? lp : nint.Zero;
+            string? cleanLang = null;
+            int maxLangBytes = 0;
+            if (cachedLangPtr == nint.Zero)
+            {
+                cleanLang = lang.Contains('\0')
+                    ? lang.Replace("\0", string.Empty, StringComparison.Ordinal)
+                    : lang;
+                maxLangBytes = Encoding.UTF8.GetMaxByteCount(cleanLang.Length) + 1;
+            }
+            Span<byte> langBuf = cachedLangPtr != nint.Zero
+                ? default
+                : (maxLangBytes <= 64
+                    ? stackalloc byte[64]
+                    : (rentedLang = ArrayPool<byte>.Shared.Rent(maxLangBytes)));
+            if (cleanLang is not null)
+            {
+                int langByteLen = Encoding.UTF8.GetBytes(cleanLang, langBuf);
+                langBuf[langByteLen] = 0;
+            }
+
+            unsafe
+            {
+                fixed (byte* pText = textBuf)
+                fixed (byte* pLang = langBuf)
+                {
+                    nint effectiveLangPtr = cachedLangPtr != nint.Zero ? cachedLangPtr : (nint)pLang;
+                    resultPtr = _binding.Phonemize(rawHandle, (nint)pText, effectiveLangPtr);
+                }
+            }
+
             if (resultPtr == nint.Zero)
                 throw new ArgumentException($"polyg2p rejected language '{lang}' or input.", nameof(lang));
 
@@ -234,10 +283,10 @@ public sealed class Polyg2pLibrary : IBlueTtsNonHebrewPhonemizer
         {
             if (resultPtr != nint.Zero)
                 _binding.FreeString(resultPtr);
-            if (textPtr != nint.Zero)
-                Marshal.FreeCoTaskMem(textPtr);
-            if (langPtr != nint.Zero)
-                Marshal.FreeCoTaskMem(langPtr);
+            if (rentedText is not null)
+                ArrayPool<byte>.Shared.Return(rentedText);
+            if (rentedLang is not null)
+                ArrayPool<byte>.Shared.Return(rentedLang);
             if (addedRef)
                 _handle.DangerousRelease();
         }

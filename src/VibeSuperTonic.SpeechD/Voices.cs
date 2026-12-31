@@ -1,5 +1,7 @@
 using System.Diagnostics;
+using System.Net.Sockets;
 using VibeSuperTonic.Core.Audio;
+using VibeSuperTonic.Core.Ipc;
 using VibeSuperTonic.Core.SpeechD;
 
 namespace VibeSuperTonic.SpeechD;
@@ -24,10 +26,13 @@ internal sealed class Voices
 {
     /// <summary>The directory the archive was extracted into.</summary>
     private readonly string _root;
+    private readonly bool _hasExplicitRoot;
+    private readonly Func<string>? _socketPathOverride;
 
     internal string CtlPath { get; }
     internal string EspeakPath { get; }
     internal string EspeakDataPath { get; }
+    internal bool UseDirectUds { get; }
 
     /// <summary>
     /// Resolve everything relative to this executable.
@@ -56,8 +61,24 @@ internal sealed class Voices
     /// <paramref name="root"/> would report that an AppImage user has no voices
     /// at all.</para>
     /// </param>
-    internal Voices(string? root = null, string? store = null)
+    /// <param name="directUds">
+    /// Whether neural renders connect directly to the daemon's Unix domain socket
+    /// using binary PCM framing. Defaults to <c>true</c> in production (<paramref name="root"/>
+    /// is null, unless <c>VST_SPEECHD_LEGACY_CTL=1</c>), and <c>false</c> when
+    /// <paramref name="root"/> is overridden by fake-<c>vst-ctl</c> tests unless
+    /// explicitly set to <c>true</c>.
+    /// </param>
+    /// <param name="socketPathOverride">
+    /// Optional test seam overriding <see cref="Protocol.SocketPath()"/> for direct UDS tests.
+    /// </param>
+    internal Voices(
+        string? root = null,
+        string? store = null,
+        bool? directUds = null,
+        Func<string>? socketPathOverride = null)
     {
+        _hasExplicitRoot = root is not null;
+        _socketPathOverride = socketPathOverride;
         _root = (root ?? AppContext.BaseDirectory).TrimEnd('/');
         CtlPath = Path.Combine(_root, "vst-ctl");
         EspeakPath = Path.Combine(_root, "espeak", "espeak-ng");
@@ -69,6 +90,36 @@ internal sealed class Voices
         ModelsRoot = store is not null
             ? Path.Combine(store.TrimEnd('/'), "models")
             : Daemon.LinuxDataPaths.DefaultModelsDir;
+
+        bool legacyCtl = string.Equals(
+            Environment.GetEnvironmentVariable("VST_SPEECHD_LEGACY_CTL"),
+            "1",
+            StringComparison.Ordinal);
+
+        UseDirectUds = directUds switch
+        {
+            true => true,
+            false => false,
+            null => root is null && !legacyCtl,
+        };
+    }
+
+    internal string ResolveSocketPath() => _socketPathOverride?.Invoke() ?? Protocol.SocketPath();
+
+    internal Socket? ConnectNeuralDaemon(
+        out string? error,
+        out string? appImageHint,
+        Func<bool>? shouldAbort = null)
+    {
+        string? daemonOverride = _hasExplicitRoot ? Path.Combine(_root, "vibesupertonicd") : null;
+        return UdsDaemonClient.ConnectOrStart(
+            ResolveSocketPath(),
+            autoStart: true,
+            out error,
+            out appImageHint,
+            daemonBinaryPath: daemonOverride,
+            baseDirectory: _root,
+            shouldAbort: shouldAbort);
     }
 
     /// <summary>Where <c>voice_styles/</c> and <c>piper/</c> are, for S3's voice list.</summary>

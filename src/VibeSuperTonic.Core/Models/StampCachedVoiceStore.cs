@@ -37,11 +37,21 @@ public sealed class StampCachedVoiceStore
     private readonly Func<string, bool>? _assetValidatorOverride;
     private readonly object _gate = new();
 
+    private readonly record struct WatchedDir(string Path, bool ExpectedExists, long ExpectedTicks, int ExpectedEntryCount);
+    private readonly record struct WatchedFile(string Path, bool ExpectedExists, long ExpectedTicks, long ExpectedLength);
+
     private long _stamp = long.MinValue;
     private bool _everScanned;
     private long _generation;
     private int _scanCount;
     private VoiceStoreSnapshot? _cached;
+
+    private long _cachedDirTicks = long.MinValue;
+    private long _cachedStamp = long.MinValue;
+    private WatchedDir[]? _cachedWatchedDirs;
+    private WatchedFile[]? _cachedWatchedFiles;
+    private bool _forceRescan = true;
+    private long _invalidateEpoch;
 
     public StampCachedVoiceStore(
         string modelsRoot,
@@ -114,10 +124,16 @@ public sealed class StampCachedVoiceStore
 
     public void Invalidate()
     {
+        Interlocked.Increment(ref _invalidateEpoch);
         lock (_gate)
         {
             _everScanned = false;
             _stamp = long.MinValue;
+            _cachedDirTicks = long.MinValue;
+            _cachedStamp = long.MinValue;
+            _cachedWatchedDirs = null;
+            _cachedWatchedFiles = null;
+            _forceRescan = true;
         }
     }
 
@@ -346,6 +362,118 @@ public sealed class StampCachedVoiceStore
 
     private long ComputeStampSafe()
     {
+        long cachedDirTicks;
+        long cachedStamp;
+        WatchedDir[]? watchedDirs;
+        WatchedFile[]? watchedFiles;
+        bool forceRescan;
+        long epoch;
+
+        lock (_gate)
+        {
+            cachedDirTicks = _cachedDirTicks;
+            cachedStamp = _cachedStamp;
+            watchedDirs = _cachedWatchedDirs;
+            watchedFiles = _cachedWatchedFiles;
+            forceRescan = _forceRescan;
+            epoch = _invalidateEpoch;
+        }
+
+        if (!forceRescan && watchedDirs is not null && watchedFiles is not null)
+        {
+            if (TryVerifyWatchList(watchedDirs, watchedFiles, cachedDirTicks))
+                return cachedStamp;
+        }
+
+        var newDirs = new List<WatchedDir>(8);
+        var newFiles = new List<WatchedFile>(16);
+        long stamp = ComputeStampFull(newDirs, newFiles, out long dirTicks);
+
+        if (stamp != long.MinValue)
+        {
+            lock (_gate)
+            {
+                if (_invalidateEpoch == epoch)
+                {
+                    _cachedDirTicks = dirTicks;
+                    _cachedStamp = stamp;
+                    _cachedWatchedDirs = newDirs.ToArray();
+                    _cachedWatchedFiles = newFiles.ToArray();
+                    _forceRescan = false;
+                }
+            }
+        }
+
+        return stamp;
+    }
+
+    private static bool TryVerifyWatchList(
+        WatchedDir[] watchedDirs,
+        WatchedFile[] watchedFiles,
+        long expectedDirTicks)
+    {
+        try
+        {
+            long dirTicks = 17;
+            for (int i = 0; i < watchedDirs.Length; i++)
+            {
+                var wd = watchedDirs[i];
+                bool exists = TryResolveExistingDirectory(wd.Path, out var di) && di is not null;
+                if (exists != wd.ExpectedExists)
+                    return false;
+
+                long ticks = exists ? di!.LastWriteTimeUtc.Ticks : 0;
+                if (ticks != wd.ExpectedTicks)
+                    return false;
+
+                if (exists && CountImmediateEntries(di!.FullName) != wd.ExpectedEntryCount)
+                    return false;
+
+                dirTicks = unchecked(dirTicks * 31 + (exists ? ticks : -1));
+            }
+
+            if (dirTicks != expectedDirTicks)
+                return false;
+
+            for (int i = 0; i < watchedFiles.Length; i++)
+            {
+                var wf = watchedFiles[i];
+                bool exists = TryResolveExistingFile(wf.Path, out var fi) && fi is not null;
+                if (exists != wf.ExpectedExists)
+                    return false;
+
+                if (exists && (fi!.LastWriteTimeUtc.Ticks != wf.ExpectedTicks || fi.Length != wf.ExpectedLength))
+                    return false;
+            }
+
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static readonly EnumerationOptions AllEntriesOptions = new() { AttributesToSkip = 0 };
+
+    private static int CountImmediateEntries(string resolvedDirPath)
+    {
+        int count = 0;
+        var entries = new System.IO.Enumeration.FileSystemEnumerable<byte>(
+            resolvedDirPath,
+            static (ref System.IO.Enumeration.FileSystemEntry _) => 0,
+            AllEntriesOptions);
+        foreach (byte _ in entries)
+            count++;
+        return count;
+    }
+
+    private long ComputeStampFull(
+        List<WatchedDir> watchedDirs,
+        List<WatchedFile> watchedFiles,
+        out long dirTicks)
+    {
+        dirTicks = 17;
         try
         {
             var acc = new OrderIndependentStamp();
@@ -353,27 +481,27 @@ public sealed class StampCachedVoiceStore
             switch (_descriptor.StoreLayout)
             {
                 case VoiceStoreLayout.FlatStylesWithOnnx:
-                    FoldDirectoryAndFiles(ref acc, "onnx-dir", OnnxRoot, "*.onnx");
+                    FoldDirectoryAndFiles(ref acc, "onnx-dir", OnnxRoot, "*.onnx", watchedDirs, watchedFiles, ref dirTicks);
                     foreach (string req in _descriptor.RequiredOnnxAssets ?? [])
-                        FoldFile(ref acc, "req:" + req, Path.Combine(OnnxRoot, req));
-                    FoldVoiceDirectory(ref acc, "voices-dir", VoicesRoot);
+                        FoldFile(ref acc, "req:" + req, Path.Combine(OnnxRoot, req), watchedFiles);
+                    FoldVoiceDirectory(ref acc, "voices-dir", VoicesRoot, watchedDirs, watchedFiles, ref dirTicks);
                     break;
 
                 case VoiceStoreLayout.PerVoiceSubdir:
-                    FoldPerVoiceSubdirs(ref acc, StoreRoot);
+                    FoldPerVoiceSubdirs(ref acc, StoreRoot, watchedDirs, watchedFiles, ref dirTicks);
                     break;
 
                 case VoiceStoreLayout.VoicesSubdir:
                 default:
-                    FoldDirectoryAndFiles(ref acc, "onnx-dir", OnnxRoot, "*.onnx");
+                    FoldDirectoryAndFiles(ref acc, "onnx-dir", OnnxRoot, "*.onnx", watchedDirs, watchedFiles, ref dirTicks);
                     foreach (string req in _descriptor.RequiredOnnxAssets ?? [])
-                        FoldFile(ref acc, "req:" + req, Path.Combine(OnnxRoot, req));
+                        FoldFile(ref acc, "req:" + req, Path.Combine(OnnxRoot, req), watchedFiles);
                     foreach (string rel in _descriptor.AssetStampPaths ?? [])
                     {
                         if (StorePath.Under(OnnxRoot, rel) is { } assetPath)
-                            FoldPath(ref acc, "asset:" + rel, assetPath);
+                            FoldPath(ref acc, "asset:" + rel, assetPath, watchedDirs, watchedFiles, ref dirTicks);
                     }
-                    FoldVoiceDirectory(ref acc, "voices-dir", VoicesRoot);
+                    FoldVoiceDirectory(ref acc, "voices-dir", VoicesRoot, watchedDirs, watchedFiles, ref dirTicks);
                     break;
             }
 
@@ -385,17 +513,29 @@ public sealed class StampCachedVoiceStore
         }
     }
 
-    private void FoldVoiceDirectory(ref OrderIndependentStamp acc, string tag, string dir)
+    private void FoldVoiceDirectory(
+        ref OrderIndependentStamp acc,
+        string tag,
+        string dir,
+        List<WatchedDir> watchedDirs,
+        List<WatchedFile> watchedFiles,
+        ref long dirTicks)
     {
         if (!TryResolveExistingDirectory(dir, out var di) || di is null)
         {
+            watchedDirs.Add(new WatchedDir(dir, false, 0, 0));
+            dirTicks = unchecked(dirTicks * 31 - 1);
             acc.Add(tag + ":missing", 0, -1);
             return;
         }
 
+        long ticks;
         try
         {
-            acc.Add(tag, di.LastWriteTimeUtc.Ticks, 0);
+            ticks = di.LastWriteTimeUtc.Ticks;
+            watchedDirs.Add(new WatchedDir(dir, true, ticks, CountImmediateEntries(di.FullName)));
+            dirTicks = unchecked(dirTicks * 31 + ticks);
+            acc.Add(tag, ticks, 0);
         }
         catch { return; }
 
@@ -417,7 +557,12 @@ public sealed class StampCachedVoiceStore
                         {
                             string fileName = Path.GetFileName(file);
                             if (seenFiles.Add(fileName))
-                                acc.Add(tag + ":v:" + fileName, resolved.LastWriteTimeUtc.Ticks, resolved.Length);
+                            {
+                                long fTicks = resolved.LastWriteTimeUtc.Ticks;
+                                long fLen = resolved.Length;
+                                watchedFiles.Add(new WatchedFile(file, true, fTicks, fLen));
+                                acc.Add(tag + ":v:" + fileName, fTicks, fLen);
+                            }
                         }
                     }
                     catch { /* vanished mid-scan */ }
@@ -431,24 +576,37 @@ public sealed class StampCachedVoiceStore
         ref OrderIndependentStamp acc,
         string tag,
         string dir,
-        string searchPattern)
+        string searchPattern,
+        List<WatchedDir> watchedDirs,
+        List<WatchedFile> watchedFiles,
+        ref long dirTicks)
     {
         if (!TryResolveExistingDirectory(dir, out var di) || di is null)
         {
+            watchedDirs.Add(new WatchedDir(dir, false, 0, 0));
+            dirTicks = unchecked(dirTicks * 31 - 1);
             acc.Add(tag + ":missing", 0, -1);
             return;
         }
 
         try
         {
-            acc.Add(tag, di.LastWriteTimeUtc.Ticks, 0);
+            long ticks = di.LastWriteTimeUtc.Ticks;
+            watchedDirs.Add(new WatchedDir(dir, true, ticks, CountImmediateEntries(di.FullName)));
+            dirTicks = unchecked(dirTicks * 31 + ticks);
+            acc.Add(tag, ticks, 0);
 
             foreach (string file in Directory.EnumerateFiles(dir, searchPattern, SearchOption.TopDirectoryOnly))
             {
                 try
                 {
                     if (TryResolveExistingFile(file, out var resolved) && resolved is not null)
-                        acc.Add(tag + ":" + Path.GetFileName(file), resolved.LastWriteTimeUtc.Ticks, resolved.Length);
+                    {
+                        long fTicks = resolved.LastWriteTimeUtc.Ticks;
+                        long fLen = resolved.Length;
+                        watchedFiles.Add(new WatchedFile(file, true, fTicks, fLen));
+                        acc.Add(tag + ":" + Path.GetFileName(file), fTicks, fLen);
+                    }
                 }
                 catch { }
             }
@@ -456,17 +614,27 @@ public sealed class StampCachedVoiceStore
         catch { }
     }
 
-    private static void FoldPerVoiceSubdirs(ref OrderIndependentStamp acc, string storeDir)
+    private static void FoldPerVoiceSubdirs(
+        ref OrderIndependentStamp acc,
+        string storeDir,
+        List<WatchedDir> watchedDirs,
+        List<WatchedFile> watchedFiles,
+        ref long dirTicks)
     {
         if (!TryResolveExistingDirectory(storeDir, out var rootInfo) || rootInfo is null)
         {
+            watchedDirs.Add(new WatchedDir(storeDir, false, 0, 0));
+            dirTicks = unchecked(dirTicks * 31 - 1);
             acc.Add("pervoice:missing", 0, -1);
             return;
         }
 
         try
         {
-            acc.Add("pervoice:root", rootInfo.LastWriteTimeUtc.Ticks, 0);
+            long rootTicks = rootInfo.LastWriteTimeUtc.Ticks;
+            watchedDirs.Add(new WatchedDir(storeDir, true, rootTicks, CountImmediateEntries(rootInfo.FullName)));
+            dirTicks = unchecked(dirTicks * 31 + rootTicks);
+            acc.Add("pervoice:root", rootTicks, 0);
 
             foreach (string sub in Directory.EnumerateDirectories(storeDir))
             {
@@ -476,9 +644,12 @@ public sealed class StampCachedVoiceStore
                     string id = Path.GetFileName(sub);
                     if (!IsValidVoiceId(id)) continue;
 
-                    acc.Add("pv:dir:" + id, di.LastWriteTimeUtc.Ticks, 0);
-                    FoldFile(ref acc, "pv:onnx:" + id, Path.Combine(sub, id + ".onnx"));
-                    FoldFile(ref acc, "pv:cfg:" + id, Path.Combine(sub, id + ".onnx.json"));
+                    long subTicks = di.LastWriteTimeUtc.Ticks;
+                    watchedDirs.Add(new WatchedDir(sub, true, subTicks, CountImmediateEntries(di.FullName)));
+                    dirTicks = unchecked(dirTicks * 31 + subTicks);
+                    acc.Add("pv:dir:" + id, subTicks, 0);
+                    FoldFile(ref acc, "pv:onnx:" + id, Path.Combine(sub, id + ".onnx"), watchedFiles);
+                    FoldFile(ref acc, "pv:cfg:" + id, Path.Combine(sub, id + ".onnx.json"), watchedFiles);
                 }
                 catch { }
             }
@@ -486,28 +657,59 @@ public sealed class StampCachedVoiceStore
         catch { }
     }
 
-    private static void FoldFile(ref OrderIndependentStamp acc, string key, string path)
+    private static void FoldFile(
+        ref OrderIndependentStamp acc,
+        string key,
+        string path,
+        List<WatchedFile> watchedFiles)
     {
         try
         {
             if (TryResolveExistingFile(path, out var fi) && fi is not null)
-                acc.Add(key, fi.LastWriteTimeUtc.Ticks, fi.Length);
+            {
+                long fTicks = fi.LastWriteTimeUtc.Ticks;
+                long fLen = fi.Length;
+                watchedFiles.Add(new WatchedFile(path, true, fTicks, fLen));
+                acc.Add(key, fTicks, fLen);
+            }
+            else
+            {
+                watchedFiles.Add(new WatchedFile(path, false, 0, 0));
+            }
         }
         catch { }
     }
 
-    private static void FoldPath(ref OrderIndependentStamp acc, string key, string path)
+    private static void FoldPath(
+        ref OrderIndependentStamp acc,
+        string key,
+        string path,
+        List<WatchedDir> watchedDirs,
+        List<WatchedFile> watchedFiles,
+        ref long dirTicks)
     {
         try
         {
             if (TryResolveExistingDirectory(path, out var di) && di is not null)
             {
-                acc.Add(key + ":dir", di.LastWriteTimeUtc.Ticks, 0);
+                long ticks = di.LastWriteTimeUtc.Ticks;
+                watchedDirs.Add(new WatchedDir(path, true, ticks, CountImmediateEntries(di.FullName)));
+                dirTicks = unchecked(dirTicks * 31 + ticks);
+                acc.Add(key + ":dir", ticks, 0);
                 return;
             }
 
             if (TryResolveExistingFile(path, out var fi) && fi is not null)
-                acc.Add(key, fi.LastWriteTimeUtc.Ticks, fi.Length);
+            {
+                long fTicks = fi.LastWriteTimeUtc.Ticks;
+                long fLen = fi.Length;
+                watchedFiles.Add(new WatchedFile(path, true, fTicks, fLen));
+                acc.Add(key, fTicks, fLen);
+            }
+            else
+            {
+                watchedFiles.Add(new WatchedFile(path, false, 0, 0));
+            }
         }
         catch { }
     }

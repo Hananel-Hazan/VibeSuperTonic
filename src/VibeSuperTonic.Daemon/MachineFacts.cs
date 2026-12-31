@@ -106,20 +106,25 @@ internal static class MachineFacts
         return "unknown";
     }
 
+    private const long PowerStateCacheTtlMs = 3000;
+    private static readonly object PowerCacheGate = new();
+    private static string? _cachedPowerState;
+    private static long _cachedPowerAtMs = long.MinValue;
+    internal static Func<string>? OsPowerStateReaderForTest;
+
+    /// <summary>Clear the 3-second OS power-state cache (for deterministic unit tests).</summary>
+    internal static void ClearPowerStateCacheForTest()
+    {
+        lock (PowerCacheGate)
+        {
+            _cachedPowerState = null;
+            _cachedPowerAtMs = long.MinValue;
+        }
+    }
+
     /// <summary>
-    /// "ac", "battery" or "unknown".
-    ///
-    /// <para>One file read, per call, with no cache and no D-Bus: the value is
-    /// always current and there is nothing to subscribe to, keep in sync, or fail
-    /// to unsubscribe from. Phase 8b's battery rule reads it per utterance on the
-    /// same basis.</para>
-    /// </summary>
-    /// <summary>
-    /// "ac", "battery" or "unknown", read fresh every time it is asked.
-    ///
-    /// <para>Read per decision rather than watched: it is one file read and it is
-    /// always current, which is why the battery rule needs no D-Bus dependency,
-    /// no polling loop and no daemon of its own.</para>
+    /// "ac", "battery" or "unknown", cached for 3,000 ms for OS sysfs reads while
+    /// always honoring <c>VST_POWER</c> immediately.
     ///
     /// <para><c>VST_POWER</c> overrides it, for the same reason
     /// <c>VST_SELECTION</c> overrides the selection source: the behaviour it
@@ -132,6 +137,32 @@ internal static class MachineFacts
         if (Environment.GetEnvironmentVariable("VST_POWER") is { Length: > 0 } forced)
             return forced.Trim().ToLowerInvariant();
 
+        long now = Environment.TickCount64;
+        lock (PowerCacheGate)
+        {
+            if (_cachedPowerState is { } cached
+                && _cachedPowerAtMs != long.MinValue
+                && now - _cachedPowerAtMs >= 0
+                && now - _cachedPowerAtMs < PowerStateCacheTtlMs)
+            {
+                return cached;
+            }
+        }
+
+        string measured = OsPowerStateReaderForTest is { } testReader
+            ? testReader()
+            : ReadOsPowerState();
+
+        lock (PowerCacheGate)
+        {
+            _cachedPowerState = measured;
+            _cachedPowerAtMs = Environment.TickCount64;
+        }
+        return measured;
+    }
+
+    private static string ReadOsPowerState()
+    {
         try
         {
             const string root = "/sys/class/power_supply";

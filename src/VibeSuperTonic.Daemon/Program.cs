@@ -293,6 +293,11 @@ var startupDecision = ExecutionDecision.Decide(
 DaemonLog.Write($"version {version}, inference {startupDecision.Describe()} " +
                 $"of {Environment.ProcessorCount} logical processors, power {machineNow.PowerState}");
 
+EngineRegistry.TryConfigureGlobalOrtThreadPoolIfOptedIn(
+    startupDecision.Threads,
+    CpuBudget.InterOpThreads(config.Settings.OnnxInterOpThreads),
+    log: DaemonLog.Write);
+
 // IS THIS INSTALL WHERE IT WAS LAST TIME? One small file read and eight string
 // comparisons on the ordinary start, which is the only cost that matters: this
 // daemon is frequently started BY a hotkey press and R-5 says a press must never
@@ -350,6 +355,7 @@ if (pendingRestartAppImage is { Length: > 0 } restartImage && File.Exists(restar
         DaemonLog.Write($"update: could not relaunch {restartImage}: {ex.Message}");
     }
 }
+DaemonLog.Flush();
 if (gpuUnavailable is null)
     GpuProviderPack.ExitCleanAfterTeardown(finalExitCode);
 return finalExitCode;
@@ -482,7 +488,8 @@ engines.RegisterProvider(new KokoroEngineProvider(
         intraOpThreads: intra,
         interOpThreads: inter,
         optCacheDir: optCacheDir,
-        maxOptCacheBytes: MaxOptCacheBytes())));
+        maxOptCacheBytes: MaxOptCacheBytes()),
+    phonemizer: kokoroPhonemizer));
 
 engines.RegisterProvider(new PhononEngineProvider(
     config.PhononVoices,
@@ -605,10 +612,14 @@ bool useWayland = forced switch
     "x11" => false,
     _ => WaylandNative.CanConnect(),
 };
+// Single shared D-Bus session-bus connection across Tray, MPRIS, GlobalShortcuts,
+// RemoteDesktop AutoCopy, and Background portal (1 socket + 1 reader thread).
+using var dbusHub = new DbusSessionHub(DaemonLog.Write);
+
 // AutoCopy presses Ctrl+C through the desktop's RemoteDesktop portal (supported
 // unsandboxed as well as inside Snap and Flatpak). Read once, like ClipboardFallback.
 PortalCopyKey? portalCopyKey = useWayland && config.Settings.AutoCopy
-    ? new PortalCopyKey(config.DataDir, DaemonLog.Write)
+    ? new PortalCopyKey(config.DataDir, DaemonLog.Write, dbusHub: dbusHub)
     : null;
 portalCopyKey?.TryWarmSavedSession();
 ICopyKey? copyKey = portalCopyKey;
@@ -639,29 +650,9 @@ using var server = serverRef = new DaemonServer(
     auxiliaryCpuThreads: () => executionCoordinator.AuxiliaryCpuThreads,
     sweepableGpuProviders: eng => executionCoordinator.SweepableGpuProviders(eng));
 
-using var earconGate = new SemaphoreSlim(1, 1);
+using var cueSinkPlayer = new CueSinkPlayer();
 server.EarconPlayer = kind => _ = Task.Run(() =>
-{
-    bool entered = false;
-    try
-    {
-        entered = earconGate.Wait(0);
-        if (!entered) return;
-        short[] pcm = Earcons.Generate(kind, 22050);
-        using var cueSink = new PulseAudioSink(22050, "VibeSuperTonic Cue");
-        cueSink.Write(pcm);
-        cueSink.Drain();
-    }
-    catch
-    {
-        // Audio cues are purely optional; never surface cue errors or shutdown races.
-    }
-    finally
-    {
-        if (entered)
-            try { earconGate.Release(); } catch (ObjectDisposedException) { }
-    }
-});
+    cueSinkPlayer.Play(Earcons.Generate(kind, CueSinkPlayer.DefaultSampleRate)));
 
 // BEFORE the tray and before --preload. A daemon that has lost the race for the
 // socket must not register a tray icon on its way out, and a preloading daemon
@@ -674,6 +665,7 @@ try
 catch (IOException ex)
 {
     DaemonLog.Write(ex.Message);
+    DaemonLog.Flush();
     return 1;
 }
 catch (UnauthorizedAccessException ex)
@@ -682,6 +674,7 @@ catch (UnauthorizedAccessException ex)
     // IOException already; this is the belt for any path it does not cover. An
     // unhandled exception here is exit 134 and a core file with no log line.
     DaemonLog.Write($"cannot use the control socket's directory: {ex.Message}");
+    DaemonLog.Flush();
     return 1;
 }
 
@@ -739,7 +732,8 @@ using var tray = new TrayIcon(
     server.Invoke, () => server.UiAttached, DaemonLog.Write, server.RaiseWindow,
     () => server.ClientDisplay.ForWindow(File.Exists),
     server.ApplyUpdate,
-    server.ApplyGitHubUpdate);
+    server.ApplyGitHubUpdate,
+    dbusHub: dbusHub);
 server.TrayStatus = () => tray.Status;
 server.UpdatePending += tray.OnUpdatePending;
 server.GitHubUpdateAvailable += tray.OnGitHubUpdateAvailable;
@@ -772,17 +766,19 @@ using var mpris = new MprisController(
     () => config.Settings.MprisEnabled,
     () => config.Settings.MprisShowTextSnippet,
     () => server.CurrentRateScale,
-    DaemonLog.Write);
+    DaemonLog.Write,
+    dbusHub: dbusHub);
 session.Emitted += mpris.OnSessionEvent;
 server.ConfigReloaded += mpris.OnConfigChanged;
 
 // GlobalShortcuts portal (v1/v2) + background autostart (Background portal / XDG .desktop).
-var background = new PortalBackground(DaemonLog.Write, dataDir: dataDir);
+var background = new PortalBackground(DaemonLog.Write, dataDir: dataDir, dbusHub: dbusHub);
 using var shortcuts = new PortalShortcuts(
     server.Invoke,
     () => config.Settings.ShortcutsMode,
     background,
-    DaemonLog.Write);
+    DaemonLog.Write,
+    dbusHub: dbusHub);
 server.ShortcutsStatus = shortcuts.Snapshot;
 server.ShortcutsConfigureHandler = shortcuts.ConfigureAsync;
 server.ConfigReloaded += shortcuts.OnConfigChanged;

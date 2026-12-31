@@ -233,7 +233,7 @@ public sealed class PronunciationsConfig
                 if (IsWordCharEnd(r.Match)) pattern += @"\b";
             }
 
-            var opts = RegexOptions.CultureInvariant | RegexOptions.Compiled;
+            var opts = RegexOptions.CultureInvariant;
             if (!r.CaseSensitive) opts |= RegexOptions.IgnoreCase;
             return new Regex(pattern, opts, TimeSpan.FromSeconds(1));
         }

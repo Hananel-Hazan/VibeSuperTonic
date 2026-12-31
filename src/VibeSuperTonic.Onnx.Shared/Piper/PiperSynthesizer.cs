@@ -274,10 +274,13 @@ public sealed class PiperSynthesizer : ISynthesizer
     internal static short[] Normalize(ReadOnlySpan<float> audio) =>
         AudioBuffer.NormalizeFloatToPcm16(audio);
 
-    public async Task PreloadAsync(CancellationToken cancellationToken = default)
+    public Task PreloadAsync(CancellationToken cancellationToken = default)
     {
-        await _session.PreloadAsync(cancellationToken).ConfigureAwait(false);
-        await _phonemizer.PreloadAsync(cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        _ = OrtEnv.Instance();
+        return Task.WhenAll(
+            _session.PreloadAsync(cancellationToken),
+            _phonemizer.PreloadAsync(cancellationToken));
     }
 
     public bool TryUnloadWhenIdle(Func<bool>? canUnload = null) =>

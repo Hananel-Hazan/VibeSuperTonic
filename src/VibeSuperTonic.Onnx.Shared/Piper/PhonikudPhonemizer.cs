@@ -27,7 +27,7 @@ namespace VibeSuperTonic.Onnx.Shared.Piper;
 /// native use-after-free, and can be cleanly unloaded and reloaded on demand via
 /// <see cref="TryUnloadWhenIdle"/> for LRU RAM budgeting and idle-unload sweeps.</para>
 /// </summary>
-public sealed class PhonikudPhonemizer : IPhonemizer, IDisposable
+public sealed partial class PhonikudPhonemizer : IPhonemizer, IDisposable
 {
     public const int MaxContextLength = 2046; // 2048 - 2 for [CLS] and [SEP]
     public const int DefaultEstimatedRamMb = PhonikudAssets.DefaultEstimatedRamMb;
@@ -72,13 +72,13 @@ public sealed class PhonikudPhonemizer : IPhonemizer, IDisposable
 
     private static readonly string[] ShinClasses = ["\u05C1", "\u05C2"]; // shin, sin
 
-    private static readonly TimeSpan RegexTimeout = TimeSpan.FromSeconds(2);
+    private const int RegexTimeoutMs = 2000;
 
-    private static readonly Regex NikudStripRx = new(
-        "[\u0590-\u05C7|]", RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
+    [GeneratedRegex("[\u0590-\u05C7|]", RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex NikudStripRegex();
 
-    private static readonly Regex ChunkSplitRx = new(
-        @"(\.|\n)", RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
+    [GeneratedRegex(@"(\.|\n)", RegexOptions.CultureInvariant, RegexTimeoutMs)]
+    private static partial Regex ChunkSplitRegex();
 
     private sealed class LoadedModel : IDisposable
     {
@@ -276,7 +276,7 @@ public sealed class PhonikudPhonemizer : IPhonemizer, IDisposable
         if (text.Length <= MaxContextLength)
             return [text];
 
-        string[] parts = ChunkSplitRx.Split(text);
+        string[] parts = ChunkSplitRegex().Split(text);
         var chunks = new List<string>();
         var buf = new StringBuilder();
 
@@ -376,7 +376,7 @@ public sealed class PhonikudPhonemizer : IPhonemizer, IDisposable
 
     private string PredictSingleChunk(string rawChunk, string? markMatresLectionis, CancellationToken cancellationToken)
     {
-        string sentence = NikudStripRx.Replace(rawChunk, "");
+        string sentence = NikudStripRegex().Replace(rawChunk, "");
         if (sentence.Length == 0) return "";
 
         try

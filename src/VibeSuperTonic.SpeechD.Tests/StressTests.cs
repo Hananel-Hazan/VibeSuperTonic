@@ -20,7 +20,7 @@ namespace VibeSuperTonic.SpeechD.Tests;
 /// <para><b>Deterministic.</b> Every seed is fixed, so a failure names a seed that
 /// reproduces it, and the file stays well under the 15 s it is budgeted.</para>
 /// </summary>
-public class StressTests
+public partial class StressTests
 {
     // ---------------------------------------------------------------- fixture
 
@@ -123,7 +123,8 @@ public class StressTests
     private static string[] Finals(string[] lines) =>
         lines.Where(l => l.Length >= 4 && l[3] == ' ' && l != "705 AUDIO").ToArray();
 
-    private static readonly Regex WellFormed = new(@"^\d{3}[- ]", RegexOptions.Compiled);
+    [GeneratedRegex(@"^\d{3}[- ]", RegexOptions.CultureInvariant)]
+    private static partial Regex WellFormed();
 
     // ------------------------------------------------- STOP behind a deferral
 
@@ -464,7 +465,7 @@ public class StressTests
             var (lines, _) = RunBounded(root, input);
 
             foreach (string line in lines)
-                Assert.True(WellFormed.IsMatch(line), $"seed {seed}: malformed reply line '{line}'");
+                Assert.True(WellFormed().IsMatch(line), $"seed {seed}: malformed reply line '{line}'");
 
             Assert.True(
                 Expected(session, working).SequenceEqual(Finals(lines)),
