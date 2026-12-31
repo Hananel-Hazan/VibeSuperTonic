@@ -77,7 +77,7 @@ public sealed class Stage1PhonikudUiTests
         Assert.Contains("phonikud", tiers);
         quality.SelectedItem = "phonikud";
         await TestHelpers.FlushAsync();
-        var available = TestHelpers.GetPrivateField<StackPanel>(tab, "_available");
+        var available = TestHelpers.GetPrivateField<ItemsControl>(tab, "_availableList");
         var availTexts = TestHelpers.Descendants<TextBlock>(available).Select(t => t.Text ?? "").ToList();
         Assert.Contains(availTexts, t => t == "piper:he_IL-shaul-phonikud");
         Assert.DoesNotContain(availTexts, t => t == "piper:en_US-lessac-medium");

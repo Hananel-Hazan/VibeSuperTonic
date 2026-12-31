@@ -8,6 +8,14 @@ namespace VibeSuperTonic.Core.Synthesis;
 /// <param name="Row">What that row measured.</param>
 public sealed record BenchmarkProgress(int Index, int Total, BenchmarkRow Row);
 
+/// <summary>Pre-row lifecycle notification emitted while a sweep row starts warming up or measuring.</summary>
+/// <param name="Index">1-based position of the row currently running.</param>
+/// <param name="Total">Total rows in the sweep.</param>
+/// <param name="Label">Row label (e.g. <c>"4"</c>, <c>"auto"</c>, <c>"cuda (2)"</c>).</param>
+/// <param name="Provider">Execution provider for the row.</param>
+/// <param name="Stage">Lifecycle stage (<c>"warming_up"</c> or <c>"measuring_row"</c>).</param>
+public sealed record BenchmarkStepStart(int Index, int Total, string Label, string Provider, string Stage);
+
 /// <summary>
 /// The sweep a machine runs on itself to find its own thread count.
 ///
@@ -142,7 +150,8 @@ public static class BenchmarkSweep
         Action<BenchmarkProgress>? onProgress = null,
         IReadOnlyList<string>? gpuProviders = null,
         CancellationToken cancellationToken = default,
-        string? sampleText = null)
+        string? sampleText = null,
+        Action<BenchmarkStepStart>? onStepStarted = null)
     {
         ArgumentNullException.ThrowIfNull(machine);
         ArgumentNullException.ThrowIfNull(synthesizerFor);
@@ -161,7 +170,8 @@ public static class BenchmarkSweep
             cancellationToken.ThrowIfCancellationRequested();
 
             var (row, seconds) = Measure(
-                candidates[i], ExecutionProviders.Cpu, synthesizerFor, options, text, cancellationToken);
+                candidates[i], ExecutionProviders.Cpu, synthesizerFor, options, text, cancellationToken,
+                i + 1, total, onStepStarted);
             rows.Add(row);
             if (seconds > 0) sampleSeconds = seconds;
 
@@ -180,7 +190,8 @@ public static class BenchmarkSweep
             cancellationToken.ThrowIfCancellationRequested();
 
             var (row, seconds) = Measure(
-                gpuThreads, gpuProviders[i], synthesizerFor, options, text, cancellationToken);
+                gpuThreads, gpuProviders[i], synthesizerFor, options, text, cancellationToken,
+                candidates.Count + i + 1, total, onStepStarted);
             rows.Add(row);
             if (seconds > 0) sampleSeconds = seconds;
 
@@ -290,10 +301,13 @@ public static class BenchmarkSweep
 
     private static (BenchmarkRow Row, double SampleSeconds) Measure(
         int threads, string provider, Func<int, string, ISynthesizer> synthesizerFor,
-        SynthesisOptions options, string sampleText, CancellationToken cancellationToken)
+        SynthesisOptions options, string sampleText, CancellationToken cancellationToken,
+        int stepIndex, int stepTotal, Action<BenchmarkStepStart>? onStepStarted)
     {
         string count = threads == CpuBudget.Auto ? "auto" : threads.ToString();
         string label = provider == ExecutionProviders.Cpu ? count : $"{provider} ({count})";
+
+        onStepStarted?.Invoke(new BenchmarkStepStart(stepIndex, stepTotal, label, provider, "warming_up"));
 
         ISynthesizer? synth = null;
         try
@@ -305,6 +319,8 @@ public static class BenchmarkSweep
             // a daemon that stays warm — so timing them would measure a cost the
             // product does not have.
             synth.Synthesize(sampleText, options, cancellationToken);
+
+            onStepStarted?.Invoke(new BenchmarkStepStart(stepIndex, stepTotal, label, provider, "measuring_row"));
 
             int sampleRate = synth.SampleRate;
             var walls = new double[RunsPerCandidate];

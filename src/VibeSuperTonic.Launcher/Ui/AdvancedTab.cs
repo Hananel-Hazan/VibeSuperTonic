@@ -1,11 +1,13 @@
 using System.Diagnostics;
 using System.Windows.Forms;
 using VibeSuperTonic.Launcher.Integrity;
+using VibeSuperTonic.Launcher.Ui.Controls;
 
 namespace VibeSuperTonic.Launcher.Ui;
 
 internal sealed class AdvancedTab : UserControl
 {
+    private readonly GdiResourceTracker _gdi = new();
     private readonly NumericUpDown _maxChunk, _minChunk, _interChunkSilence, _onnxThreads, _onnxInterOpThreads;
     private readonly NumericUpDown _synthSilence, _rateClamp, _tailSilence;
     private readonly NumericUpDown _maxResidentMb, _idleUnloadSec, _maxOptCacheMb;
@@ -18,12 +20,15 @@ internal sealed class AdvancedTab : UserControl
 
     public AdvancedTab()
     {
+        AutoScroll = true;
+
         var grid = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
             ColumnCount = 2,
             Padding = new Padding(8),
             AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
         };
         grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -74,9 +79,9 @@ internal sealed class AdvancedTab : UserControl
         // Display → Graphics → "Add an app" → VibeSuperTonic.exe → "High
         // performance" (uses dGPU) or "Power saving" (uses iGPU).
         grid.Controls.Add(new Label { Text = "Use DirectML (GPU)", AutoSize = true, Margin = new Padding(0, 8, 12, 0) }, 0, row);
-        var gpuPanel = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.LeftToRight };
+        var gpuPanel = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true, FlowDirection = FlowDirection.LeftToRight };
         _useDirectML = new CheckBox { Text = "On", AutoSize = true, Margin = new Padding(0, 4, 8, 0) };
-        var dmlTip = new ToolTip { AutoPopDelay = 30000, InitialDelay = 400, ReshowDelay = 400 };
+        var dmlTip = _gdi.CreateToolTip();
         dmlTip.SetToolTip(_useDirectML, "When checked, the engine offloads inference to the GPU via DirectML (Direct3D 12).\n" +
             "Falls back to CPU automatically if DirectML init fails.\n\n" +
             "To choose between iGPU and dGPU on a laptop, use Windows Settings:\n" +
@@ -106,8 +111,8 @@ internal sealed class AdvancedTab : UserControl
         var info = new Label
         {
             Dock = DockStyle.Top,
-            AutoSize = false,
-            Height = 90,
+            AutoSize = true,
+            MaximumSize = new Size(980, 0),
             Padding = new Padding(8, 6, 8, 6),
             BackColor = Color.FromArgb(255, 247, 220),
             Text = "These knobs affect engine performance. Defaults are tuned for general use; change only if you know what you want. Reset returns everything (Tier A and B) to factory defaults.\n\n" +
@@ -125,13 +130,16 @@ internal sealed class AdvancedTab : UserControl
             Text = "Data folder (logs, sessions, settings)",
             Dock = DockStyle.Top,
             Padding = new Padding(8, 18, 8, 8),
-            Height = 130,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
         };
         var dataDirGrid = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
             ColumnCount = 2,
-            RowCount = 4,
+            RowCount = 2,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             Padding = new Padding(0),
         };
         dataDirGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -143,6 +151,8 @@ internal sealed class AdvancedTab : UserControl
             Dock = DockStyle.Fill,
             ColumnCount = 4,
             RowCount = 1,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             Margin = new Padding(0),
         };
         overridePanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -154,7 +164,7 @@ internal sealed class AdvancedTab : UserControl
             Dock = DockStyle.Fill,
             PlaceholderText = "(empty = default: <program folder>\\data)",
         };
-        var dirTip = new ToolTip { AutoPopDelay = 30000, InitialDelay = 400, ReshowDelay = 400 };
+        var dirTip = _gdi.CreateToolTip();
         dirTip.SetToolTip(_dataDirOverride,
             "Where VibeSuperTonic writes logs, telemetry, and settings.\n\n" +
             "Accepts:\n" +
@@ -183,19 +193,37 @@ internal sealed class AdvancedTab : UserControl
         {
             Dock = DockStyle.Fill,
             AutoEllipsis = true,
-            Margin = new Padding(0, 4, 0, 0),
-            Font = new Font(FontFamily.GenericMonospace, 9f),
+            AutoSize = false,
+            Margin = new Padding(0, 6, 8, 0),
+            Font = _gdi.CreateFont(FontFamily.GenericMonospace, 9f),
         };
-        var resolvedPanel = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight, AutoSize = true };
-        resolvedPanel.Controls.Add(_dataDirResolved);
-        _dataDirOpen = new Button { Text = "Open", AutoSize = true, Margin = new Padding(8, 0, 0, 0) };
+        var resolvedPanel = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 2,
+            RowCount = 1,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Margin = new Padding(0),
+        };
+        resolvedPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        resolvedPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        resolvedPanel.Controls.Add(_dataDirResolved, 0, 0);
+        _dataDirOpen = new Button { Text = "Open", AutoSize = true, Dock = DockStyle.Right, Margin = new Padding(8, 2, 0, 2) };
         _dataDirOpen.Click += (_, _) => OnOpenDataDir();
-        resolvedPanel.Controls.Add(_dataDirOpen);
+        resolvedPanel.Controls.Add(_dataDirOpen, 1, 0);
         dataDirGrid.Controls.Add(resolvedPanel, 1, 1);
 
         dataDirBox.Controls.Add(dataDirGrid);
 
-        var buttons = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 40, Padding = new Padding(8) };
+        var buttons = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = true,
+            Padding = new Padding(8),
+        };
         _save  = new Button { Text = "Save", AutoSize = true };
         _reset = new Button { Text = "Reset all to defaults", AutoSize = true };
         _save.Click  += (_, _) => Save();
@@ -215,8 +243,9 @@ internal sealed class AdvancedTab : UserControl
         var dangerBox = new GroupBox
         {
             Text = "Danger zone",
-            Dock = DockStyle.Bottom,
-            Height = 80,
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             Padding = new Padding(8, 16, 8, 8),
             ForeColor = Color.Firebrick,
         };
@@ -251,7 +280,21 @@ internal sealed class AdvancedTab : UserControl
         Controls.Add(dataDirBox);
         Controls.Add(grid);
         Controls.Add(info);
+        SizeChanged += (_, _) =>
+        {
+            if (Width > 32)
+                info.MaximumSize = new Size(Math.Max(320, Width - 24), 0);
+        };
         Load();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        base.Dispose(disposing);
+        if (disposing)
+        {
+            _gdi.Dispose();
+        }
     }
 
     /// <summary>
@@ -356,13 +399,13 @@ internal sealed class AdvancedTab : UserControl
         }
     }
 
-    private static NumericUpDown AddNumeric(TableLayoutPanel grid, int row, string title, int min, int max, int step, string? helpText = null)
+    private NumericUpDown AddNumeric(TableLayoutPanel grid, int row, string title, int min, int max, int step, string? helpText = null)
     {
         grid.Controls.Add(new Label { Text = title, AutoSize = true, Margin = new Padding(0, 8, 12, 0) }, 0, row);
         var nud = new NumericUpDown { Minimum = min, Maximum = max, Increment = step, Width = 120 };
         if (!string.IsNullOrEmpty(helpText))
         {
-            var tip = new ToolTip { AutoPopDelay = 30000, InitialDelay = 400, ReshowDelay = 400 };
+            var tip = _gdi.CreateToolTip();
             tip.SetToolTip(nud, helpText);
         }
         grid.Controls.Add(nud, 1, row);

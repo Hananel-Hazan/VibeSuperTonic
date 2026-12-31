@@ -23,6 +23,7 @@ public sealed class PiperCalibrationManager : IDisposable
     private readonly BackgroundWorkTracker _backgroundWork = new();
     private readonly HashSet<string> _attempted = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, CancellationTokenSource> _tokens = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Task> _activeTasks = new(StringComparer.OrdinalIgnoreCase);
     private bool _disposed;
 
     internal TimeSpan DrainTimeout { get; set; } = BackgroundWorkTracker.DefaultDrainTimeout;
@@ -80,7 +81,8 @@ public sealed class PiperCalibrationManager : IDisposable
             if (usesExternal && pinExternal is not null)
                 initialExtPin = pinExternal(true);
 
-            _backgroundWork.Track(() =>
+            Task? tracked = null;
+            tracked = _backgroundWork.Track(() =>
             {
                 ISynthesizer? built = null;
                 IDisposable? extPin = initialExtPin;
@@ -148,9 +150,10 @@ public sealed class PiperCalibrationManager : IDisposable
                 {
                     (built as IDisposable)?.Dispose();
                     extPin?.Dispose();
-                    ReleaseToken(voiceId, cts);
+                    ReleaseCalibration(voiceId, cts, tracked);
                 }
             });
+            _activeTasks[voiceId] = tracked;
         }
         CancelOffGate(prev);
         return true;
@@ -188,7 +191,8 @@ public sealed class PiperCalibrationManager : IDisposable
                 _tokens[voiceId] = cts;
                 slotPin = pinSlotAndExternal?.Invoke(usesExternal);
 
-                _backgroundWork.Track(() =>
+                Task? tracked = null;
+                tracked = _backgroundWork.Track(() =>
                 {
                     try
                     {
@@ -245,9 +249,10 @@ public sealed class PiperCalibrationManager : IDisposable
                     finally
                     {
                         slotPin?.Dispose();
-                        ReleaseToken(voiceId, cts);
+                        ReleaseCalibration(voiceId, cts, tracked);
                     }
                 });
+                _activeTasks[voiceId] = tracked;
             }
         }
         catch (Exception ex)
@@ -260,6 +265,56 @@ public sealed class PiperCalibrationManager : IDisposable
         }
     }
 
+    public bool HasActiveCalibration(string? voiceId = null)
+    {
+        lock (_gate)
+        {
+            if (_disposed) return false;
+            if (!string.IsNullOrWhiteSpace(voiceId))
+                return _activeTasks.ContainsKey(voiceId.Trim());
+            return _activeTasks.Count > 0;
+        }
+    }
+
+    public async Task WaitForActiveAsync(string? voiceId = null, CancellationToken cancellationToken = default)
+    {
+        string? target = string.IsNullOrWhiteSpace(voiceId) ? null : voiceId.Trim();
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Task[] pending;
+            lock (_gate)
+            {
+                if (_disposed) return;
+                if (target is not null)
+                {
+                    if (!_activeTasks.TryGetValue(target, out var task))
+                        return;
+                    pending = [task];
+                }
+                else
+                {
+                    if (_activeTasks.Count == 0)
+                        return;
+                    pending = _activeTasks.Values.ToArray();
+                }
+            }
+
+            try
+            {
+                await Task.WhenAll(pending).WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                // Calibration tasks catch and log their own exceptions; loop re-checks active state.
+            }
+        }
+    }
+
     public void ForgetCalibration(string voiceId)
     {
         if (string.IsNullOrWhiteSpace(voiceId)) return;
@@ -268,6 +323,7 @@ public sealed class PiperCalibrationManager : IDisposable
         {
             _attempted.Remove(voiceId);
             _tokens.Remove(voiceId, out cts);
+            _activeTasks.Remove(voiceId);
         }
         CancelOffGate(cts);
     }
@@ -288,12 +344,18 @@ public sealed class PiperCalibrationManager : IDisposable
         }
     }
 
-    private void ReleaseToken(string voiceId, CancellationTokenSource cts)
+    private void ReleaseCalibration(string voiceId, CancellationTokenSource cts, Task? tracked)
     {
         lock (_gate)
         {
             if (_tokens.TryGetValue(voiceId, out var active) && ReferenceEquals(active, cts))
                 _tokens.Remove(voiceId);
+            if (tracked is not null
+                && _activeTasks.TryGetValue(voiceId, out var activeTask)
+                && ReferenceEquals(activeTask, tracked))
+            {
+                _activeTasks.Remove(voiceId);
+            }
         }
         try { cts.Dispose(); } catch { }
     }
@@ -331,6 +393,7 @@ public sealed class PiperCalibrationManager : IDisposable
             _disposed = true;
             active = _tokens.Values.ToArray();
             _tokens.Clear();
+            _activeTasks.Clear();
         }
 
         foreach (var cts in active)

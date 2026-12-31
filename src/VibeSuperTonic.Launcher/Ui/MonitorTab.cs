@@ -2,12 +2,14 @@ using System.Diagnostics;
 using System.Windows.Forms;
 using VibeSuperTonic.Launcher.Telemetry;
 using VibeSuperTonic.Launcher.Integrity;
+using VibeSuperTonic.Launcher.Ui.Controls;
 using VibeSuperTonic.Core.Telemetry;
 
 namespace VibeSuperTonic.Launcher.Ui;
 
 internal sealed class MonitorTab : UserControl
 {
+    private readonly GdiResourceTracker _gdi = new();
     private readonly System.Windows.Forms.Timer _timer;
     private readonly Label _state;
     private readonly Label _voice;
@@ -31,12 +33,16 @@ internal sealed class MonitorTab : UserControl
     private readonly Button _copyErrorBtn;
 
     private readonly List<SessionSnapshot> _currentSessions = new();
-    private readonly Font _cellTitleFont = new(SystemFonts.DefaultFont, FontStyle.Regular);
-    private readonly Font _cellValueFont = new(SystemFonts.DefaultFont.FontFamily, 11f, FontStyle.Bold);
+    private readonly Font _cellTitleFont;
+    private readonly Font _cellValueFont;
     private int _selectedPid = -1;
+    private int _refreshInFlight;
 
     public MonitorTab()
     {
+        _cellTitleFont = _gdi.CreateFont(SystemFonts.DefaultFont, FontStyle.Regular);
+        _cellValueFont = _gdi.CreateFont(SystemFonts.DefaultFont.FontFamily, 11f, FontStyle.Bold);
+
         // Auto-scroll keeps the tab usable when the user resizes the window
         // smaller than our preferred content height (~720 px). Without it, the
         // bottom panes (Last error, Currently synthesizing) get clipped.
@@ -60,11 +66,11 @@ internal sealed class MonitorTab : UserControl
         };
         _sessionsGrid.Columns.Add(MakeColumn("Pid",      "PID",     60,  false));
         _sessionsGrid.Columns.Add(MakeColumn("Process",  "Process", 0,   true));
-        _sessionsGrid.Columns.Add(MakeColumn("Voice",    "Voice",   80,  false));
+        _sessionsGrid.Columns.Add(MakeColumn("Voice",    "Voice",   190, false));
         _sessionsGrid.Columns.Add(MakeColumn("State",    "State",   80,  false));
         _sessionsGrid.Columns.Add(MakeColumn("Rtf",      "RTF",     60,  false));
         _sessionsGrid.Columns.Add(MakeColumn("Cpu",      "CPU",     60,  false));
-        _sessionsGrid.Columns.Add(MakeColumn("Loss",     "GPU loss",80, false));
+        _sessionsGrid.Columns.Add(MakeColumn("Loss",     "GPU loss",80,  false));
         _sessionsGrid.Columns.Add(MakeColumn("Device",   "Backend", 80,  false));
         _sessionsGrid.SelectionChanged += (_, _) => OnSessionSelectionChanged();
 
@@ -131,7 +137,7 @@ internal sealed class MonitorTab : UserControl
             ReadOnly = true,
             ScrollBars = ScrollBars.Vertical,
             WordWrap = true,
-            Font = new Font(FontFamily.GenericSerif, 9.5f),
+            Font = _gdi.CreateFont(FontFamily.GenericSerif, 9.5f),
         };
         _copyTextBtn = new Button { Text = "Copy", Dock = DockStyle.Right, Width = 80 };
         _copyTextBtn.Click += (_, _) => CopyToClipboard(_text.Text);
@@ -147,7 +153,7 @@ internal sealed class MonitorTab : UserControl
             ReadOnly = true,
             ScrollBars = ScrollBars.Both,
             WordWrap = false,
-            Font = new Font(FontFamily.GenericMonospace, 8.5f),
+            Font = _gdi.CreateFont(FontFamily.GenericMonospace, 8.5f),
             ForeColor = Color.Firebrick,
         };
         _copyErrorBtn = new Button { Text = "Copy", Dock = DockStyle.Right, Width = 80 };
@@ -167,32 +173,32 @@ internal sealed class MonitorTab : UserControl
         _timer.Tick += (_, _) =>
         {
             if (IsDisposed || Disposing || !Visible) return;
-            try { RefreshTelemetry(); }
-            catch (ObjectDisposedException) { /* tab tearing down — ignore */ }
-            catch (Exception ex)
-            {
-                // Don't let a transient filesystem hiccup crash the launcher.
-                // Surface to the status label so the user can see something's off.
-                try { _sessionsLabel.Text = "Refresh error: " + ex.Message; } catch { }
-            }
+            RefreshTelemetryOffUi();
         };
         _timer.Start();
 
         // Pause timer entirely when this tab isn't the active one — RefreshTelemetry
-        // is cheap (filesystem enumeration) but UpdateHolders calls Restart Manager
-        // which is genuinely expensive. No need to do either if the user can't see it.
+        // runs on a background thread, and pausing when hidden avoids background polling.
         VisibleChanged += (_, _) =>
         {
+            if (IsDisposed || Disposing) return;
             if (Visible) _timer.Start(); else _timer.Stop();
         };
         HandleDestroyed += (_, _) => _timer.Stop();
-        Disposed += (_, _) =>
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
         {
             _timer.Stop();
             _timer.Dispose();
-            _cellTitleFont.Dispose();
-            _cellValueFont.Dispose();
-        };
+        }
+        base.Dispose(disposing);
+        if (disposing)
+        {
+            _gdi.Dispose();
+        }
     }
 
     // LockProbe walks Restart Manager to enumerate processes holding the engine
@@ -201,9 +207,58 @@ internal sealed class MonitorTab : UserControl
     private DateTime _lastHoldersCheck = DateTime.MinValue;
     private static readonly TimeSpan HoldersInterval = TimeSpan.FromSeconds(5);
 
-    private void RefreshTelemetry()
+    private void RefreshTelemetryOffUi()
     {
-        var sessions = TelemetryReader.ListLiveSessions();
+        if (Interlocked.CompareExchange(ref _refreshInFlight, 1, 0) != 0)
+            return;
+
+        bool checkHolders = DateTime.UtcNow - _lastHoldersCheck >= HoldersInterval;
+        if (checkHolders)
+            _lastHoldersCheck = DateTime.UtcNow;
+
+        _ = Task.Run(() =>
+        {
+            List<SessionSnapshot>? sessions = null;
+            string? holdersText = null;
+            string? error = null;
+            try
+            {
+                sessions = TelemetryReader.ListLiveSessions();
+                if (checkHolders)
+                    holdersText = ProbeHoldersText();
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _refreshInFlight, 0);
+            }
+
+            if (IsDisposed || Disposing || !IsHandleCreated)
+                return;
+
+            try
+            {
+                BeginInvoke(new Action(() =>
+                {
+                    if (IsDisposed || Disposing) return;
+                    if (error is not null)
+                    {
+                        _sessionsLabel.Text = "Refresh error: " + error;
+                        return;
+                    }
+                    ApplyTelemetrySnapshot(sessions ?? new List<SessionSnapshot>(), checkHolders, holdersText);
+                }));
+            }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+        });
+    }
+
+    private void ApplyTelemetrySnapshot(List<SessionSnapshot> sessions, bool updateHolders, string? holdersText)
+    {
         UpdateSessionsGrid(sessions);
 
         SessionSnapshot? snap = ResolveSelectedSnapshot(sessions);
@@ -218,7 +273,7 @@ internal sealed class MonitorTab : UserControl
             _underruns.Text = "0";
             if (_text.Text.Length != 0) _text.Text = "";
             if (_error.Text.Length != 0) _error.Text = "";
-            UpdateHolders();
+            if (updateHolders && holdersText is not null) _holders.Text = holdersText;
             return;
         }
 
@@ -238,7 +293,22 @@ internal sealed class MonitorTab : UserControl
         if (_text.Text != nextText) _text.Text = nextText;
         string nextErr = snap.LastError ?? "";
         if (_error.Text != nextErr) _error.Text = nextErr;
-        UpdateHolders();
+        if (updateHolders && holdersText is not null) _holders.Text = holdersText;
+    }
+
+    private static string ProbeHoldersText()
+    {
+        try
+        {
+            var s = Registration.Inspect();
+            var paths = new[] { s.X64ComHostPath, s.X86ComHostPath }.Where(File.Exists).ToArray();
+            if (paths.Length == 0) return "—";
+            var holders = LockProbe.GetHolders(paths);
+            return holders.Count == 0
+                ? "(none)"
+                : string.Join(", ", holders.Select(h => $"{h.FriendlyName} ({h.Pid})"));
+        }
+        catch { return "—"; }
     }
 
     private SessionSnapshot? ResolveSelectedSnapshot(List<SessionSnapshot> sessions)
@@ -345,25 +415,6 @@ internal sealed class MonitorTab : UserControl
 
         TelemetryReader.RequestReset(_selectedPid);
         _sessionsLabel.Text = $"Reset requested for PID {_selectedPid} — takes effect on the next Speak.";
-    }
-
-    private void UpdateHolders()
-    {
-        // Throttle: Restart Manager calls cost real CPU. The holders list almost never
-        // changes within a couple of seconds; refresh at 0.2 Hz instead of 5 Hz.
-        if (DateTime.UtcNow - _lastHoldersCheck < HoldersInterval) return;
-        _lastHoldersCheck = DateTime.UtcNow;
-        try
-        {
-            var s = Registration.Inspect();
-            var paths = new[] { s.X64ComHostPath, s.X86ComHostPath }.Where(File.Exists).ToArray();
-            if (paths.Length == 0) { _holders.Text = "—"; return; }
-            var holders = LockProbe.GetHolders(paths);
-            _holders.Text = holders.Count == 0
-                ? "(none)"
-                : string.Join(", ", holders.Select(h => $"{h.FriendlyName} ({h.Pid})"));
-        }
-        catch { _holders.Text = "—"; }
     }
 
     private static string DeviceLabel(SessionSnapshot s)

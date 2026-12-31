@@ -679,17 +679,14 @@ public sealed class HotkeyVerbTests : IDisposable
                 while (!stop.IsCancellationRequested)
                 {
                     var resp = server.Invoke(new Request { Verb = RequestVerb.Rate, RateSteps = step });
-                    if (!resp.Ok)
+                    if (!resp.Ok && resp.Error?.StartsWith("busy", StringComparison.Ordinal) != true)
                         errors.Enqueue($"Rate failed: {resp.Error}");
                     step = -step;
-                    int n = Interlocked.Increment(ref rateCalls);
-                    // Yield between rapid bursts so LongRunning session/render workers are not
-                    // starved in Preparing across all 300 utterances, while still hammering
+                    Interlocked.Increment(ref rateCalls);
+                    // Pace with Task.Delay(1) so LongRunning session/render workers are not
+                    // starved in Preparing across all utterances, while still hammering
                     // Speak/Restart/Idle transitions concurrently.
-                    if ((n & 7) == 0)
-                        await Task.Delay(1, stop.Token);
-                    else
-                        await Task.Yield();
+                    await Task.Delay(1, stop.Token);
                 }
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested)
@@ -701,7 +698,9 @@ public sealed class HotkeyVerbTests : IDisposable
             }
         });
 
-        for (int i = 0; i < 300; i++)
+        for (int i = 0;
+             i < 300 || (i < 2000 && (Volatile.Read(ref rateCalls) < 25 || synth.Calls.Count < 25));
+             i++)
         {
             var speak = server.Invoke(new Request
             {
@@ -712,7 +711,7 @@ public sealed class HotkeyVerbTests : IDisposable
             });
             try { await session.Completion.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
             if (!speak.Ok)
-                await Task.Yield();
+                await Task.Delay(1);
         }
 
         stop.Cancel();
@@ -756,15 +755,13 @@ public sealed class HotkeyVerbTests : IDisposable
                     var resp = server.Invoke(new Request { Verb = RequestVerb.Seek, Sentences = 0 });
                     if (!resp.Ok &&
                         resp.Error != "the reading has finished" &&
-                        resp.Error != "nothing has been read yet, so there is no sentence to skip to")
+                        resp.Error != "nothing has been read yet, so there is no sentence to skip to" &&
+                        resp.Error?.StartsWith("busy", StringComparison.Ordinal) != true)
                     {
                         errors.Enqueue($"Seek failed: {resp.Error}");
                     }
-                    int n = Interlocked.Increment(ref seekCalls);
-                    if ((n & 7) == 0)
-                        await Task.Delay(1, stop.Token);
-                    else
-                        await Task.Yield();
+                    Interlocked.Increment(ref seekCalls);
+                    await Task.Delay(1, stop.Token);
                 }
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested)
@@ -776,7 +773,9 @@ public sealed class HotkeyVerbTests : IDisposable
             }
         });
 
-        for (int i = 0; i < 400; i++)
+        for (int i = 0;
+             i < 400 || (i < 2000 && (Volatile.Read(ref seekCalls) < 25 || synth.Calls.Count < 25));
+             i++)
         {
             var speak = server.Invoke(new Request
             {
@@ -787,7 +786,7 @@ public sealed class HotkeyVerbTests : IDisposable
             });
             try { await session.Completion.WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
             if (!speak.Ok)
-                await Task.Yield();
+                await Task.Delay(1);
         }
 
         stop.Cancel();

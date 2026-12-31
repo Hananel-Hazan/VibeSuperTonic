@@ -1,11 +1,14 @@
 using System.Windows.Forms;
 using VibeSuperTonic.Core.Settings;
 using VibeSuperTonic.Core.Updates;
+using VibeSuperTonic.Launcher.Bench;
+using VibeSuperTonic.Launcher.Ui.Controls;
 
 namespace VibeSuperTonic.Launcher.Ui;
 
 internal sealed class MainForm : Form
 {
+    private readonly GdiResourceTracker _gdi = new();
     private readonly WindowsUpdateService _updates = new();
     private readonly UpdateBanner _updateBanner = new();
     private readonly AboutTab _aboutTab;
@@ -56,6 +59,7 @@ internal sealed class MainForm : Form
             exportTab.RefreshVoices();
             benchTab.RefreshVoices();
             sweepPanel.RefreshVoices();
+            _ = MeasurementCoordinator.Shared.RefreshAsync();
         };
 
         var tabs = new TabControl { Dock = DockStyle.Fill };
@@ -285,5 +289,14 @@ internal sealed class MainForm : Form
         content.Dock = DockStyle.Fill;
         page.Controls.Add(content);
         return page;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        base.Dispose(disposing);
+        if (disposing)
+        {
+            _gdi.Dispose();
+        }
     }
 }

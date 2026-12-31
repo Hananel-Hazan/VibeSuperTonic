@@ -91,21 +91,7 @@ internal static class RepairPlanner
         {
             ct.ThrowIfCancellationRequested();
 
-            CheckResult? next = null;
-            foreach (var r in Deduplicate(current))
-            {
-                if (r.RepairKey is not null)
-                {
-                    if (executedKeys.Contains(r.RepairKey) || declinedKeys.Contains(r.RepairKey))
-                        continue;
-                }
-                else if (handledNullKeyTitles.Contains(r.Title))
-                {
-                    continue;
-                }
-                next = r;
-                break;
-            }
+            CheckResult? next = SelectNextRepair(Deduplicate(current), executedKeys, declinedKeys, handledNullKeyTitles);
             if (next is null) break;
 
             if (next.NeedsConsent && !confirmConsent(next))
@@ -133,6 +119,46 @@ internal static class RepairPlanner
             if (next.NeedsConsent && succeeded)
                 current = refreshChecks();
         }
+    }
+
+    private static CheckResult? SelectNextRepair(
+        IReadOnlyList<CheckResult> plan,
+        HashSet<string> executedKeys,
+        HashSet<string> declinedKeys,
+        HashSet<string> handledNullKeyTitles)
+    {
+        bool IsEligible(CheckResult r)
+        {
+            if (r.RepairKey is not null)
+                return !executedKeys.Contains(r.RepairKey) && !declinedKeys.Contains(r.RepairKey);
+            return !handledNullKeyTitles.Contains(r.Title);
+        }
+
+        static bool IsKey(CheckResult r, string key) =>
+            r.RepairKey is not null && string.Equals(r.RepairKey, key, StringComparison.OrdinalIgnoreCase);
+
+        // 1. Consent-gated prerequisites (DotNetRuntime, VcRuntime, ModelsCheck) first.
+        foreach (var r in plan)
+        {
+            if (IsEligible(r) && r.NeedsConsent && !IsKey(r, "register") && !IsKey(r, "benchmark"))
+                return r;
+        }
+
+        // 2. Non-benchmark repairs (including "register") before "benchmark".
+        foreach (var r in plan)
+        {
+            if (IsEligible(r) && !IsKey(r, "benchmark"))
+                return r;
+        }
+
+        // 3. Machine benchmark last.
+        foreach (var r in plan)
+        {
+            if (IsEligible(r))
+                return r;
+        }
+
+        return null;
     }
 }
 
@@ -200,6 +226,24 @@ internal static class Checks
                 Group: InferenceGroup);
         }
 
+        var registeredVoices = Voices.ForRegistration(Registration.DefaultBaseDir);
+        return EvaluateBenchmarkCheck(
+            registeredVoices,
+            settings,
+            DataPaths.MeasurementStateFilePath,
+            DataPaths.BenchmarkFilePath,
+            MeasurementCoordinator.BuildMachineFactsForVoice);
+    }
+
+    internal static CheckResult EvaluateBenchmarkCheck(
+        IReadOnlyList<Voice> registeredVoices,
+        EngineSettings settings,
+        string measurementStatePath,
+        string benchmarkPath,
+        Func<string, BenchmarkMachine?> machineFactsForVoice)
+    {
+        const string title = "Machine benchmark";
+
         // A hand-set thread count beats any measurement by design — see the
         // precedence note in SupertonicAdapter. There is nothing for a profile to
         // change here, so "never measured" is not a finding.
@@ -208,38 +252,107 @@ internal static class Checks
                 $"not used — ONNX threads is set to {settings.OnnxThreads} by hand on the Advanced tab",
                 null, null, Group: InferenceGroup);
 
-        var registeredVoices = Voices.ForRegistration(Registration.DefaultBaseDir);
         if (registeredVoices.Count == 0)
             return new(title, CheckSeverity.Info, true,
                 "no voices installed yet — install a voice before benchmarking",
                 null, null, Group: InferenceGroup);
 
+        var installedCanonical = registeredVoices
+            .Select(v => MeasurementStateStore.NormalizeVoiceId(v.QualifiedId))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        MeasurementStateDocument? doc = null;
+        try
+        {
+            doc = MeasurementStateStore.Reconcile(
+                measurementStatePath,
+                installedCanonical,
+                benchmarkPath,
+                machineFactsForVoice);
+        }
+        catch { /* a damaged file falls back to direct profile check below */ }
+
         var defaultVoice = registeredVoices.FirstOrDefault(v =>
                 v.QualifiedId.Equals(settings.EffectiveVoice, StringComparison.OrdinalIgnoreCase)
                 || v.Id.Equals(settings.EffectiveVoice, StringComparison.OrdinalIgnoreCase))
             ?.QualifiedId ?? registeredVoices[0].QualifiedId;
-        var activeEngine = WindowsSapiVoices.ResolveVoiceEngine(defaultVoice, Registration.DefaultBaseDir);
-        var desc = EngineCapabilities.For(activeEngine);
-        var resolvedForVoice = settings.ResolveFor(defaultVoice);
-        string activePrecision = WindowsSapiVoices.ResolveInstalledPrecision(
-            activeEngine, MachineFacts.ModelsRoot, resolvedForVoice.Precision);
+        string defaultCanonical = MeasurementStateStore.NormalizeVoiceId(defaultVoice);
 
-        BenchmarkMachine now;
-        try
-        {
-            now = MachineFacts.Current(
-                MachineFacts.ModelsRoot, settings.TotalStep, defaultVoice, settings.Language, desc.Key, activePrecision);
-        }
-        catch (Exception ex)
+        BenchmarkMachine? now = null;
+        try { now = machineFactsForVoice(defaultVoice); }
+        catch { }
+
+        if (now is null)
         {
             return new(title, CheckSeverity.Info, true,
-                $"benchmark check skipped — this machine could not be described ({ex.Message})",
+                "benchmark check skipped — this machine could not be described",
                 null, null, Group: InferenceGroup);
         }
 
         BenchmarkProfile? stored = null;
-        try { stored = BenchmarkStore.LoadFor(DataPaths.BenchmarkFilePath, now); }
+        try { stored = BenchmarkStore.LoadFor(benchmarkPath, now); }
         catch { /* a damaged file is "no profile", never a broken Status tab */ }
+
+        if (doc is not null && doc.Voices.Count > 0)
+        {
+            var pending = new List<VoiceMeasurementRecord>();
+            var measuredList = new List<VoiceMeasurementRecord>();
+            foreach (string canonical in installedCanonical)
+            {
+                if (doc.Voices.TryGetValue(canonical, out var rec) && rec.Status == MeasurementStatus.Measured)
+                    measuredList.Add(rec);
+                else if (rec is not null)
+                    pending.Add(rec);
+                else
+                    pending.Add(new VoiceMeasurementRecord(canonical, MeasurementStatus.NeedsMeasurement));
+            }
+
+            if (pending.Count > 0)
+            {
+                string pendingNames = string.Join(", ", pending.Take(3).Select(p => p.VoiceId))
+                    + (pending.Count > 3 ? $", +{pending.Count - 3} more" : "");
+                string detail;
+                if (measuredList.Count == 0)
+                {
+                    if (stored is not null)
+                    {
+                        IReadOnlyList<string> stale = stored.StalenessAgainst(now);
+                        string storedDate = stored.MeasuredUtc.Length >= 10 ? stored.MeasuredUtc[..10] : stored.MeasuredUtc;
+                        string storedPick = stored.Threads == CpuBudget.Auto ? "auto threads" : $"{stored.Threads} threads";
+                        detail = stale.Count > 0
+                            ? $"the stored profile ({stored.Provider.ToUpperInvariant()}, {storedPick}, {storedDate}) "
+                              + $"does not apply here — {string.Join("; ", stale)} ({pending.Count} downloaded voice(s) pending: {pendingNames})"
+                            : $"{pending.Count} downloaded voice(s) pending measurement ({pendingNames})";
+                    }
+                    else
+                    {
+                        detail = $"never measured ({pending.Count} downloaded voice(s) pending: {pendingNames}) — "
+                               + "the engine is using ONNX Runtime's own thread pick, "
+                               + "which measured as the worst configuration on the machine that motivated this feature";
+                    }
+                }
+                else
+                {
+                    detail = $"{measuredList.Count} voice(s) measured; {pending.Count} downloaded voice(s) pending measurement ({pendingNames})";
+                }
+
+                return new(title, CheckSeverity.Warning, Ok: false,
+                    detail,
+                    "Double-click to measure pending downloaded voice(s) on this machine. Best done while the machine is otherwise idle.",
+                    Repair: MeasureThisMachineAsync, Group: InferenceGroup, RepairKey: "benchmark");
+            }
+
+            // All downloaded voices are Measured.
+            var activeRec = doc.Voices.TryGetValue(defaultCanonical, out var defRec) ? defRec : measuredList[0];
+            string recDate = activeRec.MeasuredUtc is { Length: >= 10 } d ? d[..10] : (activeRec.MeasuredUtc ?? "unknown");
+            string recPick = activeRec.Threads is null or CpuBudget.Auto ? "auto threads" : $"{activeRec.Threads} threads";
+            string recProvider = string.IsNullOrWhiteSpace(activeRec.Provider) ? "CPU" : activeRec.Provider.ToUpperInvariant();
+            string countNote = installedCanonical.Length > 1 ? $" ({installedCanonical.Length} downloaded voices measured)" : "";
+            return new(title, CheckSeverity.Info, true,
+                $"{recProvider}, {recPick}, measured {recDate}{countNote}",
+                null, null, Group: InferenceGroup);
+        }
 
         if (stored is null)
             return new(title, CheckSeverity.Warning, Ok: false,
@@ -249,15 +362,15 @@ internal static class Checks
               + "Best done while the machine is otherwise idle.",
                 Repair: MeasureThisMachineAsync, Group: InferenceGroup, RepairKey: "benchmark");
 
-        IReadOnlyList<string> stale = stored.StalenessAgainst(now);
+        IReadOnlyList<string> legacyStale = stored.StalenessAgainst(now);
 
         string measured = stored.MeasuredUtc.Length >= 10 ? stored.MeasuredUtc[..10] : stored.MeasuredUtc;
         string pick = stored.Threads == CpuBudget.Auto ? "auto threads" : $"{stored.Threads} threads";
 
-        if (stale.Count > 0)
+        if (legacyStale.Count > 0)
             return new(title, CheckSeverity.Warning, Ok: false,
                 $"the stored profile ({stored.Provider.ToUpperInvariant()}, {pick}, {measured}) "
-              + $"does not apply here — {string.Join("; ", stale)}",
+              + $"does not apply here — {string.Join("; ", legacyStale)}",
                 "Double-click to measure this machine again. A profile is never scaled to fit: "
               + "the cost curve is not monotonic, so another machine's thread count cannot be converted into this one's.",
                 Repair: MeasureThisMachineAsync, Group: InferenceGroup, RepairKey: "benchmark");
@@ -268,46 +381,44 @@ internal static class Checks
     }
 
     /// <summary>
-    /// Measure this machine and store the profile. Used as the repair for
-    /// <see cref="BenchmarkCheck"/>, so it must return false rather than throw:
-    /// a refused or failed sweep is one unfixed row, not a failed install.
+    /// Measure this machine across all pending downloaded voices and store the profiles.
+    /// Used as the repair for <see cref="BenchmarkCheck"/>, so it must return false rather
+    /// than throw: a refused or failed sweep is one unfixed row, not a failed install.
     /// </summary>
-    private static async Task<bool> MeasureThisMachineAsync(IProgress<string>? log, CancellationToken ct)
-    {
-        var registeredVoices = Voices.ForRegistration(Registration.DefaultBaseDir);
-        if (registeredVoices.Count == 0)
-        {
-            log?.Report("No voices are installed yet — install a voice from the Voices tab before benchmarking.");
-            return false;
-        }
+    private static Task<bool> MeasureThisMachineAsync(IProgress<string>? log, CancellationToken ct) =>
+        MeasurePendingWithCoordinatorAsync(MeasurementCoordinator.Shared, log, ct);
 
+    internal static async Task<bool> MeasurePendingWithCoordinatorAsync(
+        MeasurementCoordinator coordinator,
+        IProgress<string>? log,
+        CancellationToken ct)
+    {
         try
         {
-            // The sweep writes a thread count into settings.json for EVERY SAPI
-            // client on the machine while it runs. The scope puts them back on
-            // dispose and leaves a sidecar the next launch reconciles if this
-            // process dies first — not a nicety, and not optional here just
-            // because the caller is an installer rather than a tab.
-            using var restore = EngineSettingsRegistry.BeginTemporaryChange(log);
+            var batch = await coordinator.MeasurePendingAsync(
+                includeGpu: true, force: false, log: log, onRow: null, ct: ct);
 
-            var benchVoice = registeredVoices[0].QualifiedId;
-            var outcome = await ThreadSweep.RunAsync(
-                benchVoice, includeGpu: true, force: false, log, onRow: null, ct);
+            if (batch.Cancelled)
+                throw new OperationCanceledException(ct);
 
-            // Refusal is the load guard: the machine was too busy for the answer
-            // to mean anything. Deliberately NOT forced. A measurement taken
-            // through someone else's build gets saved with a timestamp and looks
-            // exactly as authoritative as a good one, and this is an unattended
-            // caller with nobody watching to discount it.
-            if (outcome.Refusal is not null)
+            if (batch.Refusal is not null)
             {
-                log?.Report(outcome.Refusal);
-                log?.Report("Nothing was saved. Re-run the benchmark from the Status tab, or Benchmark → This machine, when the machine is quiet.");
+                log?.Report("Nothing was saved for pending voice(s). Re-run the benchmark from the Status tab, or Benchmark → This machine, when the machine is quiet.");
                 return false;
             }
 
-            foreach (var note in outcome.Notes) log?.Report(note);
-            return outcome.Profile is not null;
+            if (batch.Attempted == 0)
+            {
+                var snap = coordinator.CurrentSnapshot;
+                if (snap.Voices.Count == 0)
+                {
+                    log?.Report("No voices are installed yet — install a voice from the Voices tab before benchmarking.");
+                    return false;
+                }
+                return snap.Pending.Count == 0;
+            }
+
+            return batch.MeasuredCount > 0 && batch.FailedCount == 0;
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception ex)
@@ -639,7 +750,16 @@ internal static class Checks
                 // Restart Manager probe is supplied from this side (R-12: the
                 // Windows-only machinery stays Windows-side).
                 var dl = new ModelDownloader(s.BaseDir, manifest, DescribeLockHolders);
-                return await dl.EnsureAllAsync(log, ct);
+                bool downloaded = await dl.EnsureAllAsync(log, ct);
+                if (downloaded)
+                {
+                    foreach (var v in Voices.DiscoverInstalled(s.BaseDir))
+                    {
+                        MeasurementStateStore.TryMarkNeedsMeasurement(
+                            DataPaths.MeasurementStateFilePath, v.QualifiedId, "downloaded", out _);
+                    }
+                }
+                return downloaded;
             },
             NeedsConsent: !ok,
             RepairKey: "models",

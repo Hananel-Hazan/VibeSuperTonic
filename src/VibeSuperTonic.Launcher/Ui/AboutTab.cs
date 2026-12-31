@@ -3,6 +3,7 @@ using System.Windows.Forms;
 using VibeSuperTonic.Core.Install;
 using VibeSuperTonic.Core.Settings;
 using VibeSuperTonic.Core.Updates;
+using VibeSuperTonic.Launcher.Ui.Controls;
 
 namespace VibeSuperTonic.Launcher.Ui;
 
@@ -35,6 +36,7 @@ namespace VibeSuperTonic.Launcher.Ui;
 /// </summary>
 internal sealed class AboutTab : UserControl
 {
+    private readonly GdiResourceTracker _gdi = new();
     private readonly WindowsUpdateService _updates;
     private readonly Label _updateStatus;
     private readonly Button _checkBtn;
@@ -95,7 +97,7 @@ internal sealed class AboutTab : UserControl
         stack.Controls.Add(new Label
         {
             Text = "VibeSuperTonic Control Panel",
-            Font = new Font(SystemFonts.DefaultFont.FontFamily, 14, FontStyle.Bold),
+            Font = _gdi.CreateFont(SystemFonts.DefaultFont.FontFamily, 14, FontStyle.Bold),
             AutoSize = true,
         });
         stack.Controls.Add(new Label
@@ -274,7 +276,7 @@ internal sealed class AboutTab : UserControl
         inner.Controls.Add(new Label
         {
             Text = "Storage cleanup",
-            Font = new Font(SystemFonts.DefaultFont, FontStyle.Bold),
+            Font = _gdi.CreateFont(SystemFonts.DefaultFont, FontStyle.Bold),
             AutoSize = true,
             Margin = new Padding(0, 8, 0, 2),
         });
@@ -469,6 +471,15 @@ internal sealed class AboutTab : UserControl
         catch
         {
             return "(settings unreadable)";
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        base.Dispose(disposing);
+        if (disposing)
+        {
+            _gdi.Dispose();
         }
     }
 }

@@ -29,14 +29,6 @@ internal sealed class EngineOfflineBar : Border
 
     internal EngineOfflineBar(Func<string?> start)
     {
-        // The install banner's amber, for the same reason: it reads in both themes.
-        Background = new SolidColorBrush(Color.FromArgb(38, 220, 150, 0));
-        BorderBrush = new SolidColorBrush(Color.FromArgb(110, 220, 150, 0));
-        BorderThickness = new Thickness(0, 0, 0, 1);
-        Padding = new Thickness(12, 9);
-        IsVisible = false;
-        SetValue(DockPanel.DockProperty, Dock.Top);
-
         _start.Click += (_, _) =>
         {
             StopTimer();
@@ -59,9 +51,12 @@ internal sealed class EngineOfflineBar : Border
             }
         };
 
-        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Children = { _start } };
-        buttons.SetValue(DockPanel.DockProperty, Dock.Right);
-        Child = new DockPanel { Children = { buttons, _message } };
+        Controls.Ui.ApplyBanner(
+            this,
+            Color.FromArgb(38, 220, 150, 0),
+            Color.FromArgb(110, 220, 150, 0),
+            _message,
+            _start);
 
         DetachedFromVisualTree += (_, _) => StopTimer();
     }

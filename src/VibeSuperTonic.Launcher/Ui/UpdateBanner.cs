@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Windows.Forms;
 using VibeSuperTonic.Core.Updates;
+using VibeSuperTonic.Launcher.Ui.Controls;
 
 namespace VibeSuperTonic.Launcher.Ui;
 
@@ -10,6 +11,7 @@ namespace VibeSuperTonic.Launcher.Ui;
 /// </summary>
 internal sealed class UpdateBanner : Panel
 {
+    private readonly GdiResourceTracker _gdi = new();
     private readonly Label _headline;
     private readonly Label _detail;
     private readonly Button _downloadBtn;
@@ -36,7 +38,7 @@ internal sealed class UpdateBanner : Panel
         _headline = new Label
         {
             AutoSize = true,
-            Font = new Font(SystemFonts.DefaultFont, FontStyle.Bold),
+            Font = _gdi.CreateFont(SystemFonts.DefaultFont, FontStyle.Bold),
             ForeColor = Color.FromArgb(16, 62, 102),
         };
         _detail = new Label
@@ -82,7 +84,7 @@ internal sealed class UpdateBanner : Panel
         var buttons = new FlowLayoutPanel
         {
             FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = false,
+            WrapContents = true,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             Anchor = AnchorStyles.Right,
@@ -202,5 +204,14 @@ internal sealed class UpdateBanner : Panel
 
         try { Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true }); }
         catch { }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        base.Dispose(disposing);
+        if (disposing)
+        {
+            _gdi.Dispose();
+        }
     }
 }

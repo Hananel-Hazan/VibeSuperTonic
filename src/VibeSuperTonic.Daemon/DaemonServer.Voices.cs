@@ -209,6 +209,8 @@ public sealed partial class DaemonServer
                       "the next press will refuse until another is chosen.");
         }
 
+        ReconcileAndPopulateMeasurementState(installed);
+
         var catalog = Catalog();
         bool reportBlueTtsPacks = _blueTtsCatalogProvider?.ReportPacks(_config) == true;
         return new Response
@@ -418,6 +420,16 @@ public sealed partial class DaemonServer
             _engines?.InvalidateStores();
             provider.InvalidateStore(_config);
 
+            bool isSharedPack = provider.Engine == VoiceEngine.BlueTts
+                && IsBlueTtsSharedPackBare(prepared.InstalledBare);
+            if (!isSharedPack)
+            {
+                string canonicalInstalled = MeasurementStateStore.NormalizeVoiceId(
+                    VoiceId.For(provider.Engine, prepared.InstalledBare).ToString());
+                MeasurementStateStore.TryMarkNeedsMeasurement(
+                    MeasurementStateFilePath(), canonicalInstalled, "new_download", out _);
+            }
+
             bool calibrating = false;
             if (outcome.TriggersPostInstall)
             {
@@ -572,6 +584,12 @@ public sealed partial class DaemonServer
 
             _engines?.InvalidateStores();
             _config.BlueTtsVoices.Invalidate();
+
+            MeasurementStateStore.TryMarkNeedsMeasurement(
+                MeasurementStateFilePath(),
+                MeasurementStateStore.NormalizeVoiceId(qualifiedId),
+                "new_clone",
+                out _);
 
             string msg = $"{qualifiedId} cloned from {Path.GetFileName(wavPath)} ({cloned.SourceDurationSeconds:0.1} s, {cloned.SourceSampleRate / 1000.0:0.#} kHz)";
             Log($"voice clone: {msg}");
@@ -751,6 +769,24 @@ public sealed partial class DaemonServer
 
         bool isSharedEngine = provider.Descriptor.StoreLayout != VoiceStoreLayout.PerVoiceSubdir;
         string qualifiedForEngine = VoiceId.For(provider.Engine, canonicalBare).ToString();
+        string canonicalTarget = MeasurementStateStore.NormalizeVoiceId(qualifiedForEngine);
+
+        if (Volatile.Read(ref _benchmarking) != 0)
+        {
+            string? benchVoice = Volatile.Read(ref _activeBenchmarkVoice);
+            bool benchmarkingThisVoice = !string.IsNullOrWhiteSpace(benchVoice)
+                && string.Equals(benchVoice, canonicalTarget, StringComparison.OrdinalIgnoreCase);
+            bool benchmarkingLastShared = isSharedEngine
+                && isLastVoice
+                && !string.IsNullOrWhiteSpace(benchVoice)
+                && VoiceId.TryParse(benchVoice, out var benchVid)
+                && benchVid.Engine == provider.Engine;
+            if (benchmarkingThisVoice || benchmarkingLastShared)
+            {
+                return Response.Fail(
+                    "Cannot remove voice while it is being benchmarked; cancel the benchmark first.");
+            }
+        }
 
         bool speakingThisVoice =
             _engines?.IsRendering(displayId) == true
@@ -813,6 +849,7 @@ public sealed partial class DaemonServer
             _engines?.InvalidateStores();
             provider.InvalidateStore(_config);
             _engines?.UnloadVoice(qualifiedForEngine, unloadSharedSlot: noneLeft);
+            MeasurementStateStore.TryRemoveVoice(MeasurementStateFilePath(), canonicalTarget, out _);
             Log($"voice remove: {result.Message}");
         }
 
@@ -822,6 +859,109 @@ public sealed partial class DaemonServer
             Error = result.Ok ? null : result.Message,
             Voice = new VoiceActionPayload(displayId, false, result.Path, result.Message),
         };
+    }
+
+    private string MeasurementStateFilePath() =>
+        Path.Combine(_config.DataDir, MeasurementStateStore.FileName);
+
+    private static bool IsBlueTtsSharedPackBare(string? bare)
+    {
+        if (string.IsNullOrWhiteSpace(bare)) return false;
+        return bare.Trim().ToLowerInvariant() is
+            "hebrew" or "renikud" or "bluetts-hebrew"
+            or "cloner" or "reference_encoder" or "bluetts-cloner"
+            or "fp32" or "bluetts-fp32"
+            or "int8" or "bluetts-int8";
+    }
+
+    private void ReconcileAndPopulateMeasurementState(List<VoiceEntry> installed)
+    {
+        var installedCanonical = new List<string>(installed.Count);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in installed)
+        {
+            if (string.IsNullOrWhiteSpace(entry.Id)) continue;
+            string canonical = MeasurementStateStore.NormalizeVoiceId(entry.Id);
+            if (seen.Add(canonical))
+                installedCanonical.Add(canonical);
+        }
+
+        HashSet<string>? activeInProgress = null;
+        if (Volatile.Read(ref _benchmarkSweepActive) != 0
+            && Volatile.Read(ref _activeBenchmarkVoice) is { } activeBench
+            && !string.IsNullOrWhiteSpace(activeBench))
+        {
+            activeInProgress = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                MeasurementStateStore.NormalizeVoiceId(activeBench),
+            };
+        }
+
+        var state = MeasurementStateStore.Reconcile(
+            MeasurementStateFilePath(),
+            installedCanonical,
+            LinuxDataPaths.BenchmarkFile(_config.DataDir),
+            MachineFactsForVoice,
+            activeInProgress);
+
+        for (int i = 0; i < installed.Count; i++)
+        {
+            var entry = installed[i];
+            if (string.IsNullOrWhiteSpace(entry.Id)) continue;
+            string canonical = MeasurementStateStore.NormalizeVoiceId(entry.Id);
+            if (!state.Voices.TryGetValue(canonical, out var rec)) continue;
+
+            string? summary = rec.Status == MeasurementStatus.Measured
+                ? rec.Summary
+                : (rec.Status == MeasurementStatus.Failed ? rec.LastError : null);
+            string? measuredUtc = rec.Status == MeasurementStatus.Measured ? rec.MeasuredUtc : null;
+
+            installed[i] = entry with
+            {
+                MeasurementStatus = rec.Status.ToWireString(),
+                MeasurementSummary = summary,
+                MeasuredUtc = measuredUtc,
+            };
+        }
+    }
+
+    private BenchmarkMachine? MachineFactsForVoice(string canonicalVoiceId)
+    {
+        VoiceEngine engine;
+        string precision;
+        int totalStep;
+        string language;
+        lock (_configGate)
+        {
+            var target = _config.ResolveBenchmarkTarget(canonicalVoiceId);
+            if (target is not null)
+            {
+                engine = target.Engine;
+                precision = target.Precision;
+                totalStep = target.TotalStep;
+                language = target.Language;
+            }
+            else
+            {
+                var parsed = VoiceId.Parse(canonicalVoiceId);
+                engine = parsed.Engine != VoiceEngine.Unspecified
+                    ? parsed.Engine
+                    : _config.ResolveEngine(canonicalVoiceId);
+                string requestedPrec = _config.PrecisionFor(canonicalVoiceId);
+                precision = EngineCapabilities.ForOrNull(engine)?.ResolvePrecision(requestedPrec) ?? requestedPrec;
+                totalStep = _config.TotalStepFor(canonicalVoiceId);
+                language = _config.SettingsFor(canonicalVoiceId).Language;
+            }
+        }
+
+        return MachineFacts.Current(
+            _config.ModelsRoot,
+            totalStep,
+            canonicalVoiceId,
+            language,
+            idleCpuPercent: 0,
+            engine: EngineCapabilities.KeyFor(engine),
+            precision: precision);
     }
 }
 

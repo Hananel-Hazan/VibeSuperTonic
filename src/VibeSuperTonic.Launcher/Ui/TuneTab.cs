@@ -3,12 +3,15 @@ using VibeSuperTonic.Core.Audio;
 using VibeSuperTonic.Core.Settings;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Synthesis.BlueTts;
+using VibeSuperTonic.Launcher.Bench;
 using VibeSuperTonic.Launcher.Host;
+using VibeSuperTonic.Launcher.Ui.Controls;
 
 namespace VibeSuperTonic.Launcher.Ui;
 
 internal sealed class TuneTab : UserControl
 {
+    private readonly GdiResourceTracker _gdi = new();
     private sealed record ScopeItem(string Label, VoiceEngine? EngineScope, Voice? VoiceScope)
     {
         public override string ToString() => Label;
@@ -65,6 +68,8 @@ internal sealed class TuneTab : UserControl
     private readonly CheckBox _textCleanupEnabled;
     private readonly Button _save, _testVoice, _clearOverrides;
     private readonly Label _bannerLabel;
+    private readonly Label _statusLabel;
+    private readonly Label _measurementBadge;
     private IReadOnlyList<Voice> _voices = Array.Empty<Voice>();
     private bool _suppress;
 
@@ -74,18 +79,31 @@ internal sealed class TuneTab : UserControl
         _bannerLabel = new Label
         {
             Dock = DockStyle.Top,
-            Height = 32,
+            AutoSize = true,
             Padding = new Padding(8, 6, 8, 6),
             BackColor = Color.FromArgb(255, 248, 220),
             Text = "Tip: tune globally, per engine, or per voice. Controls that do not apply to the selected engine are automatically disabled.",
+        };
+
+        _measurementBadge = new Label
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            Padding = new Padding(8, 4, 8, 4),
+            BackColor = Color.FromArgb(255, 243, 205),
+            ForeColor = Color.FromArgb(130, 80, 0),
+            Visible = false,
+            Text = "",
         };
 
         // Scope row
         var scopeRow = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
-            Height = 36,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 3,
+            Padding = new Padding(0, 2, 0, 2),
         };
         scopeRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         scopeRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -160,7 +178,7 @@ internal sealed class TuneTab : UserControl
         body.Controls.Add(_defaultVoice, 1, row++);
 
         var languageLabel = new Label { Text = "Language", AutoSize = true, Margin = new Padding(0, 8, 12, 0) };
-        var languageTip = new ToolTip { AutoPopDelay = 30000, InitialDelay = 400, ReshowDelay = 400 };
+        var languageTip = _gdi.CreateToolTip();
         languageTip.SetToolTip(languageLabel,
             "Default language for multilingual voices (Supertonic 3 / BlueTTS V3) when the app does not send xml:lang.");
         body.Controls.Add(languageLabel, 0, row);
@@ -178,14 +196,29 @@ internal sealed class TuneTab : UserControl
         };
         body.Controls.Add(_textCleanupEnabled, 1, row++);
 
-        // Buttons
-        var buttons = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 40, Padding = new Padding(8) };
+        // Buttons + live test status
+        var buttons = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Bottom,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = true,
+            Padding = new Padding(8),
+        };
         _save = new Button { Text = "Save", AutoSize = true };
         _save.Click += (_, _) => SaveSettings();
         _testVoice = new Button { Text = "Test voice", AutoSize = true };
         _testVoice.Click += async (_, _) => await TestAsync();
+        _statusLabel = new Label
+        {
+            AutoSize = true,
+            Margin = new Padding(12, 6, 0, 0),
+            ForeColor = Color.DimGray,
+            Text = "Ready.",
+        };
         buttons.Controls.Add(_save);
         buttons.Controls.Add(_testVoice);
+        buttons.Controls.Add(_statusLabel);
 
         // Wiring radios
         _rDraft.CheckedChanged    += (_, _) => { if (_rDraft.Checked    && !_suppress) ApplyPreset(QualityPreset.Draft); };
@@ -203,9 +236,75 @@ internal sealed class TuneTab : UserControl
         Controls.Add(body);
         Controls.Add(buttons);
         Controls.Add(scopeRow);
+        Controls.Add(_measurementBadge);
         Controls.Add(_bannerLabel);
 
+        MeasurementCoordinator.Shared.SnapshotChanged += OnCoordinatorSnapshotChanged;
+
         RefreshVoices();
+        ApplyMeasurementBadge(MeasurementCoordinator.Shared.CurrentSnapshot);
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        if (!IsDisposed && !Disposing)
+            ApplyMeasurementBadge(MeasurementCoordinator.Shared.CurrentSnapshot);
+    }
+
+    private void OnCoordinatorSnapshotChanged(MeasurementQueueSnapshot snap)
+    {
+        if (IsDisposed || Disposing || !IsHandleCreated) return;
+        if (InvokeRequired)
+        {
+            try { BeginInvoke(new Action<MeasurementQueueSnapshot>(ApplyMeasurementBadge), snap); }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+            return;
+        }
+        ApplyMeasurementBadge(snap);
+    }
+
+    private void ApplyMeasurementBadge(MeasurementQueueSnapshot snap)
+    {
+        if (IsDisposed || Disposing) return;
+        if (snap.IsBusy)
+        {
+            string active = string.IsNullOrWhiteSpace(snap.ActiveVoiceId) ? "" : $" ({snap.ActiveVoiceId})";
+            string step = string.IsNullOrWhiteSpace(snap.ActiveStep) ? "" : $" — {snap.ActiveStep}";
+            _measurementBadge.Text = $"Measurement in progress{active}{step}";
+            _measurementBadge.BackColor = Color.FromArgb(225, 240, 255);
+            _measurementBadge.ForeColor = Color.FromArgb(16, 62, 102);
+            _measurementBadge.Visible = true;
+            return;
+        }
+
+        int pending = snap.Pending.Count;
+        if (pending > 0)
+        {
+            _measurementBadge.Text = $"{pending} downloaded voice(s) need measurement — open Benchmark → This machine to measure.";
+            _measurementBadge.BackColor = Color.FromArgb(255, 243, 205);
+            _measurementBadge.ForeColor = Color.FromArgb(130, 80, 0);
+            _measurementBadge.Visible = true;
+        }
+        else
+        {
+            _measurementBadge.Text = "";
+            _measurementBadge.Visible = false;
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            MeasurementCoordinator.Shared.SnapshotChanged -= OnCoordinatorSnapshotChanged;
+        }
+        base.Dispose(disposing);
+        if (disposing)
+        {
+            _gdi.Dispose();
+        }
     }
 
     public void RefreshVoices()
@@ -239,24 +338,25 @@ internal sealed class TuneTab : UserControl
         finally { _suppress = false; }
 
         LoadFromSettings();
+        _ = MeasurementCoordinator.Shared.RefreshAsync();
     }
 
     private static RadioButton MakeRadio(string text) =>
         new RadioButton { Text = text, AutoSize = true, Margin = new Padding(8, 6, 8, 0) };
 
-    private static (TrackBar tb, Label lbl) AddSliderRow(TableLayoutPanel body, int row, string title, int min, int max, int defaultValue = -1, string? helpText = null)
+    private (TrackBar tb, Label lbl) AddSliderRow(TableLayoutPanel body, int row, string title, int min, int max, int defaultValue = -1, string? helpText = null)
     {
         var titleLabel = new Label { Text = title, AutoSize = true, Margin = new Padding(0, 8, 12, 0) };
         if (!string.IsNullOrEmpty(helpText))
         {
-            var tip = new ToolTip { AutoPopDelay = 30000, InitialDelay = 400, ReshowDelay = 400 };
+            var tip = _gdi.CreateToolTip();
             tip.SetToolTip(titleLabel, helpText);
         }
         body.Controls.Add(titleLabel, 0, row);
         var pane = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.LeftToRight, Margin = new Padding(0, 4, 0, 0) };
         if (!string.IsNullOrEmpty(helpText))
         {
-            var tip2 = new ToolTip { AutoPopDelay = 30000, InitialDelay = 400, ReshowDelay = 400 };
+            var tip2 = _gdi.CreateToolTip();
             tip2.SetToolTip(pane, helpText);
         }
         var tb = new TrackBar { Minimum = min, Maximum = max, Width = 340, TickFrequency = Math.Max(1, (max - min) / 12) };
@@ -508,6 +608,8 @@ internal sealed class TuneTab : UserControl
     {
         SaveSettings();
         _testVoice.Enabled = false;
+        _statusLabel.Text = "Loading voice and speaking test...";
+        _statusLabel.ForeColor = Color.FromArgb(16, 62, 102);
         try
         {
             var scope = CurrentScope;
@@ -520,13 +622,33 @@ internal sealed class TuneTab : UserControl
             {
                 MessageBox.Show(this, "No voices are installed yet. Install a voice on the Voices tab first.",
                     "Test voice", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                _statusLabel.Text = "No voices installed.";
+                _statusLabel.ForeColor = Color.DimGray;
                 return;
             }
 
+            _statusLabel.Text = $"Loading {chosen.DisplayName} and speaking test...";
             string phrase = VoiceSampleText.ForLanguage(chosen.PrimaryIsoCode, tuneTest: true);
             await Task.Run(() => RenderHostProcess.Speak(chosen.QualifiedId, phrase, null, CancellationToken.None));
+            if (!IsDisposed && !Disposing)
+            {
+                _statusLabel.Text = "Test completed.";
+                _statusLabel.ForeColor = Color.ForestGreen;
+            }
         }
-        catch (Exception ex) { MessageBox.Show(this, ex.Message, "Test failed", MessageBoxButtons.OK, MessageBoxIcon.Error); }
-        finally { _testVoice.Enabled = true; }
+        catch (Exception ex)
+        {
+            if (!IsDisposed && !Disposing)
+            {
+                _statusLabel.Text = "Test failed.";
+                _statusLabel.ForeColor = Color.Firebrick;
+                MessageBox.Show(this, ex.Message, "Test failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+        finally
+        {
+            if (!IsDisposed && !Disposing)
+                _testVoice.Enabled = true;
+        }
     }
 }

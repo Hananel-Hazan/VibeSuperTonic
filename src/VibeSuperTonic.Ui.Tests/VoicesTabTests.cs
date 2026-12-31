@@ -162,11 +162,12 @@ public sealed class VoicesTabTests
         // Filter search triggers Render(), rebuilding AvailableRow controls while download is active
         var search = TestHelpers.GetPrivateField<TextBox>(tab, "_search");
         search.Text = "ljspeech";
+        tab.FlushSearchDebounceForTest();
         await TestHelpers.FlushAsync();
 
         var rebuiltButton = TestHelpers.FindButton(tab, "Downloading…");
         Assert.False(rebuiltButton.IsEnabled);
-        var available = TestHelpers.GetPrivateField<StackPanel>(tab, "_available");
+        var available = TestHelpers.GetPrivateField<ItemsControl>(tab, "_availableList");
         var rebuiltBar = TestHelpers.Descendants<ProgressBar>(available).Single();
         Assert.True(rebuiltBar.IsVisible);
         Assert.Equal(0.2, rebuiltBar.Value, precision: 3);
@@ -730,7 +731,7 @@ public sealed class VoicesTabTests
         using var window = TestHelpers.HostInWindow(tab);
         await TestHelpers.FlushAsync();
 
-        var available = TestHelpers.GetPrivateField<StackPanel>(tab, "_available");
+        var available = TestHelpers.GetPrivateField<ItemsControl>(tab, "_availableList");
         var blocks = TestHelpers.Descendants<TextBlock>(available).ToList();
 
         var mitBlock = Assert.Single(blocks, b => b.Text == "MIT");
@@ -833,7 +834,7 @@ public sealed class VoicesTabTests
 
         // 2. Language filter for French matches multilingual Supertonic; Hebrew does not.
         var languageCombo = TestHelpers.GetPrivateField<ComboBox>(tab, "_language");
-        var available = TestHelpers.GetPrivateField<StackPanel>(tab, "_available");
+        var available = TestHelpers.GetPrivateField<ItemsControl>(tab, "_availableList");
 
         languageCombo.SelectedItem = "French (France)";
         await TestHelpers.FlushAsync();
@@ -847,8 +848,8 @@ public sealed class VoicesTabTests
         await TestHelpers.FlushAsync();
 
         // 3. Clicking Download on supertonic:F2 triggers licence confirmation (OpenRAIL-M) and sends VoiceInstall.
-        var availF2Row = available.Children.OfType<Panel>()
-            .Single(r => r.Children.OfType<TextBlock>().Any(t => t.Text == "supertonic:F2"));
+        var availF2Row = TestHelpers.Descendants<Panel>(available)
+            .First(r => r.Children.OfType<TextBlock>().Any(t => t.Text == "supertonic:F2"));
         var downloadBtn = TestHelpers.Descendants<Button>(availF2Row).Single(b => b.Content?.ToString() == "Download");
         TestHelpers.Click(downloadBtn);
         await TestHelpers.FlushAsync();

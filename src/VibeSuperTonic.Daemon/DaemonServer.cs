@@ -132,6 +132,9 @@ public sealed partial class DaemonServer : IDisposable
 
     // 0 idle, 1 sweeping. A second benchmark would measure the first one.
     private int _benchmarking;
+    // 0 pre-sweep (calibration drain / Load Guard), 1 active sweep (TryMarkInProgress..finally).
+    private int _benchmarkSweepActive;
+    private string? _activeBenchmarkVoice;
 
     /// <summary>
     /// Linked to the token <see cref="RunAsync"/> was given, so the daemon can
@@ -728,7 +731,29 @@ public sealed partial class DaemonServer : IDisposable
                     // The only verb that answers more than once. It writes a row
                     // per configuration and then a terminal reply, so it owns the
                     // writer for the duration rather than returning a Response.
-                    await BenchmarkAsync(writer, request, token);
+                    if (writer.BaseStream is NetworkStream)
+                    {
+                        using var disconnectCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                        using var stopMonitorCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                        var monitorTask = MonitorClientDisconnectAsync(client, disconnectCts, stopMonitorCts.Token);
+                        bool clientDisconnected;
+                        try
+                        {
+                            await BenchmarkAsync(writer, request, disconnectCts.Token);
+                            clientDisconnected = disconnectCts.IsCancellationRequested || IsSocketDisconnected(client);
+                        }
+                        finally
+                        {
+                            try { stopMonitorCts.Cancel(); } catch (ObjectDisposedException) { }
+                            try { await monitorTask.ConfigureAwait(false); } catch (OperationCanceledException) { }
+                        }
+                        if (clientDisconnected)
+                            break;
+                    }
+                    else
+                    {
+                        await BenchmarkAsync(writer, request, token);
+                    }
                     continue;
                 }
 
@@ -1684,6 +1709,29 @@ public sealed partial class DaemonServer : IDisposable
             return;
         }
 
+        bool streamSteps = request.StreamSteps == true;
+        string? canonicalVoiceId = null;
+        string? targetEngineKey = null;
+        string? targetPrecision = null;
+        string statePath = MeasurementStateFilePath();
+        bool startedSweep = false;
+        bool completedSweep = false;
+        var writeLock = new object();
+
+        void WriteStep(BenchmarkStepEvent step)
+        {
+            if (!streamSteps) return;
+            lock (writeLock)
+            {
+                try
+                {
+                    writer.WriteLine(Protocol.Encode(new Response { Ok = true, BenchmarkStep = step }));
+                }
+                catch (IOException) { }
+                catch (ObjectDisposedException) { }
+            }
+        }
+
         try
         {
             RefreshConfig(force: false);
@@ -1730,8 +1778,39 @@ public sealed partial class DaemonServer : IDisposable
                 return;
             }
 
+            canonicalVoiceId = MeasurementStateStore.NormalizeVoiceId(target.VoiceId);
+            targetEngineKey = EngineCapabilities.KeyFor(target.Engine);
+            targetPrecision = target.Precision;
+            Volatile.Write(ref _activeBenchmarkVoice, canonicalVoiceId);
+
+            // Drain any active Piper rate-curve calibration before measuring load or sweeping,
+            // so ~47s CPU ONNX calibration does not trip the 15% Load Guard or skew timings.
+            if (_engines.TryGetProvider(VoiceEngine.Piper, out var piperProv)
+                && piperProv is PiperEngineProvider piperEngine
+                && piperEngine.Calibration.HasActiveCalibration())
+            {
+                WriteStep(new BenchmarkStepEvent(
+                    VoiceId: canonicalVoiceId,
+                    Engine: targetEngineKey,
+                    Stage: "calibrating",
+                    StepIndex: 0,
+                    StepTotal: 0,
+                    StepLabel: "Waiting for Piper rate calibration",
+                    Provider: ExecutionProviders.Cpu));
+                await piperEngine.Calibration.WaitForActiveAsync(cancellationToken: token).ConfigureAwait(false);
+            }
+
             var notes = new List<string>();
             bool force = request.Force ?? false;
+
+            WriteStep(new BenchmarkStepEvent(
+                VoiceId: canonicalVoiceId,
+                Engine: targetEngineKey,
+                Stage: "checking_load",
+                StepIndex: 0,
+                StepTotal: 0,
+                StepLabel: "Checking machine CPU load",
+                Provider: ExecutionProviders.Cpu));
 
             double load = await MachineFacts.IdleCpuPercentAsync(cancellationToken: token);
             if (load >= LoadGuardPercent && !force)
@@ -1748,7 +1827,10 @@ public sealed partial class DaemonServer : IDisposable
             else if (load < 0)
                 notes.Add("could not read /proc/stat, so the machine's load before the sweep is unknown.");
 
-            string targetEngineKey = EngineCapabilities.KeyFor(target.Engine);
+            startedSweep = true;
+            Volatile.Write(ref _benchmarkSweepActive, 1);
+            MeasurementStateStore.TryMarkInProgress(statePath, canonicalVoiceId, targetEngineKey, targetPrecision, out _);
+
             var machine = MachineFacts.Current(
                 _config.ModelsRoot, target.TotalStep,
                 target.VoiceId, target.Language, Math.Max(load, 0),
@@ -1757,7 +1839,6 @@ public sealed partial class DaemonServer : IDisposable
             IReadOnlyList<string> eligibleGpuProviders = (_sweepableGpuProviders?.Invoke(target.Engine) ?? [])
                 .Where(p => EngineExecutionPolicy.IsGpuEligible(target.Engine, target.Precision, p))
                 .ToList();
-            var writeLock = new object();
 
             Log($"benchmark: sweeping {targetEngineKey} ({target.VoiceId}, {target.Precision}) — " +
                 $"{BenchmarkSweep.Candidates(machine.LogicalProcessors).Count} CPU + {eligibleGpuProviders.Count} GPU " +
@@ -1779,11 +1860,55 @@ public sealed partial class DaemonServer : IDisposable
                     // rather than something a reader has to go and verify.
                     lock (writeLock)
                     {
-                        writer.WriteLine(Protocol.Encode(new Response { Ok = true, Progress = p }));
+                        writer.WriteLine(Protocol.Encode(new Response
+                        {
+                            Ok = true,
+                            Progress = p,
+                            BenchmarkStep = streamSteps
+                                ? new BenchmarkStepEvent(
+                                    VoiceId: canonicalVoiceId,
+                                    Engine: targetEngineKey,
+                                    Stage: p.Row.Failed ? "failed" : "measuring_row",
+                                    StepIndex: p.Index,
+                                    StepTotal: p.Total,
+                                    StepLabel: p.Row.Label,
+                                    Provider: p.Row.Provider,
+                                    MedianWallMs: p.Row.Failed ? null : p.Row.MedianWallMs,
+                                    Rtf: p.Row.Failed ? null : p.Row.Rtf,
+                                    Error: p.Row.Error)
+                                : null,
+                        }));
                     }
                 },
                 cancellationToken: token,
-                sampleText: target.SampleText), token);
+                sampleText: target.SampleText,
+                onStepStarted: streamSteps
+                    ? step => WriteStep(new BenchmarkStepEvent(
+                        VoiceId: canonicalVoiceId,
+                        Engine: targetEngineKey,
+                        Stage: step.Stage,
+                        StepIndex: step.Index,
+                        StepTotal: step.Total,
+                        StepLabel: step.Label,
+                        Provider: step.Provider))
+                    : null), token);
+
+            if (!IsBenchmarkVoiceStillInstalled(target.VoiceId))
+            {
+                MeasurementStateStore.TryRemoveVoice(statePath, canonicalVoiceId, out _);
+                WriteStep(new BenchmarkStepEvent(
+                    VoiceId: canonicalVoiceId,
+                    Engine: targetEngineKey,
+                    Stage: "failed",
+                    StepIndex: profile.Table.Count,
+                    StepTotal: profile.Table.Count,
+                    StepLabel: "Voice removed",
+                    Provider: profile.Provider,
+                    Error: $"voice '{target.VoiceId}' was removed while benchmarking"));
+                await WriteAsync(writer, Response.Fail(
+                    $"voice '{target.VoiceId}' was removed while benchmarking — measurement discarded."));
+                return;
+            }
 
             string targetDisplayName = EngineCapabilities.ForOrNull(target.Engine)?.DisplayName ?? targetEngineKey;
             notes.Insert(0, $"measured {targetDisplayName} ({target.VoiceId}, {target.Precision}).");
@@ -1796,6 +1921,11 @@ public sealed partial class DaemonServer : IDisposable
             if (!saved)
                 notes.Add($"could not save the profile to {path}: {saveError}. " +
                           "The measurement above is still correct; it just will not survive a restart.");
+
+            if (!MeasurementStateStore.TryMarkMeasured(statePath, canonicalVoiceId, profile, out string? stateSaveError))
+                notes.Add($"could not save measurement state to {statePath}: {stateSaveError}.");
+            else
+                completedSweep = true;
 
             // Applied here rather than at the next start. The session has been
             // idle since the guard above, and both the Supertonic switch and
@@ -1823,6 +1953,17 @@ public sealed partial class DaemonServer : IDisposable
             Log($"benchmark: {targetEngineKey} ({target.Precision}) picked {profile.Provider} {Describe(profile.Threads)}" +
                 $"{(saved ? $", saved to {path}" : ", not saved")}");
 
+            WriteStep(new BenchmarkStepEvent(
+                VoiceId: canonicalVoiceId,
+                Engine: targetEngineKey,
+                Stage: "completed",
+                StepIndex: profile.Table.Count,
+                StepTotal: profile.Table.Count,
+                StepLabel: Describe(profile.Threads),
+                Provider: profile.Provider,
+                MedianWallMs: profile.Winner?.MedianWallMs,
+                Rtf: profile.Winner?.Rtf));
+
             await WriteAsync(writer, new Response
             {
                 Ok = true,
@@ -1832,22 +1973,99 @@ public sealed partial class DaemonServer : IDisposable
         }
         catch (OperationCanceledException)
         {
-            // Shutting down mid-sweep. The client's connection is going away with
-            // us, so there is nobody left to tell.
+            if (startedSweep && !completedSweep && canonicalVoiceId is not null)
+                PersistCancelledOrPrune(statePath, canonicalVoiceId, targetEngineKey, targetPrecision);
         }
         catch (IOException)
         {
             // Client disconnected mid-sweep.
+            if (startedSweep && !completedSweep && canonicalVoiceId is not null)
+                PersistCancelledOrPrune(statePath, canonicalVoiceId, targetEngineKey, targetPrecision);
         }
         catch (Exception ex)
         {
+            if (startedSweep && !completedSweep && canonicalVoiceId is not null)
+            {
+                if (IsBenchmarkVoiceStillInstalled(canonicalVoiceId))
+                    MeasurementStateStore.TryMarkFailed(statePath, canonicalVoiceId, targetEngineKey, targetPrecision, ex.Message, out _);
+                else
+                    MeasurementStateStore.TryRemoveVoice(statePath, canonicalVoiceId, out _);
+            }
+            WriteStep(new BenchmarkStepEvent(
+                VoiceId: canonicalVoiceId ?? "",
+                Engine: targetEngineKey ?? "",
+                Stage: "failed",
+                StepIndex: 0,
+                StepTotal: 0,
+                StepLabel: "Failed",
+                Provider: ExecutionProviders.Cpu,
+                Error: ex.Message));
             Log($"benchmark failed: {ex.GetType().Name}: {ex.Message}");
             try { await WriteAsync(writer, Response.Fail($"benchmark failed: {ex.Message}")); }
             catch (IOException) { /* client already gone */ }
         }
         finally
         {
+            Volatile.Write(ref _benchmarkSweepActive, 0);
+            Volatile.Write(ref _activeBenchmarkVoice, null);
             Interlocked.Exchange(ref _benchmarking, 0);
+        }
+    }
+
+    private bool IsBenchmarkVoiceStillInstalled(string voiceId)
+    {
+        _engines?.InvalidateStores();
+        lock (_configGate)
+        {
+            _config.PiperVoices.Invalidate();
+            _config.KokoroVoices.Invalidate();
+            _config.PhononVoices.Invalidate();
+            _config.BlueTtsVoices.Invalidate();
+            return _config.IsVoiceInstalled(voiceId);
+        }
+    }
+
+    private void PersistCancelledOrPrune(
+        string statePath, string canonicalVoiceId, string? engineKey, string? precision)
+    {
+        if (IsBenchmarkVoiceStillInstalled(canonicalVoiceId))
+            MeasurementStateStore.TryMarkCancelled(statePath, canonicalVoiceId, engineKey, precision, out _);
+        else
+            MeasurementStateStore.TryRemoveVoice(statePath, canonicalVoiceId, out _);
+    }
+
+    private static bool IsSocketDisconnected(Socket client)
+    {
+        try
+        {
+            return client.Poll(0, SelectMode.SelectRead) && client.Available == 0;
+        }
+        catch (Exception ex) when (ex is ObjectDisposedException or SocketException)
+        {
+            return true;
+        }
+    }
+
+    private static async Task MonitorClientDisconnectAsync(
+        Socket client,
+        CancellationTokenSource disconnectCts,
+        CancellationToken stopMonitorToken)
+    {
+        try
+        {
+            while (!stopMonitorToken.IsCancellationRequested)
+            {
+                if (IsSocketDisconnected(client))
+                {
+                    try { disconnectCts.Cancel(); } catch (ObjectDisposedException) { }
+                    return;
+                }
+                await Task.Delay(50, stopMonitorToken).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Normal exit when BenchmarkAsync completes or daemon shuts down.
         }
     }
 

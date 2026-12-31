@@ -250,6 +250,7 @@ public sealed class Batch4UiTests
                 var boxes = pronTab.GetVisualDescendants().OfType<TextBox>().ToList();
                 var sampleBox = boxes.First(b => Avalonia.Automation.AutomationProperties.GetName(b) == "Sample text to preview the rules on");
                 sampleBox.Text = "See https://github.com/org/repo and getUserName";
+                pronTab.FlushPreviewDebounceForTest();
                 await TestHelpers.FlushAsync();
 
                 var texts = pronTab.GetVisualDescendants().OfType<TextBlock>().Select(t => t.Text ?? "").ToList();

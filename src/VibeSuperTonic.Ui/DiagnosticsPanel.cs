@@ -1,5 +1,8 @@
+using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Layout;
+using Avalonia.Media;
 using Avalonia.Threading;
 using VibeSuperTonic.Core.Ipc;
 using VibeSuperTonic.Core.Telemetry;
@@ -32,11 +35,11 @@ public sealed class DiagnosticsPanel : UserControl
     private const int PollSeconds = 2;
 
     private readonly DaemonClient _client;
-    private readonly TextBlock _body = Ui.Body("");
-    private readonly CheckBox _showText = new()
-    {
-        Content = "Show the start of the text being read (otherwise only its length)",
-    };
+    private readonly SelectableTextBlock _body = Controls.Ui.SelectableReadOnly("");
+    private readonly CheckBox _showText = Controls.Ui.CheckBox(
+        "Show the start of the text being read (otherwise only its length)");
+    private readonly Button _copy = new() { Content = "Copy diagnostics" };
+    private readonly TextBlock _copyStatus = Controls.Ui.Label("");
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(PollSeconds) };
     private bool _inFlight;
 
@@ -44,7 +47,19 @@ public sealed class DiagnosticsPanel : UserControl
     {
         _client = client;
 
+        AutomationProperties.SetName(_copy, "Copy diagnostics to clipboard");
+        AutomationProperties.SetName(_body, "Daemon diagnostics output");
+
         _timer.Tick += async (_, _) => await PollAsync();
+        _copy.Click += async (_, _) => await CopyDiagnosticsAsync();
+
+        _copy.Margin = new Thickness(0, 2, 8, 2);
+        _copyStatus.Margin = new Thickness(0, 2, 0, 2);
+        var actionBar = new WrapPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Children = { _copy, _copyStatus },
+        };
 
         Content = new StackPanel
         {
@@ -54,13 +69,14 @@ public sealed class DiagnosticsPanel : UserControl
                 new TextBlock
                 {
                     Text = "Diagnostics",
-                    FontWeight = Avalonia.Media.FontWeight.SemiBold,
-                    Margin = new Avalonia.Thickness(0, 8, 0, 0),
+                    FontWeight = FontWeight.SemiBold,
+                    Margin = new Thickness(0, 8, 0, 0),
                 },
-                Ui.Label("Live from the daemon, refreshed every "
+                Controls.Ui.Label("Live from the daemon, refreshed every "
                        + $"{PollSeconds} seconds while this tab is showing. RTF is synthesis time over "
                        + "audio time: under 1.0 keeps ahead of playback, over it cannot."),
                 _showText,
+                actionBar,
                 _body,
             },
         };
@@ -74,6 +90,33 @@ public sealed class DiagnosticsPanel : UserControl
             await PollAsync();
         };
         DetachedFromVisualTree += (_, _) => _timer.Stop();
+    }
+
+    internal async Task CopyDiagnosticsAsync()
+    {
+        string text = _body.Text ?? "";
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            _copyStatus.Text = "Nothing to copy yet.";
+            return;
+        }
+
+        var clipboard = TopLevel.GetTopLevel(this)?.Clipboard;
+        if (clipboard is null)
+        {
+            _copyStatus.Text = "Clipboard unavailable — select and copy the text below.";
+            return;
+        }
+
+        try
+        {
+            await clipboard.SetTextAsync(text);
+            _copyStatus.Text = "Copied diagnostics to clipboard.";
+        }
+        catch (Exception ex)
+        {
+            _copyStatus.Text = $"Could not copy diagnostics: {ex.Message}";
+        }
     }
 
     private async Task PollAsync()

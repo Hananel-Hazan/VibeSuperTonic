@@ -4,6 +4,7 @@ using VibeSuperTonic.Core.Models;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Synthesis.Piper;
 using VibeSuperTonic.Launcher.Export;
+using VibeSuperTonic.Launcher.Ui.Controls;
 
 namespace VibeSuperTonic.Launcher.Ui;
 
@@ -19,6 +20,7 @@ namespace VibeSuperTonic.Launcher.Ui;
 /// </summary>
 internal sealed class ExportTab : UserControl
 {
+    private readonly GdiResourceTracker _gdi = new();
     private readonly TextBox _text;
     private readonly ComboBox _voicePicker;
     private readonly ComboBox _formatPicker;
@@ -51,7 +53,7 @@ internal sealed class ExportTab : UserControl
         var banner = new Label
         {
             Dock = DockStyle.Top,
-            Height = 32,
+            AutoSize = true,
             Padding = new Padding(8, 6, 8, 6),
             BackColor = Color.FromArgb(220, 240, 255),
             Text = "Offline export — settings here apply only to this render and don't change Tune/SAPI defaults.",
@@ -67,7 +69,7 @@ internal sealed class ExportTab : UserControl
             MaxLength = 0,
             ScrollBars = ScrollBars.Vertical,
             AcceptsReturn = true,
-            Font = new Font(FontFamily.GenericSerif, 10f),
+            Font = _gdi.CreateFont(FontFamily.GenericSerif, 10f),
             Text = "Paste or type the text you want converted to audio, or click " +
                    "“Load text file…” to import a .txt. " +
                    "Long passages (chapters, articles, documents) are supported — synthesis " +
@@ -124,12 +126,12 @@ internal sealed class ExportTab : UserControl
             Minimum = 4, Maximum = 24, Value = 16, TickFrequency = 2, Width = 360,
         };
         _totalStepLabel = new Label { AutoSize = true, MinimumSize = new Size(48, 0), Margin = new Padding(8, 8, 0, 0) };
-        var stepPane = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.LeftToRight };
+        var stepPane = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true, FlowDirection = FlowDirection.LeftToRight };
         stepPane.Controls.Add(_totalStep);
         stepPane.Controls.Add(_totalStepLabel);
         grid.SetColumnSpan(stepPane, 3);
         grid.Controls.Add(stepPane, 1, 2);
-        var stepTip = new ToolTip { AutoPopDelay = 30000, InitialDelay = 400, ReshowDelay = 400 };
+        var stepTip = _gdi.CreateToolTip();
         stepTip.SetToolTip(_totalStep,
             "Diffusion steps per chunk. Higher = better quality, linearly more compute. " +
             "Offline export defaults to 16 — well above the realtime sweet spot (8). " +
@@ -145,7 +147,7 @@ internal sealed class ExportTab : UserControl
             Minimum = 70, Maximum = 130, Value = 100, TickFrequency = 5, Width = 360,
         };
         _dspRateLabel = new Label { AutoSize = true, MinimumSize = new Size(48, 0), Margin = new Padding(8, 8, 0, 0) };
-        var dspPane = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.LeftToRight };
+        var dspPane = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true, FlowDirection = FlowDirection.LeftToRight };
         dspPane.Controls.Add(_dspRate);
         dspPane.Controls.Add(_dspRateLabel);
         grid.SetColumnSpan(dspPane, 3);
@@ -157,15 +159,16 @@ internal sealed class ExportTab : UserControl
         var dmlRow = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
-            Height = 30,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 3,
-            Padding = new Padding(8, 0, 8, 0),
+            Padding = new Padding(8, 2, 8, 2),
         };
         dmlRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         dmlRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         dmlRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         _forceDml = new CheckBox { Text = "Force DirectML (GPU) for this export", AutoSize = true, Checked = true, Margin = new Padding(0, 6, 16, 0) };
-        var dmlTip = new ToolTip { AutoPopDelay = 30000, InitialDelay = 400, ReshowDelay = 400 };
+        var dmlTip = _gdi.CreateToolTip();
         dmlTip.SetToolTip(_forceDml,
             "Forces the engine to load on DirectML for this export, regardless of the global setting. " +
             "If DirectML init fails on this machine, the engine's existing fallback kicks in automatically " +
@@ -180,7 +183,9 @@ internal sealed class ExportTab : UserControl
         var actions = new FlowLayoutPanel
         {
             Dock = DockStyle.Top,
-            Height = 40,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = true,
             FlowDirection = FlowDirection.LeftToRight,
             Padding = new Padding(8, 4, 8, 4),
         };
@@ -213,14 +218,14 @@ internal sealed class ExportTab : UserControl
 
         // Progress + status + log
         _progress = new ProgressBar { Dock = DockStyle.Top, Height = 18, Style = ProgressBarStyle.Continuous, Margin = new Padding(8, 0, 8, 0) };
-        _status = new Label { Dock = DockStyle.Top, Height = 22, Padding = new Padding(8, 4, 8, 0), Text = "Idle." };
+        _status = new Label { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(8, 4, 8, 4), Text = "Idle." };
         _log = new TextBox
         {
             Dock = DockStyle.Fill,
             Multiline = true,
             ReadOnly = true,
             ScrollBars = ScrollBars.Vertical,
-            Font = new Font(FontFamily.GenericMonospace, 8.25f),
+            Font = _gdi.CreateFont(FontFamily.GenericMonospace, 8.25f),
         };
 
         Controls.Add(_log);
@@ -234,12 +239,21 @@ internal sealed class ExportTab : UserControl
 
         RefreshBitrateChoices();
         RefreshVoices(settings.EffectiveVoice);
-        Disposed += (_, _) =>
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
         {
             try { _cts?.Cancel(); } catch { }
             _cts?.Dispose();
             _cts = null;
-        };
+        }
+        base.Dispose(disposing);
+        if (disposing)
+        {
+            _gdi.Dispose();
+        }
     }
 
     private static Label MakeLabel(string text) =>
@@ -449,7 +463,8 @@ internal sealed class ExportTab : UserControl
                 // here — SAPI swallows the engine's E_FAIL and returns "success").
                 long wavBytes = new FileInfo(tempWav).Length;
                 LogLine($"Preview WAV size: {wavBytes:N0} bytes ({(wavBytes <= 64 ? "EMPTY — engine produced no audio; see engine.log" : "has audio data")}).");
-                _status.Text = "Playing preview…";
+                if (!IsDisposed && !Disposing)
+                    _status.Text = "Playing preview…";
                 try
                 {
                     await Task.Run(() =>
@@ -529,6 +544,7 @@ internal sealed class ExportTab : UserControl
                 SapiFileRender.RenderToFile(req, outPath, log, ct, _renderProgress, _controlFile);
             }, ct);
 
+            if (IsDisposed || Disposing) return;
             if (!ct.IsCancellationRequested && File.Exists(outPath))
             {
                 long bytes = new FileInfo(outPath).Length;
@@ -650,7 +666,7 @@ internal sealed class ExportTab : UserControl
         // Tee to the on-disk launcher log once (flushed per line) so the trail
         // survives a hard COM/SAPI crash that never returns to the UI thread.
         DiagLog.Write($"[Export] {msg}");
-        if (IsDisposed || Disposing) return;
+        if (IsDisposed || Disposing || !IsHandleCreated) return;
         if (InvokeRequired)
         {
             try { BeginInvoke(new Action<string>(AppendLogUi), msg); }

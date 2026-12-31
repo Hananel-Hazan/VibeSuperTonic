@@ -42,34 +42,13 @@ internal sealed class InstallBanner : Border
         _remeasure.Click += (_, _) => RemeasureRequested?.Invoke();
         _dismiss.Click += (_, _) => IsVisible = false;
 
-        // A warning colour that survives both themes rather than a hard-coded
-        // one: the window follows the desktop's, and an amber that reads on a
-        // light background can be invisible on a dark one.
-        Background = new SolidColorBrush(Color.FromArgb(38, 220, 150, 0));
-        BorderBrush = new SolidColorBrush(Color.FromArgb(110, 220, 150, 0));
-        BorderThickness = new Thickness(0, 0, 0, 1);
-        Padding = new Thickness(12, 9);
-        IsVisible = false;
-
-        // Set here rather than at the use site, so the banner cannot be added to
-        // the window's DockPanel and silently fill it instead of topping it.
-        SetValue(DockPanel.DockProperty, Dock.Top);
-
-        Child = new DockPanel
-        {
-            Children =
-            {
-                new StackPanel
-                {
-                    [DockPanel.DockProperty] = Dock.Right,
-                    Orientation = Orientation.Horizontal,
-                    Spacing = 6,
-                    VerticalAlignment = VerticalAlignment.Top,
-                    Children = { _remeasure, _dismiss },
-                },
-                _lines,
-            },
-        };
+        Controls.Ui.ApplyBanner(
+            this,
+            Color.FromArgb(38, 220, 150, 0),
+            Color.FromArgb(110, 220, 150, 0),
+            _lines,
+            _remeasure,
+            _dismiss);
     }
 
     /// <summary>

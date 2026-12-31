@@ -129,14 +129,14 @@ public sealed class DaemonClient : IDisposable
 
         while (!token.IsCancellationRequested)
         {
-            Socket? socket = Connect();
+            Socket? socket = await ConnectAsync(token).ConfigureAwait(false);
 
             if (socket is null && mayStartDaemon)
             {
                 // The one place this happens. See the class remarks.
                 if (TryStartDaemon(out string error))
                 {
-                    socket = await WaitForDaemonAsync(TimeSpan.FromSeconds(5), token);
+                    socket = await WaitForDaemonAsync(TimeSpan.FromSeconds(5), token).ConfigureAwait(false);
                 }
                 else
                 {
@@ -273,7 +273,7 @@ public sealed class DaemonClient : IDisposable
         if (_send is not null) return await _send(request, token);
         if (_isFake) return null;
 
-        using Socket? socket = Connect();
+        using Socket? socket = await ConnectAsync(token).ConfigureAwait(false);
         if (socket is null) return null;
 
         // A daemon that exits between the write and the read is "no daemon to
@@ -325,8 +325,15 @@ public sealed class DaemonClient : IDisposable
         if (_stream is not null) return await _stream(request, onReply, token);
         if (_isFake) return null;
 
-        using Socket? socket = Connect();
+        using Socket? socket = await ConnectAsync(token).ConfigureAwait(false);
         if (socket is null) return null;
+
+        using var cancelReg = token.Register(static state =>
+        {
+            var sock = (Socket)state!;
+            try { sock.Shutdown(SocketShutdown.Both); } catch { }
+            try { sock.Dispose(); } catch { }
+        }, socket);
 
         try
         {
@@ -340,13 +347,12 @@ public sealed class DaemonClient : IDisposable
             {
                 if (Protocol.TryDecode<Response>(line) is not { } reply) continue;
 
-                // Progress replies carry a row, or a byte count, and nothing else;
-                // the final one carries the payload, or a failure. That is the shape
-                // vst-ctl relies on too, and it is what lets this loop end without a
-                // sentinel message. Both streaming verbs are listed here rather than
-                // testing "is any payload null", so that adding a third is a
-                // deliberate edit instead of an accident of field ordering.
-                if (reply.Progress is not null || reply.VoiceProgress is not null || reply.UpdateProgress is not null)
+                // Progress replies carry a row, a step update, or a byte count, and
+                // nothing else; the final one carries the payload, or a failure.
+                if (reply.Progress is not null
+                    || reply.BenchmarkStep is not null
+                    || reply.VoiceProgress is not null
+                    || reply.UpdateProgress is not null)
                 {
                     onReply(reply);
                     continue;
@@ -355,10 +361,15 @@ public sealed class DaemonClient : IDisposable
                 return reply;
             }
 
+            if (token.IsCancellationRequested)
+                throw new OperationCanceledException(token);
+
             return null;
         }
         catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
         {
+            if (token.IsCancellationRequested)
+                throw new OperationCanceledException(ex.Message, ex, token);
             return null;
         }
     }
@@ -372,8 +383,14 @@ public sealed class DaemonClient : IDisposable
     public RenderSession? OpenRender(Request request)
     {
         if (_isFake) return _openRender?.Invoke(request);
+        return Task.Run(() => OpenRenderAsync(request)).GetAwaiter().GetResult();
+    }
 
-        Socket? socket = Connect();
+    public async Task<RenderSession?> OpenRenderAsync(Request request, CancellationToken token = default)
+    {
+        if (_isFake) return _openRender?.Invoke(request);
+
+        Socket? socket = await ConnectAsync(token).ConfigureAwait(false);
         if (socket is null) return null;
 
         NetworkStream? stream = null;
@@ -383,7 +400,7 @@ public sealed class DaemonClient : IDisposable
             stream = new NetworkStream(socket, ownsSocket: false);
             reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true);
             using var writer = new StreamWriter(stream, Utf8NoBom, leaveOpen: true) { AutoFlush = true };
-            writer.WriteLine(Protocol.Encode(request));
+            await writer.WriteLineAsync(Protocol.Encode(request).AsMemory(), token).ConfigureAwait(false);
             return new RenderSession(socket, stream, reader);
         }
         catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
@@ -397,7 +414,7 @@ public sealed class DaemonClient : IDisposable
 
     // ------------------------------------------------------------- connecting
 
-    private static Socket? Connect()
+    private static async Task<Socket?> ConnectAsync(CancellationToken token = default)
     {
         string path = Protocol.SocketPath();
         // An abstract name (a snap's) is not a file; a refused connect says the same thing.
@@ -406,11 +423,17 @@ public sealed class DaemonClient : IDisposable
         var endpoint = Protocol.EndPoint(path);
         for (int attempt = 0; attempt < 3; attempt++)
         {
+            token.ThrowIfCancellationRequested();
             var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
             try
             {
-                socket.Connect(endpoint);
+                await socket.ConnectAsync(endpoint, token).ConfigureAwait(false);
                 return socket;
+            }
+            catch (OperationCanceledException)
+            {
+                socket.Dispose();
+                throw;
             }
             catch (SocketException ex)
             {
@@ -418,7 +441,7 @@ public sealed class DaemonClient : IDisposable
                 // Refused means no daemon is listening; retrying will not help here.
                 if (ex.SocketErrorCode == SocketError.ConnectionRefused || attempt == 2)
                     return null;
-                Thread.Sleep((attempt + 1) * 10);
+                await Task.Delay((attempt + 1) * 10, token).ConfigureAwait(false);
             }
         }
         return null;
@@ -429,7 +452,7 @@ public sealed class DaemonClient : IDisposable
         var deadline = Stopwatch.StartNew();
         while (deadline.Elapsed < budget && !token.IsCancellationRequested)
         {
-            if (Connect() is { } socket) return socket;
+            if (await ConnectAsync(token).ConfigureAwait(false) is { } socket) return socket;
             await Task.Delay(50, token).ConfigureAwait(false);
         }
         return null;

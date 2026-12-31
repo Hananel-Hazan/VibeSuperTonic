@@ -169,7 +169,7 @@ public sealed class Stage4BlueTtsUiTests
         var engineFilter = TestHelpers.GetPrivateField<ComboBox>(tab, "_engineFilter");
         var language = TestHelpers.GetPrivateField<ComboBox>(tab, "_language");
         var quality = TestHelpers.GetPrivateField<ComboBox>(tab, "_quality");
-        var available = TestHelpers.GetPrivateField<StackPanel>(tab, "_available");
+        var available = TestHelpers.GetPrivateField<ItemsControl>(tab, "_availableList");
         var installed = TestHelpers.GetPrivateField<StackPanel>(tab, "_installed");
         var packStatus = TestHelpers.GetPrivateField<TextBlock>(tab, "_blueTtsPackStatus");
         var cloneBtn = TestHelpers.GetPrivateField<Button>(tab, "_cloneBlueTtsVoice");

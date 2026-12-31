@@ -1,14 +1,21 @@
 using System.Windows.Forms;
+using VibeSuperTonic.Launcher.Bench;
 using VibeSuperTonic.Launcher.Integrity;
+using VibeSuperTonic.Launcher.Ui.Controls;
 
 namespace VibeSuperTonic.Launcher.Ui;
 
 internal sealed class StatusTab : UserControl
 {
+    private readonly GdiResourceTracker _gdi = new();
     private readonly ListView _list;
     private readonly Button _refresh;
     private readonly Button _repairAll;
     private readonly TextBox _log;
+    private readonly CancellationTokenSource _disposeCts = new();
+    private CancellationTokenSource? _refreshCts;
+    private int _runSeq;
+    private bool _wasCoordinatorBusy;
     private IReadOnlyList<CheckResult> _last = Array.Empty<CheckResult>();
 
     public StatusTab()
@@ -16,16 +23,18 @@ internal sealed class StatusTab : UserControl
         var top = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
-            Height = 36,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 3,
             RowCount = 1,
+            Padding = new Padding(4, 4, 4, 4),
         };
         top.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         top.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         top.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
         _refresh = new Button { Text = "Refresh", AutoSize = true };
-        _refresh.Click += (_, _) => Run();
+        _refresh.Click += (_, _) => _ = RunAsync(clearLog: true);
         _repairAll = new Button { Text = "Repair all", AutoSize = true };
         _repairAll.Click += async (_, _) => await RepairAllAsync();
 
@@ -53,14 +62,42 @@ internal sealed class StatusTab : UserControl
             Height = 150,
             ReadOnly = true,
             ScrollBars = ScrollBars.Vertical,
-            Font = new Font(FontFamily.GenericMonospace, 8.25f),
+            Font = _gdi.CreateFont(FontFamily.GenericMonospace, 8.25f),
         };
 
         Controls.Add(_list);
         Controls.Add(_log);
         Controls.Add(top);
 
-        Run();
+        MeasurementCoordinator.Shared.SnapshotChanged += OnCoordinatorSnapshotChanged;
+
+        _ = RunAsync(clearLog: true);
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        if (_last.Count == 0 && !IsDisposed && !Disposing)
+            _ = RunAsync(clearLog: true);
+    }
+
+    private void OnCoordinatorSnapshotChanged(MeasurementQueueSnapshot snap)
+    {
+        bool wasBusy = _wasCoordinatorBusy;
+        _wasCoordinatorBusy = snap.IsBusy;
+        if (wasBusy && !snap.IsBusy && !IsDisposed && !Disposing && IsHandleCreated)
+        {
+            try
+            {
+                BeginInvoke(new Action(() =>
+                {
+                    if (!IsDisposed && !Disposing && _repairAll.Enabled)
+                        _ = RunAsync(clearLog: true);
+                }));
+            }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+        }
     }
 
     /// <param name="clearLog">
@@ -68,11 +105,75 @@ internal sealed class StatusTab : UserControl
     /// stays on screen and the remaining problems are appended below it rather
     /// than replacing it.
     /// </param>
-    public void RefreshChecks() => Run(clearLog: true);
+    public void RefreshChecks() => _ = RunAsync(clearLog: true);
 
-    private void Run(bool clearLog = true)
+    public Task RefreshChecksAsync(bool clearLog = true) => RunAsync(clearLog);
+
+    private async Task RunAsync(bool clearLog = true)
     {
-        _last = Checks.RunAll();
+        if (IsDisposed || Disposing) return;
+
+        int seq = Interlocked.Increment(ref _runSeq);
+        CancellationTokenSource? prev = Interlocked.Exchange(
+            ref _refreshCts,
+            CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token));
+        try { prev?.Cancel(); } catch { }
+        prev?.Dispose();
+
+        var ct = _refreshCts!.Token;
+
+        IReadOnlyList<CheckResult> checks;
+        InferenceReport? report = null;
+        string? reportError = null;
+        try
+        {
+            (checks, report, reportError) = await Task.Run(() =>
+            {
+                ct.ThrowIfCancellationRequested();
+                var runChecks = Checks.RunAll();
+                ct.ThrowIfCancellationRequested();
+                InferenceReport? built = null;
+                string? err = null;
+                try { built = InferenceReport.Build(); }
+                catch (Exception ex) { err = ex.Message; }
+                return (runChecks, built, err);
+            }, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        if (IsDisposed || Disposing || !IsHandleCreated || seq != Volatile.Read(ref _runSeq))
+            return;
+
+        if (InvokeRequired)
+        {
+            try
+            {
+                BeginInvoke(new Action(() =>
+                {
+                    if (IsDisposed || Disposing || seq != Volatile.Read(ref _runSeq)) return;
+                    ApplyCheckResults(checks, report, reportError, clearLog);
+                }));
+            }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+            return;
+        }
+
+        ApplyCheckResults(checks, report, reportError, clearLog);
+    }
+
+    private void ApplyCheckResults(
+        IReadOnlyList<CheckResult> checks,
+        InferenceReport? report,
+        string? reportError,
+        bool clearLog)
+    {
+        if (IsDisposed || Disposing) return;
+
+        _last = checks;
         _list.BeginUpdate();
         _list.Items.Clear();
         _list.Groups.Clear();
@@ -102,7 +203,7 @@ internal sealed class StatusTab : UserControl
             _list.Items.Add(item);
         }
 
-        AddInferenceRows(GroupFor(Checks.InferenceGroup));
+        AddInferenceRows(GroupFor(Checks.InferenceGroup), report, reportError);
 
         // The benchmark check last within its own group, because it is the row
         // that carries the action: everything above it describes the state, and
@@ -124,27 +225,13 @@ internal sealed class StatusTab : UserControl
         ShowFixHints(clearLog);
     }
 
-    /// <summary>
-    /// The provenance rows — provider, threads, and why.
-    ///
-    /// <para>Rendered from the same <see cref="InferenceReport"/> that
-    /// <c>--config</c> prints, which is the point: a user reading this pane and a
-    /// maintainer reading a pasted field report have to be looking at the same
-    /// answer, and two renderers computing it separately is how they stop being
-    /// the same answer.</para>
-    ///
-    /// <para>These carry no <c>Tag</c>, so a double-click does nothing — they are
-    /// facts, not checks. The action that changes them is the benchmark row below.</para>
-    /// </summary>
-    private void AddInferenceRows(ListViewGroup group)
+    private void AddInferenceRows(ListViewGroup group, InferenceReport? report, string? reportError)
     {
-        InferenceReport report;
-        try { report = InferenceReport.Build(); }
-        catch (Exception ex)
+        if (report is null)
         {
             var failed = new ListViewItem("!", group) { ForeColor = Color.DarkOrange };
             failed.SubItems.Add("Inference");
-            failed.SubItems.Add($"could not be determined ({ex.Message})");
+            failed.SubItems.Add($"could not be determined ({reportError ?? "unknown error"})");
             _list.Items.Add(failed);
             return;
         }
@@ -166,16 +253,6 @@ internal sealed class StatusTab : UserControl
         }
     }
 
-    /// <summary>
-    /// Write the outstanding problems and their fixes into the log pane.
-    ///
-    /// <c>CheckResult.FixHint</c> was populated for every check and rendered
-    /// nowhere: the grid has three columns and none of them is the hint. So the
-    /// winget command a user needed to make 32-bit clients work was computed,
-    /// carried around, and discarded — leaving a truncated one-line Detail as the
-    /// only clue. The log pane is directly below the grid and sat empty until a
-    /// repair ran, which is the obvious place to put it.
-    /// </summary>
     private void ShowFixHints(bool clear)
     {
         var failures = _last.Where(r => !r.Ok).ToArray();
@@ -198,19 +275,11 @@ internal sealed class StatusTab : UserControl
             else if (r.Repair is not null)
                 _log.AppendText("  Fix: press \"Repair all\", or double-click this row." + Environment.NewLine);
         }
-        // Scroll back to the top: the first failure is the one to read, and a
-        // TextBox left at the bottom hides it. ReadOnly still allows selection,
-        // so the winget command can be copied straight out of here.
         _log.SelectionStart = 0;
         _log.SelectionLength = 0;
         _log.ScrollToCaret();
     }
 
-    /// <summary>
-    /// Ask before a repair that changes the machine rather than this install.
-    /// Shows the exact command, because "may I install something" is not a
-    /// question anyone can answer well without seeing what.
-    /// </summary>
     private bool ConfirmConsent(CheckResult r) =>
         MessageBox.Show(
             this,
@@ -229,20 +298,38 @@ internal sealed class StatusTab : UserControl
     private async Task RepairAllAsync()
     {
         _log.Clear();
-        var progress = new Progress<string>(msg => _log.AppendText(msg + Environment.NewLine));
+        var progress = new Progress<string>(msg =>
+        {
+            if (!IsDisposed && !Disposing)
+                _log.AppendText(msg + Environment.NewLine);
+        });
         _repairAll.Enabled = false;
+        _refresh.Enabled = false;
         try
         {
+            var initial = _last.Count > 0 ? _last : await Task.Run(() => Checks.RunAll(), _disposeCts.Token);
             await RepairPlanner.ExecuteAllAsync(
-                initialChecks: _last,
+                initialChecks: initial,
                 refreshChecks: () => Checks.RunAll(),
                 confirmConsent: ConfirmConsent,
-                log: msg => _log.AppendText(msg + Environment.NewLine),
+                log: msg =>
+                {
+                    if (!IsDisposed && !Disposing)
+                        _log.AppendText(msg + Environment.NewLine);
+                },
                 progress: progress,
-                ct: CancellationToken.None);
-            Run(clearLog: false);   // keep the repair transcript above the new hints
+                ct: _disposeCts.Token);
+            await RunAsync(clearLog: false);   // keep the repair transcript above the new hints
         }
-        finally { _repairAll.Enabled = true; }
+        catch (OperationCanceledException) { }
+        finally
+        {
+            if (!IsDisposed && !Disposing)
+            {
+                _repairAll.Enabled = true;
+                _refresh.Enabled = true;
+            }
+        }
     }
 
     private async Task RepairSelectedAsync()
@@ -253,19 +340,51 @@ internal sealed class StatusTab : UserControl
         if (r.NeedsConsent && !ConfirmConsent(r)) return;
         _log.Clear();
         _log.AppendText($"--- Repair: {r.Title} ---{Environment.NewLine}");
-        var progress = new Progress<string>(msg => _log.AppendText(msg + Environment.NewLine));
+        var progress = new Progress<string>(msg =>
+        {
+            if (!IsDisposed && !Disposing)
+                _log.AppendText(msg + Environment.NewLine);
+        });
         _repairAll.Enabled = false;
+        _refresh.Enabled = false;
         _list.Enabled = false;
         try
         {
-            try { await r.Repair(progress, CancellationToken.None); }
-            catch (Exception ex) { _log.AppendText($"  exception: {ex.Message}{Environment.NewLine}"); }
-            Run(clearLog: false);   // keep the repair transcript above the new hints
+            try { await r.Repair(progress, _disposeCts.Token); }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                if (!IsDisposed && !Disposing)
+                    _log.AppendText($"  exception: {ex.Message}{Environment.NewLine}");
+            }
+            await RunAsync(clearLog: false);   // keep the repair transcript above the new hints
         }
         finally
         {
-            _repairAll.Enabled = true;
-            _list.Enabled = true;
+            if (!IsDisposed && !Disposing)
+            {
+                _repairAll.Enabled = true;
+                _refresh.Enabled = true;
+                _list.Enabled = true;
+            }
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            MeasurementCoordinator.Shared.SnapshotChanged -= OnCoordinatorSnapshotChanged;
+            try { _disposeCts.Cancel(); } catch { }
+            _disposeCts.Dispose();
+            var prev = Interlocked.Exchange(ref _refreshCts, null);
+            try { prev?.Cancel(); } catch { }
+            prev?.Dispose();
+        }
+        base.Dispose(disposing);
+        if (disposing)
+        {
+            _gdi.Dispose();
         }
     }
 }

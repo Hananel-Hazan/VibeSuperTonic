@@ -2,70 +2,52 @@ using System.Text;
 using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Controls;
+using Avalonia.Controls.Templates;
 using Avalonia.Layout;
+using Avalonia.Media;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
-using VibeSuperTonic.Core.Audio;
 using VibeSuperTonic.Core.Export;
 using VibeSuperTonic.Core.Ipc;
 using VibeSuperTonic.Core.Session;
 using VibeSuperTonic.Core.Synthesis;
+using VibeSuperTonic.Ui.ViewModels;
+using VibeSuperTonic.Ui.Views.Export;
 
 namespace VibeSuperTonic.Ui;
 
 /// <summary>
-/// Render text to an audio file instead of the speakers. The Linux counterpart of
-/// the Windows launcher's Export tab: type or load text, pick a voice and a
-/// format, watch it render, cancel if it was a mistake.
-///
-/// <para><b>It goes through the daemon, like everything here.</b> The tab sends
-/// <c>render</c> — the verb <c>vst-ctl render</c> and the Speech Dispatcher module
-/// use — so the voice, speed, pronunciations and volume are exactly what the
-/// hotkey would speak with. Nothing is synthesised in this process.</para>
-///
-/// <para><b>Formats.</b> WAV is written here. MP3, AAC and FLAC are encoded by
-/// the system's ffmpeg, found at runtime (see <see cref="ExportFormats"/> for why
-/// nothing is bundled); a format the machine cannot encode is greyed out with
-/// the reason beside it rather than failing after a long render. A snap or
-/// Flatpak cannot see the host's ffmpeg and says so.</para>
-///
-/// <para><b>The file is whole or absent</b> — <see cref="ExportRunner"/> writes a
-/// sibling temp file and renames it, so Cancel leaves nothing behind and an
-/// existing file at the destination survives a failed export.</para>
-///
-/// <para>Preview speaks the first few sentences through the daemon's ordinary
-/// <c>speak</c> verb, which is the same audio the file will contain.</para>
+/// Render text to an audio file (WAV, MP3, AAC, FLAC) through the daemon's
+/// <see cref="RequestVerb.Render"/> verb, with chapter splitting and live preview.
 /// </summary>
 public sealed class ExportTab : UserControl
 {
-    /// <summary>A text file larger than this is refused rather than read into a text box.</summary>
     private const long MaxTextFileBytes = 5 * 1024 * 1024;
-
-    /// <summary>Preview is a taste, not the document.</summary>
     private const int PreviewChars = 400;
 
     private readonly DaemonClient _client;
     private readonly ReaderTab _reader;
+    private readonly ExportViewModel _vm;
 
     private readonly TextBox _text = new()
     {
         AcceptsReturn = true,
-        TextWrapping = Avalonia.Media.TextWrapping.Wrap,
+        TextWrapping = TextWrapping.Wrap,
         MinHeight = 160,
         Watermark = "Type or paste text, or load a text file…",
     };
     private readonly ComboBox _engineFilter = new()
     {
-        Width = 140,
+        MinWidth = 140,
         ItemsSource = new[] { "all engines" },
         SelectedIndex = 0,
     };
-    private readonly ComboBox _voice = new() { Width = 320 };
-    private readonly ComboBox _format = new() { Width = 280 };
-    private readonly ComboBox _bitrate = new() { Width = 110 };
-    private readonly TextBlock _bitrateLabel = Ui.Label("Bitrate");
-    private readonly TextBlock _formatNote = Ui.Label("");
-    private readonly TextBlock _status = Ui.Label("");
+    private readonly ComboBox _voice = new() { MinWidth = 220, MaxWidth = 360 };
+    private readonly ComboBox _format = new() { MinWidth = 200, MaxWidth = 320 };
+    private readonly ComboBox _bitrate = new() { MinWidth = 110 };
+    private readonly TextBlock _bitrateLabel = Controls.Ui.Label("Bitrate");
+    private readonly TextBlock _formatNote = Controls.Ui.Label("");
+    private readonly TextBlock _status = Controls.Ui.Label("");
     private readonly ProgressBar _progress = new() { IsIndeterminate = true, IsVisible = false };
     private readonly Button _export = new() { Content = "Export…" };
     private readonly Button _cancel = new() { Content = "Cancel", IsEnabled = false };
@@ -74,27 +56,23 @@ public sealed class ExportTab : UserControl
     private readonly Button _load = new() { Content = "Load text file…" };
     private readonly Button _useReader = new() { Content = "Use the last text read" };
     private readonly Button _read = new() { Content = "Read" };
-    private readonly CheckBox _splitChapters = new() { Content = "Split chapters (# headings / ---) into numbered files" };
+    private readonly CheckBox _splitChapters = Controls.Ui.CheckBox("Split chapters (# headings / ---) into numbered files");
 
-    private const string DefaultVoiceLabel = "Default voice (from Tune)";
     private List<VoiceEntry> _voices = [];
     private FfmpegTools? _ffmpeg;
-    private string? _bundled;          // the ffmpeg a snap or Flatpak carries; null outside one
+    private string? _bundled;
     private Task<(string? Bundled, FfmpegTools? Tools)>? _ffmpegTask;
 
-    /// <summary>The render in flight, so Cancel can wake its blocked read.</summary>
     private RenderSession? _session;
     private volatile bool _cancelRequested;
-
-    /// <summary>Refuses export while reading aloud, and keeps saying so until the reading ends.</summary>
     private readonly ExportBusyGate _busy = new();
 
     private bool _exporting;
     private bool _updatingVoices;
     private bool _updatingFormats;
     private int _loadSeq;
-    private int _refreshSeq;
     private int _statusSeq;
+
     internal Func<ExportFormat, Task<string?>>? PickExportPathAsync { get; set; }
     internal Func<(string? Bundled, FfmpegTools? Tools)>? DetectFfmpeg { get; set; }
 
@@ -102,10 +80,10 @@ public sealed class ExportTab : UserControl
     {
         _client = client;
         _reader = reader;
+        _vm = new ExportViewModel(client);
 
         _format.ItemsSource = Enum.GetValues<ExportFormat>().ToList();
-        _format.ItemTemplate = new Avalonia.Controls.Templates.FuncDataTemplate<ExportFormat>(
-            (f, _) => new TextBlock { Text = ExportFormats.DisplayName(f) + Suffix(f) });
+        ExportFormatPanel.ConfigureTemplates(_voice, _format, FormatVoiceLabel, Suffix);
         _format.SelectedIndex = 0;
         _format.SelectionChanged += (_, _) => { if (!_updatingFormats) UpdateFormatNote(); };
         _bitrate.ItemsSource = ExportFormats.Bitrates.Select(b => $"{b} kbit/s").ToList();
@@ -113,16 +91,6 @@ public sealed class ExportTab : UserControl
         UpdateFormatNote();
 
         AutomationProperties.SetName(_text, "Text to export");
-        AutomationProperties.SetName(_engineFilter, "Filter voices by engine");
-        AutomationProperties.SetName(_voice, "Voice");
-
-        _voice.ItemsSource = new[] { DefaultVoiceLabel };
-        _voice.SelectedIndex = 0;
-        _engineFilter.SelectionChanged += (_, _) => { if (!_updatingVoices) PopulateVoiceItems(); };
-        _voice.ItemTemplate = new Avalonia.Controls.Templates.FuncDataTemplate<string>(
-            (id, _) => new TextBlock { Text = FormatVoiceLabel(id) });
-        AutomationProperties.SetName(_format, "Output format");
-        AutomationProperties.SetName(_bitrate, "Bitrate");
         AutomationProperties.SetName(_status, "Export status");
         AutomationProperties.SetName(_export, "Export audio");
         AutomationProperties.SetName(_cancel, "Cancel export");
@@ -131,10 +99,17 @@ public sealed class ExportTab : UserControl
         AutomationProperties.SetName(_load, "Load text file");
         AutomationProperties.SetName(_useReader, "Use the last text read");
         AutomationProperties.SetName(_read, "Read text aloud");
-        AutomationProperties.SetName(_splitChapters, "Split chapters into numbered files");
+
+        _voice.ItemsSource = new[] { ExportViewModel.DefaultVoiceLabel };
+        _voice.SelectedIndex = 0;
+        _engineFilter.SelectionChanged += (_, _) => { if (!_updatingVoices) PopulateVoiceItems(); };
+        _engineFilter.ItemTemplate = new FuncDataTemplate<string>((s, _) => new TextBlock
+        {
+            Text = s ?? "",
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        });
 
         _load.Click += async (_, _) => await LoadFileAsync();
-
         _useReader.Click += (_, _) =>
         {
             if (_exporting) return;
@@ -161,34 +136,20 @@ public sealed class ExportTab : UserControl
         _preview.Click += async (_, _) => await PreviewAsync();
         _stopPreview.Click += async (_, _) => await _client.SendAsync(new Request { Verb = RequestVerb.Stop });
 
+        var topButtons = WrapRow(_load, _useReader, _read);
+        var actionButtons = WrapRow(_export, _cancel, _preview, _stopPreview);
+        var formatPanel = new ExportFormatPanel(_engineFilter, _voice, _format, _bitrateLabel, _bitrate, _formatNote, _splitChapters);
+
         Content = new ScrollViewer
         {
-            Content = Ui.Page(
-                new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { _load, _useReader, _read } },
+            Content = Controls.Ui.Page(
+                topButtons,
                 _text,
-                new StackPanel
-                {
-                    Orientation = Orientation.Horizontal,
-                    Spacing = 8,
-                    Children = { Ui.Label("Engine"), _engineFilter, Ui.Label("Voice"), _voice },
-                },
-                new StackPanel
-                {
-                    Orientation = Orientation.Horizontal,
-                    Spacing = 8,
-                    Children = { Ui.Label("Format"), _format, _bitrateLabel, _bitrate },
-                },
-                _formatNote,
-                _splitChapters,
-                new StackPanel
-                {
-                    Orientation = Orientation.Horizontal,
-                    Spacing = 8,
-                    Children = { _export, _cancel, _preview, _stopPreview },
-                },
+                formatPanel,
+                actionButtons,
                 _progress,
                 _status,
-                Ui.Label("Speed, volume and pronunciations come from the Tune and Pronunciations tabs, as they do when reading.")),
+                Controls.Ui.Label("Speed, volume and pronunciations come from the Tune and Pronunciations tabs, as they do when reading.")),
         };
 
         AttachedToVisualTree += async (_, _) =>
@@ -200,6 +161,17 @@ public sealed class ExportTab : UserControl
         DetachedFromVisualTree += (_, _) => _reader.StateChanged -= OnReaderStateChanged;
     }
 
+    private static WrapPanel WrapRow(params Control[] controls)
+    {
+        var wrap = new WrapPanel { Orientation = Orientation.Horizontal };
+        foreach (var c in controls)
+        {
+            c.Margin = new Thickness(0, 2, 8, 2);
+            wrap.Children.Add(c);
+        }
+        return wrap;
+    }
+
     private void OnReaderStateChanged(SpeechState state)
     {
         if (_busy.OnState(state) is { } ready && !_exporting)
@@ -209,35 +181,25 @@ public sealed class ExportTab : UserControl
         }
     }
 
-    // -------------------------------------------------------------- the machine
-
     private string Suffix(ExportFormat f) =>
         FfmpegTools.Unavailable(f, _ffmpeg, _bundled) is null ? "" : "  — unavailable";
 
-    /// <summary>Re-ask what this machine can do. On every show, so installing ffmpeg needs no restart.</summary>
     private async Task RefreshAsync()
     {
-        int seq = ++_refreshSeq;
-        // Run voice discovery and ffmpeg detection independently so slow/offline
-        // daemon IPC never delays format availability, and slow ffmpeg detection
-        // never leaves the voice list empty.
-        await Task.WhenAll(RefreshVoicesAsync(seq), RefreshFfmpegAsync(seq));
+        var lease = _vm.Gate.Begin();
+        await Task.WhenAll(RefreshVoicesAsync(lease.Sequence, lease.Token), RefreshFfmpegAsync(lease.Sequence));
     }
 
-    private async Task RefreshVoicesAsync(int seq)
+    private async Task RefreshVoicesAsync(long seq, CancellationToken token)
     {
-        var reply = await _client.SendAsync(new Request { Verb = RequestVerb.Voices });
-        if (seq != _refreshSeq || _exporting) return;
+        List<VoiceEntry>? list;
+        try { list = await _vm.FetchVoicesAsync(seq, token); }
+        catch (OperationCanceledException) { return; }
 
-        _voices = reply?.Voices?.Installed.ToList() ?? [];
-        var engines = _voices
-            .Select(v => v.Engine)
-            .Where(e => !string.IsNullOrWhiteSpace(e))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .OrderBy(EngineOrder)
-            .ThenBy(e => e, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-        engines.Insert(0, "all engines");
+        if (list is null || !_vm.Gate.IsCurrent(seq) || _exporting) return;
+
+        _voices = list;
+        var engines = ExportViewModel.BuildEngineFilters(_voices);
 
         _updatingVoices = true;
         try
@@ -254,7 +216,7 @@ public sealed class ExportTab : UserControl
         PopulateVoiceItems();
     }
 
-    private async Task RefreshFfmpegAsync(int seq)
+    private async Task RefreshFfmpegAsync(long seq)
     {
         if (_ffmpeg is not null) return;
 
@@ -271,21 +233,18 @@ public sealed class ExportTab : UserControl
         var (bundled, ffmpeg) = await task;
         if (ReferenceEquals(_ffmpegTask, task)) _ffmpegTask = null;
 
-        // Always keep a found ffmpeg even if the user switched tabs mid-probe.
-        if (ffmpeg is not null || seq == _refreshSeq)
+        if (ffmpeg is not null || _vm.Gate.IsCurrent(seq))
         {
             _bundled = bundled;
             _ffmpeg = ffmpeg;
         }
 
         if (_exporting) return;
-
         RebuildFormatItems();
     }
 
     private void RebuildFormatItems()
     {
-        // Rebuild the items so the "unavailable" suffixes re-render.
         int keep = Math.Max(0, _format.SelectedIndex);
         _updatingFormats = true;
         try
@@ -301,43 +260,19 @@ public sealed class ExportTab : UserControl
         UpdateFormatNote();
     }
 
-    private static int EngineOrder(string engineKey)
-    {
-        for (int i = 0; i < EngineCapabilities.All.Count; i++)
-            if (string.Equals(EngineCapabilities.All[i].Key, engineKey, StringComparison.OrdinalIgnoreCase))
-                return i;
-        return EngineCapabilities.All.Count;
-    }
-
     private void PopulateVoiceItems()
     {
         string filter = _engineFilter.SelectedItem as string ?? "all engines";
-        var orderedIds = _voices
-            .Where(v => filter == "all engines"
-                        || string.Equals(v.Engine, filter, StringComparison.OrdinalIgnoreCase))
-            .OrderBy(v => EngineOrder(v.Engine))
-            .ThenBy(v => v.Id, StringComparer.OrdinalIgnoreCase)
-            .Select(v => v.Id)
-            .ToList();
-
+        var items = ExportViewModel.BuildVoiceIds(_voices, filter);
         string? chosen = _voice.SelectedItem as string;
-        var items = new[] { DefaultVoiceLabel }.Concat(orderedIds).ToList();
         _voice.ItemsSource = items;
         _voice.SelectedItem = chosen is not null && items.Contains(chosen)
             ? chosen
-            : DefaultVoiceLabel;
+            : ExportViewModel.DefaultVoiceLabel;
     }
 
-    private string FormatVoiceLabel(string? id)
-    {
-        if (string.IsNullOrEmpty(id) || id == DefaultVoiceLabel)
-            return DefaultVoiceLabel;
-        var entry = _voices.FirstOrDefault(v => string.Equals(v.Id, id, StringComparison.OrdinalIgnoreCase));
-        if (entry is null) return id;
-        string eng = EngineCapabilities.ForOrNull(entry.Engine)?.DisplayName ?? entry.Engine ?? "unknown";
-        string rate = entry.SampleRate is > 0 ? $" ({entry.SampleRate.Value / 1000} kHz)" : "";
-        return $"[{eng}] {entry.Id}{rate}";
-    }
+    private string FormatVoiceLabel(string? id) =>
+        ExportViewModel.FormatVoiceLabel(_voices, id);
 
     private ExportFormat ChosenFormat => _format.SelectedItem is ExportFormat f ? f : ExportFormat.Wav;
 
@@ -354,13 +289,11 @@ public sealed class ExportTab : UserControl
         bool lossy = ExportFormats.HasBitrate(ChosenFormat);
         _bitrate.IsVisible = lossy;
         _bitrateLabel.IsVisible = lossy;
-        _formatNote.TextWrapping = Avalonia.Media.TextWrapping.Wrap;
+        _formatNote.TextWrapping = TextWrapping.Wrap;
     }
 
     private string? ChosenVoice =>
-        _voice.SelectedItem is string s && s != DefaultVoiceLabel ? s : null;
-
-    // ----------------------------------------------------------------- loading
+        _voice.SelectedItem is string s && s != ExportViewModel.DefaultVoiceLabel ? s : null;
 
     private async Task LoadFileAsync()
     {
@@ -379,7 +312,6 @@ public sealed class ExportTab : UserControl
             ],
         });
         if (files.Count == 0 || _exporting) return;
-
         await LoadFromFileAsync(files[0]);
     }
 
@@ -446,77 +378,6 @@ public sealed class ExportTab : UserControl
         }
     }
 
-    private sealed class BoundedReadStream(Stream inner, long maxBytes) : Stream
-    {
-        public long BytesRead { get; private set; }
-        public bool Exceeded { get; private set; }
-
-        public override bool CanRead => inner.CanRead;
-        public override bool CanSeek => false;
-        public override bool CanWrite => false;
-        public override long Length => throw new NotSupportedException();
-        public override long Position
-        {
-            get => throw new NotSupportedException();
-            set => throw new NotSupportedException();
-        }
-
-        public override int Read(byte[] buffer, int offset, int count) =>
-            Read(buffer.AsSpan(offset, count));
-
-        public override int Read(Span<byte> buffer)
-        {
-            if (Exceeded || buffer.IsEmpty) return 0;
-            int toRead = (int)Math.Min(buffer.Length, maxBytes - BytesRead + 1);
-            int n = inner.Read(buffer[..toRead]);
-            return Track(n);
-        }
-
-        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
-            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
-
-        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
-        {
-            if (Exceeded || buffer.IsEmpty) return 0;
-            int toRead = (int)Math.Min(buffer.Length, maxBytes - BytesRead + 1);
-            int n = await inner.ReadAsync(buffer[..toRead], cancellationToken);
-            return Track(n);
-        }
-
-        public override int ReadByte()
-        {
-            if (Exceeded) return -1;
-            int b = inner.ReadByte();
-            if (b < 0) return -1;
-            BytesRead++;
-            if (BytesRead > maxBytes)
-            {
-                Exceeded = true;
-                return -1;
-            }
-            return b;
-        }
-
-        private int Track(int n)
-        {
-            if (n <= 0) return n;
-            BytesRead += n;
-            if (BytesRead > maxBytes)
-            {
-                Exceeded = true;
-                return 0;
-            }
-            return n;
-        }
-
-        public override void Flush() { }
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-        public override void SetLength(long value) => throw new NotSupportedException();
-        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-    }
-
-    // ---------------------------------------------------------------- preview
-
     private async Task PreviewAsync()
     {
         if (_exporting) return;
@@ -550,8 +411,6 @@ public sealed class ExportTab : UserControl
             : reply.Ok ? "Previewing the first part of the text…"
             : reply.Error ?? "The daemon refused to speak.";
     }
-
-    // ----------------------------------------------------------------- export
 
     private async Task<string?> PickExportPathFromDialogAsync(ExportFormat format)
     {
@@ -605,8 +464,6 @@ public sealed class ExportTab : UserControl
                 return;
             }
 
-            // Before the save dialog, so nobody picks a file name for an export
-            // that is then refused or fails because the daemon is offline.
             var status = await _client.SendAsync(new Request { Verb = RequestVerb.Status });
             if (status is null)
             {
@@ -626,15 +483,11 @@ public sealed class ExportTab : UserControl
                 : await PickExportPathFromDialogAsync(format);
             if (path is null) return;
 
-            // The extension decides what the player sees; keep it honest if the user
-            // typed a different one. Not in a Flatpak's document portal, which grants
-            // exactly the name chosen: a renamed target there is not writable at all.
             string ext = ExportFormats.Extension(format);
             if (!string.Equals(Path.GetExtension(path), ext, StringComparison.OrdinalIgnoreCase)
                 && !ExportRunner.InDocumentPortal(path))
                 path += ext;
 
-            // The snap's tray-opened window gets a grant the snap cannot see.
             if (await SnapDocumentGrant.EnsureAccessibleAsync(path, write: true) is { } unusable)
             {
                 _statusSeq++;
@@ -642,8 +495,6 @@ public sealed class ExportTab : UserControl
                 return;
             }
 
-            // Split long text (>2 MB) automatically or whenever the chapter toggle is checked,
-            // except in Document Portal paths where only the single chosen filename is writable.
             bool split = !ExportRunner.InDocumentPortal(path)
                          && (_splitChapters.IsChecked == true || ChapterSplitter.ShouldAutoSplit(text));
             IReadOnlyList<ExportChapter> chapters = split
@@ -688,7 +539,7 @@ public sealed class ExportTab : UserControl
                     : "Rendering… ";
                 _status.Text = chapterPrefix.TrimEnd();
 
-                var session = _client.OpenRender(new Request
+                var session = await _client.OpenRenderAsync(new Request
                 {
                     Verb = RequestVerb.Render,
                     Voice = voice,
@@ -748,7 +599,6 @@ public sealed class ExportTab : UserControl
                 ExportStatus.Cancelled => writtenPaths.Count > 0
                     ? $"Cancelled after {writtenPaths.Count} chapter(s)."
                     : "Cancelled. No file was written.",
-                // A reading that started after the check: same message, same wait.
                 _ => _busy.FromRefusal(outcome.Message) ?? $"Export failed: {outcome.Message}",
             };
         }
@@ -799,18 +649,8 @@ public sealed class ExportTab : UserControl
     }
 
     internal static int ResolveFallbackSampleRate(VoiceEntry? targetEntry) =>
-        ResolveFallbackSampleRate(targetEntry, voice: null);
+        ExportViewModel.ResolveFallbackSampleRate(targetEntry, voice: null);
 
-    internal static int ResolveFallbackSampleRate(VoiceEntry? targetEntry, string? voice)
-    {
-        if (targetEntry?.SampleRate is { } rate and > 0)
-            return rate;
-        if (targetEntry is not null && EngineCapabilities.TryGet(targetEntry.Engine, out var entryDesc))
-            return entryDesc.DefaultSampleRate;
-        if (!string.IsNullOrWhiteSpace(voice)
-            && VoiceId.TryParse(voice, out var parsed)
-            && EngineCapabilities.ForOrNull(parsed.Engine) is { } voiceDesc)
-            return voiceDesc.DefaultSampleRate;
-        return TimeStretch.SupertonicSampleRate;
-    }
+    internal static int ResolveFallbackSampleRate(VoiceEntry? targetEntry, string? voice) =>
+        ExportViewModel.ResolveFallbackSampleRate(targetEntry, voice);
 }

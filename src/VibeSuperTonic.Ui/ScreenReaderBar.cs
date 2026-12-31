@@ -18,33 +18,23 @@ internal sealed class ScreenReaderBar : Border
 {
     internal ScreenReaderBar()
     {
-        Background = new SolidColorBrush(Color.FromArgb(38, 220, 150, 0));
-        BorderBrush = new SolidColorBrush(Color.FromArgb(110, 220, 150, 0));
-        BorderThickness = new Thickness(0, 0, 0, 1);
-        Padding = new Thickness(12, 9);
-        IsVisible = false;
-        SetValue(DockPanel.DockProperty, Dock.Top);
-
-        var dismiss = new Button { Content = "Dismiss", VerticalAlignment = VerticalAlignment.Top };
+        var dismiss = new Button { Content = "Dismiss" };
         dismiss.Click += (_, _) => IsVisible = false;
-        dismiss.SetValue(DockPanel.DockProperty, Dock.Right);
 
-        Child = new DockPanel
-        {
-            Children =
+        Controls.Ui.ApplyBanner(
+            this,
+            Color.FromArgb(38, 220, 150, 0),
+            Color.FromArgb(110, 220, 150, 0),
+            new StackPanel
             {
-                dismiss,
-                new StackPanel
+                Spacing = 4,
+                Children =
                 {
-                    Spacing = 4,
-                    Children =
-                    {
-                        new TextBlock { Text = SnapUpdateMarker.SteppedAsideNotice, TextWrapping = TextWrapping.Wrap },
-                        new SelectableTextBlock { Text = SnapUpdateMarker.RestoreCommand, FontFamily = new FontFamily("monospace"), TextWrapping = TextWrapping.Wrap },
-                    },
+                    new TextBlock { Text = SnapUpdateMarker.SteppedAsideNotice, TextWrapping = TextWrapping.Wrap },
+                    new SelectableTextBlock { Text = SnapUpdateMarker.RestoreCommand, FontFamily = new FontFamily("monospace"), TextWrapping = TextWrapping.Wrap },
                 },
             },
-        };
+            dismiss);
     }
 
     internal void Show(bool steppedAside) => IsVisible = steppedAside;

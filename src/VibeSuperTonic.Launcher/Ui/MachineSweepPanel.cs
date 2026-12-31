@@ -1,28 +1,19 @@
 using System.Windows.Forms;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Launcher.Bench;
+using VibeSuperTonic.Launcher.Ui.Controls;
 using VibeSuperTonic.Windows.Common;
 
 namespace VibeSuperTonic.Launcher.Ui;
 
 /// <summary>
-/// "Measure this machine" — the thread and provider sweep, and what it decided.
-///
-/// <para><b>Why this is a different question from the preset benchmark next to
-/// it.</b> That tab asks which quality setting this machine can keep up with, and
-/// the answer is a preference. This one asks how the engine should be configured
-/// to run <em>any</em> of them, and the answer is a fact about the hardware that
-/// nobody can guess: measured on a 20-thread i7-12800H, four threads beat ORT's
-/// own pick on wall clock while using a quarter of the machine, and eight was the
-/// worst row on the board — slower than two.</para>
-///
-/// <para><b>Everything on screen is meant to be argued with.</b> The whole table
-/// is shown rather than only the winner, each row carries the spread of its own
-/// runs, and the pick states which rule chose it. A number in a settings file with
-/// no provenance is a number nobody dares change.</para>
+/// "Measure this machine" — the thread and provider sweep, downloaded-only
+/// multi-voice measurement queue, and what was decided.
 /// </summary>
 internal sealed class MachineSweepPanel : UserControl
 {
+    private readonly GdiResourceTracker _gdi = new();
+    private readonly MeasurementQueuePanel _queuePanel;
     private readonly ComboBox _voicePicker;
     private readonly CheckBox _includeGpu;
     private readonly CheckBox _force;
@@ -35,15 +26,26 @@ internal sealed class MachineSweepPanel : UserControl
     private readonly TextBox _log;
     private IReadOnlyList<Voice> _voices = Array.Empty<Voice>();
     private CancellationTokenSource? _cts;
+    private bool _isRunningSelf;
+    private string? _lastSeenQueueVoice;
 
     public MachineSweepPanel()
     {
-        var top = new TableLayoutPanel { Dock = DockStyle.Top, Height = 68, ColumnCount = 5, RowCount = 2, AutoSize = false };
+        var top = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 5,
+            RowCount = 2,
+            Padding = new Padding(0, 0, 0, 4),
+        };
         for (int i = 0; i < 4; i++) top.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         top.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
         top.Controls.Add(new Label { Text = "Voice:", AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(8, 10, 4, 0) }, 0, 0);
         _voicePicker = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 260, Margin = new Padding(0, 6, 8, 0) };
+        _voicePicker.SelectedIndexChanged += (_, _) => ShowStoredProfile();
         top.Controls.Add(_voicePicker, 1, 0);
 
         _includeGpu = new CheckBox
@@ -53,7 +55,7 @@ internal sealed class MachineSweepPanel : UserControl
             AutoSize = true,
             Margin = new Padding(8, 8, 8, 0),
         };
-        var tip = new ToolTip { AutoPopDelay = 30000, InitialDelay = 400 };
+        var tip = _gdi.CreateToolTip();
         tip.SetToolTip(_includeGpu,
             "Adds one GPU row. The engine ships with DirectML on by default and nothing has ever\n" +
             "compared it against the CPU on real hardware — this is the measurement that would.\n" +
@@ -61,7 +63,7 @@ internal sealed class MachineSweepPanel : UserControl
             "falling back to the CPU and being labelled as GPU.");
         top.Controls.Add(_includeGpu, 2, 0);
 
-        _run = new Button { Text = "Measure this machine", AutoSize = true, Margin = new Padding(8, 4, 4, 0) };
+        _run = new Button { Text = "Measure selected voice", AutoSize = true, Margin = new Padding(8, 4, 4, 0) };
         _run.Click += async (_, _) => await RunAsync();
         top.Controls.Add(_run, 3, 0);
 
@@ -69,6 +71,7 @@ internal sealed class MachineSweepPanel : UserControl
         _stop.Click += (_, _) =>
         {
             _cts?.Cancel();
+            MeasurementCoordinator.Shared.RequestCancel();
             _stop.Enabled = false;
             _log?.AppendText("--- cancel requested ---" + Environment.NewLine);
         };
@@ -89,8 +92,8 @@ internal sealed class MachineSweepPanel : UserControl
         _current = new Label
         {
             Dock = DockStyle.Top,
-            AutoSize = false,
-            Height = 46,
+            AutoSize = true,
+            MaximumSize = new Size(1000, 0),
             Padding = new Padding(8, 4, 8, 4),
             BackColor = Color.FromArgb(245, 248, 252),
         };
@@ -98,19 +101,21 @@ internal sealed class MachineSweepPanel : UserControl
         _progress = new Label
         {
             Dock = DockStyle.Top,
-            Height = 22,
-            Padding = new Padding(8, 4, 8, 0),
+            AutoSize = true,
+            Padding = new Padding(8, 4, 8, 4),
             Text = "Idle.",
-            Font = new Font(SystemFonts.DefaultFont, FontStyle.Bold),
+            Font = _gdi.CreateFont(SystemFonts.DefaultFont, FontStyle.Bold),
+        };
+
+        _queuePanel = new MeasurementQueuePanel(MeasurementCoordinator.Shared, autoRefresh: true)
+        {
+            Dock = DockStyle.Fill,
+            OptionsProvider = () => (_includeGpu.Checked, _force.Checked),
         };
 
         _results = new ListView { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, GridLines = true };
         _results.Columns.Add("Configuration", 130);
         _results.Columns.Add("Provider", 80);
-        // "Cost" rather than "Time": this is the engine's own synthesis cost for the
-        // sample, not how long the run took. A SAPI render is paced to real time, so
-        // wall clock through this path is pinned near the audio length whatever the
-        // thread count — calling that column "Time" is how the number gets believed.
         _results.Columns.Add("Cost (ms)", 90);
         _results.Columns.Add("RTF", 70);
         _results.Columns.Add("Cores", 70);
@@ -118,11 +123,22 @@ internal sealed class MachineSweepPanel : UserControl
         _results.Columns.Add("Spread", 70);
         _results.Columns.Add("Note", 420);
 
+        var split = new SplitContainer
+        {
+            Dock = DockStyle.Fill,
+            Orientation = Orientation.Horizontal,
+            SplitterDistance = 210,
+            Panel1MinSize = 140,
+            Panel2MinSize = 100,
+        };
+        split.Panel1.Controls.Add(_queuePanel);
+        split.Panel2.Controls.Add(_results);
+
         _notes = new TextBox
         {
             Dock = DockStyle.Bottom,
             Multiline = true,
-            Height = 96,
+            Height = 82,
             ReadOnly = true,
             ScrollBars = ScrollBars.Vertical,
             BackColor = Color.FromArgb(252, 252, 248),
@@ -132,29 +148,27 @@ internal sealed class MachineSweepPanel : UserControl
         {
             Dock = DockStyle.Bottom,
             Multiline = true,
-            Height = 80,
+            Height = 76,
             ReadOnly = true,
             ScrollBars = ScrollBars.Vertical,
-            Font = new Font(FontFamily.GenericMonospace, 8.25f),
+            Font = _gdi.CreateFont(FontFamily.GenericMonospace, 8.25f),
         };
 
         var help = new Label
         {
             Dock = DockStyle.Bottom,
-            Height = 58,
+            AutoSize = true,
+            MaximumSize = new Size(1000, 0),
             Padding = new Padding(8, 6, 8, 6),
             BackColor = Color.FromArgb(248, 250, 255),
             Text =
                 "How to read this:  Cost is the engine's own synthesis time for a fixed sample — lower is faster.  "
               + "Cores is how much of the machine that row occupied.  Spread is how far the three runs of that row "
-              + "varied, and it is the number that says whether a difference is real: two rows 2% apart with 18% "
-              + "spreads are not different.\r\n"
-              + "The pick is the FASTEST row, then the one using LEAST of the machine among those within the tie "
-              + "band — you asked to be read to while you carry on working, so between two rows that finish together "
-              + "the quiet one wins.",
+              + "varied, and it is the number that says whether a difference is real.\r\n"
+              + "Only downloaded voices are queued or measured. Newly downloaded voices appear as Needs measurement above.",
         };
 
-        Controls.Add(_results);
+        Controls.Add(split);
         Controls.Add(help);
         Controls.Add(_notes);
         Controls.Add(_log);
@@ -162,14 +176,118 @@ internal sealed class MachineSweepPanel : UserControl
         Controls.Add(_current);
         Controls.Add(top);
 
+        SizeChanged += (_, _) =>
+        {
+            if (Width > 32)
+            {
+                int maxW = Math.Max(320, Width - 20);
+                _current.MaximumSize = new Size(maxW, 0);
+                help.MaximumSize = new Size(maxW, 0);
+            }
+        };
+
+        MeasurementCoordinator.Shared.SnapshotChanged += OnCoordinatorSnapshotChanged;
+        MeasurementCoordinator.Shared.LogMessage += OnCoordinatorLogMessage;
+        MeasurementCoordinator.Shared.RowMeasured += OnCoordinatorRowMeasured;
+
         RefreshVoices();
         ShowStoredProfile();
-        Disposed += (_, _) =>
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        if (!IsDisposed && !Disposing && !_isRunningSelf)
+            ApplyCoordinatorState(MeasurementCoordinator.Shared.CurrentSnapshot);
+    }
+
+    private void OnCoordinatorSnapshotChanged(MeasurementQueueSnapshot snap)
+    {
+        if (IsDisposed || Disposing || !IsHandleCreated) return;
+        if (InvokeRequired)
         {
-            try { _cts?.Cancel(); } catch { }
-            _cts?.Dispose();
-            _cts = null;
-        };
+            try { BeginInvoke(new Action<MeasurementQueueSnapshot>(ApplyCoordinatorState), snap); }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+            return;
+        }
+        ApplyCoordinatorState(snap);
+    }
+
+    private void ApplyCoordinatorState(MeasurementQueueSnapshot snap)
+    {
+        if (IsDisposed || Disposing) return;
+
+        if (!_isRunningSelf)
+        {
+            _run.Enabled = !snap.IsBusy;
+            _stop.Enabled = snap.IsBusy && !snap.IsCancelling;
+
+            if (snap.IsBusy)
+            {
+                if (!string.Equals(_lastSeenQueueVoice, snap.ActiveVoiceId, StringComparison.OrdinalIgnoreCase)
+                    && !string.IsNullOrWhiteSpace(snap.ActiveVoiceId))
+                {
+                    _lastSeenQueueVoice = snap.ActiveVoiceId;
+                    _results.Items.Clear();
+                }
+
+                string voicePart = string.IsNullOrWhiteSpace(snap.ActiveVoiceId) ? "" : $" ({snap.ActiveVoiceId})";
+                string stepPart = string.IsNullOrWhiteSpace(snap.ActiveStep) ? "" : $" — {snap.ActiveStep}";
+                _progress.Text = $"{snap.ActiveOperation ?? "Measuring"}{voicePart}{stepPart}";
+            }
+            else
+            {
+                _lastSeenQueueVoice = null;
+                if (!string.IsNullOrWhiteSpace(snap.LastNotice))
+                    _progress.Text = snap.LastNotice;
+                ShowStoredProfile();
+            }
+        }
+    }
+
+    private void OnCoordinatorLogMessage(string msg)
+    {
+        if (_isRunningSelf || IsDisposed || Disposing || !IsHandleCreated) return;
+        if (InvokeRequired)
+        {
+            try
+            {
+                BeginInvoke(new Action<string>(m =>
+                {
+                    if (!IsDisposed && !Disposing)
+                        _log.AppendText(m + Environment.NewLine);
+                }), msg);
+            }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+            return;
+        }
+        _log.AppendText(msg + Environment.NewLine);
+    }
+
+    private void OnCoordinatorRowMeasured(BenchmarkProgress p)
+    {
+        if (_isRunningSelf || IsDisposed || Disposing || !IsHandleCreated) return;
+        if (InvokeRequired)
+        {
+            try
+            {
+                BeginInvoke(new Action<BenchmarkProgress>(bp =>
+                {
+                    if (!IsDisposed && !Disposing)
+                    {
+                        AddRow(bp.Row);
+                        _progress.Text = $"Measured {bp.Index} of {bp.Total}…";
+                    }
+                }), p);
+            }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+            return;
+        }
+        AddRow(p.Row);
+        _progress.Text = $"Measured {p.Index} of {p.Total}…";
     }
 
     /// <summary>
@@ -263,6 +381,8 @@ internal sealed class MachineSweepPanel : UserControl
             }
         }
         if (_voicePicker.Items.Count > 0) _voicePicker.SelectedIndex = idx;
+        ShowStoredProfile();
+        _queuePanel.RefreshState();
     }
 
     private string? VoiceId() =>
@@ -282,11 +402,18 @@ internal sealed class MachineSweepPanel : UserControl
             return;
         }
 
+        if (MeasurementCoordinator.Shared.IsBusy)
+        {
+            _progress.Text = "Another measurement is already running — wait or cancel it first.";
+            return;
+        }
+
         _cts?.Cancel();
         _cts?.Dispose();
         _cts = new CancellationTokenSource();
         var ct = _cts.Token;
 
+        _isRunningSelf = true;
         _results.Items.Clear();
         _log.Clear();
         _notes.Clear();
@@ -307,54 +434,52 @@ internal sealed class MachineSweepPanel : UserControl
             _progress.Text = $"Measured {p.Index} of {p.Total}…";
         });
 
-        SettingsRestoreScope? restore = null;
         var started = DateTime.UtcNow;
 
         try
         {
-            // Snapshot the user's settings so they are restored even on cancel, error,
-            // or a crash that never reaches the finally — the scope also writes the
-            // snapshot to disk and the next launch puts it back. A sweep applies a
-            // thread count to EVERY SAPI client on this machine while it runs, so this
-            // is not a nicety.
-            restore = EngineSettingsRegistry.BeginTemporaryChange(log);
-
-            var outcome = await ThreadSweep.RunAsync(
+            var batch = await MeasurementCoordinator.Shared.MeasureSingleVoiceAsync(
                 voiceId, _includeGpu.Checked, _force.Checked, log, onRow, ct);
             if (IsDisposed || Disposing) return;
 
             var elapsed = DateTime.UtcNow - started;
 
-            if (outcome.Refusal is not null)
+            if (batch.Cancelled)
             {
-                _progress.Text = "Refused.";
-                _notes.Text = outcome.Refusal;
+                _progress.Text = "Cancelled.";
+                _notes.Text = "Cancelled — partial completed voice results (if any) were kept, and your settings have been put back.";
                 return;
             }
 
-            var lines = new List<string>();
-            if (outcome.Profile is { } profile)
+            if (batch.Refusal is not null)
             {
-                string pick = profile.Threads == CpuBudget.Auto ? "auto threads" : $"{profile.Threads} threads";
-                lines.Add($"Picked: {profile.Provider.ToUpperInvariant()}, {pick} — "
-                        + $"fastest within {profile.TieBand:P0}, then least of the machine. "
-                        + $"Worst row spread {profile.MaxSpread:P0}.");
+                _progress.Text = "Refused.";
+                _notes.Text = batch.Refusal;
+                return;
+            }
+
+            if (batch.MeasuredCount > 0)
+            {
+                string canonical = MeasurementStateStore.NormalizeVoiceId(voiceId);
+                var rec = MeasurementCoordinator.Shared.CurrentSnapshot.Voices
+                    .FirstOrDefault(v => string.Equals(v.VoiceId, canonical, StringComparison.OrdinalIgnoreCase));
                 _progress.Text = $"Done — {total} configurations in {elapsed.TotalSeconds:F0} s.";
+                _notes.Text = rec?.Summary is { Length: > 0 } s
+                    ? $"Picked: {s}"
+                    : "Measurement saved.";
             }
             else
             {
                 _progress.Text = "Nothing was measured.";
+                _notes.Text = "No configuration succeeded for this voice. Check the log above.";
             }
-
-            lines.AddRange(outcome.Notes);
-            _notes.Text = string.Join(Environment.NewLine, lines);
         }
         catch (OperationCanceledException)
         {
             if (!IsDisposed && !Disposing)
             {
                 _progress.Text = "Cancelled.";
-                _notes.Text = "Cancelled — nothing was saved, and your settings have been put back.";
+                _notes.Text = "Cancelled — nothing was saved for this voice, and your settings have been put back.";
             }
         }
         catch (Exception ex)
@@ -368,13 +493,12 @@ internal sealed class MachineSweepPanel : UserControl
         }
         finally
         {
-            restore?.Dispose();
+            _isRunningSelf = false;
             if (!IsDisposed && !Disposing)
             {
-                _run.Enabled = true;
+                _run.Enabled = !MeasurementCoordinator.Shared.IsBusy;
                 _stop.Enabled = false;
                 RefreshVoices();
-        ShowStoredProfile();
             }
         }
     }
@@ -392,5 +516,23 @@ internal sealed class MachineSweepPanel : UserControl
         item.UseItemStyleForSubItems = false;
         if (row.Failed) item.SubItems[7].ForeColor = Color.FromArgb(176, 0, 0);
         _results.Items.Add(item);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            MeasurementCoordinator.Shared.SnapshotChanged -= OnCoordinatorSnapshotChanged;
+            MeasurementCoordinator.Shared.LogMessage -= OnCoordinatorLogMessage;
+            MeasurementCoordinator.Shared.RowMeasured -= OnCoordinatorRowMeasured;
+            try { _cts?.Cancel(); } catch { }
+            _cts?.Dispose();
+            _cts = null;
+        }
+        base.Dispose(disposing);
+        if (disposing)
+        {
+            _gdi.Dispose();
+        }
     }
 }

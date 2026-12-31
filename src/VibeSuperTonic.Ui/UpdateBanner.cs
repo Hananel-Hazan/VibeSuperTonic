@@ -57,32 +57,19 @@ internal sealed class UpdateBanner : Border
 
         _later.Click += (_, _) => IsVisible = false;
 
-        Background = new SolidColorBrush(Color.FromArgb(38, 40, 140, 220));
-        BorderBrush = new SolidColorBrush(Color.FromArgb(110, 40, 140, 220));
-        BorderThickness = new Thickness(0, 0, 0, 1);
-        Padding = new Thickness(12, 9);
-        IsVisible = false;
-        SetValue(DockPanel.DockProperty, Dock.Top);
-
-        Child = new DockPanel
-        {
-            Children =
+        Controls.Ui.ApplyBanner(
+            this,
+            Color.FromArgb(38, 40, 140, 220),
+            Color.FromArgb(110, 40, 140, 220),
+            new StackPanel
             {
-                new StackPanel
-                {
-                    [DockPanel.DockProperty] = Dock.Right,
-                    Orientation = Orientation.Horizontal,
-                    Spacing = 6,
-                    VerticalAlignment = VerticalAlignment.Center,
-                    Children = { _apply, _open, _skip, _later },
-                },
-                new StackPanel
-                {
-                    Spacing = 2,
-                    Children = { _headline, _detail },
-                },
+                Spacing = 2,
+                Children = { _headline, _detail },
             },
-        };
+            _apply,
+            _open,
+            _skip,
+            _later);
     }
 
     internal void Show(UpdateCheckResult? result)

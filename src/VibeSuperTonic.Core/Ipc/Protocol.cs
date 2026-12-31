@@ -489,6 +489,14 @@ public sealed record Request
 
     /// <summary>Preview without modifying files (<see cref="RequestVerb.Hygiene"/>).</summary>
     public bool? DryRun { get; init; }
+
+    /// <summary>
+    /// <see cref="RequestVerb.Benchmark"/> only: when true, stream intermediate
+    /// <see cref="Response.BenchmarkStep"/> updates alongside row progress.
+    /// Null/false preserves the legacy <see cref="Response.Progress"/>-only stream.
+    /// </summary>
+    [JsonPropertyName("streamSteps")]
+    public bool? StreamSteps { get; init; }
 }
 
 /// <summary>
@@ -549,6 +557,12 @@ public sealed record Response
     /// other verb ever sets it.</para>
     /// </summary>
     public BenchmarkProgress? Progress { get; init; }
+
+    /// <summary>
+    /// Present on intermediate step updates to <see cref="RequestVerb.Benchmark"/>
+    /// when <see cref="Request.StreamSteps"/> is true.
+    /// </summary>
+    public BenchmarkStepEvent? BenchmarkStep { get; init; }
 
     /// <summary>Present on <see cref="RequestVerb.Voices"/>.</summary>
     public VoicesPayload? Voices { get; init; }
@@ -761,6 +775,22 @@ public sealed record BenchmarkPayload(
     IReadOnlyList<string> Notes);
 
 /// <summary>
+/// Live step-level progress emitted during <see cref="RequestVerb.Benchmark"/>
+/// when <see cref="Request.StreamSteps"/> is true.
+/// </summary>
+public sealed record BenchmarkStepEvent(
+    string VoiceId,
+    string Engine,
+    string Stage,
+    int StepIndex,
+    int StepTotal,
+    string StepLabel,
+    string Provider,
+    double? MedianWallMs = null,
+    double? Rtf = null,
+    string? Error = null);
+
+/// <summary>
 /// One voice, as the list reports it. Deliberately one shape for both engines.
 ///
 /// <para><b>Why not two records.</b> The decision that the voice selects the
@@ -816,7 +846,10 @@ public sealed record VoiceEntry(
     int? Speakers = null,
     IReadOnlyList<string>? SpeakerNames = null,
     bool? Calibrated = null,
-    int? EstimatedRamMb = null);
+    int? EstimatedRamMb = null,
+    string? MeasurementStatus = null,
+    string? MeasurementSummary = null,
+    string? MeasuredUtc = null);
 
 /// <summary>
 /// The answer to <see cref="RequestVerb.Voices"/>: what is here, and what could be.
@@ -1090,6 +1123,7 @@ public static class Protocol
 // missing one of them is not caught by the outermost type being present.
 [JsonSerializable(typeof(BenchmarkPayload))]
 [JsonSerializable(typeof(BenchmarkProgress))]
+[JsonSerializable(typeof(BenchmarkStepEvent))]
 [JsonSerializable(typeof(BenchmarkSummary))]
 [JsonSerializable(typeof(BenchmarkProfile))]
 [JsonSerializable(typeof(Dictionary<string, BenchmarkProfile>))]

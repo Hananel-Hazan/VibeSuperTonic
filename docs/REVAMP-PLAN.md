@@ -218,7 +218,14 @@ The following runtime checks cannot execute on Linux and must be verified on Win
 
 ---
 
-### Phase 3 — UI Architecture, Responsive Layout & Decomposition (Linux Avalonia + Windows WinForms)
+### Phase 3 — UI Architecture, Responsive Layout & Decomposition (Linux Avalonia + Windows WinForms) — COMPLETED (2026-12-31)
+
+> **Status: COMPLETED (2026-12-31).**
+> - **Core & Daemon Measurement Pipeline:** Pure-Core `MeasurementStateStore` (`data/measurement-state.json`, source-generated `MeasurementStateJsonContext`, per-path `SemaphoreSlim` RMW sync, canonical qualified `VoiceId` keying, full `BenchmarkProfile.StalenessAgainst` parity, installed-only pruning, crash `"in_progress"` -> `"needs_measurement"` reset) + `DaemonServer` streaming `BenchmarkStepEvent` (`Request.StreamSteps`), disconnect CTS abort, BlueTTS shared-pack guard, `VoiceRemove` protection, and `PiperCalibrationManager` wait/drain coordination.
+> - **Linux Avalonia UI:** `Controls.Ui` (`WrappingTextBlock`, `WrapPanel` banners, `*`-Grid `Ui.FormRow`, `SelectableTextBlock` + Copy diagnostics), engine-agnostic 5-engine `FirstRunView` via daemon `VoiceInstall` IPC, decomposed `Services/` (`SettingsStore`, `AsyncOperationGate`, `DaemonStateStore`, `MeasurementCoordinator`), `Controls/MeasurementDashboardPanel`, `ViewModels/*`, `Views/<Feature>/*`, async `DaemonClient.ConnectAsync` & `SendStreamingAsync`, `MainWindow` clamping, `VoicesTab` `VirtualizingStackPanel` + 150 ms search debounce, `PronunciationsTab` 150 ms preview debounce, `TuneTab` 7 `Expander` sections, and live downloaded-only measurement/tuning dashboard (`Measure Pending`, `Re-measure Selected/All`, Load Guard force retry, `Cancel` saving completed voices).
+> - **Windows WinForms Launcher:** Off-UI `MonitorTab`, `StatusTab`, `VoicesTab`; `MeasurementCoordinator` + `MeasurementQueuePanel` downloaded-only measurement queue + `TuneTab` cold-load status/badge; single-UAC `Registration` batching & `RepairPlanner` ordering; `AdvancedTab` `AutoScroll` + dynamic `AutoSize` panels; `GdiResourceTracker` disposing all `ToolTip`/`Font` handles.
+> - **LOC Decomposition Note:** Extracted `Services/`, `ViewModels/`, `Controls/`, and `Views/<Feature>/` cleanly while preserving `Ui.Tests` reflection hooks until Phase 5 progressively replaces them (Phase 4/5 will tighten remaining coordinator file sizes cleanly).
+> - **Gate 1:** `3,330 / 3,330` Linux tests passed (`Core.Tests` 2,337, `Daemon.Tests` 613, `SpeechD.Tests` 162, `Ui.Tests` 218), `0` warnings, `0` failures; `VibeSuperTonic.slnx` and `VibeSuperTonic.Engine x86` Release cross-builds passed with `0` warnings; all §1 invariants green.
 
 **Goal:** Zero layout clipping at any standard viewport or 100–200% DPI scaling, zero UI-thread stalls, clean MVVM/feature separation, and engine-neutral onboarding.
 
@@ -233,6 +240,14 @@ The following runtime checks cannot execute on Linux and must be verified on Win
 3. **Windows WinForms responsiveness & DPI hygiene (`src/VibeSuperTonic.Launcher/`):**
    - Move `MonitorTab` Restart Manager/registry checks, `StatusTab` `Checks.RunAll()`/`InferenceReport`, and `VoicesTab` catalog parsing off the UI thread.
    - Fix `AdvancedTab` `AutoScroll = true` + `_dataDirResolved` docking, dynamic heights on `VoicesTab` `filterBar`/`ExportTab`/`BenchmarkTab`/`MachineSweepPanel`, widen `MonitorTab` `Voice` column, batch SAPI `Registration.Register()` (single UAC prompt), and dispose `ToolTip`/`Font` GDI handles via `IContainer`.
+
+#### Windows-Only Runtime Verification Checklist (Phase 3)
+
+The following runtime checks cannot execute on Linux and must be verified on Windows / `windows-latest`:
+
+- [ ] Run `dotnet test src/VibeSuperTonic.Launcher.Tests/VibeSuperTonic.Launcher.Tests.csproj` (specifically `Phase3LauncherResponsivenessAndMeasurementTests`, `Phase0DLauncherTests`, and `RepairPlannerTests`).
+- [ ] Exercise Windows UI live measurement queue (`MachineSweepPanel` / `MeasurementQueuePanel` + `BenchmarkTab` exclusion, newly installed voice flagged `NeedsMeasurement`, mid-batch cancel preserving completed `Measured` voices, UI stays responsive) and `VoicesTab` / `MonitorTab` / `StatusTab` / `TuneTab.TestAsync` off-UI-thread responsiveness + `!IsHandleCreated` startup safety.
+- [ ] Verify `RepairPlanner` + `Registration` single-UAC batching and 100%–200% DPI scaling (`AdvancedTab` `AutoScroll`, `MonitorTab` `Voice` column, zero truncated labels, and GDI handle count stability via `GdiResourceTracker`).
 
 ---
 

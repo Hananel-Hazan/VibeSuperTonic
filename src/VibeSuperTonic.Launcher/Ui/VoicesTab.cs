@@ -4,8 +4,10 @@ using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Synthesis.BlueTts;
 using VibeSuperTonic.Core.Synthesis.Kokoro;
 using VibeSuperTonic.Core.Synthesis.Phonon;
+using VibeSuperTonic.Launcher.Bench;
 using VibeSuperTonic.Launcher.Host;
 using VibeSuperTonic.Launcher.Integrity;
+using VibeSuperTonic.Launcher.Ui.Controls;
 
 namespace VibeSuperTonic.Launcher.Ui;
 
@@ -34,8 +36,18 @@ internal sealed class VoicesTab : UserControl
         bool IsInstalled,
         object? SourceItem);
 
+    private sealed record CatalogLoadResult(
+        List<CatalogRow> Rows,
+        Manifest? SupertonicManifest,
+        PiperCatalog? PiperCatalog,
+        KokoroCatalog? KokoroCatalog,
+        PhononCatalog? PhononCatalog,
+        BlueTtsCatalog? BlueTtsCatalog,
+        Dictionary<string, MeasurementStatus> MeasurementStates);
+
     public event Action? VoicesChanged;
 
+    private readonly GdiResourceTracker _gdi = new();
     private readonly ComboBox _engineFilter;
     private readonly TextBox _searchBox;
     private readonly CheckBox _includeBlueHebrew;
@@ -50,7 +62,12 @@ internal sealed class VoicesTab : UserControl
     private readonly Label _status;
     private readonly TextBox _log;
 
+    private readonly CancellationTokenSource _disposeCts = new();
+    private CancellationTokenSource? _reloadCts;
+    private int _reloadSeq;
+
     private List<CatalogRow> _allRows = [];
+    private Dictionary<string, MeasurementStatus> _measurementStates = new(StringComparer.OrdinalIgnoreCase);
     private PiperCatalog? _piperCatalog;
     private KokoroCatalog? _kokoroCatalog;
     private PhononCatalog? _phononCatalog;
@@ -64,7 +81,7 @@ internal sealed class VoicesTab : UserControl
         var banner = new Label
         {
             Dock = DockStyle.Top,
-            Height = 36,
+            AutoSize = true,
             Padding = new Padding(8, 6, 8, 6),
             BackColor = Color.FromArgb(232, 245, 233),
             Text = "Install voices from any engine below (no OpenRAIL-M download required if you prefer Apache-2.0 / MIT voices). " +
@@ -74,7 +91,9 @@ internal sealed class VoicesTab : UserControl
         var filterBar = new FlowLayoutPanel
         {
             Dock = DockStyle.Top,
-            Height = 38,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = true,
             Padding = new Padding(6, 4, 6, 4),
             FlowDirection = FlowDirection.LeftToRight,
         };
@@ -117,17 +136,20 @@ internal sealed class VoicesTab : UserControl
             HideSelection = false,
         };
         _list.Columns.Add("Status", 86);
-        _list.Columns.Add("Engine", 125);
-        _list.Columns.Add("Voice", 220);
-        _list.Columns.Add("Language", 170);
-        _list.Columns.Add("Licence", 145);
-        _list.Columns.Add("Size / Rate", 185);
+        _list.Columns.Add("Measurement", 135);
+        _list.Columns.Add("Engine", 120);
+        _list.Columns.Add("Voice", 210);
+        _list.Columns.Add("Language", 165);
+        _list.Columns.Add("Licence", 140);
+        _list.Columns.Add("Size / Rate", 180);
         _list.SelectedIndexChanged += (_, _) => UpdateButtonStates();
 
         var actions = new FlowLayoutPanel
         {
             Dock = DockStyle.Top,
-            Height = 40,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = true,
             Padding = new Padding(6, 4, 6, 4),
             FlowDirection = FlowDirection.LeftToRight,
         };
@@ -140,13 +162,13 @@ internal sealed class VoicesTab : UserControl
         _syncSapi = new Button { Text = "Sync SAPI Voices", AutoSize = true, Margin = new Padding(14, 0, 0, 0) };
         _syncSapi.Click += async (_, _) => await SyncSapiAsync();
         _refresh = new Button { Text = "Refresh", AutoSize = true, Margin = new Padding(6, 0, 0, 0) };
-        _refresh.Click += (_, _) => ReloadCatalogs();
+        _refresh.Click += (_, _) => _ = ReloadCatalogsAsync();
         _cancel = new Button { Text = "Cancel", AutoSize = true, Enabled = false, Margin = new Padding(6, 0, 0, 0) };
         _cancel.Click += (_, _) => { _cts?.Cancel(); _cancel.Enabled = false; _status!.Text = "Cancelling…"; };
         actions.Controls.AddRange(new Control[] { _install, _remove, _sample, _syncSapi, _refresh, _cancel });
 
         _progress = new ProgressBar { Dock = DockStyle.Bottom, Height = 16, Style = ProgressBarStyle.Continuous };
-        _status = new Label { Dock = DockStyle.Bottom, Height = 22, Padding = new Padding(8, 3, 8, 0), Text = "Ready." };
+        _status = new Label { Dock = DockStyle.Bottom, AutoSize = true, Padding = new Padding(8, 3, 8, 3), Text = "Loading catalogs…" };
         _log = new TextBox
         {
             Dock = DockStyle.Bottom,
@@ -154,7 +176,7 @@ internal sealed class VoicesTab : UserControl
             Height = 115,
             ReadOnly = true,
             ScrollBars = ScrollBars.Vertical,
-            Font = new Font(FontFamily.GenericMonospace, 8.25f),
+            Font = _gdi.CreateFont(FontFamily.GenericMonospace, 8.25f),
         };
 
         Controls.Add(_list);
@@ -165,39 +187,127 @@ internal sealed class VoicesTab : UserControl
         Controls.Add(_progress);
         Controls.Add(_log);
 
-        Disposed += (_, _) =>
-        {
-            try { _cts?.Cancel(); } catch { }
-            _cts?.Dispose();
-            _cts = null;
-        };
+        MeasurementCoordinator.Shared.SnapshotChanged += OnMeasurementSnapshotChanged;
 
-        ReloadCatalogs();
+        _ = ReloadCatalogsAsync();
     }
 
-    public void ReloadCatalogs()
+    protected override void OnHandleCreated(EventArgs e)
     {
+        base.OnHandleCreated(e);
+        if (IsDisposed || Disposing) return;
+        if (_allRows.Count == 0)
+            _ = ReloadCatalogsAsync();
+        else
+            ApplyMeasurementSnapshot(MeasurementCoordinator.Shared.CurrentSnapshot);
+    }
+
+    private void OnMeasurementSnapshotChanged(MeasurementQueueSnapshot snap)
+    {
+        if (IsDisposed || Disposing || !IsHandleCreated) return;
+        if (InvokeRequired)
+        {
+            try { BeginInvoke(new Action<MeasurementQueueSnapshot>(ApplyMeasurementSnapshot), snap); }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+            return;
+        }
+        ApplyMeasurementSnapshot(snap);
+    }
+
+    private void ApplyMeasurementSnapshot(MeasurementQueueSnapshot snap)
+    {
+        if (IsDisposed || Disposing) return;
+
+        var map = new Dictionary<string, MeasurementStatus>(StringComparer.OrdinalIgnoreCase);
+        foreach (var rec in snap.Voices)
+            map[rec.VoiceId] = rec.Status;
+        _measurementStates = map;
+
+        _list.BeginUpdate();
+        foreach (ListViewItem item in _list.Items)
+        {
+            if (item.Tag is not CatalogRow row) continue;
+            UpdateMeasurementSubItem(item, row);
+        }
+        _list.EndUpdate();
+    }
+
+    public void ReloadCatalogs() => _ = ReloadCatalogsAsync();
+
+    public async Task ReloadCatalogsAsync(CancellationToken ct = default)
+    {
+        if (IsDisposed || Disposing) return;
+
+        int seq = Interlocked.Increment(ref _reloadSeq);
+        CancellationTokenSource? prev = Interlocked.Exchange(
+            ref _reloadCts,
+            CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token, ct));
+        try { prev?.Cancel(); } catch { }
+        prev?.Dispose();
+
+        var runCt = _reloadCts!.Token;
+
+        CatalogLoadResult result;
+        try
+        {
+            result = await Task.Run(() => BuildCatalogRows(runCt), runCt).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        if (IsDisposed || Disposing || !IsHandleCreated || seq != Volatile.Read(ref _reloadSeq))
+            return;
+
+        if (InvokeRequired)
+        {
+            try
+            {
+                BeginInvoke(new Action(() =>
+                {
+                    if (IsDisposed || Disposing || seq != Volatile.Read(ref _reloadSeq)) return;
+                    ApplyCatalogLoadResult(result);
+                }));
+            }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+            return;
+        }
+
+        ApplyCatalogLoadResult(result);
+    }
+
+    private static CatalogLoadResult BuildCatalogRows(CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
         string baseDir = DataPaths.BaseDir;
         string modelsRoot = Path.Combine(baseDir, "models");
 
-        _supertonicManifest = Manifest.TryLoad(baseDir);
-        _piperCatalog = PiperCatalog.TryLoad(baseDir);
-        _kokoroCatalog = KokoroCatalog.TryLoad(baseDir);
-        _phononCatalog = PhononCatalog.TryLoad(baseDir);
-        _blueTtsCatalog = BlueTtsCatalog.TryLoad(baseDir);
+        var supertonicManifest = Manifest.TryLoad(baseDir);
+        var piperCatalog = PiperCatalog.TryLoad(baseDir);
+        var kokoroCatalog = KokoroCatalog.TryLoad(baseDir);
+        var phononCatalog = PhononCatalog.TryLoad(baseDir);
+        var blueTtsCatalog = BlueTtsCatalog.TryLoad(baseDir);
+
+        ct.ThrowIfCancellationRequested();
 
         var rows = new List<CatalogRow>();
+        var installedCanonical = new List<string>();
 
         // 1. Supertonic 3 (10 styles)
         var stInstaller = new SupertonicVoiceInstaller(modelsRoot);
         bool stModelOk = stInstaller.IsModelInstalled();
-        var stCatalog = SupertonicVoiceInstaller.CatalogVoices(_supertonicManifest);
+        var stCatalog = SupertonicVoiceInstaller.CatalogVoices(supertonicManifest);
         if (stCatalog.Count > 0)
         {
             foreach (var sv in stCatalog)
             {
                 bool installed = stInstaller.IsInstalled(sv.Id);
-                long estBytes = stInstaller.EstimatedDownloadBytes(_supertonicManifest!, sv);
+                if (installed) installedCanonical.Add(MeasurementStateStore.NormalizeVoiceId(sv.Id));
+                long estBytes = stInstaller.EstimatedDownloadBytes(supertonicManifest!, sv);
                 string size = installed
                     ? "44.1 kHz · installed"
                     : (stModelOk
@@ -225,6 +335,7 @@ internal sealed class VoicesTab : UserControl
             foreach (var v in Voices.All)
             {
                 bool installed = stInstaller.IsInstalled(v.Id);
+                if (installed) installedCanonical.Add(MeasurementStateStore.NormalizeVoiceId(v.Id));
                 rows.Add(new CatalogRow(
                     VoiceEngine.Supertonic,
                     v.Id,
@@ -244,15 +355,17 @@ internal sealed class VoicesTab : UserControl
         // 2. Phonikud-Piper Hebrew (pure C#, zero espeak-ng)
         var piperInstaller = new PiperVoiceInstaller(modelsRoot);
         bool phonikudPresent = PhonikudAssets.IsInstalled(modelsRoot);
-        if (_piperCatalog is not null)
+        if (piperCatalog is not null)
         {
-            foreach (var pv in _piperCatalog.Voices.Where(v => v.IsPhonikud))
+            foreach (var pv in piperCatalog.Voices.Where(v => v.IsPhonikud))
             {
                 bool installed = phonikudPresent && piperInstaller.IsInstalled(pv.Id);
+                string qualified = VoiceId.ForPiper(pv.Id).ToString();
+                if (installed) installedCanonical.Add(MeasurementStateStore.NormalizeVoiceId(qualified));
                 rows.Add(new CatalogRow(
                     VoiceEngine.Piper,
                     pv.Id,
-                    VoiceId.ForPiper(pv.Id).ToString(),
+                    qualified,
                     $"{pv.Name} ({pv.Id})",
                     pv.Language.Display(),
                     "he",
@@ -272,20 +385,22 @@ internal sealed class VoicesTab : UserControl
         // 3. Kokoro 82M (pure-C# Misaki EN + CJK ZH/JA)
         var kokoroInstaller = new KokoroVoiceInstaller(modelsRoot);
         bool kokoroModelOk = KokoroAssets.HasModelOnDisk(modelsRoot);
-        if (_kokoroCatalog is not null)
+        if (kokoroCatalog is not null)
         {
             string defaultPrec = EngineCapabilities.Kokoro.ResolvePrecision(
                 DefaultPrecisionForHost(x86ComHostExists, configuredPrecision));
-            foreach (var kv in _kokoroCatalog.Voices)
+            foreach (var kv in kokoroCatalog.Voices)
             {
                 bool installed = kokoroInstaller.IsInstalled(kv.Id);
+                string qualified = kv.Qualified().ToString();
+                if (installed) installedCanonical.Add(MeasurementStateStore.NormalizeVoiceId(qualified));
                 string size = kokoroModelOk
                     ? "24 kHz · ~0.5 MB voice"
                     : $"24 kHz · ~{(defaultPrec == EngineCapabilities.PrecisionInt8 ? 88 : 311)} MB ({defaultPrec})";
                 rows.Add(new CatalogRow(
                     VoiceEngine.Kokoro,
                     kv.Id,
-                    kv.Qualified().ToString(),
+                    qualified,
                     $"{kv.Name} ({kv.Id})",
                     kv.Language.Display(),
                     kv.Language.Kokoro,
@@ -301,18 +416,20 @@ internal sealed class VoicesTab : UserControl
         // 4. Phonon 31M (Apache-2.0 streaming 24 kHz English)
         var phononInstaller = new PhononVoiceInstaller(modelsRoot);
         bool phononModelOk = phononInstaller.IsModelInstalled();
-        if (_phononCatalog is not null)
+        if (phononCatalog is not null)
         {
-            foreach (var pv in _phononCatalog.Voices)
+            foreach (var pv in phononCatalog.Voices)
             {
                 bool installed = phononInstaller.IsInstalled(pv.Id);
+                string qualified = pv.Qualified().ToString();
+                if (installed) installedCanonical.Add(MeasurementStateStore.NormalizeVoiceId(qualified));
                 string size = phononModelOk
                     ? pv.SizeSummary()
                     : $"{pv.SizeSummary()} + 79 MB pack";
                 rows.Add(new CatalogRow(
                     VoiceEngine.Phonon,
                     pv.Id,
-                    pv.Qualified().ToString(),
+                    qualified,
                     $"{pv.Name} ({pv.Id})",
                     "English (General)",
                     "en",
@@ -329,11 +446,13 @@ internal sealed class VoicesTab : UserControl
         var blueInstaller = new BlueTtsVoiceInstaller(modelsRoot);
         bool blueModelOk = blueInstaller.IsModelInstalled();
         bool blueHebrewOk = blueInstaller.HasHebrewPack;
-        if (_blueTtsCatalog is not null)
+        if (blueTtsCatalog is not null)
         {
-            foreach (var bv in _blueTtsCatalog.Voices)
+            foreach (var bv in blueTtsCatalog.Voices)
             {
                 bool installed = blueInstaller.IsInstalled(bv.Id);
+                string qualified = bv.Qualified().ToString();
+                if (installed) installedCanonical.Add(MeasurementStateStore.NormalizeVoiceId(qualified));
                 string langSummary = blueHebrewOk ? "EN / HE / ES / IT / DE / RU" : "EN / ES / IT / DE / RU (+HE opt.)";
                 string size = blueModelOk
                     ? bv.SizeSummary()
@@ -341,7 +460,7 @@ internal sealed class VoicesTab : UserControl
                 rows.Add(new CatalogRow(
                     VoiceEngine.BlueTts,
                     bv.Id,
-                    bv.Qualified().ToString(),
+                    qualified,
                     $"{bv.Name} ({bv.Id})",
                     langSummary,
                     bv.Language,
@@ -354,7 +473,41 @@ internal sealed class VoicesTab : UserControl
             }
         }
 
-        _allRows = rows;
+        ct.ThrowIfCancellationRequested();
+
+        var measurementMap = new Dictionary<string, MeasurementStatus>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            var doc = MeasurementStateStore.Reconcile(
+                DataPaths.MeasurementStateFilePath,
+                installedCanonical.Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
+                DataPaths.BenchmarkFilePath,
+                MeasurementCoordinator.BuildMachineFactsForVoice);
+            foreach (var kv in doc.Voices)
+                measurementMap[kv.Key] = kv.Value.Status;
+        }
+        catch { /* non-fatal */ }
+
+        return new CatalogLoadResult(
+            rows,
+            supertonicManifest,
+            piperCatalog,
+            kokoroCatalog,
+            phononCatalog,
+            blueTtsCatalog,
+            measurementMap);
+    }
+
+    private void ApplyCatalogLoadResult(CatalogLoadResult result)
+    {
+        if (IsDisposed || Disposing) return;
+        _supertonicManifest = result.SupertonicManifest;
+        _piperCatalog = result.PiperCatalog;
+        _kokoroCatalog = result.KokoroCatalog;
+        _phononCatalog = result.PhononCatalog;
+        _blueTtsCatalog = result.BlueTtsCatalog;
+        _measurementStates = result.MeasurementStates;
+        _allRows = result.Rows;
         PopulateList();
     }
 
@@ -374,9 +527,16 @@ internal sealed class VoicesTab : UserControl
         _list.BeginUpdate();
         _list.Items.Clear();
         int installedCount = 0;
+        int pendingMeasurementCount = 0;
         foreach (var row in _allRows)
         {
-            if (row.IsInstalled) installedCount++;
+            if (row.IsInstalled)
+            {
+                installedCount++;
+                string canonical = MeasurementStateStore.NormalizeVoiceId(row.QualifiedId);
+                if (!_measurementStates.TryGetValue(canonical, out var ms) || ms != MeasurementStatus.Measured)
+                    pendingMeasurementCount++;
+            }
             if (filterEngine is { } fe && row.Engine != fe) continue;
             if (query.Length > 0
                 && !row.DisplayName.Contains(query, StringComparison.OrdinalIgnoreCase)
@@ -390,19 +550,54 @@ internal sealed class VoicesTab : UserControl
             var item = new ListViewItem(row.IsInstalled ? "Installed" : "Available")
             {
                 ForeColor = row.IsInstalled ? Color.ForestGreen : SystemColors.ControlText,
+                UseItemStyleForSubItems = false,
                 Tag = row,
             };
+            item.SubItems.Add("—");
             item.SubItems.Add(Voices.EngineDisplayName(row.Engine));
             item.SubItems.Add(row.DisplayName);
             item.SubItems.Add(row.LanguageDisplay);
             item.SubItems.Add(row.LicenceName);
             item.SubItems.Add(row.SizeSummary);
+            UpdateMeasurementSubItem(item, row);
             _list.Items.Add(item);
         }
         _list.EndUpdate();
 
-        _status.Text = $"Showing {_list.Items.Count} voice(s) ({installedCount} installed across all engines).";
+        string pendingNote = pendingMeasurementCount > 0
+            ? $" · {pendingMeasurementCount} pending measurement"
+            : (installedCount > 0 ? " · all measured" : "");
+        _status.Text = $"Showing {_list.Items.Count} voice(s) ({installedCount} installed across all engines{pendingNote}).";
         UpdateButtonStates();
+    }
+
+    private void UpdateMeasurementSubItem(ListViewItem item, CatalogRow row)
+    {
+        if (!row.IsInstalled)
+        {
+            item.SubItems[1].Text = "—";
+            item.SubItems[1].ForeColor = SystemColors.GrayText;
+            return;
+        }
+
+        string canonical = MeasurementStateStore.NormalizeVoiceId(row.QualifiedId);
+        if (_measurementStates.TryGetValue(canonical, out var status))
+        {
+            item.SubItems[1].Text = MeasurementQueuePanel.FormatStatus(status);
+            item.SubItems[1].ForeColor = status switch
+            {
+                MeasurementStatus.Measured => Color.ForestGreen,
+                MeasurementStatus.InProgress => Color.RoyalBlue,
+                MeasurementStatus.Cancelled => Color.DarkGoldenrod,
+                MeasurementStatus.Failed => Color.Firebrick,
+                _ => Color.DarkOrange,
+            };
+        }
+        else
+        {
+            item.SubItems[1].Text = "Needs measurement";
+            item.SubItems[1].ForeColor = Color.DarkOrange;
+        }
     }
 
     private CatalogRow? SelectedRow =>
@@ -533,6 +728,10 @@ internal sealed class VoicesTab : UserControl
 
             if (ok)
             {
+                await MeasurementStateStore.MarkNeedsMeasurementAsync(
+                    DataPaths.MeasurementStateFilePath, row.QualifiedId, "downloaded", ct);
+                log.Report("Marked voice as needing measurement on this machine.");
+
                 log.Report("Syncing Windows SAPI 5 voice tokens…");
                 int rc = await Task.Run(() => Registration.Register(msg => log.Report(msg)), ct);
                 log.Report(rc == 0
@@ -541,7 +740,8 @@ internal sealed class VoicesTab : UserControl
             }
         });
 
-        ReloadCatalogs();
+        await ReloadCatalogsAsync();
+        await MeasurementCoordinator.Shared.RefreshAsync();
         VoicesChanged?.Invoke();
     }
 
@@ -585,6 +785,7 @@ internal sealed class VoicesTab : UserControl
                             log.Report(new BlueTtsVoiceInstaller(modelsRoot).Remove(row.BareId).Message);
                             break;
                     }
+                    MeasurementStateStore.TryRemoveVoice(DataPaths.MeasurementStateFilePath, row.QualifiedId, out string? _);
                 }
                 finally
                 {
@@ -595,7 +796,8 @@ internal sealed class VoicesTab : UserControl
             }, ct);
         });
 
-        ReloadCatalogs();
+        await ReloadCatalogsAsync();
+        await MeasurementCoordinator.Shared.RefreshAsync();
         VoicesChanged?.Invoke();
     }
 
@@ -709,5 +911,26 @@ internal sealed class VoicesTab : UserControl
         return holders.Count > 0
             ? string.Join(", ", holders.Select(h => $"{h.FriendlyName} (PID {h.Pid})"))
             : "(unknown processes)";
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            MeasurementCoordinator.Shared.SnapshotChanged -= OnMeasurementSnapshotChanged;
+            try { _disposeCts.Cancel(); } catch { }
+            _disposeCts.Dispose();
+            var prev = Interlocked.Exchange(ref _reloadCts, null);
+            try { prev?.Cancel(); } catch { }
+            prev?.Dispose();
+            try { _cts?.Cancel(); } catch { }
+            _cts?.Dispose();
+            _cts = null;
+        }
+        base.Dispose(disposing);
+        if (disposing)
+        {
+            _gdi.Dispose();
+        }
     }
 }

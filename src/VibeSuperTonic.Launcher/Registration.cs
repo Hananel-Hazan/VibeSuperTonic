@@ -130,6 +130,82 @@ internal static class Registration
         return k is null ? null : RegistrationScope.CurrentUser;
     }
 
+    private static readonly object _batchGate = new();
+    private static int _batchDepth;
+    private static bool _batchPendingRegister;
+    private static RegistrationScope? _batchScope;
+    private static Action<string>? _batchLog;
+
+    internal static Func<Action<string>?, bool, RegistrationScope?, int>? RegisterHandlerForTest { get; set; }
+
+    internal sealed class BatchScope : IDisposable
+    {
+        private int _completed;
+
+        public int Complete()
+        {
+            if (Interlocked.Exchange(ref _completed, 1) != 0)
+                return 0;
+            return EndBatchInternal();
+        }
+
+        public void Dispose() => Complete();
+    }
+
+    /// <summary>
+    /// Begins a registration batch. Any calls to <see cref="Register"/> while a batch
+    /// is active are coalesced so HKLM/UAC elevation runs at most once when the
+    /// outermost batch completes.
+    /// </summary>
+    public static BatchScope BeginBatch(Action<string>? log = null)
+    {
+        lock (_batchGate)
+        {
+            _batchDepth++;
+            if (log is not null) _batchLog = log;
+        }
+        return new BatchScope();
+    }
+
+    public static int RunCoalesced(Action action, Action<string>? log = null)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        using var scope = BeginBatch(log);
+        action();
+        return scope.Complete();
+    }
+
+    public static async Task<int> RunCoalescedAsync(Func<Task> action, Action<string>? log = null)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        using var scope = BeginBatch(log);
+        await action().ConfigureAwait(false);
+        return scope.Complete();
+    }
+
+    private static int EndBatchInternal()
+    {
+        bool shouldRun = false;
+        RegistrationScope? scopeToRun = null;
+        Action<string>? logToUse = null;
+        lock (_batchGate)
+        {
+            if (_batchDepth <= 0) return 0;
+            _batchDepth--;
+            if (_batchDepth == 0)
+            {
+                shouldRun = _batchPendingRegister;
+                scopeToRun = _batchScope;
+                logToUse = _batchLog;
+                _batchPendingRegister = false;
+                _batchScope = null;
+                _batchLog = null;
+            }
+        }
+        if (!shouldRun) return 0;
+        return ExecuteRegister(logToUse, elevatedChild: false, scopeToRun);
+    }
+
     /// <summary>
     /// Performs a full register pass. Returns 0 on success, 5 when the user
     /// declined the UAC prompt or the scope question.
@@ -142,6 +218,27 @@ internal static class Registration
     /// </summary>
     public static int Register(Action<string>? log = null, bool elevatedChild = false, RegistrationScope? scope = null)
     {
+        if (!elevatedChild)
+        {
+            lock (_batchGate)
+            {
+                if (_batchDepth > 0)
+                {
+                    _batchPendingRegister = true;
+                    if (scope is not null) _batchScope = scope;
+                    if (log is not null) _batchLog = log;
+                    return 0;
+                }
+            }
+        }
+        return ExecuteRegister(log, elevatedChild, scope);
+    }
+
+    private static int ExecuteRegister(Action<string>? log, bool elevatedChild, RegistrationScope? scope)
+    {
+        if (RegisterHandlerForTest is { } testHandler)
+            return testHandler(log, elevatedChild, scope);
+
         log ??= _ => { };
         var s = Inspect();
         if (!File.Exists(s.X64ComHostPath))

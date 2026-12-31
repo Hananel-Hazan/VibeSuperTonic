@@ -1,11 +1,13 @@
 using System.Windows.Forms;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Launcher.Bench;
+using VibeSuperTonic.Launcher.Ui.Controls;
 
 namespace VibeSuperTonic.Launcher.Ui;
 
 internal sealed class BenchmarkTab : UserControl
 {
+    private readonly GdiResourceTracker _gdi = new();
     private readonly TextBox _text;
     private readonly ComboBox _wordCount;
     private readonly ComboBox _voicePicker;
@@ -19,10 +21,19 @@ internal sealed class BenchmarkTab : UserControl
     private CancellationTokenSource? _cts;
     private bool _textEditedByUser;
     private bool _suppressTextChanged;
+    private bool _isRunningSelf;
 
     public BenchmarkTab()
     {
-        var top = new TableLayoutPanel { Dock = DockStyle.Top, Height = 92, ColumnCount = 4, RowCount = 2 };
+        var top = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 4,
+            RowCount = 2,
+            Padding = new Padding(0, 0, 0, 4),
+        };
         top.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         top.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         top.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -55,7 +66,15 @@ internal sealed class BenchmarkTab : UserControl
         top.Controls.Add(_presetPicker, 1, 1);
         top.SetColumnSpan(_presetPicker, 2);
 
-        var buttonsPanel = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.LeftToRight, Margin = new Padding(8, 18, 0, 0), Anchor = AnchorStyles.Top | AnchorStyles.Left };
+        var buttonsPanel = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = true,
+            FlowDirection = FlowDirection.LeftToRight,
+            Margin = new Padding(8, 12, 0, 0),
+            Anchor = AnchorStyles.Top | AnchorStyles.Left,
+        };
         _run = new Button { Text = "Run", AutoSize = true };
         _run.Click += async (_, _) => await RunAsync();
         _stop = new Button { Text = "Stop", AutoSize = true, Enabled = false };
@@ -63,8 +82,6 @@ internal sealed class BenchmarkTab : UserControl
         {
             _cts?.Cancel();
             _stop.Enabled = false;
-            // Field-init-order: _log is assigned later in the ctor; the lambda only fires
-            // post-construction so this null-check just appeases the compiler.
             _log?.AppendText("--- cancel requested ---" + Environment.NewLine);
         };
         buttonsPanel.Controls.Add(_run);
@@ -74,10 +91,10 @@ internal sealed class BenchmarkTab : UserControl
         _progressLabel = new Label
         {
             Dock = DockStyle.Top,
-            Height = 22,
-            Padding = new Padding(8, 4, 8, 0),
+            AutoSize = true,
+            Padding = new Padding(8, 4, 8, 4),
             Text = "Idle.",
-            Font = new Font(SystemFonts.DefaultFont, FontStyle.Bold),
+            Font = _gdi.CreateFont(SystemFonts.DefaultFont, FontStyle.Bold),
             BackColor = Color.FromArgb(245, 248, 252),
         };
 
@@ -87,7 +104,7 @@ internal sealed class BenchmarkTab : UserControl
             Multiline = true,
             Height = 130,
             ScrollBars = ScrollBars.Vertical,
-            Font = new Font(FontFamily.GenericSerif, 9.5f),
+            Font = _gdi.CreateFont(FontFamily.GenericSerif, 9.5f),
             Text = LoadSampleText(),
         };
         _text.TextChanged += (_, _) =>
@@ -111,13 +128,14 @@ internal sealed class BenchmarkTab : UserControl
             Height = 90,
             ReadOnly = true,
             ScrollBars = ScrollBars.Vertical,
-            Font = new Font(FontFamily.GenericMonospace, 8.25f),
+            Font = _gdi.CreateFont(FontFamily.GenericMonospace, 8.25f),
         };
 
         var help = new Label
         {
             Dock = DockStyle.Bottom,
-            Height = 70,
+            AutoSize = true,
+            MaximumSize = new Size(1000, 0),
             Padding = new Padding(8, 6, 8, 6),
             BackColor = Color.FromArgb(248, 250, 255),
             Text = "How to read this:  RTF is the engine's synthesis speed — seconds of compute per second of speech.  < 0.5 = plenty of headroom (green).  0.5–1.0 = real-time but tight (yellow).  ≥ 1.0 = will not keep up (red, drop a preset).  CPU and RAM affect comfort, not whether playback works.  Pick the highest preset that stays green.\r\n"
@@ -131,14 +149,76 @@ internal sealed class BenchmarkTab : UserControl
         Controls.Add(_progressLabel);
         Controls.Add(top);
 
-        RefreshVoices();
-
-        Disposed += (_, _) =>
+        SizeChanged += (_, _) =>
         {
-            try { _cts?.Cancel(); } catch { }
-            _cts?.Dispose();
-            _cts = null;
+            if (Width > 32)
+                help.MaximumSize = new Size(Math.Max(320, Width - 20), 0);
         };
+
+        MeasurementCoordinator.Shared.SnapshotChanged += OnCoordinatorSnapshotChanged;
+
+        RefreshVoices();
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        if (!IsDisposed && !Disposing && !_isRunningSelf)
+            ApplyCoordinatorState(MeasurementCoordinator.Shared.CurrentSnapshot);
+    }
+
+    private void OnCoordinatorSnapshotChanged(MeasurementQueueSnapshot snap)
+    {
+        if (IsDisposed || Disposing || !IsHandleCreated) return;
+        if (InvokeRequired)
+        {
+            try { BeginInvoke(new Action<MeasurementQueueSnapshot>(ApplyCoordinatorState), snap); }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+            return;
+        }
+        ApplyCoordinatorState(snap);
+    }
+
+    private void ApplyCoordinatorState(MeasurementQueueSnapshot snap)
+    {
+        if (IsDisposed || Disposing || _isRunningSelf) return;
+
+        if (snap.IsBusy)
+        {
+            _run.Enabled = false;
+            string who = string.IsNullOrWhiteSpace(snap.ActiveVoiceId) ? "" : $" ({snap.ActiveVoiceId})";
+            string step = string.IsNullOrWhiteSpace(snap.ActiveStep) ? "" : $" — {snap.ActiveStep}";
+            _progressLabel.Text = $"Busy: {snap.ActiveOperation ?? "Measurement running"}{who}{step}";
+        }
+        else
+        {
+            _run.Enabled = true;
+            UpdateIdleStatusLabel(snap);
+        }
+    }
+
+    private void UpdateIdleStatusLabel(MeasurementQueueSnapshot snap)
+    {
+        var selected = SelectedVoice();
+        if (selected is null)
+        {
+            _progressLabel.Text = "Idle — install a voice on the Voices tab first.";
+            return;
+        }
+
+        string canonical = MeasurementStateStore.NormalizeVoiceId(selected.QualifiedId);
+        var rec = snap.Voices.FirstOrDefault(v => string.Equals(v.VoiceId, canonical, StringComparison.OrdinalIgnoreCase));
+        if (rec is null)
+        {
+            _progressLabel.Text = $"Idle — {selected.DisplayName}.";
+        }
+        else
+        {
+            _progressLabel.Text = rec.Status == MeasurementStatus.Measured
+                ? $"Idle — {selected.DisplayName} (machine profile: {rec.Summary ?? "measured"})."
+                : $"Idle — {selected.DisplayName} ({MeasurementQueuePanel.FormatStatus(rec.Status)} on This machine tab).";
+        }
     }
 
     private static string LoadSampleText()
@@ -193,6 +273,9 @@ internal sealed class BenchmarkTab : UserControl
             try { _text.Text = sample; }
             finally { _suppressTextChanged = false; }
         }
+
+        if (!_isRunningSelf)
+            ApplyCoordinatorState(MeasurementCoordinator.Shared.CurrentSnapshot);
     }
 
     private async Task RunAsync()
@@ -207,11 +290,18 @@ internal sealed class BenchmarkTab : UserControl
             return;
         }
 
+        if (MeasurementCoordinator.Shared.IsBusy)
+        {
+            _progressLabel.Text = "Another measurement is already running — wait or cancel it first.";
+            return;
+        }
+
         _cts?.Cancel();
         _cts?.Dispose();
         _cts = new CancellationTokenSource();
         var ct = _cts.Token;
 
+        _isRunningSelf = true;
         _results.Items.Clear();
         _log.Clear();
         _run.Enabled = false;
@@ -239,29 +329,42 @@ internal sealed class BenchmarkTab : UserControl
             if (!IsDisposed && !Disposing) _log.AppendText(msg + Environment.NewLine);
         });
 
-        SettingsRestoreScope? restore = null;
         try
         {
-            // Snapshot current settings so we always restore — even on cancel, error,
-            // or a crash that never reaches the finally (the scope also writes the
-            // snapshot to disk, and the next launch puts it back).
-            restore = EngineSettingsRegistry.BeginTemporaryChange(progress);
-
-            int idx = 0;
-            int benchWords = Bench.Benchmark.CountWords(Bench.Benchmark.TrimToWords(text, wordCap));
-            foreach (var preset in presets)
-            {
-                idx++;
-                if (ct.IsCancellationRequested) break;
-                string prefix = $"Running {preset} ({idx}/{presets.Count}) on {voiceId} — {benchWords} words";
-                _progressLabel.Text = prefix + "…";
-                var pct = new Progress<int>(p => { if (!IsDisposed && !Disposing) _progressLabel.Text = $"{prefix} — {p}%"; });
-                var r = await Benchmark.RunAsync(preset, voiceId, text, wordCap, progress, ct, pct);
-                if (IsDisposed || Disposing) return;
-                AddResultRow(r);
-                if (ct.IsCancellationRequested) { _progressLabel.Text = $"Cancelled at {preset} ({idx}/{presets.Count})."; break; }
-            }
-            if (!ct.IsCancellationRequested && !IsDisposed && !Disposing) _progressLabel.Text = $"Done. {presets.Count} preset(s).";
+            await MeasurementCoordinator.Shared.RunExclusiveAsync(
+                "Preset benchmark",
+                voiceId,
+                async runCt =>
+                {
+                    using var restore = EngineSettingsRegistry.BeginTemporaryChange(progress);
+                    int idx = 0;
+                    int benchWords = Bench.Benchmark.CountWords(Bench.Benchmark.TrimToWords(text, wordCap));
+                    foreach (var preset in presets)
+                    {
+                        idx++;
+                        if (runCt.IsCancellationRequested) break;
+                        string prefix = $"Running {preset} ({idx}/{presets.Count}) on {voiceId} — {benchWords} words";
+                        DispatchUi(() => _progressLabel.Text = prefix + "…");
+                        var pct = new InlineProgress<int>(p => DispatchUi(() => _progressLabel.Text = $"{prefix} — {p}%"));
+                        var r = await Benchmark.RunAsync(preset, voiceId, text, wordCap, progress, runCt, pct);
+                        if (IsDisposed || Disposing) return 0;
+                        DispatchUi(() => AddResultRow(r));
+                        if (runCt.IsCancellationRequested)
+                        {
+                            DispatchUi(() => _progressLabel.Text = $"Cancelled at {preset} ({idx}/{presets.Count}).");
+                            break;
+                        }
+                    }
+                    if (!runCt.IsCancellationRequested)
+                        DispatchUi(() => _progressLabel.Text = $"Done. {presets.Count} preset(s).");
+                    return presets.Count;
+                },
+                ct);
+        }
+        catch (OperationCanceledException)
+        {
+            if (!IsDisposed && !Disposing)
+                _progressLabel.Text = "Cancelled.";
         }
         catch (Exception ex)
         {
@@ -273,13 +376,38 @@ internal sealed class BenchmarkTab : UserControl
         }
         finally
         {
-            restore?.Dispose();
+            _isRunningSelf = false;
             if (!IsDisposed && !Disposing)
             {
-                _run.Enabled = true;
                 _stop.Enabled = false;
+                _run.Enabled = !MeasurementCoordinator.Shared.IsBusy;
             }
         }
+    }
+
+    private void DispatchUi(Action action)
+    {
+        if (IsDisposed || Disposing || !IsHandleCreated) return;
+        if (InvokeRequired)
+        {
+            try
+            {
+                BeginInvoke(new Action(() =>
+                {
+                    if (!IsDisposed && !Disposing)
+                        action();
+                }));
+            }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+            return;
+        }
+        action();
+    }
+
+    private sealed class InlineProgress<T>(Action<T> report) : IProgress<T>
+    {
+        public void Report(T value) => report(value);
     }
 
     private void AddResultRow(BenchmarkResult r)
@@ -291,15 +419,27 @@ internal sealed class BenchmarkTab : UserControl
         item.SubItems.Add(r.AverageCpuPct.ToString("F0"));
         item.SubItems.Add($"{r.PeakProcessRssMb:F0} MB");
         item.SubItems.Add(verdict);
-        // Model load and first-audio latency are called out separately from RTF:
-        // they are one-off costs a reader pays at the start of a passage, not
-        // throughput, and folding them into the headline number is what made the
-        // old benchmark unreadable.
         item.SubItems.Add(r.Error ?? $"start {r.StartupSeconds:F1}s · first audio {r.FirstByteMs:F0}ms · {r.AudioSeconds:F0}s audio");
         item.UseItemStyleForSubItems = false;
         item.SubItems[5].BackColor = ColorTranslator.FromHtml(colour);
         item.SubItems[5].ForeColor = Color.White;
         _results.Items.Add(item);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            MeasurementCoordinator.Shared.SnapshotChanged -= OnCoordinatorSnapshotChanged;
+            try { _cts?.Cancel(); } catch { }
+            _cts?.Dispose();
+            _cts = null;
+        }
+        base.Dispose(disposing);
+        if (disposing)
+        {
+            _gdi.Dispose();
+        }
     }
 
     private const string DefaultSample =
