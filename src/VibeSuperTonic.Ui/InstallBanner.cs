@@ -108,7 +108,7 @@ internal sealed class InstallBanner : Border
             _lines.Children.Add(Detail($"a shortcut runs {program}, which is not there"));
 
         foreach (string reason in check.BenchmarkStale)
-            _lines.Children.Add(Detail($"the benchmark was {reason}"));
+            _lines.Children.Add(Detail(FormatBenchmarkStaleReason(reason)));
 
         foreach (string advice in check.Advice())
             _lines.Children.Add(Detail(advice));
@@ -121,6 +121,20 @@ internal sealed class InstallBanner : Border
             || check.Impact.HasFlag(InstallImpact.Calibration);
 
         IsVisible = true;
+    }
+
+    /// <summary>
+    /// Format one <see cref="VibeSuperTonic.Core.Synthesis.BenchmarkProfile.StalenessAgainst"/>
+    /// clause for the banner without doubling subjects on standalone sentences such as
+    /// <c>"the model set has changed since it was measured"</c>.
+    /// </summary>
+    internal static string FormatBenchmarkStaleReason(string reason)
+    {
+        if (string.IsNullOrWhiteSpace(reason)) return "the benchmark is out of date";
+        string trimmed = reason.Trim();
+        return trimmed.StartsWith("measured ", StringComparison.OrdinalIgnoreCase)
+            ? $"the benchmark was {trimmed}"
+            : trimmed;
     }
 
     private static TextBlock Detail(string text) => new()

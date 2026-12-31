@@ -205,6 +205,9 @@ public sealed class MainWindow : Window
             await RefreshBannerAsync();
         };
 
+        // Running the sweep from the Tune tab button itself should also clear a stale-benchmark banner.
+        _tune.BenchmarkCompleted += async () => await RefreshBannerAsync();
+
         var verbButtons = new StackPanel
         {
             Orientation = Orientation.Horizontal,

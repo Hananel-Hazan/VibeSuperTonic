@@ -18,6 +18,7 @@ public sealed class BlueTtsEngineProvider : IEngineProvider
 
     private readonly BlueTtsVoiceStore _store;
     private readonly Func<string, ISynthesizer> _buildBlueTts;
+    private readonly Func<string, string, int, int, ISynthesizer>? _buildBlueTtsForBenchmark;
     private readonly IBlueTtsHebrewPhonemizer? _renikud;
     private readonly Action? _onStoreInvalidated;
     private readonly Func<string?, ExecutionDecision>? _resolveExecution;
@@ -29,10 +30,12 @@ public sealed class BlueTtsEngineProvider : IEngineProvider
         IBlueTtsHebrewPhonemizer? renikud = null,
         Action? onStoreInvalidated = null,
         Func<string?, ExecutionDecision>? resolveExecution = null,
-        Func<int>? resolveInterOp = null)
+        Func<int>? resolveInterOp = null,
+        Func<string, string, int, int, ISynthesizer>? buildBlueTtsForBenchmark = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _buildBlueTts = buildBlueTts ?? throw new ArgumentNullException(nameof(buildBlueTts));
+        _buildBlueTtsForBenchmark = buildBlueTtsForBenchmark;
         _renikud = renikud;
         _onStoreInvalidated = onStoreInvalidated;
         _resolveExecution = resolveExecution;
@@ -111,4 +114,20 @@ public sealed class BlueTtsEngineProvider : IEngineProvider
     }
 
     public int ResolveInterOpThreads() => _resolveInterOp?.Invoke() ?? 0;
+
+    public bool SupportsBenchmark => _buildBlueTtsForBenchmark is not null;
+
+    public ISynthesizer CreateForBenchmark(VoiceId voice, string? precision, int intraOpThreads, string provider)
+    {
+        if (_buildBlueTtsForBenchmark is null)
+            throw new NotSupportedException("BlueTTS benchmark backend is not configured.");
+        if (!_store.HasVoice(voice.Bare))
+            throw new InvalidOperationException($"BlueTTS voice '{voice.Bare}' is not installed.");
+        string? resolved = _store.ResolveEffectivePrecision(precision);
+        if (resolved is null)
+            throw new InvalidOperationException(
+                $"BlueTTS model assets are incomplete or missing under '{_store.Root}'.");
+        int interOp = _resolveInterOp?.Invoke() is > 0 and var v ? v : 1;
+        return _buildBlueTtsForBenchmark(resolved, provider, intraOpThreads, interOp);
+    }
 }

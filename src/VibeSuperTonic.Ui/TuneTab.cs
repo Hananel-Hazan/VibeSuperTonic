@@ -1614,6 +1614,8 @@ public sealed class TuneTab : UserControl
     /// the one place that already renders them. A second caller with its own
     /// progress reporting would be a second opinion about the same sweep.</para>
     /// </summary>
+    internal event Action? BenchmarkCompleted;
+
     internal Task RunBenchmarkAsync() => BenchmarkAsync(force: false);
 
     private async Task BenchmarkAsync(bool force)
@@ -1701,6 +1703,7 @@ public sealed class TuneTab : UserControl
                 + (result.Notes.Count > 0 ? " " + string.Join(" ", result.Notes) : "");
 
             await RefreshAsync();
+            BenchmarkCompleted?.Invoke();
         }
         catch (Exception ex)
         {

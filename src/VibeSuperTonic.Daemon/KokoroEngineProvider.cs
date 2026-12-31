@@ -16,6 +16,7 @@ public sealed class KokoroEngineProvider : IEngineProvider
 {
     private readonly KokoroVoiceStore _store;
     private readonly Func<string, string, ISynthesizer> _buildKokoro;
+    private readonly Func<string, string, string, int, int, ISynthesizer>? _buildKokoroForBenchmark;
     private readonly Func<string?, ExecutionDecision>? _resolveExecution;
     private readonly Func<int>? _resolveInterOp;
 
@@ -28,10 +29,12 @@ public sealed class KokoroEngineProvider : IEngineProvider
         KokoroVoiceStore store,
         Func<string, string, ISynthesizer> buildKokoro,
         Func<string?, ExecutionDecision>? resolveExecution = null,
-        Func<int>? resolveInterOp = null)
+        Func<int>? resolveInterOp = null,
+        Func<string, string, string, int, int, ISynthesizer>? buildKokoroForBenchmark = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _buildKokoro = buildKokoro ?? throw new ArgumentNullException(nameof(buildKokoro));
+        _buildKokoroForBenchmark = buildKokoroForBenchmark;
         _resolveExecution = resolveExecution;
         _resolveInterOp = resolveInterOp;
     }
@@ -76,4 +79,19 @@ public sealed class KokoroEngineProvider : IEngineProvider
         _resolveExecution?.Invoke(_store.ResolvePrecision(precision));
 
     public int ResolveInterOpThreads() => _resolveInterOp?.Invoke() ?? 0;
+
+    public bool SupportsBenchmark => _buildKokoroForBenchmark is not null;
+
+    public ISynthesizer CreateForBenchmark(VoiceId voice, string? precision, int intraOpThreads, string provider)
+    {
+        if (_buildKokoroForBenchmark is null)
+            throw new NotSupportedException("Kokoro benchmark backend is not configured.");
+        if (_store.VoicePath(voice.Bare) is null)
+            throw new InvalidOperationException($"Kokoro voice '{voice.Bare}' is not installed.");
+        var resolved = _store.ResolveModel(precision)
+            ?? throw new InvalidOperationException(
+                $"No Kokoro ONNX model is installed under '{_store.Root}'.");
+        int interOp = _resolveInterOp?.Invoke() is > 0 and var v ? v : 1;
+        return _buildKokoroForBenchmark(resolved.ModelPath, resolved.Precision, provider, intraOpThreads, interOp);
+    }
 }

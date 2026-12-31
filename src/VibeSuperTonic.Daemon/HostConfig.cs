@@ -1373,6 +1373,191 @@ public sealed class HostConfig
     public string BenchmarkVoice => BenchmarkVoiceFor(null);
 
     /// <summary>
+    /// Concrete engine, voice, precision, options, and sample text for a Linux machine
+    /// benchmark sweep across any installed engine (Supertonic, BlueTTS, Kokoro, Phonon, Piper).
+    /// </summary>
+    public sealed record BenchmarkTarget(
+        VoiceEngine Engine,
+        string VoiceId,
+        string BareVoice,
+        string Precision,
+        int TotalStep,
+        string Language,
+        SynthesisOptions Options,
+        string SampleText);
+
+    /// <summary>
+    /// Resolve which installed engine and voice should be benchmarked (or checked for
+    /// benchmark staleness). Uses <paramref name="voiceOverride"/> when explicitly supplied
+    /// (returning null if that explicit voice is not installed), otherwise uses the active
+    /// configured voice when its engine is installed, falling back to the first installed
+    /// engine so installs that removed Supertonic can still measure their active engines.
+    /// </summary>
+    public BenchmarkTarget? ResolveBenchmarkTarget(string? voiceOverride = null, string? languageOverride = null)
+    {
+        var state = _state;
+        bool hasExplicit = !string.IsNullOrWhiteSpace(voiceOverride);
+        string candidate = hasExplicit ? voiceOverride!.Trim() : ConfiguredVoiceOf(state.Settings);
+        VoiceEngine candidateEngine = ResolveEngine(state, candidate);
+        string candidateBare = VoiceId.Parse(candidate).Bare;
+
+        (VoiceEngine Engine, string QualifiedVoice, string BareVoice)? resolved =
+            TryResolveInstalledBenchmarkVoice(candidateEngine, candidate, candidateBare);
+
+        if (resolved is null)
+        {
+            if (hasExplicit) return null;
+            resolved = FindFirstInstalledBenchmarkVoice(state);
+            if (resolved is null) return null;
+        }
+
+        var (engine, qualifiedVoice, bareVoice) = resolved.Value;
+        string requestedPrecision = PrecisionFor(qualifiedVoice);
+        string effectivePrecision = engine switch
+        {
+            VoiceEngine.Kokoro => KokoroVoices.ResolvePrecision(requestedPrecision),
+            VoiceEngine.Phonon => PhononVoices.ResolveEffectivePrecision(requestedPrecision) ?? requestedPrecision,
+            VoiceEngine.BlueTts => BlueTtsVoices.ResolveEffectivePrecision(requestedPrecision) ?? requestedPrecision,
+            _ => EngineCapabilities.For(engine).ResolvePrecision(requestedPrecision),
+        };
+
+        var scoped = SettingsFor(state, qualifiedVoice);
+        string effectiveLang = !string.IsNullOrWhiteSpace(languageOverride)
+            ? languageOverride.Trim()
+            : LanguageForVoice(state, qualifiedVoice, scoped);
+
+        var plan = Utterance(state, qualifiedVoice, effectiveLang, rateScale: 1.0);
+        int totalStep = TotalStepFor(qualifiedVoice);
+
+        string sampleLang = engine switch
+        {
+            VoiceEngine.Piper => PiperVoices.Config(bareVoice)?.IsPhonikud == true
+                ? "he"
+                : effectiveLang,
+            VoiceEngine.Kokoro => KokoroLanguageForVoice(bareVoice),
+            VoiceEngine.Phonon => "en",
+            VoiceEngine.BlueTts => plan.Synthesis is BlueTtsOptions bOpt ? bOpt.Language : effectiveLang,
+            _ => plan.Synthesis is SupertonicOptions sOpt ? sOpt.Language : effectiveLang,
+        };
+
+        string sampleText = BenchmarkSweep.SampleTextForLanguage(sampleLang);
+        return new BenchmarkTarget(
+            engine,
+            qualifiedVoice,
+            bareVoice,
+            effectivePrecision,
+            totalStep,
+            sampleLang,
+            plan.Synthesis,
+            sampleText);
+    }
+
+    /// <summary>
+    /// Resolve an installed representative voice id for <paramref name="engine"/> (preferring
+    /// the configured/override voice when it belongs to <paramref name="engine"/>), for
+    /// engine-specific benchmark fingerprinting and profile lookup.
+    /// </summary>
+    public string ResolveVoiceForEngine(VoiceEngine engine, string? voiceOverride = null)
+    {
+        var state = _state;
+        string candidate = string.IsNullOrWhiteSpace(voiceOverride) ? ConfiguredVoiceOf(state.Settings) : voiceOverride.Trim();
+        if (ResolveEngine(state, candidate) == engine)
+            return candidate;
+
+        return engine switch
+        {
+            VoiceEngine.Supertonic => BenchmarkVoiceFor(voiceOverride),
+            VoiceEngine.Piper when PiperVoices.Voices.Count > 0 => VoiceId.ForPiper(PiperVoices.Voices[0]).ToString(),
+            VoiceEngine.Kokoro when KokoroVoices.Voices.Count > 0 => VoiceId.ForKokoro(KokoroVoices.Voices[0]).ToString(),
+            VoiceEngine.Phonon when PhononVoices.Voices.Count > 0 => VoiceId.ForPhonon(PhononVoices.Voices[0]).ToString(),
+            VoiceEngine.BlueTts when BlueTtsVoices.Voices.Count > 0 => VoiceId.ForBlueTts(BlueTtsVoices.Voices[0]).ToString(),
+            _ => candidate,
+        };
+    }
+
+    private (VoiceEngine Engine, string QualifiedVoice, string BareVoice)? TryResolveInstalledBenchmarkVoice(
+        VoiceEngine engine, string rawVoice, string bareVoice)
+    {
+        switch (engine)
+        {
+            case VoiceEngine.Supertonic:
+            {
+                if (!Directory.Exists(Path.Combine(ModelsRoot, "onnx"))) return null;
+                var styles = SupertonicVoiceStore.InstalledStyles(ModelsRoot);
+                if (styles.Count == 0)
+                {
+                    // Legacy test fixtures may put onnx/ without voice_styles/ or with bare M1.
+                    string style = string.IsNullOrWhiteSpace(bareVoice) ? "M1" : bareVoice;
+                    return (VoiceEngine.Supertonic, new VoiceId(VoiceEngine.Supertonic, style).ToString(), style);
+                }
+                string chosen = styles.FirstOrDefault(s => string.Equals(s, bareVoice, StringComparison.OrdinalIgnoreCase))
+                    ?? styles[0];
+                return (VoiceEngine.Supertonic, new VoiceId(VoiceEngine.Supertonic, chosen).ToString(), chosen);
+            }
+            case VoiceEngine.Piper:
+            {
+                if (string.IsNullOrWhiteSpace(bareVoice) || PiperVoices.ModelPath(bareVoice) is null) return null;
+                return (VoiceEngine.Piper, rawVoice.Contains(':') ? rawVoice : VoiceId.ForPiper(bareVoice).ToString(), bareVoice);
+            }
+            case VoiceEngine.Kokoro:
+            {
+                if (string.IsNullOrWhiteSpace(bareVoice) || KokoroVoices.VoicePath(bareVoice) is null) return null;
+                if (KokoroVoices.ResolveModel(PrecisionFor(rawVoice)) is null) return null;
+                return (VoiceEngine.Kokoro, VoiceId.ForKokoro(bareVoice).ToString(), bareVoice);
+            }
+            case VoiceEngine.Phonon:
+            {
+                if (string.IsNullOrWhiteSpace(bareVoice) || !PhononVoices.HasVoice(bareVoice)) return null;
+                if (PhononVoices.ResolveModelPaths(PrecisionFor(rawVoice)) is null) return null;
+                return (VoiceEngine.Phonon, VoiceId.ForPhonon(bareVoice).ToString(), bareVoice);
+            }
+            case VoiceEngine.BlueTts:
+            {
+                if (string.IsNullOrWhiteSpace(bareVoice) || !BlueTtsVoices.HasVoice(bareVoice)) return null;
+                if (BlueTtsVoices.ResolveEffectivePrecision(PrecisionFor(rawVoice)) is null) return null;
+                return (VoiceEngine.BlueTts, VoiceId.ForBlueTts(bareVoice).ToString(), bareVoice);
+            }
+            default:
+                return null;
+        }
+    }
+
+    private (VoiceEngine Engine, string QualifiedVoice, string BareVoice)? FindFirstInstalledBenchmarkVoice(ConfigState state)
+    {
+        if (BlueTtsVoices.Voices.Count > 0)
+        {
+            string v = BlueTtsVoices.Voices[0];
+            var found = TryResolveInstalledBenchmarkVoice(VoiceEngine.BlueTts, VoiceId.ForBlueTts(v).ToString(), v);
+            if (found is not null) return found;
+        }
+        if (KokoroVoices.Voices.Count > 0)
+        {
+            string v = KokoroVoices.Voices[0];
+            var found = TryResolveInstalledBenchmarkVoice(VoiceEngine.Kokoro, VoiceId.ForKokoro(v).ToString(), v);
+            if (found is not null) return found;
+        }
+        if (PhononVoices.Voices.Count > 0)
+        {
+            string v = PhononVoices.Voices[0];
+            var found = TryResolveInstalledBenchmarkVoice(VoiceEngine.Phonon, VoiceId.ForPhonon(v).ToString(), v);
+            if (found is not null) return found;
+        }
+        if (PiperVoices.Voices.Count > 0)
+        {
+            string v = PiperVoices.Voices[0];
+            var found = TryResolveInstalledBenchmarkVoice(VoiceEngine.Piper, VoiceId.ForPiper(v).ToString(), v);
+            if (found is not null) return found;
+        }
+        if (Directory.Exists(Path.Combine(ModelsRoot, "onnx")))
+        {
+            string def = string.IsNullOrWhiteSpace(state.Settings.DefaultVoice) ? "M1" : state.Settings.DefaultVoice.Trim();
+            string bare = VoiceId.Parse(def).Bare;
+            return TryResolveInstalledBenchmarkVoice(VoiceEngine.Supertonic, new VoiceId(VoiceEngine.Supertonic, bare).ToString(), bare);
+        }
+        return null;
+    }
+
+    /// <summary>
     /// The Supertonic half of <see cref="Utterance"/>, kept separate because the
     /// benchmark sweep wants exactly this and has no use for a stretch factor.
     ///

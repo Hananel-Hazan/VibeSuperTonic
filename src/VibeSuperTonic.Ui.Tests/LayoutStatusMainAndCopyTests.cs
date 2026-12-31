@@ -333,4 +333,120 @@ public sealed class LayoutStatusMainAndCopyTests
 
         window.Close();
     }
+
+    [AvaloniaFact]
+    public void InstallBanner_FormatBenchmarkStaleReason_never_doubles_subject_for_any_staleness_reason()
+    {
+        var baseMachine = new VibeSuperTonic.Core.Synthesis.BenchmarkMachine(
+            "m-1", "CPU", 16, "fp-a", 8, "supertonic:M1", "en", "ac", 1.0, "supertonic", "fp32");
+        var baseProfile = new VibeSuperTonic.Core.Synthesis.BenchmarkProfile(
+            4, "cpu", "2026-09-01T00:00:00Z", baseMachine, [], [], 3.0);
+
+        var allReasons = new List<string>();
+        allReasons.AddRange((baseProfile with { Machine = null! }).StalenessAgainst(baseMachine));
+        allReasons.AddRange(baseProfile.StalenessAgainst(baseMachine with { MachineId = "m-2" }));
+        allReasons.AddRange(baseProfile.StalenessAgainst(baseMachine with { LogicalProcessors = 20 }));
+        allReasons.AddRange(baseProfile.StalenessAgainst(baseMachine with { ModelSet = "fp-b" }));
+        allReasons.AddRange(baseProfile.StalenessAgainst(baseMachine with { TotalStep = 6 }));
+        allReasons.AddRange(baseProfile.StalenessAgainst(baseMachine with { Engine = "bluetts" }));
+        allReasons.AddRange(baseProfile.StalenessAgainst(baseMachine with { Precision = "int8" }));
+
+        Assert.True(allReasons.Count >= 6);
+
+        var banner = new InstallBanner();
+        using var scope = TestHelpers.HostInWindow(banner);
+        banner.Show(new VibeSuperTonic.Core.Install.InstallCheck([], allReasons, []));
+
+        string rendered = string.Join("\n", TestHelpers.Descendants<TextBlock>(banner).Select(t => t.Text ?? ""));
+        Assert.DoesNotContain("the benchmark was the ", rendered, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("the benchmark was stored ", rendered, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("the model set has changed since it was measured", rendered);
+        Assert.Contains("the benchmark was measured on a different machine", rendered);
+    }
+
+    [AvaloniaFact]
+    public async Task StatusTab_renders_human_readable_benchmark_summary_never_raw_record()
+    {
+        var summary = new BenchmarkSummary(
+            "2026-12-30T14:22:00Z", 4, "cuda", Applied: false,
+            Staleness: ["the model set has changed since it was measured"]);
+        var configWithBench = TestHelpers.MakeConfig("/tmp", "cuda", 4, "benchmark 2026-12-30") with
+        {
+            Benchmark = summary,
+        };
+
+        var client = TestHelpers.CreateFakeClient(req => req.Verb switch
+        {
+            RequestVerb.Status => new Response { Ok = true, Status = TestHelpers.MakeStatus() },
+            RequestVerb.Config => new Response { Ok = true, Config = configWithBench },
+            RequestVerb.Voices => new Response
+            {
+                Ok = true,
+                Voices = new VoicesPayload(
+                    [TestHelpers.MakeVoice("bluetts:adam", "bluetts", "Adam", isDefault: true, language: "en", sampleRate: 24000)],
+                    [], "/tmp", null, null),
+            },
+            _ => new Response { Ok = true },
+        });
+
+        var reader = new ReaderTab(client);
+        var tab = new StatusTab(client, reader);
+        using var window = TestHelpers.HostInWindow(tab);
+        await TestHelpers.FlushAsync();
+
+        var body = TestHelpers.GetPrivateField<TextBlock>(tab, "_body");
+        Assert.Contains("2026-12-30", body.Text);
+        Assert.Contains("cuda", body.Text);
+        Assert.Contains("4 threads", body.Text);
+        Assert.Contains("the model set has changed since it was measured", body.Text);
+        Assert.DoesNotContain("BenchmarkSummary {", body.Text);
+        Assert.DoesNotContain("System.String[]", body.Text);
+    }
+
+    [AvaloniaFact]
+    public async Task MainWindow_hides_InstallBanner_when_TuneTab_BenchmarkCompleted_fires()
+    {
+        using var dir = new TempDirectory();
+        string modelsRoot = Path.Combine(dir.Path, "models");
+        Directory.CreateDirectory(Path.Combine(modelsRoot, "bluetts", "voices"));
+        File.WriteAllText(Path.Combine(modelsRoot, "bluetts", "voices", "adam.json"), "{}");
+
+        bool cleared = false;
+        var client = TestHelpers.CreateFakeClient(req => req.Verb switch
+        {
+            RequestVerb.Config => new Response
+            {
+                Ok = true,
+                Config = TestHelpers.MakeConfig(dir.Path) with
+                {
+                    ModelsRoot = modelsRoot,
+                    Install = cleared
+                        ? VibeSuperTonic.Core.Install.InstallCheck.Unchanged
+                        : new VibeSuperTonic.Core.Install.InstallCheck(
+                            [], ["the model set has changed since it was measured"], []),
+                },
+            },
+            _ => new Response { Ok = true },
+        });
+
+        var window = new MainWindow(client);
+        window.Show();
+        client.RaiseConnectedChanged(true);
+        client.RaiseSnapshotted(TestHelpers.MakeStatus(voice: "bluetts:adam"));
+        await TestHelpers.FlushAsync();
+
+        var banner = TestHelpers.GetPrivateField<InstallBanner>(window, "_banner");
+        Assert.True(banner.IsVisible);
+
+        cleared = true;
+        var tune = TestHelpers.GetPrivateField<TuneTab>(window, "_tune");
+        var evtField = typeof(TuneTab).GetField("BenchmarkCompleted",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        Assert.NotNull(evtField);
+        ((Action?)evtField!.GetValue(tune))?.Invoke();
+        await TestHelpers.FlushAsync();
+
+        Assert.False(banner.IsVisible);
+        window.Close();
+    }
 }

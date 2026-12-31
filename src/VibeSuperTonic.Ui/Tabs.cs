@@ -98,7 +98,7 @@ public sealed class StatusTab : UserControl
         }
 
         string benchmark = c.Benchmark is { } b
-            ? $"{b}"
+            ? FormatBenchmarkSummary(b)
             : "never measured on this machine — run `vst-ctl benchmark`";
 
         // The reason travels with the number. "cpu, 2 threads (benchmark
@@ -151,6 +151,18 @@ public sealed class StatusTab : UserControl
         return desc.SupportsPerUtteranceLanguage
             ? $" / {s.Language}   ({engLabel}{prec})"
             : $"   ({engLabel}{prec})";
+    }
+
+    internal static string FormatBenchmarkSummary(BenchmarkSummary b)
+    {
+        string date = b.MeasuredUtc.Length >= 10 ? b.MeasuredUtc[..10] : b.MeasuredUtc;
+        string threads = StatusFormat.FormatThreads(b.Threads);
+        string status = b.Applied
+            ? "applied"
+            : b.Staleness is { Count: > 0 }
+                ? $"not applied: {string.Join("; ", b.Staleness)}"
+                : "not applied";
+        return $"{date} — {b.Provider}, {threads} ({status})";
     }
 
     /// <summary>

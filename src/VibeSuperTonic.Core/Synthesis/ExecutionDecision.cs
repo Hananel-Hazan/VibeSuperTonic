@@ -289,7 +289,7 @@ public sealed record ExecutionDecision(int Threads, string Provider, string Reas
     /// unrelated one. Null when the sweep has nothing to say about this provider,
     /// and the percentage is then the honest answer.</para>
     /// </summary>
-    private static int? ThreadsFor(BenchmarkProfile stored, string provider, int processorCount)
+    internal static int? ThreadsFor(BenchmarkProfile stored, string provider, int processorCount)
     {
         if (stored.Provider == provider) return stored.Threads;
         if (stored.Table is null || stored.Table.Count == 0) return null;

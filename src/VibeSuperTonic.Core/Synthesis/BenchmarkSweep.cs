@@ -35,6 +35,23 @@ public static class BenchmarkSweep
     public const string SampleText =
         "This machine is measuring itself. The middle of three runs is the number that counts.";
 
+    /// <summary>
+    /// Choose a natural ~3-5 second sample sentence for <paramref name="languageCode"/>.
+    /// Non-Latin phonemizers (Hebrew, Arabic, CJK, Cyrillic, Hindi) skip ASCII English letters,
+    /// so sweeps for voices in those languages must feed native-script text to produce real audio.
+    /// </summary>
+    public static string SampleTextForLanguage(string? languageCode)
+    {
+        string? primary = VoiceSampleText.NormalizePrimary(languageCode);
+        if (primary is "he" or "iw" or "yi" or "ar" or "ru" or "uk" or "zh" or "cmn" or "ja" or "ko" or "hi")
+        {
+            string s1 = VoiceSampleText.ForLanguage(primary, tuneTest: false);
+            string s2 = VoiceSampleText.ForLanguage(primary, tuneTest: true);
+            return $"{s1} {s2}";
+        }
+        return SampleText;
+    }
+
     /// <summary>Timed runs per configuration. Median of three, so one hiccup cannot carry a row.</summary>
     public const int RunsPerCandidate = 3;
 
@@ -124,12 +141,14 @@ public static class BenchmarkSweep
         IReadOnlyList<int>? candidates = null,
         Action<BenchmarkProgress>? onProgress = null,
         IReadOnlyList<string>? gpuProviders = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? sampleText = null)
     {
         ArgumentNullException.ThrowIfNull(machine);
         ArgumentNullException.ThrowIfNull(synthesizerFor);
         ArgumentNullException.ThrowIfNull(options);
 
+        string text = string.IsNullOrWhiteSpace(sampleText) ? SampleText : sampleText;
         candidates ??= Candidates(machine.LogicalProcessors);
         gpuProviders ??= [];
 
@@ -142,7 +161,7 @@ public static class BenchmarkSweep
             cancellationToken.ThrowIfCancellationRequested();
 
             var (row, seconds) = Measure(
-                candidates[i], ExecutionProviders.Cpu, synthesizerFor, options, cancellationToken);
+                candidates[i], ExecutionProviders.Cpu, synthesizerFor, options, text, cancellationToken);
             rows.Add(row);
             if (seconds > 0) sampleSeconds = seconds;
 
@@ -161,7 +180,7 @@ public static class BenchmarkSweep
             cancellationToken.ThrowIfCancellationRequested();
 
             var (row, seconds) = Measure(
-                gpuThreads, gpuProviders[i], synthesizerFor, options, cancellationToken);
+                gpuThreads, gpuProviders[i], synthesizerFor, options, text, cancellationToken);
             rows.Add(row);
             if (seconds > 0) sampleSeconds = seconds;
 
@@ -271,7 +290,7 @@ public static class BenchmarkSweep
 
     private static (BenchmarkRow Row, double SampleSeconds) Measure(
         int threads, string provider, Func<int, string, ISynthesizer> synthesizerFor,
-        SynthesisOptions options, CancellationToken cancellationToken)
+        SynthesisOptions options, string sampleText, CancellationToken cancellationToken)
     {
         string count = threads == CpuBudget.Auto ? "auto" : threads.ToString();
         string label = provider == ExecutionProviders.Cpu ? count : $"{provider} ({count})";
@@ -285,7 +304,7 @@ public static class BenchmarkSweep
             // reach steady state, neither of which the user pays per utterance on
             // a daemon that stays warm — so timing them would measure a cost the
             // product does not have.
-            synth.Synthesize(SampleText, options, cancellationToken);
+            synth.Synthesize(sampleText, options, cancellationToken);
 
             int sampleRate = synth.SampleRate;
             var walls = new double[RunsPerCandidate];
@@ -299,7 +318,7 @@ public static class BenchmarkSweep
                 TimeSpan cpuBefore = ProcessCpuTime();
                 long start = Stopwatch.GetTimestamp();
 
-                short[] pcm = synth.Synthesize(SampleText, options, cancellationToken);
+                short[] pcm = synth.Synthesize(sampleText, options, cancellationToken);
 
                 walls[run] = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
                 cpuSeconds[run] = (ProcessCpuTime() - cpuBefore).TotalSeconds;

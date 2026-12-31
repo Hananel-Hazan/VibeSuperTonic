@@ -700,9 +700,19 @@ static void PrintTable(BenchmarkPayload result)
 {
     var profile = result.Profile;
 
+    bool showSteps = string.IsNullOrEmpty(profile.Machine.Engine)
+        || (EngineCapabilities.TryParseEngine(profile.Machine.Engine, out var benchEngine)
+            && EngineCapabilities.For(benchEngine).SupportsDiffusionSteps);
+    string enginePart = !string.IsNullOrEmpty(profile.Machine.Engine)
+        ? !string.IsNullOrEmpty(profile.Machine.Precision)
+            ? $" · {profile.Machine.Engine} ({profile.Machine.Precision})"
+            : $" · {profile.Machine.Engine}"
+        : "";
+    string stepsPart = showSteps ? $" · TotalStep {profile.Machine.TotalStep}" : "";
+
     Console.Error.WriteLine();
-    Console.Error.WriteLine($"  {profile.Machine.Cpu} · {profile.Machine.LogicalProcessors} logical processors · " +
-                            $"TotalStep {profile.Machine.TotalStep} · {profile.Machine.PowerState}");
+    Console.Error.WriteLine($"  {profile.Machine.Cpu} · {profile.Machine.LogicalProcessors} logical processors" +
+                            $"{enginePart}{stepsPart} · {profile.Machine.PowerState}");
     Console.Error.WriteLine();
     Console.Error.WriteLine("  threads   median      RTF   cores   core-s");
 

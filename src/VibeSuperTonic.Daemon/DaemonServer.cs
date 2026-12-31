@@ -1528,32 +1528,72 @@ public sealed partial class DaemonServer : IDisposable
                     .ToList()
                 : configNotes;
 
-        // The benchmark measured Supertonic, and it still governs the Supertonic
-        // session correctly — so this is a note rather than a staleness reason.
-        // What it is about is the OTHER session: Program builds a Piper session
-        // with the thread count this decision produced, and the two engines do
-        // not share a cost curve. P2 measured CUDA taking the Piper `high` tier
-        // 399 -> 116 ms and the `medium` tier only 72 -> 61, against a whole
-        // Supertonic pipeline; a count that is right for one is an extrapolation
-        // for the other. Saying so beats a number that looks measured and is not.
         var supertonicExec = Execution;
         var exec = ExecutionFor(activeEngine, activePrecision) ?? supertonicExec;
-        var machineNow = MachineFacts.Current(
-            _config.ModelsRoot, benchmarkTotalStep, benchmarkVoice, effectiveLanguage,
-            engine: EngineCapabilities.Supertonic.Key,
-            precision: EngineCapabilities.Supertonic.DefaultPrecision);
-        var storedProfile = BenchmarkStore.LoadFor(LinuxDataPaths.BenchmarkFile(_config.DataDir), machineNow);
-
-        if (!string.Equals(activeEngine, EngineCapabilities.Supertonic.Key, StringComparison.Ordinal)
-            && storedProfile is { } measured
-            && !string.Equals(measured.Machine.Engine, activeEngine, StringComparison.Ordinal))
+        HostConfig.BenchmarkTarget? activeTarget;
+        lock (_configGate)
         {
-            notes = notes.Append(
-                $"the stored benchmark was measured on {(measured.Machine.Engine is { Length: > 0 } e ? e : "supertonic")} " +
-                $"and this daemon is speaking through {activeEngine}. It applies to Supertonic sessions; " +
-                $"{EngineCapabilities.For(activeEngine).DisplayName} uses its own execution policy ({exec.Describe()}).")
-                .ToList();
+            activeTarget = _engines is not null
+                ? _config.ResolveBenchmarkTarget(NonBlank(_options.VoiceOverride), NonBlank(_options.LanguageOverride))
+                : null;
         }
+
+        string benchmarkPath = LinuxDataPaths.BenchmarkFile(_config.DataDir);
+        var rawBenchmark = BenchmarkStore.Load(benchmarkPath);
+        BenchmarkMachine? machineNow;
+        BenchmarkProfile? storedProfile;
+        ExecutionDecision snapshotExec;
+        if (activeTarget is not null)
+        {
+            string targetEngineKey = EngineCapabilities.KeyFor(activeTarget.Engine);
+            snapshotExec = ExecutionFor(targetEngineKey, activeTarget.Precision) ?? exec;
+            machineNow = MachineFacts.Current(
+                _config.ModelsRoot, activeTarget.TotalStep, activeTarget.VoiceId, activeTarget.Language,
+                engine: targetEngineKey,
+                precision: activeTarget.Precision);
+            storedProfile = BenchmarkStore.SelectFor(rawBenchmark, machineNow);
+        }
+        else if (_engines is null)
+        {
+            snapshotExec = supertonicExec;
+            machineNow = MachineFacts.Current(
+                _config.ModelsRoot, benchmarkTotalStep, benchmarkVoice, effectiveLanguage,
+                engine: EngineCapabilities.Supertonic.Key,
+                precision: EngineCapabilities.Supertonic.DefaultPrecision);
+            storedProfile = BenchmarkStore.SelectFor(rawBenchmark, machineNow);
+        }
+        else
+        {
+            snapshotExec = exec;
+            machineNow = null;
+            storedProfile = null;
+        }
+
+        if (storedProfile is null && rawBenchmark is { Machine: not null })
+        {
+            string otherEngine = rawBenchmark.Machine.Engine is { Length: > 0 } e
+                ? e
+                : EngineCapabilities.Supertonic.Key;
+            if (!string.Equals(otherEngine, activeEngine, StringComparison.Ordinal))
+            {
+                notes = notes.Append(
+                    $"the stored benchmark was measured on {otherEngine} and this daemon is speaking through {activeEngine}. " +
+                    $"Run a measurement to tune {EngineCapabilities.For(activeEngine).DisplayName} directly; " +
+                    $"until then it uses {exec.Describe()}.")
+                    .ToList();
+            }
+        }
+
+        // Recompute BenchmarkStale live so the install banner disappears immediately
+        // after the user re-measures (instead of holding a stale startup snapshot).
+        var liveInstallCheck = _installCheck is null
+            ? null
+            : _installCheck with
+            {
+                BenchmarkStale = storedProfile is not null && machineNow is not null
+                    ? storedProfile.StalenessAgainst(machineNow)
+                    : Array.Empty<string>(),
+            };
 
         if (LinuxDataPaths.PortableHome is { } portable)
             notes = notes.Append(
@@ -1584,9 +1624,9 @@ public sealed partial class DaemonServer : IDisposable
         exec.Provider,
         exec.Threads,
         exec.Reason,
-        BenchmarkSnapshot(storedProfile, supertonicExec, benchmarkVoice, benchmarkTotalStep, effectiveLanguage),
+        machineNow is not null ? BenchmarkSnapshot(storedProfile, snapshotExec, machineNow) : null,
         LinuxDataPaths.StoreRoot,
-        _installCheck,
+        liveInstallCheck,
         File.Exists(SteppedAsidePath() ?? ""));
     }
 
@@ -1602,17 +1642,10 @@ public sealed partial class DaemonServer : IDisposable
     /// The stored profile as reported, re-tested against the machine as it is
     /// now rather than as it was at startup.
     /// </summary>
-    private BenchmarkSummary? BenchmarkSnapshot(
-        BenchmarkProfile? stored, ExecutionDecision exec,
-        string benchmarkVoice, int totalStep, string effectiveLanguage)
+    private static BenchmarkSummary? BenchmarkSnapshot(
+        BenchmarkProfile? stored, ExecutionDecision exec, BenchmarkMachine now)
     {
         if (stored is null) return null;
-
-        // THE VOICE THE SWEEP MEASURES, not the one that is speaking.
-        var now = MachineFacts.Current(
-            _config.ModelsRoot, totalStep, benchmarkVoice, effectiveLanguage,
-            engine: EngineCapabilities.Supertonic.Key,
-            precision: EngineCapabilities.Supertonic.DefaultPrecision);
 
         var staleness = stored.StalenessAgainst(now);
 
@@ -1647,7 +1680,7 @@ public sealed partial class DaemonServer : IDisposable
     /// </summary>
     private async Task BenchmarkAsync(StreamWriter writer, Request request, CancellationToken token)
     {
-        if (_synthesizerFor is null)
+        if (_synthesizerFor is null && _engines is null)
         {
             await WriteAsync(writer, Response.Fail("this daemon was built without a benchmark backend"));
             return;
@@ -1665,20 +1698,42 @@ public sealed partial class DaemonServer : IDisposable
         {
             RefreshConfig(force: false);
 
-            bool hasSupertonicOnnx = Directory.Exists(Path.Combine(_config.ModelsRoot, "onnx"));
-            if (!hasSupertonicOnnx && !_config.HasAnyInstalledEngine())
+            string? requestedVoice = NonBlank(request.Voice) ?? NonBlank(_options.VoiceOverride);
+            string? requestedLang = NonBlank(request.Language) ?? NonBlank(_options.LanguageOverride);
+            HostConfig.BenchmarkTarget? target;
+            bool hasAnyEngine;
+            lock (_configGate)
             {
-                await WriteAsync(writer, Response.Fail(
-                    $"no models under {_config.ModelsRoot} — nothing to measure. " +
-                    "Download a voice or model set first."));
+                hasAnyEngine = _config.HasAnyInstalledEngine();
+                target = _config.ResolveBenchmarkTarget(requestedVoice, requestedLang);
+            }
+
+            if (target is null)
+            {
+                string refusal = !hasAnyEngine
+                    ? $"no models under {_config.ModelsRoot} — nothing to measure. Download a voice or model set first."
+                    : !string.IsNullOrWhiteSpace(request.Voice)
+                        ? $"voice '{request.Voice}' is not installed — install it first or omit --voice to measure the active engine."
+                        : $"no installed voice found under {_config.ModelsRoot} to measure.";
+                await WriteAsync(writer, Response.Fail(refusal));
                 return;
             }
 
-            if (!hasSupertonicOnnx)
+            Func<int, string, ISynthesizer>? factory = null;
+            if (_engines is not null && _engines.SupportsBenchmark(target.Engine))
+            {
+                var parsedTargetVoice = VoiceId.Parse(target.VoiceId);
+                factory = (threads, prov) => _engines.CreateForBenchmark(parsedTargetVoice, target.Precision, threads, prov);
+            }
+            else if (target.Engine == VoiceEngine.Supertonic && _synthesizerFor is not null)
+            {
+                factory = _synthesizerFor;
+            }
+
+            if (factory is null)
             {
                 await WriteAsync(writer, Response.Fail(
-                    $"no Supertonic onnx/ under {_config.ModelsRoot} — CPU thread sweep currently measures Supertonic. " +
-                    "Installed Piper/other engines run with your configured CPU thread settings."));
+                    $"this daemon was built without a benchmark backend for {EngineCapabilities.For(target.Engine).DisplayName}"));
                 return;
             }
 
@@ -1710,30 +1765,19 @@ public sealed partial class DaemonServer : IDisposable
             else if (load < 0)
                 notes.Add("could not read /proc/stat, so the machine's load before the sweep is unknown.");
 
-            // Both from the SAME voice, and a Supertonic one. Reading the
-            // effective voice here asked for a Supertonic style named after a
-            // Piper voice — "Voice style not found for 'en_US-hfc_male-medium'",
-            // every row, on every sweep the reporting user ran.
-            string benchmarkVoice;
-            string effectiveLanguage;
-            int totalStep;
-            SynthesisOptions options;
-            lock (_configGate)
-            {
-                string effectiveVoice = EffectiveVoice;
-                effectiveLanguage = EffectiveLanguage;
-                benchmarkVoice = _config.BenchmarkVoiceFor(effectiveVoice);
-                totalStep = _config.TotalStepFor(benchmarkVoice);
-                options = _config.Synthesis(benchmarkVoice, effectiveLanguage);
-            }
+            string targetEngineKey = EngineCapabilities.KeyFor(target.Engine);
             var machine = MachineFacts.Current(
-                _config.ModelsRoot, totalStep,
-                benchmarkVoice, effectiveLanguage, Math.Max(load, 0),
-                engine: EngineCapabilities.Supertonic.Key,
-                precision: EngineCapabilities.Supertonic.DefaultPrecision);
+                _config.ModelsRoot, target.TotalStep,
+                target.VoiceId, target.Language, Math.Max(load, 0),
+                engine: targetEngineKey,
+                precision: target.Precision);
+            IReadOnlyList<string> eligibleGpuProviders = (_switch?.SweepableGpuProviders ?? [])
+                .Where(p => EngineExecutionPolicy.IsGpuEligible(target.Engine, target.Precision, p))
+                .ToList();
             var writeLock = new object();
 
-            Log($"benchmark: sweeping {BenchmarkSweep.Candidates(machine.LogicalProcessors).Count} " +
+            Log($"benchmark: sweeping {targetEngineKey} ({target.VoiceId}, {target.Precision}) — " +
+                $"{BenchmarkSweep.Candidates(machine.LogicalProcessors).Count} CPU + {eligibleGpuProviders.Count} GPU " +
                 $"configurations on {machine.LogicalProcessors} logical processors");
 
             // Off the connection's thread: the sweep is tens of seconds of
@@ -1741,10 +1785,10 @@ public sealed partial class DaemonServer : IDisposable
             // occupy a thread-pool thread for the duration.
             var profile = await Task.Run(() => BenchmarkSweep.Run(
                 machine,
-                _synthesizerFor,
-                options,
+                factory,
+                target.Options,
                 candidates: null,
-                gpuProviders: _switch?.SweepableGpuProviders,
+                gpuProviders: eligibleGpuProviders,
                 onProgress: p =>
                 {
                     // Nothing else writes to this connection — it is not a
@@ -1755,7 +1799,10 @@ public sealed partial class DaemonServer : IDisposable
                         writer.WriteLine(Protocol.Encode(new Response { Ok = true, Progress = p }));
                     }
                 },
-                cancellationToken: token), token);
+                cancellationToken: token,
+                sampleText: target.SampleText), token);
+
+            notes.Insert(0, $"measured {EngineCapabilities.For(target.Engine).DisplayName} ({target.VoiceId}, {target.Precision}).");
 
             foreach (var failed in profile.Table.Where(r => r.Failed))
                 notes.Add($"{failed.Label} threads could not be measured: {failed.Error}");
@@ -1767,29 +1814,31 @@ public sealed partial class DaemonServer : IDisposable
                           "The measurement above is still correct; it just will not survive a restart.");
 
             // Applied here rather than at the next start. The session has been
-            // idle since the guard above, and the switch rebuilds when the answer
-            // changes — so a sweep the user waited a minute for is in force by the
-            // time it prints, which is what everybody assumed it already did.
-            //
-            // It can still legitimately NOT be in force: the profile may have
-            // picked the GPU on a machine that has since been unplugged. Reporting
-            // the decision rather than the profile is what tells those apart.
-            bool rebuilt;
-            lock (_utteranceGate) rebuilt = _switch?.ReevaluateWhenIdle() ?? false;
+            // idle since the guard above, and both the Supertonic switch and
+            // EngineRegistry's resident slots retire/rebuild when the answer changes.
+            bool rebuilt = false;
+            lock (_utteranceGate)
+            {
+                if (target.Engine == VoiceEngine.Supertonic)
+                    rebuilt = _switch?.ReevaluateWhenIdle() ?? false;
+                if (_engines?.RetireStaleSlotsWhenIdle() == true)
+                    rebuilt = true;
+            }
 
+            var afterExec = ExecutionFor(targetEngineKey, target.Precision) ?? Execution;
             bool appliesNow =
-                profile.Threads == Execution.Threads &&
-                string.Equals(profile.Provider, Execution.Provider, StringComparison.Ordinal);
+                profile.Threads == afterExec.Threads &&
+                string.Equals(profile.Provider, afterExec.Provider, StringComparison.Ordinal);
 
             if (appliesNow && rebuilt)
                 notes.Add("applied now: the daemon rebuilt its session on this profile, " +
                           "so the next press uses it. No restart needed.");
             else if (!appliesNow)
                 notes.Add(
-                    $"the daemon is running {Execution.Describe()} rather than what this sweep picked. " +
+                    $"the daemon is running {afterExec.Describe()} rather than what this sweep picked. " +
                     "That is the settings and the power lead having their say — see `vst-ctl config`.");
 
-            Log($"benchmark: picked {profile.Provider} {Describe(profile.Threads)}" +
+            Log($"benchmark: {targetEngineKey} ({target.Precision}) picked {profile.Provider} {Describe(profile.Threads)}" +
                 $"{(saved ? $", saved to {path}" : ", not saved")}");
 
             await WriteAsync(writer, new Response

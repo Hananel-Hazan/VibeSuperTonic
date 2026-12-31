@@ -15,6 +15,7 @@ public sealed class PhononEngineProvider : IEngineProvider
 {
     private readonly PhononVoiceStore _store;
     private readonly Func<PhononModelPaths, ISynthesizer> _buildPhonon;
+    private readonly Func<PhononModelPaths, string, int, int, ISynthesizer>? _buildPhononForBenchmark;
     private readonly Func<string?, ExecutionDecision>? _resolveExecution;
     private readonly Func<int>? _resolveInterOp;
 
@@ -22,10 +23,12 @@ public sealed class PhononEngineProvider : IEngineProvider
         PhononVoiceStore store,
         Func<PhononModelPaths, ISynthesizer>? buildPhonon = null,
         Func<string?, ExecutionDecision>? resolveExecution = null,
-        Func<int>? resolveInterOp = null)
+        Func<int>? resolveInterOp = null,
+        Func<PhononModelPaths, string, int, int, ISynthesizer>? buildPhononForBenchmark = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _buildPhonon = buildPhonon ?? (paths => new PhononSynthesizer(paths));
+        _buildPhononForBenchmark = buildPhononForBenchmark;
         _resolveExecution = resolveExecution;
         _resolveInterOp = resolveInterOp;
     }
@@ -84,4 +87,20 @@ public sealed class PhononEngineProvider : IEngineProvider
     }
 
     public int ResolveInterOpThreads() => _resolveInterOp?.Invoke() ?? 0;
+
+    public bool SupportsBenchmark => _buildPhononForBenchmark is not null;
+
+    public ISynthesizer CreateForBenchmark(VoiceId voice, string? precision, int intraOpThreads, string provider)
+    {
+        if (_buildPhononForBenchmark is null)
+            throw new NotSupportedException("Phonon benchmark backend is not configured.");
+        if (!_store.HasVoice(voice.Bare))
+            throw new InvalidOperationException($"Phonon voice '{voice.Bare}' is not installed.");
+        var paths = _store.ResolveModelPaths(precision);
+        if (paths is null)
+            throw new InvalidOperationException(
+                $"Phonon model assets are incomplete or missing under '{_store.Root}'.");
+        int interOp = _resolveInterOp?.Invoke() is > 0 and var v ? v : 1;
+        return _buildPhononForBenchmark(paths, provider, intraOpThreads, interOp);
+    }
 }

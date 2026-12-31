@@ -92,13 +92,16 @@ public sealed class EngineExecutionCoordinator
         _engineGpuFallbacks.TryGetValue(engine, out string? fallbackReason);
 
         int procCount = _processorCount();
-        var (profile, machine) = LoadProfileAndMachine(procCount, power);
+        var (supertonicProfile, supertonicMachine) = LoadProfileAndMachine(
+            VoiceEngine.Supertonic, EngineCapabilities.Supertonic.DefaultPrecision, procCount, power);
+        var (engineProfile, engineMachine) = LoadProfileAndMachine(
+            engine, precision, procCount, power);
 
         return EngineExecutionPolicy.DecideForEngine(
             engine: engine,
             precision: precision,
-            storedSupertonicProfile: profile,
-            supertonicMachineNow: machine,
+            storedSupertonicProfile: supertonicProfile,
+            supertonicMachineNow: supertonicMachine,
             maxCpuPercent: settings.MaxCpuPercent,
             processorCount: procCount,
             preference: settings.Provider,
@@ -106,7 +109,9 @@ public sealed class EngineExecutionCoordinator
             powerState: power,
             gpuOnBattery: settings.GpuOnBattery,
             gpuProvider: _gpuProvider,
-            engineGpuFallbackReason: fallbackReason);
+            engineGpuFallbackReason: fallbackReason,
+            engineProfile: engineProfile,
+            engineMachineNow: engineMachine);
     }
 
     /// <summary>
@@ -150,18 +155,20 @@ public sealed class EngineExecutionCoordinator
     }
 
     private (BenchmarkProfile? Profile, BenchmarkMachine? Machine) LoadProfileAndMachine(
-        int processorCount, string powerState)
+        VoiceEngine engine, string? precision, int processorCount, string powerState)
     {
         try
         {
-            string benchVoice = _config.BenchmarkVoiceFor(_voiceOverride);
+            string engineKey = EngineCapabilities.KeyFor(engine);
+            string resolvedPrecision = EngineCapabilities.For(engine).ResolvePrecision(precision);
+            string voiceForEngine = _config.ResolveVoiceForEngine(engine, _voiceOverride);
             var machine = MachineFacts.Current(
                 _config.ModelsRoot,
-                _config.TotalStepFor(benchVoice),
-                benchVoice,
+                _config.TotalStepFor(voiceForEngine),
+                voiceForEngine,
                 _languageOverride ?? _config.Settings.Language,
-                engine: EngineCapabilities.Supertonic.Key,
-                precision: EngineCapabilities.Supertonic.DefaultPrecision) with
+                engine: engineKey,
+                precision: resolvedPrecision) with
             {
                 LogicalProcessors = Math.Max(1, processorCount),
                 PowerState = powerState,

@@ -293,7 +293,16 @@ DaemonLog.Write($"version {version}, inference {startupDecision.Describe()} " +
 // and the desktop entry live in the desktop's own configuration, and this
 // project has already learned what happens when this program writes those
 // itself. The UI reads the result through `config` and puts it in a banner.
-var installCheck = InstallWatch.Run(dataDir, modelsRoot, version, storedProfile, machineNow);
+var startupTarget = config.ResolveBenchmarkTarget(voice, language);
+var installMachineNow = startupTarget is not null
+    ? MachineFacts.Current(modelsRoot, startupTarget.TotalStep, startupTarget.VoiceId, startupTarget.Language,
+        engine: EngineCapabilities.KeyFor(startupTarget.Engine),
+        precision: startupTarget.Precision)
+    : machineNow;
+var installProfile = startupTarget is not null
+    ? BenchmarkStore.LoadFor(LinuxDataPaths.BenchmarkFile(dataDir), installMachineNow)
+    : null;
+var installCheck = InstallWatch.Run(dataDir, modelsRoot, version, installProfile, installMachineNow);
 foreach (var change in installCheck.Changes) DaemonLog.Write($"install: {change.What}");
 foreach (string program in installCheck.BrokenLaunchers)
     DaemonLog.Write($"install: a desktop shortcut runs {program}, which is not there");
@@ -456,7 +465,17 @@ using var engines = new EngineRegistry(
     phonikudRamMb: () => phonikudPhonemizer.ResidentRamMb,
     resolvePiperExecution: p => executionCoordinator.Decide(VoiceEngine.Piper, p),
     resolvePiperInterOp: () => executionCoordinator.InterOpThreads,
-    resolveWarmupSteps: (eng, bare) => config.BuildStartupWarmupSteps(eng, bare, voice, language));
+    resolveWarmupSteps: (eng, bare) => config.BuildStartupWarmupSteps(eng, bare, voice, language),
+    buildSupertonicForBenchmark: synthesizerFor,
+    buildPiperForBenchmark: (modelPath, prov, intra, inter) => new PiperSynthesizer(
+        modelPath,
+        cfg => cfg.IsPhonikud ? (IPhonemizer)phonikudPhonemizer : phonemizer.Value,
+        prov,
+        intraOpThreads: intra,
+        interOpThreads: inter,
+        optCacheDir: optCacheDir,
+        cacheOwnerTag: "piper-" + Path.GetFileNameWithoutExtension(modelPath),
+        maxOptCacheBytes: MaxOptCacheBytes()));
 
 // ------------------------------------------------------------ Kokoro & Phonon
 //
@@ -485,7 +504,17 @@ engines.RegisterProvider(new KokoroEngineProvider(
             optCacheDir: optCacheDir,
             maxOptCacheBytes: MaxOptCacheBytes())),
     resolveExecution: p => executionCoordinator.Decide(VoiceEngine.Kokoro, p),
-    resolveInterOp: () => executionCoordinator.InterOpThreads));
+    resolveInterOp: () => executionCoordinator.InterOpThreads,
+    buildKokoroForBenchmark: (modelPath, precision, prov, intra, inter) => new KokoroSynthesizer(
+        modelPath,
+        config.KokoroVoices.VoicesRoot,
+        kokoroPhonemizer,
+        precision: precision,
+        provider: prov,
+        intraOpThreads: intra,
+        interOpThreads: inter,
+        optCacheDir: optCacheDir,
+        maxOptCacheBytes: MaxOptCacheBytes())));
 
 engines.RegisterProvider(new PhononEngineProvider(
     config.PhononVoices,
@@ -499,7 +528,13 @@ engines.RegisterProvider(new PhononEngineProvider(
             interOpThreads: inter,
             maxOptCacheBytes: MaxOptCacheBytes())),
     resolveExecution: p => executionCoordinator.Decide(VoiceEngine.Phonon, p),
-    resolveInterOp: () => executionCoordinator.InterOpThreads));
+    resolveInterOp: () => executionCoordinator.InterOpThreads,
+    buildPhononForBenchmark: (paths, prov, intra, inter) => new PhononSynthesizer(
+        paths,
+        provider: prov,
+        intraOpThreads: intra,
+        interOpThreads: inter,
+        maxOptCacheBytes: MaxOptCacheBytes())));
 
 engines.RegisterProvider(new BlueTtsEngineProvider(
     config.BlueTtsVoices,
@@ -519,7 +554,17 @@ engines.RegisterProvider(new BlueTtsEngineProvider(
     renikud: blueTtsRenikud,
     onStoreInvalidated: blueTtsPolyg2p.Invalidate,
     resolveExecution: p => executionCoordinator.Decide(VoiceEngine.BlueTts, p),
-    resolveInterOp: () => executionCoordinator.InterOpThreads));
+    resolveInterOp: () => executionCoordinator.InterOpThreads,
+    buildBlueTtsForBenchmark: (precision, prov, intra, inter) => BlueTtsSynthesizer.FromModelsRoot(
+        modelsRoot,
+        blueTtsPolyg2p,
+        blueTtsRenikud,
+        precision: precision,
+        provider: prov,
+        intraOpThreads: intra,
+        interOpThreads: inter,
+        optCacheDir: optCacheDir,
+        maxOptCacheBytes: MaxOptCacheBytes())));
 
 {
     string activeStartupVoice = EngineRegistry.StartupVoice(voice, config);

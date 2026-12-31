@@ -362,4 +362,165 @@ public sealed class EngineExecutionPolicyTests
     {
         Assert.Equal(expected, VoiceSampleText.WarmupWordForLanguage(lang));
     }
+
+    [Fact]
+    public void Per_engine_benchmark_applies_measured_threads_for_cpu_only_engines()
+    {
+        var phononMachine = new BenchmarkMachine(
+            "machine-1", "Intel i7-12800H", 20, "fp-phonon", 8, "phonon:default", "en",
+            PowerStates.Ac, 2.0, Engine: EngineCapabilities.Phonon.Key, Precision: "int8");
+        var phononProfile = new BenchmarkProfile(
+            Threads: 6,
+            Provider: ExecutionProviders.Cpu,
+            MeasuredUtc: "2026-12-30T10:00:00Z",
+            Machine: phononMachine,
+            Table:
+            [
+                new BenchmarkRow("2", 2, ExecutionProviders.Cpu, 900, 0.30, 2.0, 1.8),
+                new BenchmarkRow("6", 6, ExecutionProviders.Cpu, 500, 0.17, 5.5, 2.7),
+            ],
+            NotVaried: ["inter-op=1"],
+            SampleSeconds: 3.0);
+
+        var decision = EngineExecutionPolicy.DecideForEngine(
+            VoiceEngine.Phonon, "int8",
+            storedSupertonicProfile: null,
+            supertonicMachineNow: SupertonicMachine(),
+            maxCpuPercent: 20,
+            processorCount: 20,
+            preference: ProviderPreference.Auto,
+            gpuUnavailable: null,
+            powerState: PowerStates.Ac,
+            gpuOnBattery: false,
+            gpuProvider: ExecutionProviders.Cuda,
+            engineProfile: phononProfile,
+            engineMachineNow: phononMachine);
+
+        Assert.Equal(ExecutionProviders.Cpu, decision.Provider);
+        Assert.Equal(6, decision.Threads);
+        Assert.True(decision.FromProfile);
+        Assert.Contains("benchmark 2026-12-30", decision.Reason);
+    }
+
+    [Fact]
+    public void Per_engine_benchmark_applies_gpu_winner_battery_veto_and_cpu_winner_for_bluetts()
+    {
+        var blueMachine = new BenchmarkMachine(
+            "machine-1", "Intel i7-12800H", 20, "fp-blue", 10, "bluetts:adam", "en",
+            PowerStates.Ac, 2.0, Engine: EngineCapabilities.BlueTts.Key, Precision: "int8");
+        var blueGpuProfile = new BenchmarkProfile(
+            Threads: 3,
+            Provider: ExecutionProviders.Cuda,
+            MeasuredUtc: "2026-12-30T10:00:00Z",
+            Machine: blueMachine,
+            Table:
+            [
+                new BenchmarkRow("3", 3, ExecutionProviders.Cpu, 780, 0.26, 3.0, 2.3),
+                new BenchmarkRow("6", 6, ExecutionProviders.Cpu, 850, 0.28, 5.5, 4.7),
+                new BenchmarkRow("cuda (3)", 3, ExecutionProviders.Cuda, 180, 0.06, 1.0, 0.2),
+            ],
+            NotVaried: ["inter-op=1"],
+            SampleSeconds: 3.0);
+
+        // On AC: CUDA wins with its measured 3 threads.
+        var ac = EngineExecutionPolicy.DecideForEngine(
+            VoiceEngine.BlueTts, "int8",
+            storedSupertonicProfile: null, supertonicMachineNow: SupertonicMachine(),
+            maxCpuPercent: 20, processorCount: 20,
+            preference: ProviderPreference.Auto,
+            gpuUnavailable: null, powerState: PowerStates.Ac, gpuOnBattery: false,
+            gpuProvider: ExecutionProviders.Cuda,
+            engineProfile: blueGpuProfile, engineMachineNow: blueMachine);
+
+        Assert.Equal(ExecutionProviders.Cuda, ac.Provider);
+        Assert.Equal(3, ac.Threads);
+        Assert.True(ac.FromProfile);
+
+        // On battery: vetoes GPU and uses best measured CPU threads (3).
+        var battery = EngineExecutionPolicy.DecideForEngine(
+            VoiceEngine.BlueTts, "int8",
+            storedSupertonicProfile: null, supertonicMachineNow: SupertonicMachine(PowerStates.Battery),
+            maxCpuPercent: 20, processorCount: 20,
+            preference: ProviderPreference.Auto,
+            gpuUnavailable: null, powerState: PowerStates.Battery, gpuOnBattery: false,
+            gpuProvider: ExecutionProviders.Cuda,
+            engineProfile: blueGpuProfile, engineMachineNow: blueMachine with { PowerState = PowerStates.Battery });
+
+        Assert.Equal(ExecutionProviders.Cpu, battery.Provider);
+        Assert.Equal(3, battery.Threads);
+        Assert.True(battery.SkippedForBattery);
+        Assert.True(battery.FromProfile);
+        Assert.Contains("on battery", battery.Reason);
+
+        // Explicit CPU preference honors measured CPU threads (3).
+        var cpuPref = EngineExecutionPolicy.DecideForEngine(
+            VoiceEngine.BlueTts, "int8",
+            storedSupertonicProfile: null, supertonicMachineNow: SupertonicMachine(),
+            maxCpuPercent: 20, processorCount: 20,
+            preference: ProviderPreference.Cpu,
+            gpuUnavailable: null, powerState: PowerStates.Ac, gpuOnBattery: false,
+            gpuProvider: ExecutionProviders.Cuda,
+            engineProfile: blueGpuProfile, engineMachineNow: blueMachine);
+
+        Assert.Equal(ExecutionProviders.Cpu, cpuPref.Provider);
+        Assert.Equal(3, cpuPref.Threads);
+        Assert.True(cpuPref.FromProfile);
+
+        // When GPU measured slower for this engine, Auto stays on CPU with measured threads (6).
+        var cpuBeatGpu = new BenchmarkProfile(
+            Threads: 6,
+            Provider: ExecutionProviders.Cpu,
+            MeasuredUtc: "2026-12-30T10:00:00Z",
+            Machine: blueMachine,
+            Table:
+            [
+                new BenchmarkRow("6", 6, ExecutionProviders.Cpu, 350, 0.12, 5.5, 1.9),
+                new BenchmarkRow("cuda (6)", 6, ExecutionProviders.Cuda, 700, 0.24, 1.0, 0.7),
+            ],
+            NotVaried: ["inter-op=1"],
+            SampleSeconds: 3.0);
+
+        var autoCpu = EngineExecutionPolicy.DecideForEngine(
+            VoiceEngine.BlueTts, "int8",
+            storedSupertonicProfile: null, supertonicMachineNow: SupertonicMachine(),
+            maxCpuPercent: 20, processorCount: 20,
+            preference: ProviderPreference.Auto,
+            gpuUnavailable: null, powerState: PowerStates.Ac, gpuOnBattery: false,
+            gpuProvider: ExecutionProviders.Cuda,
+            engineProfile: cpuBeatGpu, engineMachineNow: blueMachine);
+
+        Assert.Equal(ExecutionProviders.Cpu, autoCpu.Provider);
+        Assert.Equal(6, autoCpu.Threads);
+        Assert.True(autoCpu.FromProfile);
+    }
+
+    [Fact]
+    public void Stale_per_engine_benchmark_falls_back_to_recommended_policy_defaults()
+    {
+        var measuredMachine = new BenchmarkMachine(
+            "machine-1", "Intel i7-12800H", 20, "fp-old", 10, "bluetts:adam", "en",
+            PowerStates.Ac, 2.0, Engine: EngineCapabilities.BlueTts.Key, Precision: "int8");
+        var currentMachine = measuredMachine with { ModelSet = "fp-new" };
+        var staleProfile = new BenchmarkProfile(
+            Threads: 6,
+            Provider: ExecutionProviders.Cpu,
+            MeasuredUtc: "2026-12-30T10:00:00Z",
+            Machine: measuredMachine,
+            Table: [new BenchmarkRow("6", 6, ExecutionProviders.Cpu, 400, 0.15, 5.0, 2.0)],
+            NotVaried: ["inter-op=1"],
+            SampleSeconds: 3.0);
+
+        var decision = EngineExecutionPolicy.DecideForEngine(
+            VoiceEngine.BlueTts, "int8",
+            storedSupertonicProfile: null, supertonicMachineNow: SupertonicMachine(),
+            maxCpuPercent: 20, processorCount: 20,
+            preference: ProviderPreference.Auto,
+            gpuUnavailable: null, powerState: PowerStates.Ac, gpuOnBattery: false,
+            gpuProvider: ExecutionProviders.Cuda,
+            engineProfile: staleProfile, engineMachineNow: currentMachine);
+
+        Assert.Equal(ExecutionProviders.Cuda, decision.Provider);
+        Assert.Equal(4, decision.Threads);
+        Assert.False(decision.FromProfile);
+    }
 }

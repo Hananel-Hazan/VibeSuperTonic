@@ -97,6 +97,16 @@ public interface IEngineProvider
 
     /// <summary>Desired ONNX inter-op thread count right now, or 0 if unmanaged.</summary>
     int ResolveInterOpThreads() => 0;
+
+    /// <summary>True when this provider can construct isolated benchmark sessions pinned to a requested provider and thread count.</summary>
+    bool SupportsBenchmark => false;
+
+    /// <summary>
+    /// Construct an isolated <see cref="ISynthesizer"/> pinned to exact <paramref name="intraOpThreads"/>
+    /// and <paramref name="provider"/> (with no silent GPU-to-CPU fallback) for machine benchmarking.
+    /// </summary>
+    ISynthesizer CreateForBenchmark(VoiceId voice, string? precision, int intraOpThreads, string provider) =>
+        throw new NotSupportedException($"{Key} provider does not support isolated benchmark sessions.");
 }
 
 /// <summary>Provider adapter for the caller-owned Supertonic synthesizer.</summary>
@@ -104,11 +114,16 @@ public sealed class SupertonicEngineProvider : IEngineProvider
 {
     private readonly ISynthesizer _supertonic;
     private readonly ProviderSwitchingSynthesizer? _switcher;
+    private readonly Func<int, string, ISynthesizer>? _buildForBenchmark;
 
-    public SupertonicEngineProvider(ISynthesizer supertonic, ProviderSwitchingSynthesizer? switcher = null)
+    public SupertonicEngineProvider(
+        ISynthesizer supertonic,
+        ProviderSwitchingSynthesizer? switcher = null,
+        Func<int, string, ISynthesizer>? buildForBenchmark = null)
     {
         _supertonic = supertonic ?? throw new ArgumentNullException(nameof(supertonic));
         _switcher = switcher ?? supertonic as ProviderSwitchingSynthesizer;
+        _buildForBenchmark = buildForBenchmark;
     }
 
     public VoiceEngine Engine => VoiceEngine.Supertonic;
@@ -129,6 +144,11 @@ public sealed class SupertonicEngineProvider : IEngineProvider
         ?? false;
     public ExecutionDecision? ResolveExecution(string? precision) => _switcher?.Decision;
     public int ResolveInterOpThreads() => _switcher?.InterOpThreads ?? 0;
+    public bool SupportsBenchmark => _buildForBenchmark is not null;
+    public ISynthesizer CreateForBenchmark(VoiceId voice, string? precision, int intraOpThreads, string provider) =>
+        _buildForBenchmark is not null
+            ? _buildForBenchmark(intraOpThreads, provider)
+            : throw new NotSupportedException("Supertonic benchmark backend is not configured.");
 }
 
 /// <summary>Provider adapter for installed Piper (espeak-ng or Phonikud) voices.</summary>
@@ -136,6 +156,7 @@ public sealed class PiperEngineProvider : IEngineProvider
 {
     private readonly PiperVoiceStore _store;
     private readonly Func<string, ISynthesizer> _buildPiper;
+    private readonly Func<string, string, int, int, ISynthesizer>? _buildPiperForBenchmark;
     private readonly Func<bool>? _isPhonikudResident;
     private readonly Func<bool>? _tryUnloadPhonikud;
     private readonly Func<Func<bool>?, bool>? _tryUnloadPhonikudGuarded;
@@ -151,10 +172,12 @@ public sealed class PiperEngineProvider : IEngineProvider
         Func<int>? phonikudRamMb = null,
         Func<Func<bool>?, bool>? tryUnloadPhonikudGuarded = null,
         Func<string?, ExecutionDecision>? resolveExecution = null,
-        Func<int>? resolveInterOp = null)
+        Func<int>? resolveInterOp = null,
+        Func<string, string, int, int, ISynthesizer>? buildPiperForBenchmark = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _buildPiper = buildPiper ?? throw new ArgumentNullException(nameof(buildPiper));
+        _buildPiperForBenchmark = buildPiperForBenchmark;
         _isPhonikudResident = isPhonikudResident;
         _tryUnloadPhonikud = tryUnloadPhonikud;
         _tryUnloadPhonikudGuarded = tryUnloadPhonikudGuarded;
@@ -215,6 +238,18 @@ public sealed class PiperEngineProvider : IEngineProvider
     public void InvalidateStore() => _store.Invalidate();
     public ExecutionDecision? ResolveExecution(string? precision) => _resolveExecution?.Invoke(precision);
     public int ResolveInterOpThreads() => _resolveInterOp?.Invoke() ?? 0;
+    public bool SupportsBenchmark => _buildPiperForBenchmark is not null;
+
+    public ISynthesizer CreateForBenchmark(VoiceId voice, string? precision, int intraOpThreads, string provider)
+    {
+        if (_buildPiperForBenchmark is null)
+            throw new NotSupportedException("Piper benchmark backend is not configured.");
+        string? modelPath = _store.ModelPath(voice.Bare);
+        if (modelPath is null)
+            throw new InvalidOperationException($"Piper voice '{voice.Bare}' is not installed.");
+        int interOp = _resolveInterOp?.Invoke() is > 0 and var v ? v : 1;
+        return _buildPiperForBenchmark(modelPath, provider, intraOpThreads, interOp);
+    }
 }
 
 /// <summary>
@@ -404,7 +439,9 @@ public class EngineRegistry : IStreamingSynthesizer
         Func<Func<bool>?, bool>? tryUnloadPhonikudGuarded = null,
         Func<string?, ExecutionDecision>? resolvePiperExecution = null,
         Func<int>? resolvePiperInterOp = null,
-        Func<VoiceEngine, string?, IReadOnlyList<PreloadWarmupStep>>? resolveWarmupSteps = null)
+        Func<VoiceEngine, string?, IReadOnlyList<PreloadWarmupStep>>? resolveWarmupSteps = null,
+        Func<int, string, ISynthesizer>? buildSupertonicForBenchmark = null,
+        Func<string, string, int, int, ISynthesizer>? buildPiperForBenchmark = null)
     {
         _supertonic = supertonic ?? throw new ArgumentNullException(nameof(supertonic));
         _piperStore = piperStore ?? throw new ArgumentNullException(nameof(piperStore));
@@ -420,10 +457,10 @@ public class EngineRegistry : IStreamingSynthesizer
         _current = supertonic;
         _lastActivityMs = _nowMs();
 
-        RegisterProvider(new SupertonicEngineProvider(supertonic, supertonicSwitcher));
+        RegisterProvider(new SupertonicEngineProvider(supertonic, supertonicSwitcher, buildSupertonicForBenchmark));
         RegisterProvider(new PiperEngineProvider(
             piperStore, buildPiper, isPhonikudResident, tryUnloadPhonikud, phonikudRamMb,
-            tryUnloadPhonikudGuarded, resolvePiperExecution, resolvePiperInterOp));
+            tryUnloadPhonikudGuarded, resolvePiperExecution, resolvePiperInterOp, buildPiperForBenchmark));
 
         if (startIdleTimer)
         {
@@ -450,6 +487,62 @@ public class EngineRegistry : IStreamingSynthesizer
     public bool TryGetProvider(VoiceEngine engine, out IEngineProvider provider)
     {
         lock (_gate) return _providers.TryGetValue(engine, out provider!);
+    }
+
+    /// <summary>True when <paramref name="engine"/> has a registered provider that can build isolated benchmark sessions.</summary>
+    public bool SupportsBenchmark(VoiceEngine engine) =>
+        TryGetProvider(engine, out var provider) && provider.SupportsBenchmark;
+
+    /// <summary>Build an isolated benchmark session for <paramref name="voice"/> pinned to exact provider and thread count.</summary>
+    public ISynthesizer CreateForBenchmark(VoiceId voice, string? precision, int intraOpThreads, string provider)
+    {
+        var (engProvider, error) = ResolveProvider(voice);
+        if (engProvider is null)
+            throw new InvalidOperationException(error ?? $"No engine provider found for '{voice}'.");
+        return engProvider.CreateForBenchmark(voice, precision, intraOpThreads, provider);
+    }
+
+    /// <summary>
+    /// Retire any unpinned resident engine slots whose execution policy (provider or threads)
+    /// changed while idle — e.g. immediately after saving a new benchmark profile so the next
+    /// utterance rebuilds with the measured configuration.
+    /// </summary>
+    public bool RetireStaleSlotsWhenIdle()
+    {
+        if (_sessionIdle() != SpeechStateProbe.Idle) return false;
+
+        (LoadedSlot Slot, IEngineProvider Provider)[] snapshot;
+        lock (_gate)
+        {
+            if (_disposed || _slots.Count == 0) return false;
+            var list = new List<(LoadedSlot, IEngineProvider)>(_slots.Count);
+            foreach (var slot in _slots.Values)
+            {
+                if (_providers.TryGetValue(slot.Engine, out var prov))
+                    list.Add((slot, prov));
+            }
+            snapshot = list.ToArray();
+        }
+
+        // Resolve desired execution signatures outside _gate (may read benchmark.json mtime).
+        var wanted = new (LoadedSlot Slot, string? Sig)[snapshot.Length];
+        for (int i = 0; i < snapshot.Length; i++)
+            wanted[i] = (snapshot[i].Slot, ComputeExecutionSignature(snapshot[i].Provider, snapshot[i].Slot.Precision));
+
+        bool retiredAny = false;
+        lock (_gate)
+        {
+            if (_disposed || _sessionIdle() != SpeechStateProbe.Idle) return false;
+            foreach (var (slot, sig) in wanted)
+            {
+                if (_slots.TryGetValue(slot.SlotKey, out var live) && ReferenceEquals(live, slot)
+                    && TryRetireStaleSlotLocked(slot, sig))
+                {
+                    retiredAny = true;
+                }
+            }
+        }
+        return retiredAny;
     }
 
     /// <summary>

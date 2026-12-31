@@ -520,4 +520,59 @@ public class BenchmarkSweepTests
 
         Assert.All(profile.Table, r => Assert.Equal(ExecutionProviders.Cpu, r.Provider));
     }
+
+    [Theory]
+    [InlineData("he", "שלום")]
+    [InlineData("he_IL", "שלום")]
+    [InlineData("zh", "你好")]
+    [InlineData("ja", "こんにちは")]
+    [InlineData("ru", "Привет")]
+    [InlineData("ar", "مرحبا")]
+    [InlineData("ko", "안녕")]
+    public void SampleTextForLanguage_uses_native_script_for_non_latin_languages(string lang, string expectedToken)
+    {
+        string text = BenchmarkSweep.SampleTextForLanguage(lang);
+        Assert.NotEqual(BenchmarkSweep.SampleText, text);
+        Assert.Contains(expectedToken, text);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("en")]
+    [InlineData("en-US")]
+    [InlineData("fr")]
+    public void SampleTextForLanguage_defaults_to_standard_english_sample_for_latin_or_blank(string? lang)
+    {
+        Assert.Equal(BenchmarkSweep.SampleText, BenchmarkSweep.SampleTextForLanguage(lang));
+    }
+
+    [Fact]
+    public void Run_feeds_custom_sampleText_to_synthesizer()
+    {
+        const string hebrewSample = "שלום, זו בדיקת מהירות.";
+        var seen = new List<string>();
+        var profile = BenchmarkSweep.Run(
+            Machine(),
+            (_, _) => new RecordingSynth(seen),
+            Options,
+            candidates: [1],
+            sampleText: hebrewSample);
+
+        Assert.NotEmpty(seen);
+        Assert.All(seen, t => Assert.Equal(hebrewSample, t));
+        Assert.False(profile.Table[0].Failed);
+    }
+
+    private sealed class RecordingSynth(List<string> seen) : ISynthesizer
+    {
+        public int SampleRate => 24000;
+        public short[] Synthesize(string text, SynthesisOptions options, CancellationToken ct = default)
+        {
+            seen.Add(text);
+            return new short[2400];
+        }
+        public Task PreloadAsync(CancellationToken ct = default) => Task.CompletedTask;
+        public void Dispose() { }
+    }
 }
