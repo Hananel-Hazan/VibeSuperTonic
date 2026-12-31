@@ -59,7 +59,7 @@ public sealed class ExportTab : UserControl
         SelectedIndex = 0,
     };
     private readonly ComboBox _voice = new() { Width = 320 };
-    private readonly ComboBox _format = new() { Width = 260 };
+    private readonly ComboBox _format = new() { Width = 280 };
     private readonly ComboBox _bitrate = new() { Width = 110 };
     private readonly TextBlock _bitrateLabel = Ui.Label("Bitrate");
     private readonly TextBlock _formatNote = Ui.Label("");
@@ -78,6 +78,7 @@ public sealed class ExportTab : UserControl
     private List<VoiceEntry> _voices = [];
     private FfmpegTools? _ffmpeg;
     private string? _bundled;          // the ffmpeg a snap or Flatpak carries; null outside one
+    private Task<(string? Bundled, FfmpegTools? Tools)>? _ffmpegTask;
 
     /// <summary>The render in flight, so Cancel can wake its blocked read.</summary>
     private RenderSession? _session;
@@ -88,10 +89,12 @@ public sealed class ExportTab : UserControl
 
     private bool _exporting;
     private bool _updatingVoices;
+    private bool _updatingFormats;
     private int _loadSeq;
     private int _refreshSeq;
     private int _statusSeq;
     internal Func<ExportFormat, Task<string?>>? PickExportPathAsync { get; set; }
+    internal Func<(string? Bundled, FfmpegTools? Tools)>? DetectFfmpeg { get; set; }
 
     public ExportTab(DaemonClient client, ReaderTab reader)
     {
@@ -110,7 +113,7 @@ public sealed class ExportTab : UserControl
         _format.ItemTemplate = new Avalonia.Controls.Templates.FuncDataTemplate<ExportFormat>(
             (f, _) => new TextBlock { Text = ExportFormats.DisplayName(f) + Suffix(f) });
         _format.SelectedIndex = 0;
-        _format.SelectionChanged += (_, _) => UpdateFormatNote();
+        _format.SelectionChanged += (_, _) => { if (!_updatingFormats) UpdateFormatNote(); };
         _bitrate.ItemsSource = ExportFormats.Bitrates.Select(b => $"{b} kbit/s").ToList();
         _bitrate.SelectedIndex = ExportFormats.Bitrates.ToList().IndexOf(ExportFormats.DefaultBitrateKbps);
         UpdateFormatNote();
@@ -173,7 +176,13 @@ public sealed class ExportTab : UserControl
                 {
                     Orientation = Orientation.Horizontal,
                     Spacing = 8,
-                    Children = { Ui.Label("Engine"), _engineFilter, Ui.Label("Voice"), _voice, Ui.Label("Format"), _format, _bitrateLabel, _bitrate },
+                    Children = { Ui.Label("Engine"), _engineFilter, Ui.Label("Voice"), _voice },
+                },
+                new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    Spacing = 8,
+                    Children = { Ui.Label("Format"), _format, _bitrateLabel, _bitrate },
                 },
                 _formatNote,
                 _splitChapters,
@@ -200,60 +209,87 @@ public sealed class ExportTab : UserControl
     private async Task RefreshAsync()
     {
         int seq = ++_refreshSeq;
-        // Start voice discovery immediately in parallel with ffmpeg detection so
-        // slow/missing ffmpeg or rapid tab switching never leaves the voice list empty.
-        var voicesTask = _client.SendAsync(new Request { Verb = RequestVerb.Voices });
+        // Run voice discovery and ffmpeg detection independently so slow/offline
+        // daemon IPC never delays format availability, and slow ffmpeg detection
+        // never leaves the voice list empty.
+        await Task.WhenAll(RefreshVoicesAsync(seq), RefreshFfmpegAsync(seq));
+    }
 
-        Task<(string? Bundled, FfmpegTools? Tools)>? ffmpegTask = null;
-        if (_ffmpeg is null)
+    private async Task RefreshVoicesAsync(int seq)
+    {
+        var reply = await _client.SendAsync(new Request { Verb = RequestVerb.Voices });
+        if (seq != _refreshSeq || _exporting) return;
+
+        _voices = reply?.Voices?.Installed.ToList() ?? [];
+        var engines = _voices
+            .Select(v => v.Engine)
+            .Where(e => !string.IsNullOrWhiteSpace(e))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(EngineOrder)
+            .ThenBy(e => e, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        engines.Insert(0, "all engines");
+
+        _updatingVoices = true;
+        try
         {
-            string? bundled = FfmpegDetector.BundledPath();
-            ffmpegTask = Task.Run(() => (bundled, FfmpegDetector.Detect()));
+            string? prevFilter = _engineFilter.SelectedItem as string;
+            _engineFilter.ItemsSource = engines;
+            _engineFilter.SelectedItem = prevFilter is not null && engines.Contains(prevFilter) ? prevFilter : engines[0];
+        }
+        finally
+        {
+            _updatingVoices = false;
         }
 
-        var reply = await voicesTask;
-        if (seq == _refreshSeq && !_exporting)
+        PopulateVoiceItems();
+    }
+
+    private async Task RefreshFfmpegAsync(int seq)
+    {
+        if (_ffmpeg is not null) return;
+
+        var task = _ffmpegTask;
+        if (task is null)
         {
-            _voices = reply?.Voices?.Installed.ToList() ?? [];
-            var engines = _voices
-                .Select(v => v.Engine)
-                .Where(e => !string.IsNullOrWhiteSpace(e))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .OrderBy(EngineOrder)
-                .ThenBy(e => e, StringComparer.OrdinalIgnoreCase)
-                .ToList();
-            engines.Insert(0, "all engines");
-
-            _updatingVoices = true;
-            try
-            {
-                string? prevFilter = _engineFilter.SelectedItem as string;
-                _engineFilter.ItemsSource = engines;
-                _engineFilter.SelectedItem = prevFilter is not null && engines.Contains(prevFilter) ? prevFilter : engines[0];
-            }
-            finally
-            {
-                _updatingVoices = false;
-            }
-
-            PopulateVoiceItems();
+            var detector = DetectFfmpeg;
+            task = detector is not null
+                ? Task.Run(detector)
+                : Task.Run(() => (FfmpegDetector.BundledPath(), FfmpegDetector.Detect()));
+            _ffmpegTask = task;
         }
 
-        if (ffmpegTask is not null)
-        {
-            var (bundled, ffmpeg) = await ffmpegTask;
-            if (seq != _refreshSeq || _exporting) return;
+        var (bundled, ffmpeg) = await task;
+        if (ReferenceEquals(_ffmpegTask, task)) _ffmpegTask = null;
 
+        // Always keep a found ffmpeg even if the user switched tabs mid-probe.
+        if (ffmpeg is not null || seq == _refreshSeq)
+        {
             _bundled = bundled;
             _ffmpeg = ffmpeg;
+        }
 
-            // Rebuild the items so the "unavailable" suffixes re-render.
-            int keep = Math.Max(0, _format.SelectedIndex);
+        if (_exporting) return;
+
+        RebuildFormatItems();
+    }
+
+    private void RebuildFormatItems()
+    {
+        // Rebuild the items so the "unavailable" suffixes re-render.
+        int keep = Math.Max(0, _format.SelectedIndex);
+        _updatingFormats = true;
+        try
+        {
             _format.ItemsSource = null;
             _format.ItemsSource = Enum.GetValues<ExportFormat>().ToList();
             _format.SelectedIndex = keep;
-            UpdateFormatNote();
         }
+        finally
+        {
+            _updatingFormats = false;
+        }
+        UpdateFormatNote();
     }
 
     private static int EngineOrder(string engineKey)
@@ -303,7 +339,9 @@ public sealed class ExportTab : UserControl
 
     private void UpdateFormatNote()
     {
-        _formatNote.Text = FfmpegTools.Unavailable(ChosenFormat, _ffmpeg, _bundled) ?? "";
+        string note = FfmpegTools.Unavailable(ChosenFormat, _ffmpeg, _bundled) ?? "";
+        _formatNote.Text = note;
+        _formatNote.IsVisible = note.Length > 0;
         bool lossy = ExportFormats.HasBitrate(ChosenFormat);
         _bitrate.IsVisible = lossy;
         _bitrateLabel.IsVisible = lossy;
@@ -543,6 +581,14 @@ public sealed class ExportTab : UserControl
             ExportFormat format = ChosenFormat;
             string? voice = ChosenVoice;
             int bitrate = ChosenBitrate;
+            if (ExportFormats.NeedsFfmpeg(format) && _ffmpeg is null && _ffmpegTask is { } pendingFfmpeg)
+            {
+                var (bundled, detected) = await pendingFfmpeg;
+                if (ReferenceEquals(_ffmpegTask, pendingFfmpeg)) _ffmpegTask = null;
+                _bundled = bundled;
+                _ffmpeg = detected;
+                RebuildFormatItems();
+            }
             if (FfmpegTools.Unavailable(format, _ffmpeg, _bundled) is { } why)
             {
                 _statusSeq++;

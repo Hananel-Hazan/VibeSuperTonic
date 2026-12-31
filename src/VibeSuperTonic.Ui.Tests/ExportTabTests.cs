@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
@@ -638,5 +639,278 @@ public sealed class ExportTabTests
 
         Assert.Equal("Current text", textBox.Text);
         Assert.Equal(postExportStatus, status.Text);
+    }
+
+    [AvaloniaFact]
+    public async Task ExportTab_Format_and_Bitrate_fit_inside_default_MainWindow_without_clipping()
+    {
+        var sent = new List<Request>();
+        var client = CreateExportClient(sent);
+        var window = new MainWindow(client);
+        window.Show();
+        try
+        {
+            await TestHelpers.FlushAsync();
+
+            var tabs = TestHelpers.GetPrivateField<TabControl>(window, "_tabs");
+            int exportIdx = -1;
+            for (int i = 0; i < tabs.ItemCount; i++)
+            {
+                if (tabs.Items[i] is TabItem ti && ti.Content is ExportTab)
+                {
+                    exportIdx = i;
+                    break;
+                }
+            }
+            Assert.True(exportIdx >= 0, "Export tab not found in MainWindow");
+
+            tabs.SelectedIndex = exportIdx;
+            await TestHelpers.FlushAsync(8);
+
+            var tab = Assert.IsType<ExportTab>(((TabItem)tabs.Items[exportIdx]!).Content);
+            var engineFilter = TestHelpers.GetPrivateField<ComboBox>(tab, "_engineFilter");
+            var voice = TestHelpers.GetPrivateField<ComboBox>(tab, "_voice");
+            var format = TestHelpers.GetPrivateField<ComboBox>(tab, "_format");
+            var bitrateLabel = TestHelpers.GetPrivateField<TextBlock>(tab, "_bitrateLabel");
+            var bitrate = TestHelpers.GetPrivateField<ComboBox>(tab, "_bitrate");
+
+            void AssertFitsInWindow(Avalonia.Visual control, string name)
+            {
+                Assert.True(control.IsVisible, $"{name} should be visible");
+                Assert.True(control.Bounds.Width > 0, $"{name} should have non-zero width");
+                var origin = control.TranslatePoint(new Avalonia.Point(0, 0), window);
+                Assert.NotNull(origin);
+                double right = origin.Value.X + control.Bounds.Width;
+                Assert.True(origin.Value.X >= 0, $"{name} starts off-screen left at x={origin.Value.X:F1}");
+                Assert.True(right <= window.Bounds.Width - 8,
+                    $"{name} overflows default MainWindow width ({window.Bounds.Width:F0}px): x={origin.Value.X:F1}..{right:F1} (w={control.Bounds.Width:F1})");
+            }
+
+            // Default WAV view: Engine, Voice, and Format must all fit inside the 900px window.
+            AssertFitsInWindow(engineFilter, "Engine filter");
+            AssertFitsInWindow(voice, "Voice picker");
+            AssertFitsInWindow(format, "Format picker");
+
+            // Selecting MP3 or AAC reveals Bitrate; both Format and Bitrate must fit inside the 900px window.
+            foreach (var lossy in new[] { ExportFormat.Mp3, ExportFormat.Aac })
+            {
+                format.SelectedItem = lossy;
+                await TestHelpers.FlushAsync(4);
+                AssertFitsInWindow(format, $"Format picker ({lossy})");
+                AssertFitsInWindow(bitrateLabel, $"Bitrate label ({lossy})");
+                AssertFitsInWindow(bitrate, $"Bitrate picker ({lossy})");
+            }
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task ExportTab_RefreshAsync_detects_ffmpeg_even_while_Voices_RPC_is_pending()
+    {
+        if (FfmpegDetector.Detect() is null) return;
+
+        var voicesGate = new TaskCompletionSource<Response?>();
+        var client = TestHelpers.CreateAsyncFakeClient((req, _) =>
+            req.Verb == RequestVerb.Voices
+                ? voicesGate.Task
+                : Task.FromResult<Response?>(new Response { Ok = true }));
+
+        var reader = new ReaderTab(client);
+        var tab = new ExportTab(client, reader);
+        using var window = TestHelpers.HostInWindow(tab);
+
+        // Wait up to 3s for ffmpeg detection to finish while Voices RPC stays unresolved.
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(3);
+        while (TestHelpers.GetPrivateField<FfmpegTools?>(tab, "_ffmpeg") is null && DateTime.UtcNow < deadline)
+        {
+            await TestHelpers.FlushAsync(2);
+            await Task.Delay(20);
+        }
+
+        Assert.NotNull(TestHelpers.GetPrivateField<FfmpegTools?>(tab, "_ffmpeg"));
+        var format = TestHelpers.GetPrivateField<ComboBox>(tab, "_format");
+        format.SelectedItem = ExportFormat.Mp3;
+        await TestHelpers.FlushAsync(2);
+        var formatNote = TestHelpers.GetPrivateField<TextBlock>(tab, "_formatNote");
+        Assert.Equal("", formatNote.Text);
+
+        voicesGate.SetResult(new Response { Ok = true });
+        await TestHelpers.FlushAsync();
+    }
+
+    [AvaloniaFact]
+    public async Task ExportTab_ExportAsync_saves_Mp3_Aac_and_Flac_with_real_ffmpeg()
+    {
+        var detected = FfmpegDetector.Detect();
+        if (detected is null) return;
+
+        using var tmp = new TempDirectory();
+        var client = new DaemonClient(
+            (req, _) => Task.FromResult<Response?>(req.Verb switch
+            {
+                RequestVerb.Status => new Response { Ok = true, Status = TestHelpers.MakeStatus() },
+                RequestVerb.Voices => new Response
+                {
+                    Ok = true,
+                    Voices = new VoicesPayload(
+                        [TestHelpers.MakeVoice("supertonic:M1", "supertonic", "M1", isDefault: true, language: "en", sampleRate: 22050)],
+                        [], "/tmp", null, null),
+                },
+                _ => new Response { Ok = true },
+            }),
+            (_, _, _) => Task.FromResult<Response?>(null),
+            _ => CreateLoopbackRenderSession((writer, _) =>
+            {
+                // 0.25 s of simple tone PCM (16-bit mono @ 22050 Hz) so real ffmpeg produces valid frames.
+                int samples = 5512;
+                byte[] pcm = new byte[samples * 2];
+                for (int i = 0; i < samples; i++)
+                {
+                    short s = (short)(Math.Sin(2 * Math.PI * 440 * i / 22050.0) * 12000);
+                    pcm[i * 2] = (byte)(s & 0xFF);
+                    pcm[i * 2 + 1] = (byte)((s >> 8) & 0xFF);
+                }
+                writer.WriteLine(Protocol.Encode(new Response
+                {
+                    Ok = true,
+                    Audio = new AudioChunk(22050, 1, Convert.ToBase64String(pcm), false),
+                }));
+                writer.WriteLine(Protocol.Encode(new Response
+                {
+                    Ok = true,
+                    Audio = new AudioChunk(22050, 1, null, true),
+                }));
+            }));
+
+        ExportFormat? pickedFormat = null;
+        string currentTarget = "";
+        var reader = new ReaderTab(client);
+        var tab = new ExportTab(client, reader)
+        {
+            PickExportPathAsync = fmt =>
+            {
+                pickedFormat = fmt;
+                return Task.FromResult<string?>(currentTarget);
+            },
+        };
+        using var window = TestHelpers.HostInWindow(tab);
+
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (TestHelpers.GetPrivateField<FfmpegTools?>(tab, "_ffmpeg") is null && DateTime.UtcNow < deadline)
+        {
+            await TestHelpers.FlushAsync(2);
+            await Task.Delay(20);
+        }
+        Assert.NotNull(TestHelpers.GetPrivateField<FfmpegTools?>(tab, "_ffmpeg"));
+
+        var formatBox = TestHelpers.GetPrivateField<ComboBox>(tab, "_format");
+        var bitrateBox = TestHelpers.GetPrivateField<ComboBox>(tab, "_bitrate");
+        var bitrateLabel = TestHelpers.GetPrivateField<TextBlock>(tab, "_bitrateLabel");
+        var formatNote = TestHelpers.GetPrivateField<TextBlock>(tab, "_formatNote");
+        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        TestHelpers.GetPrivateField<TextBox>(tab, "_text").Text = "Export in multiple formats.";
+
+        foreach (var fmt in new[] { ExportFormat.Mp3, ExportFormat.Aac, ExportFormat.Flac })
+        {
+            if (!detected.Supports(fmt)) continue;
+
+            formatBox.SelectedItem = fmt;
+            await TestHelpers.FlushAsync(2);
+
+            Assert.Equal("", formatNote.Text);
+            Assert.Equal(ExportFormats.HasBitrate(fmt), bitrateBox.IsVisible);
+            Assert.Equal(ExportFormats.HasBitrate(fmt), bitrateLabel.IsVisible);
+
+            var labelText = Assert.IsType<TextBlock>(formatBox.ItemTemplate!.Build(fmt)).Text ?? "";
+            Assert.DoesNotContain("unavailable", labelText, StringComparison.OrdinalIgnoreCase);
+
+            currentTarget = tmp.File("exported" + ExportFormats.Extension(fmt));
+            pickedFormat = null;
+
+            await tab.ExportAsync();
+            await TestHelpers.FlushAsync(2);
+
+            Assert.Equal(fmt, pickedFormat);
+            Assert.Equal($"Saved {currentTarget}", status.Text);
+            Assert.True(File.Exists(currentTarget), $"{fmt} output missing");
+            Assert.True(new FileInfo(currentTarget).Length > 100, $"{fmt} output unexpectedly small");
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task ExportTab_ExportAsync_waits_for_inflight_ffmpeg_detection_instead_of_falsely_refusing()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        using var tmp = new TempDirectory();
+        string fakeFfmpeg = tmp.File("fake-ffmpeg");
+        File.WriteAllText(fakeFfmpeg, "#!/bin/sh\nfor a; do out=\"$a\"; done\ncat > \"$out\"\n");
+        File.SetUnixFileMode(fakeFfmpeg, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        var fakeTools = new FfmpegTools(fakeFfmpeg, new HashSet<string> { "libmp3lame", "aac", "flac" });
+
+        var probeStarted = new ManualResetEventSlim(false);
+        var probeGate = new ManualResetEventSlim(false);
+        string outPath = tmp.File("in-flight.mp3");
+
+        var client = new DaemonClient(
+            (req, _) => Task.FromResult<Response?>(req.Verb switch
+            {
+                RequestVerb.Status => new Response { Ok = true, Status = TestHelpers.MakeStatus() },
+                RequestVerb.Voices => new Response
+                {
+                    Ok = true,
+                    Voices = new VoicesPayload(
+                        [TestHelpers.MakeVoice("supertonic:M1", "supertonic", "M1", isDefault: true, language: "en", sampleRate: 22050)],
+                        [], "/tmp", null, null),
+                },
+                _ => new Response { Ok = true },
+            }),
+            (_, _, _) => Task.FromResult<Response?>(null),
+            _ => CreateLoopbackRenderSession((writer, _) =>
+            {
+                byte[] pcm = new byte[4410];
+                writer.WriteLine(Protocol.Encode(new Response
+                {
+                    Ok = true,
+                    Audio = new AudioChunk(22050, 1, Convert.ToBase64String(pcm), false),
+                }));
+                writer.WriteLine(Protocol.Encode(new Response
+                {
+                    Ok = true,
+                    Audio = new AudioChunk(22050, 1, null, true),
+                }));
+            }));
+
+        var reader = new ReaderTab(client);
+        var tab = new ExportTab(client, reader)
+        {
+            PickExportPathAsync = _ => Task.FromResult<string?>(outPath),
+            DetectFfmpeg = () =>
+            {
+                probeStarted.Set();
+                probeGate.Wait(TimeSpan.FromSeconds(5));
+                return (null, fakeTools);
+            },
+        };
+        using var window = TestHelpers.HostInWindow(tab);
+        Assert.True(probeStarted.Wait(TimeSpan.FromSeconds(5)));
+
+        // Select MP3 and click Export while detection is still running.
+        TestHelpers.GetPrivateField<TextBox>(tab, "_text").Text = "Export while ffmpeg probe runs.";
+        TestHelpers.GetPrivateField<ComboBox>(tab, "_format").SelectedItem = ExportFormat.Mp3;
+        await TestHelpers.FlushAsync(2);
+
+        var exportTask = tab.ExportAsync();
+        await TestHelpers.FlushAsync(2);
+        probeGate.Set();
+        await exportTask.WaitAsync(TimeSpan.FromSeconds(5));
+        await TestHelpers.FlushAsync(2);
+
+        var status = TestHelpers.GetPrivateField<TextBlock>(tab, "_status");
+        Assert.Equal($"Saved {outPath}", status.Text);
+        Assert.True(File.Exists(outPath));
+        Assert.True(new FileInfo(outPath).Length > RenderWav.HeaderBytes);
     }
 }
