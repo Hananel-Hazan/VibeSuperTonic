@@ -11,6 +11,7 @@ using VibeSuperTonic.Engine.Interop;
 using VibeSuperTonic.Engine.Settings;
 using VibeSuperTonic.Engine.Synth;
 using VibeSuperTonic.Engine.Telemetry;
+using VibeSuperTonic.Onnx.Shared.Supertonic;
 
 namespace VibeSuperTonic.Engine;
 
@@ -30,7 +31,7 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
     // force a session rebuild and surface E_FAIL instead of holding the COM
     // thread. Stop stays responsive throughout — the wait polls SPVES_ABORT.
     private const int SynthHardTimeoutMs =
-        2 * SupertonicAdapter.SynthCallWatchdogMs + SupertonicAdapter.CpuReloadBudgetMs + 5_000;
+        2 * WindowsExecutionCoordinator.SynthCallWatchdogMs + WindowsExecutionCoordinator.CpuReloadBudgetMs + 5_000;
     private const int SynthCancelGraceMs = 750;
 
     // Test hook: a nonzero value replaces SynthHardTimeoutMs for the next waits
@@ -47,7 +48,7 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
         try
         {
             var s = EngineSettingsCache.Resolve();
-            return string.IsNullOrEmpty(s.DefaultVoice) ? DefaultVoiceId : s.DefaultVoice;
+            return string.IsNullOrEmpty(s.EffectiveVoice) ? DefaultVoiceId : s.EffectiveVoice;
         }
         catch { return DefaultVoiceId; }
     }
@@ -59,7 +60,7 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
         // even when the user chose Phonon (~140 MB) or Kokoro INT8 (~215 MB).
         // SetObjectToken preloads ONLY the active voice's engine instead.
         Trace("static-ctor", "engine assembly loaded (lazy per-voice preload deferred to SetObjectToken)");
-        Supertonic.Helper.Diagnostic = msg =>
+        SupertonicSynthesizer.Diagnostic = msg =>
         {
             Trace("sdk", msg);
             if (BenchSwitches.IsAuthorised(
@@ -1064,8 +1065,8 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
     private const int DrainFloorMs = 250;
 
     private static int TelemetryThreads(EngineSettings resolved) =>
-        SupertonicAdapter.EffectiveIntraOpThreads >= 0
-            ? SupertonicAdapter.EffectiveIntraOpThreads
+        WindowsExecutionCoordinator.EffectiveIntraOpThreads >= 0
+            ? WindowsExecutionCoordinator.EffectiveIntraOpThreads
             : Math.Max(0, resolved.OnnxThreads);
 
     private static readonly short[] SilenceBuffer = new short[ChunkBytes / sizeof(short)];
@@ -1401,7 +1402,7 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
                                 var runEngine = WindowsEngineManager.ResolveVoiceEngine(runVoice);
                                 bool inlineSwitch = false;
 
-                                if (EngineCapabilities.For(runEngine).SupportsInlineCodeSwitch
+                                if ((EngineCapabilities.ForOrNull(runEngine)?.SupportsInlineCodeSwitch ?? false)
                                     && (sr.Script == "Hebr" || sr.Script == "Latn"))
                                 {
                                     bool sawHebr = sr.Script == "Hebr";
@@ -1460,7 +1461,7 @@ public sealed class SapiEngine : ISpTTSEngine, ISpObjectWithToken
                                 : defaultLang;
                             Trace("BuildSpeakPlan", $"frag LangID=0x{frag.State.LangID:X4} → lang={fragLang}");
 
-                            bool allowInline = EngineCapabilities.For(baseEngine).SupportsInlineCodeSwitch
+                            bool allowInline = (EngineCapabilities.ForOrNull(baseEngine)?.SupportsInlineCodeSwitch ?? false)
                                                && string.Equals(fragLang, "he", StringComparison.OrdinalIgnoreCase);
 
                             string spoken = SynthTextPipeline.Prepare(

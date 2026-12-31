@@ -16,6 +16,7 @@ namespace VibeSuperTonic.Core.Tests;
 /// WordPiece &amp; Unigram tokenizers, SpeechNumberNormalizer, and capability-driven
 /// settings/picker routing.
 /// </summary>
+[Collection(EngineCapabilitiesRegistryCollection.Name)]
 public sealed class Stage0AContractsAndDspTests
 {
     // =========================================================================
@@ -51,14 +52,15 @@ public sealed class Stage0AContractsAndDspTests
     }
 
     [Fact]
-    public void MayBePiper_is_false_for_kokoro_phonon_bluetts_and_supertonic()
+    public void VoiceId_qualification_distinguishes_unqualified_ids_from_all_five_engine_prefixes()
     {
-        Assert.True(VoiceId.Parse("M1").MayBePiper);
-        Assert.True(VoiceId.Parse("piper:en_US-lessac-high").MayBePiper);
-        Assert.False(VoiceId.Parse("supertonic:M1").MayBePiper);
-        Assert.False(VoiceId.Parse("kokoro:af_heart").MayBePiper);
-        Assert.False(VoiceId.Parse("phonon:en_001").MayBePiper);
-        Assert.False(VoiceId.Parse("bluetts:he_shaul").MayBePiper);
+        Assert.False(VoiceId.Parse("M1").IsQualified);
+        Assert.Equal(VoiceEngine.Unspecified, VoiceId.Parse("M1").Engine);
+        Assert.Equal(VoiceEngine.Piper, VoiceId.Parse("piper:en_US-lessac-high").Engine);
+        Assert.Equal(VoiceEngine.Supertonic, VoiceId.Parse("supertonic:M1").Engine);
+        Assert.Equal(VoiceEngine.Kokoro, VoiceId.Parse("kokoro:af_heart").Engine);
+        Assert.Equal(VoiceEngine.Phonon, VoiceId.Parse("phonon:en_001").Engine);
+        Assert.Equal(VoiceEngine.BlueTts, VoiceId.Parse("bluetts:he_shaul").Engine);
     }
 
     [Fact]
@@ -961,18 +963,21 @@ public sealed class Stage0AContractsAndDspTests
         Assert.Empty(VoicePicker.Languages(installed, "phonon"));
         Assert.Empty(VoicePicker.Languages(installed, "bluetts"));
 
-        // Locate preserves Kokoro, Phonon, BlueTTS (never rewrites them to piper:!)
-        var koLoc = VoicePicker.Locate(installed, "kokoro:af_heart");
+        // TryLocate preserves Kokoro, Phonon, BlueTTS (never rewrites them to piper:!)
+        Assert.True(VoicePicker.TryLocate(installed, "kokoro:af_heart", out var koLoc));
+        Assert.NotNull(koLoc);
         Assert.Equal("kokoro", koLoc.Engine);
         Assert.Equal("en-us", koLoc.Language);
         Assert.Equal("kokoro:af_heart", koLoc.Voice);
 
-        var phLoc = VoicePicker.Locate(installed, "phonon:en_001");
+        Assert.True(VoicePicker.TryLocate(installed, "phonon:en_001", out var phLoc));
+        Assert.NotNull(phLoc);
         Assert.Equal("phonon", phLoc.Engine);
         Assert.Equal("", phLoc.Language);
         Assert.Equal("phonon:en_001", phLoc.Voice);
 
-        var btLoc = VoicePicker.Locate(installed, "bluetts:shaul");
+        Assert.True(VoicePicker.TryLocate(installed, "bluetts:shaul", out var btLoc));
+        Assert.NotNull(btLoc);
         Assert.Equal("bluetts", btLoc.Engine);
         Assert.Equal("", btLoc.Language);
         Assert.Equal("bluetts:shaul", btLoc.Voice);
@@ -1208,7 +1213,8 @@ public sealed class Stage0AContractsAndDspTests
         var speakers = VoicePicker.Speakers(installed, "piper:en_US-vctk-medium");
         Assert.Equal(2, speakers.Count);
 
-        var loc = VoicePicker.Locate(installed, "piper:en_US-vctk-medium#1");
+        Assert.True(VoicePicker.TryLocate(installed, "piper:en_US-vctk-medium#1", out var loc));
+        Assert.NotNull(loc);
         Assert.Equal("piper", loc.Engine);
         Assert.Equal("en_US", loc.Language);
         Assert.Equal(1, loc.Speaker);

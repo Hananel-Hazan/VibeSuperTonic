@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
+using VibeSuperTonic.Core.Audio;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Synthesis.BlueTts;
 
@@ -39,6 +40,34 @@ public static class SettingsSchema
 
     /// <summary>Windows default <c>EngineSpeed</c> since schema v3.</summary>
     public const float WindowsDefaultEngineSpeed = 1.0f;
+
+    // --- Canonical cross-platform defaults (shared by Linux HostConfig & Windows Engine/Launcher) ---
+
+    public const string DefaultVoice = "M1";
+    public const string DefaultLanguage = SupertonicLanguages.Default;
+    public const int DefaultTotalStep = 8;
+    public const float DefaultEngineSpeed = 1.05f;
+    public const float DefaultDspRate = 1.0f;
+    public const float DefaultVolumeTrimDb = 0f;
+    public const int DefaultMaxChunkChars = 200;
+    public const int DefaultMinChunkChars = 100;
+    public const float DefaultSynthesisSilenceSec = 0.3f;
+    public const float DefaultRateClampCeiling = SpeechRate.DefaultCeiling;
+    public const float DefaultPitchSemitones = 0f;
+    public const bool DefaultTrimChunkEdges = true;
+    public const bool DefaultTrimLeadingSilence = false;
+    public const int DefaultMaxCpuPercent = CpuBudget.DefaultMaxCpuPercent;
+    public const int DefaultOnnxThreads = CpuBudget.Auto;
+    public const int DefaultOnnxInterOpThreads = CpuBudget.DefaultInterOp;
+    public const string DefaultProvider = ProviderPreference.Auto;
+    public const int DefaultMaxResidentModelMb64 = 2560;
+    public const int DefaultMaxResidentModelMb32 = 750;
+    public static int DefaultMaxResidentModelMb =>
+        Environment.Is64BitProcess ? DefaultMaxResidentModelMb64 : DefaultMaxResidentModelMb32;
+    public const int DefaultIdleUnloadSeconds = 300;
+    public const int DefaultMaxOptCacheMb = 1536;
+    public const string DefaultPrecision = EngineCapabilities.PrecisionAuto;
+    public const float DefaultCfgScale = BlueTtsAssets.DefaultCfgScale;
 
     /// <summary>Cross-platform default <c>InterChunkSilenceMs</c> since schema v9 (Linux since 0.3.0).</summary>
     public const int DefaultInterChunkSilenceMs = 0;

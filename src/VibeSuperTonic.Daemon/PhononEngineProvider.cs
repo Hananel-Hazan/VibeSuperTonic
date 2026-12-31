@@ -6,10 +6,6 @@ namespace VibeSuperTonic.Daemon;
 
 /// <summary>
 /// <see cref="IEngineProvider"/> adapter for Phonon 31M Streaming English TTS.
-///
-/// <para>Maps all 165+ Phonon voices onto one shared resident slot per precision
-/// (<c>"phonon:int8"</c> default or optional <c>"phonon:fp32"</c>), so switching voices
-/// swaps only the 256 KB voice prompt / 3 MB cached KV prefix without reloading ONNX weights.</para>
 /// </summary>
 public sealed class PhononEngineProvider : IEngineProvider
 {
@@ -35,34 +31,59 @@ public sealed class PhononEngineProvider : IEngineProvider
 
     public PhononVoiceStore Store => _store;
     public VoiceEngine Engine => VoiceEngine.Phonon;
-    public string Key => EngineCapabilities.Phonon.Key;
+    public EngineDescriptor Descriptor => EngineCapabilities.Phonon;
+    public string Key => Descriptor.Key;
     public bool SupportsStreaming => true;
+    public bool IsInstalled => _store.HasAnyModel && _store.Voices.Count > 0;
 
-    /// <inheritdoc/>
     public bool OwnsVoice(VoiceId voice) =>
         voice.Engine is VoiceEngine.Phonon or VoiceEngine.Unspecified
         && _store.HasVoice(voice.Bare);
 
-    /// <inheritdoc/>
     public string SlotKey(VoiceId voice, string? precision)
     {
-        string resolved = _store.ResolveEffectivePrecision(precision)
-            ?? EngineCapabilities.Phonon.ResolvePrecision(precision);
+        string resolved = ResolveEffectivePrecision(precision) ?? Descriptor.DefaultPrecision;
         return $"{Key}:{resolved}";
     }
 
-    /// <inheritdoc/>
     public int EstimatedRamMb(VoiceId voice, string? precision)
     {
-        string resolved = _store.ResolveEffectivePrecision(precision)
-            ?? EngineCapabilities.Phonon.ResolvePrecision(precision);
-        return EngineCapabilities.Phonon.EstimatedRamMb(resolved);
+        string resolved = ResolveEffectivePrecision(precision) ?? Descriptor.DefaultPrecision;
+        return Descriptor.EstimatedRamMb(resolved);
     }
 
-    /// <inheritdoc/>
     public int KnownSampleRate(VoiceId voice) => PhononConstants.SampleRate;
 
-    /// <inheritdoc/>
+    public string? ResolveEffectivePrecision(string? requestedPrecision) =>
+        _store.ResolveEffectivePrecision(requestedPrecision)
+        ?? Descriptor.ResolvePrecision(requestedPrecision);
+
+    public string? ResolveRepresentativeVoice(string? preferredVoice = null)
+    {
+        if (!string.IsNullOrWhiteSpace(preferredVoice))
+        {
+            string bare = VoiceId.Parse(preferredVoice).Bare;
+            if (_store.HasVoice(bare)) return bare;
+        }
+        return _store.Voices.FirstOrDefault();
+    }
+
+    public SynthesisOptions? BuildSynthesisOptions(
+        string bareVoice, string? language, float speedOrRate, int totalStep,
+        float cfgScale, float silenceSeconds, string? precision) =>
+        new PhononOptions(bareVoice, SilenceSeconds: silenceSeconds);
+
+    public void WarmSlotAfterPreload(string? bareVoice, ISynthesizer innerSynth, CancellationToken token)
+    {
+        if (innerSynth is PhononSynthesizer phonon && !string.IsNullOrWhiteSpace(bareVoice))
+        {
+            token.ThrowIfCancellationRequested();
+            try { phonon.WarmVoicePrefix(bareVoice, token); }
+            catch (OperationCanceledException) { throw; }
+            catch { /* non-fatal: first Synthesize falls back cleanly to full prefill */ }
+        }
+    }
+
     public ISynthesizer Create(VoiceId voice, string? precision)
     {
         if (!_store.HasVoice(voice.Bare))
@@ -76,13 +97,17 @@ public sealed class PhononEngineProvider : IEngineProvider
         return _buildPhonon(paths);
     }
 
-    /// <inheritdoc/>
     public void InvalidateStore() => _store.Invalidate();
+
+    public void OnPostInstall(string voiceId, Action<string>? progress = null, Func<bool, IDisposable?>? pinExternal = null) =>
+        _store.Invalidate();
+
+    public void OnAfterRemove(string voiceId, ISynthesizer? residentSlotSynth) =>
+        _store.Invalidate();
 
     public ExecutionDecision? ResolveExecution(string? precision)
     {
-        string resolved = _store.ResolveEffectivePrecision(precision)
-            ?? EngineCapabilities.Phonon.ResolvePrecision(precision);
+        string resolved = ResolveEffectivePrecision(precision) ?? Descriptor.DefaultPrecision;
         return _resolveExecution?.Invoke(resolved);
     }
 

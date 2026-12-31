@@ -6,17 +6,15 @@ namespace VibeSuperTonic.Daemon;
 /// <summary>
 /// Central per-engine execution policy coordinator for the Linux daemon.
 ///
-/// <para>Resolves the active provider and intra-op thread count for every engine
-/// (Supertonic, Kokoro, Piper, Phonon, BlueTTS) without forcing CPU engines to
-/// inherit Supertonic's GPU thread count, tracks per-engine GPU fallback latches,
-/// and wraps GPU-eligible non-Supertonic engines in
-/// <see cref="EngineGpuFallbackSynthesizer"/> so GPU build or runtime faults fall
-/// back seamlessly to CPU.</para>
+/// <para>Resolves the active provider and intra-op thread count uniformly across all
+/// registered engines (<see cref="EngineCapabilities.All"/>) via
+/// <see cref="EngineExecutionPolicy.DecideForEngine"/>, tracks per-engine GPU fallback
+/// latches, and wraps engines in <see cref="ResilientSynthesizer"/> so GPU build or
+/// runtime faults recover seamlessly on CPU.</para>
 /// </summary>
 public sealed class EngineExecutionCoordinator
 {
     private readonly HostConfig _config;
-    private readonly ProviderSwitchingSynthesizer? _supertonicSwitcher;
     private readonly string _gpuProvider;
     private readonly string? _startupGpuUnavailable;
     private readonly Action<string> _log;
@@ -35,7 +33,6 @@ public sealed class EngineExecutionCoordinator
 
     public EngineExecutionCoordinator(
         HostConfig config,
-        ProviderSwitchingSynthesizer? supertonicSwitcher,
         string gpuProvider,
         string? startupGpuUnavailable,
         Action<string> log,
@@ -45,7 +42,6 @@ public sealed class EngineExecutionCoordinator
         Func<string>? powerState = null)
     {
         _config = config ?? throw new ArgumentNullException(nameof(config));
-        _supertonicSwitcher = supertonicSwitcher;
         _gpuProvider = ExecutionProviders.IsGpu(gpuProvider) ? gpuProvider : ExecutionProviders.Cuda;
         _startupGpuUnavailable = startupGpuUnavailable;
         _log = log ?? throw new ArgumentNullException(nameof(log));
@@ -55,20 +51,26 @@ public sealed class EngineExecutionCoordinator
         _powerState = powerState ?? MachineFacts.PowerState;
     }
 
+    /// <summary>Installed GPU provider pack (<c>cuda</c>, <c>openvino</c>, <c>webgpu</c>).</summary>
+    public string GpuProvider => _gpuProvider;
+
+    /// <summary>Startup GPU unavailability reason, or <c>null</c> if GPU initialized cleanly.</summary>
+    public string? StartupGpuUnavailable => _startupGpuUnavailable;
+
     /// <summary>Current ONNX inter-op thread count from <c>settings.json</c>.</summary>
     public int InterOpThreads => CpuBudget.InterOpThreads(_config.Settings.OnnxInterOpThreads);
 
     /// <summary>
     /// CPU intra-op thread count for auxiliary ONNX phonemizers (Phonikud, RenikudPlus),
-    /// independent of Supertonic's GPU benchmark thread count.
+    /// calculated via <see cref="CpuBudget.WorkerIntraOpThreads"/>.
     /// </summary>
     public int AuxiliaryCpuThreads =>
-        CpuBudget.NonSupertonicIntraOpThreads(_config.Settings.MaxCpuPercent, _processorCount());
+        CpuBudget.WorkerIntraOpThreads(_config.Settings.MaxCpuPercent, _processorCount());
 
     /// <summary>Record a per-engine GPU build or runtime failure so subsequent loads stay on CPU.</summary>
     public void LatchEngineGpuOff(VoiceEngine engine, string reason)
     {
-        if (engine is VoiceEngine.Supertonic or VoiceEngine.Unspecified) return;
+        if (engine == VoiceEngine.Unspecified) return;
         _engineGpuFallbacks[engine] = string.IsNullOrWhiteSpace(reason) ? "GPU runtime failure" : reason;
     }
 
@@ -80,15 +82,23 @@ public sealed class EngineExecutionCoordinator
     public bool IsEngineGpuLatchedOff(VoiceEngine engine) =>
         _engineGpuFallbacks.ContainsKey(engine);
 
-    /// <summary>
-    /// True while both the Supertonic GPU path (if active) and every non-Supertonic
-    /// engine slot have no startup unavailability or runtime GPU fallback latch.
-    /// </summary>
-    public bool IsGpuHealthy =>
-        (_supertonicSwitcher is not null ? _supertonicSwitcher.GpuUnavailable : _startupGpuUnavailable) is null
-        && _engineGpuFallbacks.IsEmpty;
+    /// <summary>Current GPU unavailability reason for <paramref name="engine"/> (runtime latch or startup failure).</summary>
+    public string? GpuUnavailableFor(VoiceEngine engine) =>
+        _engineGpuFallbacks.TryGetValue(engine, out string? latched)
+            ? latched
+            : _startupGpuUnavailable;
 
-    /// <summary>Write any buffered non-Supertonic render timings to <c>usage-stats.json</c>.</summary>
+    /// <summary>Sweepable GPU providers for <paramref name="engine"/> (empty if unavailable or latched off).</summary>
+    public IReadOnlyList<string> SweepableGpuProviders(VoiceEngine engine) =>
+        _startupGpuUnavailable is null && !IsEngineGpuLatchedOff(engine)
+            ? [_gpuProvider]
+            : [];
+
+    /// <summary>True while startup GPU checks passed and no engine slot has latched GPU off.</summary>
+    public bool IsGpuHealthy =>
+        _startupGpuUnavailable is null && _engineGpuFallbacks.IsEmpty;
+
+    /// <summary>Write any buffered render timings to <c>usage-stats.json</c>.</summary>
     public void FlushUsage()
     {
         UsageRecorder? usage;
@@ -105,48 +115,41 @@ public sealed class EngineExecutionCoordinator
     /// <summary>Resolve the current <see cref="ExecutionDecision"/> for <paramref name="engine"/> at <paramref name="precision"/>.</summary>
     public ExecutionDecision Decide(VoiceEngine engine, string? precision = null)
     {
-        if (engine is VoiceEngine.Supertonic or VoiceEngine.Unspecified && _supertonicSwitcher is not null)
-            return _supertonicSwitcher.Decision;
-
+        var descriptor = EngineCapabilities.For(engine);
         var settings = _config.Settings;
-        string? gpuUnavailable = _supertonicSwitcher is not null
-            ? _supertonicSwitcher.GpuUnavailable
-            : _startupGpuUnavailable;
         string power = _powerState();
         _engineGpuFallbacks.TryGetValue(engine, out string? fallbackReason);
 
         int procCount = _processorCount();
-        var (supertonicProfile, supertonicMachine) = LoadProfileAndMachine(
-            VoiceEngine.Supertonic, EngineCapabilities.Supertonic.DefaultPrecision, procCount, power);
         var (engineProfile, engineMachine) = LoadProfileAndMachine(
-            engine, precision, procCount, power);
+            descriptor, precision, procCount, power);
 
         return EngineExecutionPolicy.DecideForEngine(
-            engine: engine,
+            descriptor: descriptor,
             precision: precision,
-            storedSupertonicProfile: supertonicProfile,
-            supertonicMachineNow: supertonicMachine,
+            engineProfile: engineProfile,
+            engineMachineNow: engineMachine,
             maxCpuPercent: settings.MaxCpuPercent,
             processorCount: procCount,
             preference: settings.Provider,
-            gpuUnavailable: gpuUnavailable,
+            gpuUnavailable: _startupGpuUnavailable,
             powerState: power,
             gpuOnBattery: settings.GpuOnBattery,
             gpuProvider: _gpuProvider,
-            engineGpuFallbackReason: fallbackReason,
-            engineProfile: engineProfile,
-            engineMachineNow: engineMachine);
+            engineGpuFallbackReason: fallbackReason);
     }
 
     /// <summary>
-    /// Build a non-Supertonic synthesizer according to <see cref="Decide"/>, automatically
-    /// wrapping GPU-eligible engines in <see cref="EngineGpuFallbackSynthesizer"/> so any
-    /// GPU session-build or runtime inference failure seamlessly recovers on CPU.
+    /// Build a resilient synthesizer for <paramref name="engine"/> according to
+    /// <see cref="Decide"/>, wrapped in <see cref="ResilientSynthesizer"/> so GPU build
+    /// or runtime inference faults seamlessly fall back to CPU.
     /// </summary>
     public ISynthesizer BuildWithFallback(
         VoiceEngine engine,
         string? precision,
-        Func<string, int, int, ISynthesizer> factory)
+        Func<string, int, int, ISynthesizer> factory,
+        Func<SpeechStateProbe>? sessionIdle = null,
+        bool enableIdleReevaluate = false)
     {
         ArgumentNullException.ThrowIfNull(factory);
 
@@ -154,10 +157,7 @@ public sealed class EngineExecutionCoordinator
         int interOp = InterOpThreads;
         string label = EngineCapabilities.For(engine).Key;
 
-        // CPU-only decisions need no fallback decorator unless this engine is GPU-eligible,
-        // yet wrapping all non-Supertonic engines with EngineGpuFallbackSynthesizer gives
-        // uniform IExecutionDecisionSource telemetry for status/config/diagnostics.
-        return new EngineGpuFallbackSynthesizer(
+        return new ResilientSynthesizer(
             engineLabel: label,
             initialDecision: decision,
             interOpThreads: interOp,
@@ -176,23 +176,26 @@ public sealed class EngineExecutionCoordinator
             onGpuLatchedOff: reason => LatchEngineGpuOff(engine, reason),
             onGpuUnlatched: () => UnlatchEngineGpu(engine),
             log: _log,
-            usage: GetUsageRecorder());
+            usage: GetUsageRecorder(),
+            reevaluateDecision: enableIdleReevaluate ? () => Decide(engine, precision) : null,
+            wantedInterOp: () => InterOpThreads,
+            sessionIdle: sessionIdle,
+            unlatchReevaluateDecision: () => Decide(engine, precision));
     }
 
     private (BenchmarkProfile? Profile, BenchmarkMachine? Machine) LoadProfileAndMachine(
-        VoiceEngine engine, string? precision, int processorCount, string powerState)
+        EngineDescriptor descriptor, string? precision, int processorCount, string powerState)
     {
         try
         {
-            string engineKey = EngineCapabilities.KeyFor(engine);
-            string resolvedPrecision = EngineCapabilities.For(engine).ResolvePrecision(precision);
-            string voiceForEngine = _config.ResolveVoiceForEngine(engine, _voiceOverride);
+            string resolvedPrecision = descriptor.ResolvePrecision(precision);
+            string voiceForEngine = _config.ResolveVoiceForEngine(descriptor.Engine, _voiceOverride);
             var machine = MachineFacts.Current(
                 _config.ModelsRoot,
                 _config.TotalStepFor(voiceForEngine),
                 voiceForEngine,
                 _languageOverride ?? _config.Settings.Language,
-                engine: engineKey,
+                engine: descriptor.Key,
                 precision: resolvedPrecision) with
             {
                 LogicalProcessors = Math.Max(1, processorCount),

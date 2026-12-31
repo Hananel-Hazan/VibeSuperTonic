@@ -1,13 +1,14 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using VibeSuperTonic.Core.Synthesis;
+using VibeSuperTonic.Onnx.Shared.Supertonic;
 
 namespace VibeSuperTonic.Daemon;
 
 /// <summary>
 /// Reports the live <see cref="ExecutionDecision"/> and inter-op thread count a
-/// resident synthesizer slot is currently running on, plus optional access to the
-/// inner synthesizer (e.g. for Phonon prefix warmup).
+/// resident synthesizer slot is currently running on, plus access to the active
+/// inner synthesizer.
 /// </summary>
 internal interface IExecutionDecisionSource
 {
@@ -17,44 +18,57 @@ internal interface IExecutionDecisionSource
 }
 
 /// <summary>
-/// Automatic GPU-to-CPU fallback decorator for non-Supertonic engines (Kokoro,
-/// Piper, BlueTTS) on Linux.
-///
-/// <para>Mirrors the safety invariants of <see cref="ProviderSwitchingSynthesizer"/>:
-/// if GPU session construction, <see cref="PreloadAsync"/>, <see cref="SampleRate"/>,
-/// <see cref="SynthesizeDetailed"/>, or <see cref="SynthesizeStreamAsync"/> (before the
-/// first yielded block) throws a provider-plausible exception
-/// (<see cref="ProviderSwitchingSynthesizer.CouldBeTheProvider"/>), this wrapper builds
-/// a CPU replacement, disposes the dead GPU session off-lock, latches the engine's GPU
-/// off via <c>onGpuLatchedOff</c>, and retries the call once on CPU so the user still
-/// hears audio instead of silence.</para>
-///
-/// <para>If the CPU retry fails with the exact same exception type (e.g. a corrupt model
-/// file), <c>onGpuUnlatched</c> clears the false GPU latch before rethrowing.</para>
+/// Whether the speech session can be interrupted for a provider or thread-count rebuild.
+/// Deliberately two states rather than the session's full state enum: the only question
+/// is whether anything is currently in flight.
 /// </summary>
-public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecutionDecisionSource
+public enum SpeechStateProbe
+{
+    Idle,
+    Busy,
+}
+
+/// <summary>
+/// Unified resilient synthesizer decorator for all engines on Linux (Supertonic,
+/// Piper, Kokoro, Phonon, BlueTTS).
+///
+/// <para>Combines off-gate CPU fallback, <c>_activeCalls</c> reference counting with
+/// retired-session draining, streaming <c>yieldedAny</c> mid-stream fallback guard,
+/// optional idle-time policy re-evaluation (<see cref="ReevaluateWhenIdle"/>), idle
+/// session unloading (<see cref="TryUnloadWhenIdle()"/>), and shared
+/// <see cref="UsageRecorder"/> telemetry behind one class.</para>
+/// </summary>
+public sealed class ResilientSynthesizer : IStreamingSynthesizer, IExecutionDecisionSource
 {
     private readonly string _engineLabel;
     private readonly Func<string, int, int, ISynthesizer> _build;
     private readonly Func<ExecutionDecision> _cpuFallbackDecision;
+    private readonly ExecutionDecision _initialDecision;
+    private readonly Func<ExecutionDecision>? _reevaluateDecision;
+    private readonly Func<ExecutionDecision>? _unlatchReevaluateDecision;
+    private readonly Func<int>? _wantedInterOp;
+    private readonly Func<SpeechStateProbe> _sessionIdle;
     private readonly Action<string> _onGpuLatchedOff;
     private readonly Action _onGpuUnlatched;
     private readonly Action<string> _log;
-    private readonly int _interOpThreads;
+    private readonly UsageRecorder? _usage;
 
     private readonly object _gate = new();
     private readonly SemaphoreSlim _rebuildGate = new(1, 1);
     private readonly BackgroundWorkTracker _backgroundDisposals = new();
-    private readonly UsageRecorder? _usage;
     private readonly List<ISynthesizer> _retired = [];
+
     private ISynthesizer _current;
     private ExecutionDecision _decision;
+    private int _builtInterOp;
+    private volatile bool _hasLoadedSession;
     private int _activeCalls;
+    private volatile bool _pendingUnlatchReevaluate;
     private bool _disposed;
 
     internal TimeSpan DisposeDrainTimeout { get; set; } = BackgroundWorkTracker.DefaultDrainTimeout;
 
-    public EngineGpuFallbackSynthesizer(
+    public ResilientSynthesizer(
         string engineLabel,
         ExecutionDecision initialDecision,
         int interOpThreads,
@@ -63,12 +77,20 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
         Action<string> onGpuLatchedOff,
         Action onGpuUnlatched,
         Action<string> log)
-        : this(engineLabel, initialDecision, interOpThreads, build, cpuFallbackDecision,
-            onGpuLatchedOff, onGpuUnlatched, log, usage: null)
+        : this(
+            engineLabel,
+            initialDecision,
+            interOpThreads,
+            build,
+            cpuFallbackDecision,
+            onGpuLatchedOff,
+            onGpuUnlatched,
+            log,
+            usage: null)
     {
     }
 
-    internal EngineGpuFallbackSynthesizer(
+    internal ResilientSynthesizer(
         string engineLabel,
         ExecutionDecision initialDecision,
         int interOpThreads,
@@ -77,7 +99,12 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
         Action<string> onGpuLatchedOff,
         Action onGpuUnlatched,
         Action<string> log,
-        UsageRecorder? usage = null)
+        UsageRecorder? usage = null,
+        Func<ExecutionDecision>? reevaluateDecision = null,
+        Func<int>? wantedInterOp = null,
+        Func<SpeechStateProbe>? sessionIdle = null,
+        ISynthesizer? initialSynth = null,
+        Func<ExecutionDecision>? unlatchReevaluateDecision = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(engineLabel);
         ArgumentNullException.ThrowIfNull(initialDecision);
@@ -88,31 +115,42 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
         ArgumentNullException.ThrowIfNull(log);
 
         _engineLabel = engineLabel;
-        _interOpThreads = Math.Max(1, interOpThreads);
+        _builtInterOp = Math.Max(1, interOpThreads);
         _build = build;
         _cpuFallbackDecision = cpuFallbackDecision;
+        _initialDecision = initialDecision;
+        _reevaluateDecision = reevaluateDecision;
+        _unlatchReevaluateDecision = unlatchReevaluateDecision;
+        _wantedInterOp = wantedInterOp;
+        _sessionIdle = sessionIdle ?? (() => SpeechStateProbe.Idle);
         _onGpuLatchedOff = onGpuLatchedOff;
         _onGpuUnlatched = onGpuUnlatched;
         _log = log;
         _usage = usage;
 
         _decision = initialDecision;
+        if (initialSynth is not null)
+        {
+            _current = initialSynth;
+            return;
+        }
+
         try
         {
-            _current = _build(initialDecision.Provider, initialDecision.Threads, _interOpThreads);
+            _current = _build(initialDecision.Provider, initialDecision.Threads, _builtInterOp);
         }
         catch (Exception ex) when (
             initialDecision.Provider != ExecutionProviders.Cpu
-            && ProviderSwitchingSynthesizer.CouldBeTheProvider(ex))
+            && CouldBeTheProvider(ex))
         {
-            string summary = ProviderSwitchingSynthesizer.Summarize(ex);
+            string summary = Summarize(ex);
             _onGpuLatchedOff(summary);
             var cpuDecision = _cpuFallbackDecision();
             _log($"inference ({_engineLabel}): {ExecutionProviders.Display(initialDecision.Provider)} " +
                  $"session failed to build ({summary}); falling back to {cpuDecision.Describe()}");
             try
             {
-                _current = _build(ExecutionProviders.Cpu, cpuDecision.Threads, _interOpThreads);
+                _current = _build(ExecutionProviders.Cpu, cpuDecision.Threads, _builtInterOp);
                 _decision = cpuDecision;
             }
             catch (Exception again) when (again.GetType() == ex.GetType())
@@ -128,11 +166,28 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
         get { lock (_gate) return _decision; }
     }
 
-    public int InterOpThreads => _interOpThreads;
+    public int InterOpThreads
+    {
+        get { lock (_gate) return _builtInterOp; }
+    }
 
     public ISynthesizer InnerSynthesizer
     {
         get { lock (_gate) return _current; }
+    }
+
+    /// <summary>True once the underlying session has been loaded/rendered and not yet idle-unloaded.</summary>
+    public bool IsSessionLoaded => _hasLoadedSession;
+
+    /// <summary>Evict one cached Supertonic style from the active synthesizer, if applicable.</summary>
+    internal bool DropStyle(string voiceId)
+    {
+        if (string.IsNullOrWhiteSpace(voiceId)) return false;
+        lock (_gate)
+        {
+            if (_disposed) return false;
+            return _current is SupertonicSynthesizer st && st.DropStyle(voiceId);
+        }
     }
 
     public int SampleRate => WithGpuFallback(static (s, _) => s.SampleRate, CancellationToken.None);
@@ -168,7 +223,14 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
             (s, dec) =>
             {
                 usedDecision = dec;
-                return s.SynthesizeDetailed(text, options, cancellationToken);
+                var detailed = s.SynthesizeDetailed(text, options, cancellationToken);
+                int rate = detailed.SampleRate > 0 ? detailed.SampleRate : s.SampleRate;
+                lock (_gate)
+                {
+                    if (ReferenceEquals(_current, s))
+                        _hasLoadedSession = true;
+                }
+                return detailed.SampleRate == rate ? detailed : detailed with { SampleRate = rate };
             },
             cancellationToken,
             onFallback: () => fellBack = true);
@@ -206,6 +268,8 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
         SynthesisOptions options,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
+        if (_pendingUnlatchReevaluate)
+            ReevaluateWhenIdle();
         BeginActiveCall(out ISynthesizer current, out ExecutionDecision activeDecision);
         string provider = activeDecision.Provider;
 
@@ -228,7 +292,16 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
                     {
                         try
                         {
-                            result = current.SynthesizeDetailed(text, options, cancellationToken);
+                            var detailed = current.SynthesizeDetailed(text, options, cancellationToken);
+                            int fallbackRate = detailed.SampleRate > 0 ? detailed.SampleRate : current.SampleRate;
+                            lock (_gate)
+                            {
+                                if (ReferenceEquals(_current, current))
+                                    _hasLoadedSession = true;
+                            }
+                            result = detailed.SampleRate == fallbackRate
+                                ? detailed
+                                : detailed with { SampleRate = fallbackRate };
                         }
                         catch (Exception again) when (again.GetType() == gpuFailureType)
                         {
@@ -267,7 +340,7 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
                         && provider != ExecutionProviders.Cpu
                         && ex is not OperationCanceledException
                         && !cancellationToken.IsCancellationRequested
-                        && ProviderSwitchingSynthesizer.CouldBeTheProvider(ex))
+                        && CouldBeTheProvider(ex))
                     {
                         var cpu = FallBackToCpu(ex, provider, out var cpuDecision);
                         if (cpu is null) throw;
@@ -309,7 +382,7 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
                             && provider != ExecutionProviders.Cpu
                             && ex is not OperationCanceledException
                             && !cancellationToken.IsCancellationRequested
-                            && ProviderSwitchingSynthesizer.CouldBeTheProvider(ex))
+                            && CouldBeTheProvider(ex))
                         {
                             var cpu = FallBackToCpu(ex, provider, out var cpuDecision);
                             if (cpu is null) throw;
@@ -327,7 +400,7 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
                             && provider != ExecutionProviders.Cpu
                             && ex is not OperationCanceledException
                             && !cancellationToken.IsCancellationRequested
-                            && ProviderSwitchingSynthesizer.CouldBeTheProvider(ex))
+                            && CouldBeTheProvider(ex))
                         {
                             // Already yielded audio for this utterance: do NOT replay from the
                             // beginning (no double audio), but still latch GPU off and swap the
@@ -344,6 +417,11 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
                         if (!hasNext) break;
                         var block = enumerator!.Current;
                         yieldedAny = true;
+                        lock (_gate)
+                        {
+                            if (ReferenceEquals(_current, current))
+                                _hasLoadedSession = true;
+                        }
                         if (block.SampleRate > 0) rate = block.SampleRate;
                         totalSamples += block.Pcm.Length;
                         yield return block;
@@ -379,6 +457,8 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
 
     public async Task PreloadAsync(CancellationToken cancellationToken = default)
     {
+        if (_pendingUnlatchReevaluate)
+            ReevaluateWhenIdle();
         BeginActiveCall(out ISynthesizer current, out ExecutionDecision decision);
         string provider = decision.Provider;
 
@@ -390,6 +470,11 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
                 try
                 {
                     await current.PreloadAsync(cancellationToken).ConfigureAwait(false);
+                    lock (_gate)
+                    {
+                        if (ReferenceEquals(_current, current))
+                            _hasLoadedSession = true;
+                    }
                     return;
                 }
                 catch (ObjectDisposedException) when (!retriedReplacement && TryGetReplacement(current, out var repl, out var newDec))
@@ -402,13 +487,18 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
                     provider != ExecutionProviders.Cpu
                     && ex is not OperationCanceledException
                     && !cancellationToken.IsCancellationRequested
-                    && ProviderSwitchingSynthesizer.CouldBeTheProvider(ex))
+                    && CouldBeTheProvider(ex))
                 {
                     var cpu = FallBackToCpu(ex, provider, out _);
                     if (cpu is null) throw;
                     try
                     {
                         await cpu.PreloadAsync(cancellationToken).ConfigureAwait(false);
+                        lock (_gate)
+                        {
+                            if (ReferenceEquals(_current, cpu))
+                                _hasLoadedSession = true;
+                        }
                         return;
                     }
                     catch (Exception again) when (again.GetType() == ex.GetType())
@@ -425,11 +515,249 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
         }
     }
 
+    /// <summary>
+    /// Release the loaded underlying ONNX session while idle by swapping in a fresh
+    /// unloaded lazy instance and disposing the previous one off-gate. Returns false
+    /// when already unloaded or busy.
+    /// </summary>
+    public bool TryUnloadWhenIdle() => TryUnloadWhenIdle(canUnload: null);
+
+    /// <summary>
+    /// Release the loaded underlying ONNX session while idle, verifying an optional
+    /// caller guard <paramref name="canUnload"/> before and after preparing the replacement
+    /// instance so concurrent pins or activity atomically abort the unload.
+    /// </summary>
+    public bool TryUnloadWhenIdle(Func<bool>? canUnload)
+    {
+        if (_sessionIdle() != SpeechStateProbe.Idle) return false;
+        if (canUnload is not null && !canUnload()) return false;
+
+        bool enteredRebuild;
+        try
+        {
+            enteredRebuild = _rebuildGate.Wait(0);
+        }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
+        if (!enteredRebuild) return false;
+
+        try
+        {
+            ExecutionDecision decision;
+            int interOp;
+            lock (_gate)
+            {
+                if (_disposed || !_hasLoadedSession || _activeCalls > 0 || _sessionIdle() != SpeechStateProbe.Idle)
+                    return false;
+                if (canUnload is not null && !canUnload())
+                    return false;
+                decision = _decision;
+                interOp = _builtInterOp;
+            }
+
+            ISynthesizer fresh;
+            try
+            {
+                fresh = _build(decision.Provider, decision.Threads, interOp);
+            }
+            catch (Exception ex)
+            {
+                _log($"inference ({_engineLabel}): could not prepare unloaded session " +
+                     $"({ex.GetType().Name}: {ex.Message.Split('\n')[0].Trim()}); keeping resident session");
+                return false;
+            }
+
+            ISynthesizer? old = null;
+            ISynthesizer? abortedFresh = null;
+            lock (_gate)
+            {
+                if (_disposed || !_hasLoadedSession || _activeCalls > 0 || _sessionIdle() != SpeechStateProbe.Idle
+                    || (canUnload is not null && !canUnload()))
+                {
+                    abortedFresh = fresh;
+                    TrackDisposeLocked(abortedFresh, "unused unloaded session");
+                }
+                else
+                {
+                    old = _current;
+                    _current = fresh;
+                    _hasLoadedSession = false;
+                    TrackDisposeLocked(old, "idle session");
+                }
+            }
+
+            if (abortedFresh is not null || old is null)
+                return false;
+
+            _log($"inference ({_engineLabel}): unloaded idle session");
+            return true;
+        }
+        finally
+        {
+            try { _rebuildGate.Release(); } catch (ObjectDisposedException) { }
+        }
+    }
+
+    internal static bool NeedsRebuild(
+        ExecutionDecision current, ExecutionDecision next, int builtInterOp, int wantedInterOp) =>
+        next.Provider != current.Provider
+        || next.Threads != current.Threads
+        || wantedInterOp != builtInterOp;
+
+    /// <summary>
+    /// Re-evaluate the policy when idle (when a re-evaluator was supplied) and rebuild
+    /// off-gate if provider, intra-op threads, or inter-op threads changed.
+    /// </summary>
+    public bool ReevaluateWhenIdle() => ReevaluateCore(ignoreActiveCalls: false);
+
+    /// <summary>
+    /// Internal test seam for verifying defense-in-depth <see cref="ObjectDisposedException"/>
+    /// replacement-retry paths while an active call holds a captured synthesizer reference.
+    /// </summary>
+    internal bool ReevaluateForReplacementTest() => ReevaluateCore(ignoreActiveCalls: true);
+
+    private bool ReevaluateCore(bool ignoreActiveCalls)
+    {
+        if (_reevaluateDecision is null && !_pendingUnlatchReevaluate) return false;
+        if (_sessionIdle() != SpeechStateProbe.Idle) return false;
+
+        bool enteredRebuild;
+        try
+        {
+            _rebuildGate.Wait();
+            enteredRebuild = true;
+        }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
+
+        try
+        {
+            ExecutionDecision previous;
+            ExecutionDecision next;
+            int currentInterOp;
+            int wantedInterOp;
+            Func<ExecutionDecision>? decide;
+            lock (_gate)
+            {
+                if (_disposed || _sessionIdle() != SpeechStateProbe.Idle || (!ignoreActiveCalls && _activeCalls > 0))
+                    return false;
+
+                decide = _reevaluateDecision
+                    ?? (_pendingUnlatchReevaluate ? (_unlatchReevaluateDecision ?? (() => _initialDecision)) : null);
+                if (decide is null)
+                    return false;
+
+                previous = _decision;
+                currentInterOp = _builtInterOp;
+            }
+
+            next = decide();
+            wantedInterOp = Math.Max(1, _wantedInterOp?.Invoke() ?? currentInterOp);
+            if (!NeedsRebuild(previous, next, currentInterOp, wantedInterOp))
+            {
+                lock (_gate)
+                {
+                    if (!_disposed && ReferenceEquals(_decision, previous))
+                        _decision = next;
+                    _pendingUnlatchReevaluate = false;
+                }
+                return false;
+            }
+
+            ISynthesizer built;
+            try
+            {
+                built = _build(next.Provider, next.Threads, wantedInterOp);
+            }
+            catch (Exception ex) when (next.Provider != ExecutionProviders.Cpu)
+            {
+                string summary = Summarize(ex);
+                _onGpuLatchedOff(summary);
+                lock (_gate) { _pendingUnlatchReevaluate = false; }
+                _log($"inference ({_engineLabel}): {ExecutionProviders.Display(next.Provider)} session failed to build " +
+                     $"({summary}); staying on {previous.Describe()} and not retrying until restart");
+
+                var fallback = decide();
+                if (!NeedsRebuild(previous, fallback, currentInterOp, wantedInterOp))
+                {
+                    lock (_gate)
+                    {
+                        if (!_disposed) _decision = fallback;
+                    }
+                    return false;
+                }
+
+                try
+                {
+                    built = _build(fallback.Provider, fallback.Threads, wantedInterOp);
+                    next = fallback;
+                }
+                catch (Exception second)
+                {
+                    _log($"inference ({_engineLabel}): CPU session failed to build too ({second.GetType().Name}: " +
+                         $"{second.Message.Split('\n')[0].Trim()}); keeping {previous.Describe()}");
+                    return false;
+                }
+            }
+            catch (Exception ex)
+            {
+                lock (_gate) { _pendingUnlatchReevaluate = false; }
+                _log($"inference ({_engineLabel}): could not rebuild as {next.Describe()} " +
+                     $"({ex.GetType().Name}: {ex.Message.Split('\n')[0].Trim()}); keeping {previous.Describe()}");
+                return false;
+            }
+
+            bool swapped = false;
+            lock (_gate)
+            {
+                if (_disposed || (!ignoreActiveCalls && _activeCalls > 0) || _sessionIdle() != SpeechStateProbe.Idle)
+                {
+                    TrackDisposeLocked(built, "aborted rebuild session");
+                }
+                else
+                {
+                    var old = _current;
+                    _current = built;
+                    _decision = next;
+                    _builtInterOp = wantedInterOp;
+                    _hasLoadedSession = false;
+                    _pendingUnlatchReevaluate = false;
+
+                    if (old is not null)
+                    {
+                        if (_activeCalls > 0)
+                            _retired.Add(old);
+                        else
+                            TrackDisposeLocked(old, "the previous session");
+                    }
+                    swapped = true;
+                }
+            }
+
+            if (!swapped) return false;
+            _log($"inference ({_engineLabel}): {previous.Describe()} -> {next.Describe()}");
+            return true;
+        }
+        finally
+        {
+            if (enteredRebuild)
+            {
+                try { _rebuildGate.Release(); } catch (ObjectDisposedException) { }
+            }
+        }
+    }
+
     private T WithGpuFallback<T>(
         Func<ISynthesizer, ExecutionDecision, T> call,
         CancellationToken cancellationToken,
         Action? onFallback = null)
     {
+        if (_pendingUnlatchReevaluate)
+            ReevaluateWhenIdle();
         BeginActiveCall(out ISynthesizer current, out ExecutionDecision decision);
         string provider = decision.Provider;
 
@@ -453,7 +781,7 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
                     provider != ExecutionProviders.Cpu
                     && ex is not OperationCanceledException
                     && !cancellationToken.IsCancellationRequested
-                    && ProviderSwitchingSynthesizer.CouldBeTheProvider(ex))
+                    && CouldBeTheProvider(ex))
                 {
                     var cpu = FallBackToCpu(ex, provider, out var cpuDecision);
                     if (cpu is null) throw;
@@ -490,6 +818,7 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
 
     private void EndActiveCall()
     {
+        bool shouldReevaluate = false;
         lock (_gate)
         {
             _activeCalls--;
@@ -502,8 +831,21 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
                     foreach (var old in toDispose)
                         TrackDisposeLocked(old, "retired GPU session");
                 }
+                if (_pendingUnlatchReevaluate
+                    && (_reevaluateDecision is not null || _unlatchReevaluateDecision is not null)
+                    && !_disposed
+                    && _sessionIdle() == SpeechStateProbe.Idle)
+                {
+                    shouldReevaluate = true;
+                }
                 Monitor.PulseAll(_gate);
             }
+        }
+
+        if (shouldReevaluate)
+        {
+            try { ReevaluateWhenIdle(); }
+            catch { /* never mask an unwinding failure */ }
         }
     }
 
@@ -579,6 +921,7 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
         {
             ExecutionDecision previous;
             ExecutionDecision next;
+            int interOp;
             lock (_gate)
             {
                 if (_disposed) return null;
@@ -588,9 +931,10 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
                     return _current;
                 }
 
-                string summary = ProviderSwitchingSynthesizer.Summarize(cause);
+                string summary = Summarize(cause);
                 _onGpuLatchedOff(summary);
                 previous = _decision;
+                interOp = Math.Max(1, _wantedInterOp?.Invoke() ?? _builtInterOp);
                 next = _cpuFallbackDecision();
             }
 
@@ -601,7 +945,7 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
             ISynthesizer built;
             try
             {
-                built = _build(ExecutionProviders.Cpu, next.Threads, _interOpThreads);
+                built = _build(ExecutionProviders.Cpu, next.Threads, interOp);
             }
             catch (Exception ex)
             {
@@ -613,7 +957,7 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
                 }
                 else
                 {
-                    _log($"inference ({_engineLabel}): CPU fallback session failed to build too " +
+                    _log($"inference ({_engineLabel}): CPU session failed to build too " +
                          $"({ex.GetType().Name}: {ex.Message.Split('\n')[0].Trim()})");
                 }
                 return null;
@@ -631,11 +975,10 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
                     ISynthesizer old = _current;
                     _current = built;
                     _decision = next;
+                    _builtInterOp = interOp;
+                    _hasLoadedSession = false;
                     builtDecision = next;
 
-                    // Retire while any active call (including the current caller's
-                    // stream enumerator disposal in finally) is still in flight;
-                    // EndActiveCall() disposes it once the last active call exits.
                     if (old is not null)
                     {
                         if (_activeCalls >= 1)
@@ -671,15 +1014,40 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
         {
             if (!_disposed && _decision.Provider == ExecutionProviders.Cpu)
             {
-                // Keep Provider = Cpu so EngineRegistry sees the signature mismatch against
-                // the unlatched GPU policy and rebuilds on the next idle Select, while
-                // removing the false "GPU fallback" blame from CurrentDecision immediately.
                 _decision = _decision with { Reason = $"CPU retry failed ({proof.GetType().Name}; GPU unlatched)" };
+                _pendingUnlatchReevaluate = true;
             }
         }
         _onGpuUnlatched();
         _log($"inference ({_engineLabel}): CPU failed the same way ({proof.GetType().Name}), " +
              "so the GPU was not the problem — clearing GPU fallback latch");
+    }
+
+    internal static bool CouldBeTheProvider(Exception ex) => ex switch
+    {
+        FileNotFoundException => false,
+        DirectoryNotFoundException => false,
+        ArgumentException => false,
+        _ => true,
+    };
+
+    internal static string Summarize(Exception ex)
+    {
+        string first = ex.Message.Split('\n')[0].Trim();
+
+        int at = first.IndexOf("CUDA failure", StringComparison.Ordinal);
+        if (at >= 0)
+        {
+            string tail = first[at..];
+            int end = tail.IndexOf(';');
+            if (end > 0) tail = tail[..end];
+            return $"{ex.GetType().Name}: {tail.Trim()}";
+        }
+
+        const int Max = 160;
+        return first.Length <= Max
+            ? $"{ex.GetType().Name}: {first}"
+            : $"{ex.GetType().Name}: {first[..Max].TrimEnd()}…";
     }
 
     public void Dispose()
@@ -690,6 +1058,8 @@ public sealed class EngineGpuFallbackSynthesizer : IStreamingSynthesizer, IExecu
         {
             if (_disposed) return;
             _disposed = true;
+            _hasLoadedSession = false;
+            _pendingUnlatchReevaluate = false;
 
             if (_activeCalls > 0)
             {

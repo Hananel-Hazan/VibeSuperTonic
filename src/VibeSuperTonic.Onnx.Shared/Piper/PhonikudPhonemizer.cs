@@ -80,23 +80,19 @@ public sealed class PhonikudPhonemizer : IPhonemizer, IDisposable
     private static readonly Regex ChunkSplitRx = new(
         @"(\.|\n)", RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
 
-    private sealed class SessionHolder : IDisposable
+    private sealed class LoadedModel : IDisposable
     {
-        private readonly OrtDrainGate _drain = new();
-        private InferenceSession? _session;
-        private int _inFlight;
-
+        public InferenceSession Session { get; }
+        public WordPieceTokenizer Tokenizer { get; }
         public string[] OutputNames { get; }
         public int NikudIndex { get; }
         public int ShinIndex { get; }
         public int AdditionalIndex { get; }
-        public bool HasInFlightCalls => Volatile.Read(ref _inFlight) > 0;
-        public int NativeDisposals => _drain.NativeDisposals;
 
-        public SessionHolder(InferenceSession session, TimeSpan drainTimeout)
+        public LoadedModel(InferenceSession session, WordPieceTokenizer tokenizer)
         {
-            _session = session;
-            _drain.DrainTimeout = drainTimeout;
+            Session = session;
+            Tokenizer = tokenizer;
             OutputNames = session.OutputMetadata.Keys.ToArray();
             NikudIndex = Array.IndexOf(OutputNames, "nikud_logits");
             ShinIndex = Array.IndexOf(OutputNames, "shin_logits");
@@ -111,48 +107,7 @@ public sealed class PhonikudPhonemizer : IPhonemizer, IDisposable
             }
         }
 
-        public bool TryAcquire(out InferenceSession session)
-        {
-            lock (_drain.SyncRoot)
-            {
-                if (_drain.IsDisposedLocked || _session is null)
-                {
-                    session = null!;
-                    return false;
-                }
-            }
-
-            try
-            {
-                session = _drain.AcquireForCall(this, () =>
-                {
-                    if (_session is null)
-                        throw new ObjectDisposedException(nameof(SessionHolder));
-                    Interlocked.Increment(ref _inFlight);
-                    return _session;
-                });
-                return true;
-            }
-            catch (ObjectDisposedException)
-            {
-                session = null!;
-                return false;
-            }
-        }
-
-        public void Release()
-        {
-            Interlocked.Decrement(ref _inFlight);
-            _drain.ReleaseAfterCall();
-        }
-
-        public void Dispose() =>
-            _drain.Dispose(_ =>
-            {
-                InferenceSession? s = _session;
-                _session = null;
-                return s is null ? null : s.Dispose;
-            });
+        public void Dispose() => Session.Dispose();
     }
 
     private readonly string _modelPath;
@@ -164,25 +119,30 @@ public sealed class PhonikudPhonemizer : IPhonemizer, IDisposable
     private readonly bool _enableOptCache;
     private readonly long _maxOptCacheBytes;
 
-    private readonly object _gate = new();
-    private readonly SemaphoreSlim _loadGate = new(1, 1);
-    private SessionHolder? _holder;
-    private WordPieceTokenizer? _tokenizer;
-    private bool _disposed;
-    private int _nativeDisposals;
-    private int _loadCount;
+    private readonly UnloadableOnnxSession<LoadedModel> _session;
 
-    internal TimeSpan DrainTimeout { get; set; } = OrtDrainGate.DefaultDrainTimeout;
-    internal Action? BeforeRunForTest { get; set; }
-    internal int NativeDisposals => Volatile.Read(ref _nativeDisposals) + (_holder?.NativeDisposals ?? 0);
-    internal int LoadCount => Volatile.Read(ref _loadCount);
+    internal TimeSpan DrainTimeout
+    {
+        get => _session.DrainTimeout;
+        set => _session.DrainTimeout = value;
+    }
+    internal Action? BeforeRunForTest
+    {
+        get => _session.BeforeCallForTest;
+        set => _session.BeforeCallForTest = value;
+    }
+    internal int NativeDisposals => _session.NativeDisposals;
+    internal int LoadCount => _session.LoadCount;
 
     /// <summary>
     /// True when the ONNX diacritizer session is currently resident in memory.
     /// Lock-free volatile read so callers holding their own lock (e.g. <c>EngineRegistry._gate</c>)
     /// never invert lock order with <see cref="TryUnloadWhenIdle(Func{bool}?)"/>.
     /// </summary>
-    public bool IsLoaded => !Volatile.Read(ref _disposed) && Volatile.Read(ref _holder) is not null;
+    public bool IsLoaded => _session.IsLoaded;
+
+    /// <inheritdoc/>
+    public string PhonemeType => PiperVoiceConfig.PhonikudPhonemeType;
 
     /// <summary>Estimated resident RAM in MiB (<see cref="DefaultEstimatedRamMb"/> when loaded, 0 when unloaded).</summary>
     public int ResidentRamMb => IsLoaded ? DefaultEstimatedRamMb : 0;
@@ -216,6 +176,7 @@ public sealed class PhonikudPhonemizer : IPhonemizer, IDisposable
         _optCacheDir = optCacheDir;
         _enableOptCache = enableOptCache;
         _maxOptCacheBytes = maxOptCacheBytes;
+        _session = new UnloadableOnnxSession<LoadedModel>(this, CreateLoadedModel);
     }
 
     /// <summary>Create a lazy-loaded Phonikud phonemizer from a standard VibeSuperTonic <c>models/</c> root.</summary>
@@ -249,12 +210,7 @@ public sealed class PhonikudPhonemizer : IPhonemizer, IDisposable
     /// so the first Hebrew utterance does not pay the ~700 ms cold load stall.
     /// </summary>
     public Task PreloadAsync(CancellationToken cancellationToken = default) =>
-        Task.Run(() =>
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var (holder, _, _) = AcquireSessionAndTokenizer(cancellationToken);
-            holder.Release();
-        }, cancellationToken);
+        _session.PreloadAsync(cancellationToken);
 
     /// <summary>
     /// Diacritize unpointed Hebrew text with Phonikud ONNX and convert to Piper
@@ -413,72 +369,31 @@ public sealed class PhonikudPhonemizer : IPhonemizer, IDisposable
     /// <paramref name="canUnload"/> inside the phonemizer gate before detaching the session
     /// so a concurrent pin or activity in <c>EngineRegistry</c> atomically aborts the unload.
     /// </summary>
-    public bool TryUnloadWhenIdle(Func<bool>? canUnload)
-    {
-        SessionHolder? detached;
-        lock (_gate)
-        {
-            if (_disposed || _holder is null || _holder.HasInFlightCalls)
-                return false;
-            if (canUnload is not null && !canUnload())
-                return false;
-            detached = _holder;
-            Volatile.Write(ref _holder, null);
-        }
+    public bool TryUnloadWhenIdle(Func<bool>? canUnload) =>
+        _session.TryUnloadWhenIdle(canUnload);
 
-        detached.Dispose();
-        Interlocked.Add(ref _nativeDisposals, detached.NativeDisposals);
-        return true;
-    }
-
-    public void Dispose()
-    {
-        SessionHolder? detached;
-        lock (_gate)
-        {
-            if (_disposed) return;
-            Volatile.Write(ref _disposed, true);
-            detached = _holder;
-            Volatile.Write(ref _holder, null);
-            _tokenizer = null;
-        }
-
-        if (detached is not null)
-        {
-            detached.Dispose();
-            Interlocked.Add(ref _nativeDisposals, detached.NativeDisposals);
-        }
-    }
+    public void Dispose() => _session.Dispose();
 
     private string PredictSingleChunk(string rawChunk, string? markMatresLectionis, CancellationToken cancellationToken)
     {
         string sentence = NikudStripRx.Replace(rawChunk, "");
         if (sentence.Length == 0) return "";
 
-        var (holder, session, tokenizer) = AcquireSessionAndTokenizer(cancellationToken);
         try
         {
-            var (runOptions, registration) = OrtDrainGate.CreateRunOptions(cancellationToken);
-            using var _1 = runOptions;
-            using var _2 = registration;
-
-            return PredictSentenceWithSession(
-                holder, session, tokenizer, sentence, markMatresLectionis, runOptions, cancellationToken);
+            return _session.RunWithSession((model, runOptions) =>
+                PredictSentenceWithSession(
+                    model, sentence, markMatresLectionis, runOptions, cancellationToken),
+                cancellationToken);
         }
         catch (OnnxRuntimeException) when (cancellationToken.IsCancellationRequested)
         {
             throw new OperationCanceledException("Phonikud inference cancelled: ONNX Run terminated.", cancellationToken);
         }
-        finally
-        {
-            holder.Release();
-        }
     }
 
     private string PredictSentenceWithSession(
-        SessionHolder holder,
-        InferenceSession session,
-        WordPieceTokenizer tokenizer,
+        LoadedModel model,
         string sentence,
         string? markMatresLectionis,
         RunOptions runOptions,
@@ -486,7 +401,7 @@ public sealed class PhonikudPhonemizer : IPhonemizer, IDisposable
     {
         const int maxSequenceTokens = MaxContextLength + 2; // 2048 including [CLS] and [SEP]
         cancellationToken.ThrowIfCancellationRequested();
-        var tokens = tokenizer.EncodeWithOffsets(sentence, addSpecialTokens: true);
+        var tokens = model.Tokenizer.EncodeWithOffsets(sentence, addSpecialTokens: true);
         int seqLen = tokens.Count;
         if (seqLen == 0) return sentence;
 
@@ -509,13 +424,11 @@ public sealed class PhonikudPhonemizer : IPhonemizer, IDisposable
                 return sentence;
 
             string left = PredictSentenceWithSession(
-                holder, session, tokenizer, sentence[..mid], markMatresLectionis, runOptions, cancellationToken);
+                model, sentence[..mid], markMatresLectionis, runOptions, cancellationToken);
             string right = PredictSentenceWithSession(
-                holder, session, tokenizer, sentence[mid..], markMatresLectionis, runOptions, cancellationToken);
+                model, sentence[mid..], markMatresLectionis, runOptions, cancellationToken);
             return left + right;
         }
-
-        BeforeRunForTest?.Invoke();
 
         var inputIds = new long[seqLen];
         var attentionMask = new long[seqLen];
@@ -535,12 +448,12 @@ public sealed class PhonikudPhonemizer : IPhonemizer, IDisposable
         };
 
         cancellationToken.ThrowIfCancellationRequested();
-        using var results = session.Run(inputs, holder.OutputNames, runOptions);
+        using var results = model.Session.Run(inputs, model.OutputNames, runOptions);
         cancellationToken.ThrowIfCancellationRequested();
 
-        ReadOnlySpan<float> nikudLogits = GetTensorSpan(results[holder.NikudIndex]);
-        ReadOnlySpan<float> shinLogits = GetTensorSpan(results[holder.ShinIndex]);
-        ReadOnlySpan<float> addLogits = GetTensorSpan(results[holder.AdditionalIndex]);
+        ReadOnlySpan<float> nikudLogits = GetTensorSpan(results[model.NikudIndex]);
+        ReadOnlySpan<float> shinLogits = GetTensorSpan(results[model.ShinIndex]);
+        ReadOnlySpan<float> addLogits = GetTensorSpan(results[model.AdditionalIndex]);
 
         int nikudClasses = NikudClasses.Length; // 29
         int shinClasses = ShinClasses.Length;   // 2
@@ -619,97 +532,42 @@ public sealed class PhonikudPhonemizer : IPhonemizer, IDisposable
         return sb.ToString();
     }
 
-    private (SessionHolder Holder, InferenceSession Session, WordPieceTokenizer Tokenizer) AcquireSessionAndTokenizer(
-        CancellationToken cancellationToken)
+    private LoadedModel CreateLoadedModel(CancellationToken cancellationToken)
     {
-        // Fast path: already loaded.
-        lock (_gate)
-        {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_holder is not null && _tokenizer is not null && _holder.TryAcquire(out var fastSession))
-                return (_holder, fastSession, _tokenizer);
-        }
+        cancellationToken.ThrowIfCancellationRequested();
 
-        // Slow path: load tokenizer & ONNX session OUTSIDE _gate, deduplicated by _loadGate.
-        _loadGate.Wait(cancellationToken);
-        try
-        {
-            lock (_gate)
-            {
-                ObjectDisposedException.ThrowIf(_disposed, this);
-                if (_holder is not null && _tokenizer is not null && _holder.TryAcquire(out var racedSession))
-                    return (_holder, racedSession, _tokenizer);
-            }
+        if (!File.Exists(_modelPath))
+            throw new FileNotFoundException(
+                $"Phonikud Hebrew diacritizer model not found at '{_modelPath}'. " +
+                "Reinstall or repair the Hebrew Phonikud voice from the Voices tab.",
+                _modelPath);
 
-            if (!File.Exists(_modelPath))
-                throw new FileNotFoundException(
-                    $"Phonikud Hebrew diacritizer model not found at '{_modelPath}'. " +
-                    "Reinstall or repair the Hebrew Phonikud voice from the Voices tab.",
-                    _modelPath);
+        if (!File.Exists(_tokenizerPath))
+            throw new FileNotFoundException(
+                $"Phonikud tokenizer not found at '{_tokenizerPath}'. " +
+                "Reinstall or repair the Hebrew Phonikud voice from the Voices tab.",
+                _tokenizerPath);
 
-            if (!File.Exists(_tokenizerPath))
-                throw new FileNotFoundException(
-                    $"Phonikud tokenizer not found at '{_tokenizerPath}'. " +
-                    "Reinstall or repair the Hebrew Phonikud voice from the Voices tab.",
-                    _tokenizerPath);
+        var tokenizer = WordPieceTokenizer.LoadTokenizerJson(_tokenizerPath);
 
-            WordPieceTokenizer? tokenizer;
-            lock (_gate) tokenizer = _tokenizer;
-            tokenizer ??= WordPieceTokenizer.LoadTokenizerJson(_tokenizerPath);
+        // ORT_ENABLE_BASIC avoids an ORT 1.22.1/1.32.0 INT8 extended-fusion accuracy
+        // drift on phonikud-1.0.int8.onnx (measured in spike/phonikud-parity:
+        // ORT_ENABLE_ALL flipped feminine/stress diacritics on 22-25/200 sentences,
+        // whereas ORT_ENABLE_BASIC achieves 200/200 bit-exact parity across ORT 1.22.1
+        // and 1.32.0 at ~29 ms/sentence).
+        var sessionConfig = new OrtSessionConfig(
+            Provider: _provider,
+            DeviceId: 0,
+            IntraOpThreads: _intraOpThreads,
+            InterOpThreads: _interOpThreads,
+            EnableOptCache: _enableOptCache,
+            OptCacheDir: _optCacheDir,
+            CacheOwnerTag: PhonikudAssets.DependencyId,
+            MaxOptCacheBytes: _maxOptCacheBytes,
+            GraphOptimizationLevel: GraphOptimizationLevel.ORT_ENABLE_BASIC);
 
-            // ORT_ENABLE_BASIC avoids an ORT 1.22.1/1.32.0 INT8 extended-fusion accuracy
-            // drift on phonikud-1.0.int8.onnx (measured in spike/phonikud-parity:
-            // ORT_ENABLE_ALL flipped feminine/stress diacritics on 22-25/200 sentences,
-            // whereas ORT_ENABLE_BASIC achieves 200/200 bit-exact parity across ORT 1.22.1
-            // and 1.32.0 at ~29 ms/sentence).
-            var sessionConfig = new OrtSessionConfig(
-                Provider: _provider,
-                DeviceId: 0,
-                IntraOpThreads: _intraOpThreads,
-                InterOpThreads: _interOpThreads,
-                EnableOptCache: _enableOptCache,
-                OptCacheDir: _optCacheDir,
-                CacheOwnerTag: PhonikudAssets.DependencyId,
-                MaxOptCacheBytes: _maxOptCacheBytes,
-                GraphOptimizationLevel: GraphOptimizationLevel.ORT_ENABLE_BASIC);
-
-            var createdSession = OrtSessionFactory.Create(_modelPath, sessionConfig, out _);
-            var createdHolder = new SessionHolder(createdSession, DrainTimeout);
-
-            bool disposedAfterLoad = false;
-            SessionHolder? acquiredHolder = null;
-            InferenceSession? acquiredSession = null;
-            lock (_gate)
-            {
-                if (_disposed)
-                {
-                    disposedAfterLoad = true;
-                }
-                else
-                {
-                    _tokenizer = tokenizer;
-                    Volatile.Write(ref _holder, createdHolder);
-                    Interlocked.Increment(ref _loadCount);
-
-                    if (!createdHolder.TryAcquire(out acquiredSession))
-                        disposedAfterLoad = true;
-                    else
-                        acquiredHolder = createdHolder;
-                }
-            }
-
-            if (disposedAfterLoad)
-            {
-                createdHolder.Dispose();
-                throw new ObjectDisposedException(nameof(PhonikudPhonemizer));
-            }
-
-            return (acquiredHolder!, acquiredSession!, tokenizer);
-        }
-        finally
-        {
-            _loadGate.Release();
-        }
+        var createdSession = OrtSessionFactory.Create(_modelPath, sessionConfig, out _);
+        return new LoadedModel(createdSession, tokenizer);
     }
 
     private static ReadOnlySpan<float> GetTensorSpan(DisposableNamedOnnxValue value)

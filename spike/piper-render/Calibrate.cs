@@ -1,7 +1,7 @@
 using System.Diagnostics;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Synthesis.Piper;
-using VibeSuperTonic.Onnx.Ort;
+using VibeSuperTonic.Onnx.Shared.Piper;
 using VibeSuperTonic.Piper;
 
 namespace VibeSuperTonic.Spike.PiperRender;

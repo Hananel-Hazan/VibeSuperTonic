@@ -1,3 +1,4 @@
+using VibeSuperTonic.Core.Models;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Synthesis.Kokoro;
 
@@ -5,12 +6,6 @@ namespace VibeSuperTonic.Daemon;
 
 /// <summary>
 /// <see cref="IEngineProvider"/> for Kokoro 82M (timestamped, 24 kHz, Apache 2.0).
-///
-/// <para>Uses precision-keyed resident slots (<c>"kokoro:fp32"</c>, <c>"kokoro:int8"</c>)
-/// so all 54 Kokoro voices share a single loaded ONNX session per precision while
-/// allowing FP32 (64-bit default, ~710 MB RAM) and INT8 (32-bit/low-RAM, ~220 MB RAM)
-/// to coexist cleanly under <see cref="EngineRegistry"/>'s LRU budget and idle-unload
-/// lifecycle.</para>
 /// </summary>
 public sealed class KokoroEngineProvider : IEngineProvider
 {
@@ -20,11 +15,6 @@ public sealed class KokoroEngineProvider : IEngineProvider
     private readonly Func<string?, ExecutionDecision>? _resolveExecution;
     private readonly Func<int>? _resolveInterOp;
 
-    /// <param name="store">Mtime-cached Kokoro model and voice store.</param>
-    /// <param name="buildKokoro">
-    /// Factory receiving <c>(modelPath, resolvedPrecision)</c> and returning a new
-    /// <see cref="ISynthesizer"/> (typically <c>KokoroSynthesizer</c>).
-    /// </param>
     public KokoroEngineProvider(
         KokoroVoiceStore store,
         Func<string, string, ISynthesizer> buildKokoro,
@@ -41,7 +31,9 @@ public sealed class KokoroEngineProvider : IEngineProvider
 
     public KokoroVoiceStore Store => _store;
     public VoiceEngine Engine => VoiceEngine.Kokoro;
-    public string Key => EngineCapabilities.Kokoro.Key;
+    public EngineDescriptor Descriptor => EngineCapabilities.Kokoro;
+    public string Key => Descriptor.Key;
+    public bool IsInstalled => _store.HasAnyModel && _store.Voices.Count > 0;
 
     public bool OwnsVoice(VoiceId voice) =>
         voice.Engine is VoiceEngine.Kokoro or VoiceEngine.Unspecified
@@ -56,10 +48,50 @@ public sealed class KokoroEngineProvider : IEngineProvider
     public int EstimatedRamMb(VoiceId voice, string? precision)
     {
         string resolved = _store.ResolvePrecision(precision);
-        return EngineCapabilities.Kokoro.EstimatedRamMb(resolved);
+        return Descriptor.EstimatedRamMb(resolved);
     }
 
     public int KnownSampleRate(VoiceId voice) => KokoroVocab.SampleRate;
+
+    public string? ResolveEffectivePrecision(string? requestedPrecision) =>
+        _store.ResolvePrecision(requestedPrecision);
+
+    public string? ResolveRepresentativeVoice(string? preferredVoice = null)
+    {
+        if (!string.IsNullOrWhiteSpace(preferredVoice))
+        {
+            string bare = VoiceId.Parse(preferredVoice).Bare;
+            if (_store.VoicePath(bare) is not null) return bare;
+        }
+        return _store.Voices.FirstOrDefault();
+    }
+
+    public string? LanguageForVoice(string voiceId) =>
+        KokoroVocab.LanguageFromVoiceId(VoiceId.Parse(voiceId).Bare);
+
+    public SynthesisOptions? BuildSynthesisOptions(
+        string bareVoice, string? language, float speedOrRate, int totalStep,
+        float cfgScale, float silenceSeconds, string? precision) =>
+        new KokoroOptions(
+            bareVoice,
+            string.IsNullOrWhiteSpace(language)
+                ? (LanguageForVoice(bareVoice) ?? Descriptor.SupportedLanguages.FirstOrDefault() ?? "en-us")
+                : language,
+            speedOrRate,
+            silenceSeconds);
+
+    public IReadOnlyList<PreloadWarmupStep> BuildStartupWarmupSteps(WarmupContext context)
+    {
+        if (string.IsNullOrWhiteSpace(context.BareVoice)) return [];
+        string lang = KokoroVocab.LanguageFromVoiceId(context.BareVoice);
+        return
+        [
+            new PreloadWarmupStep(
+                VoiceSampleText.WarmupWordForLanguage(lang),
+                new KokoroOptions(context.BareVoice, lang, Speed: 1.0f, SilenceSeconds: 0f),
+                GpuOnly: true),
+        ];
+    }
 
     public ISynthesizer Create(VoiceId voice, string? precision)
     {
@@ -74,6 +106,12 @@ public sealed class KokoroEngineProvider : IEngineProvider
     }
 
     public void InvalidateStore() => _store.Invalidate();
+
+    public void OnPostInstall(string voiceId, Action<string>? progress = null, Func<bool, IDisposable?>? pinExternal = null) =>
+        _store.Invalidate();
+
+    public void OnAfterRemove(string voiceId, ISynthesizer? residentSlotSynth) =>
+        _store.Invalidate();
 
     public ExecutionDecision? ResolveExecution(string? precision) =>
         _resolveExecution?.Invoke(_store.ResolvePrecision(precision));

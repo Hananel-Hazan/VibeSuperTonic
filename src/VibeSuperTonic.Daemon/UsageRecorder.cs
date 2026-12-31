@@ -12,7 +12,7 @@ namespace VibeSuperTonic.Daemon;
 /// the device the synthesis cost has been hidden by buffering. So the one place
 /// that can honestly answer "how fast is this provider for this person" is the
 /// method that calls the provider — see
-/// <see cref="ProviderSwitchingSynthesizer.Synthesize"/>.</para>
+/// <see cref="ResilientSynthesizer.SynthesizeDetailed"/>.</para>
 ///
 /// <para><b>Batched, because renders are frequent.</b> One render is one chunk,
 /// so a page of text is a dozen of them and writing the file each time would put

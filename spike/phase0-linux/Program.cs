@@ -1,7 +1,10 @@
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
-using Supertonic;
+using VibeSuperTonic.Core.Audio;
+using VibeSuperTonic.Core.Synthesis;
+using VibeSuperTonic.Onnx.Shared;
+using VibeSuperTonic.Onnx.Shared.Supertonic;
 
 namespace VibeSuperTonic.Phase0;
 
@@ -40,7 +43,7 @@ internal static class Program
         string modelsDir = Path.Combine(baseDir, "models");
         string onnxDir = Path.Combine(modelsDir, "onnx");
         string stylesDir = Path.Combine(modelsDir, "voice_styles");
-        string optimizedDir = Path.Combine(modelsDir, "onnx-optimized");
+        string optCacheDir = OptCacheManager.CacheDirectoryFor(modelsDir);
 
         Header();
         Environment();
@@ -60,28 +63,25 @@ internal static class Program
             }
         }
 
-        // The optimized-graph cache makes the first run of this binary
-        // unrepresentative. Report which case we're measuring so the two runs
-        // aren't confused for each other.
-        bool cacheHit = Directory.Exists(optimizedDir)
-            && new[] { "duration_predictor", "text_encoder", "vector_estimator", "vocoder" }
-                .All(n => File.Exists(Path.Combine(optimizedDir, n + ".onnx")));
+        bool cacheHit = Directory.Exists(optCacheDir)
+            && Directory.EnumerateFiles(optCacheDir, "supertonic__*.optimized-*.onnx").Any();
 
         Section("Model load");
         Console.WriteLine($"optimized-graph cache : {(cacheHit ? "HIT (warm run)" : "MISS (cold run — expect +1-3s per model)")}");
 
-        var cfg = Helper.LoadCfgs(onnxDir);
-        int sampleRate = cfg.AE.SampleRate;
+        var cfg = SupertonicConfig.Load(onnxDir);
+        int sampleRate = cfg.SampleRate;
 
         var sw = Stopwatch.StartNew();
-        TextToSpeech tts;
+        SupertonicSynthesizer tts;
         try
         {
-            tts = Helper.LoadTextToSpeech(onnxDir, out _, useGpu: false, intraOpThreads: 0, interOpThreads: 1);
+            tts = new SupertonicSynthesizer(modelsDir, ExecutionProviders.Cpu, intraOpThreads: 0, interOpThreads: 1);
+            await tts.PreloadAsync();
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"FAIL  LoadTextToSpeech threw: {ex.GetType().Name}: {ex.Message}");
+            Console.WriteLine($"FAIL  SupertonicSynthesizer preload threw: {ex.GetType().Name}: {ex.Message}");
             Console.WriteLine(ex.StackTrace);
             return 3;
         }
@@ -96,22 +96,23 @@ internal static class Program
             Console.WriteLine($"FAIL  missing voice style: {stylePath}");
             return 2;
         }
-        var style = Helper.LoadVoiceStyle(new List<string> { stylePath });
+        tts.LoadStyle(Voice);
 
         Section($"Synthesis — voice {Voice}, {SampleText.Length} chars, median of {Repeats}");
         Console.WriteLine("totalStep   synth(s)   audio(s)      RTF   verdict");
 
         var results = new List<(int step, double rtf)>();
-        float[]? lastWav = null;
+        short[]? lastWav = null;
 
         foreach (int totalStep in new[] { 4, 8, 12 })
         {
+            var opts = new SupertonicOptions(Voice, Lang, totalStep, Speed, SilenceSec);
             var times = new List<double>();
             double audioSec = 0;
             for (int i = 0; i < Repeats; i++)
             {
                 var t = Stopwatch.StartNew();
-                var (wav, _) = tts.Call(SampleText, Lang, style, totalStep, Speed, SilenceSec);
+                var wav = tts.Synthesize(SampleText, opts);
                 t.Stop();
                 times.Add(t.Elapsed.TotalSeconds);
                 audioSec = (double)wav.Length / sampleRate;
@@ -131,7 +132,7 @@ internal static class Program
         if (lastWav is not null)
         {
             string wavPath = Path.Combine(baseDir, "phase0-out.wav");
-            Helper.WriteWavFile(wavPath, lastWav, sampleRate);
+            WavWriter.WriteMono16(wavPath, lastWav, sampleRate);
             Console.WriteLine();
             Console.WriteLine($"wrote {wavPath}");
             Console.WriteLine($"play it with:  paplay \"{wavPath}\"");
@@ -144,16 +145,18 @@ internal static class Program
             Section("Intra-op thread sweep — totalStep 8");
             Console.WriteLine("intraOp   synth(s)      RTF");
             int half = Math.Max(1, System.Environment.ProcessorCount / 2);
+            var sweepOpts = new SupertonicOptions(Voice, Lang, 8, Speed, SilenceSec);
             foreach (int threads in new[] { 0, half, System.Environment.ProcessorCount }.Distinct())
             {
-                using var t2 = Helper.LoadTextToSpeech(onnxDir, out _, useGpu: false,
+                using var t2 = new SupertonicSynthesizer(modelsDir, ExecutionProviders.Cpu,
                     intraOpThreads: threads, interOpThreads: 1);
+                await t2.PreloadAsync();
                 var times = new List<double>();
                 double audioSec = 0;
                 for (int i = 0; i < Repeats; i++)
                 {
                     var t = Stopwatch.StartNew();
-                    var (wav, _) = t2.Call(SampleText, Lang, style, 8, Speed, SilenceSec);
+                    var wav = t2.Synthesize(SampleText, sweepOpts);
                     t.Stop();
                     times.Add(t.Elapsed.TotalSeconds);
                     audioSec = (double)wav.Length / sampleRate;

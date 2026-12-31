@@ -1,10 +1,9 @@
 using System.Diagnostics;
-using System.Text.Json;
 using VibeSuperTonic.Core.Diagnostics;
-using VibeSuperTonic.Core.IO;
 using VibeSuperTonic.Core.Telemetry;
 using VibeSuperTonic.Engine.Settings;
 using VibeSuperTonic.Engine.Synth;
+using VibeSuperTonic.Windows.Common;
 
 namespace VibeSuperTonic.Engine.Telemetry;
 
@@ -38,7 +37,7 @@ internal static class TelemetryWriter
     // the rest, which is why adding one is safe — but a number that stops
     // tracking the format it describes is worse than no number, and a field
     // report carrying two snapshots is exactly where someone will want to know.
-    public const int SchemaVersion = 3;
+    public const int SchemaVersion = WindowsTelemetry.SchemaVersion;
 
     private static readonly object _gate = new();
     private static readonly object _logGate = new();
@@ -108,7 +107,7 @@ internal static class TelemetryWriter
                 if (!string.IsNullOrEmpty(lastError)) _lastError = lastError;
                 string errToReport = !string.IsNullOrEmpty(lastError)
                     ? lastError
-                    : (_lastError.Length > 0 ? _lastError : SupertonicAdapter.LastDeviceEvent);
+                    : (_lastError.Length > 0 ? _lastError : WindowsExecutionCoordinator.LastDeviceEvent);
 
                 // One Process for the life of the host, refreshed per tick. A fresh
                 // GetCurrentProcess() each tick allocated a Process (and a handle)
@@ -148,7 +147,10 @@ internal static class TelemetryWriter
                     VoiceId = voiceId ?? "",
                     CurrentText = textSnippet ?? "",
                     LastError = errToReport,
-                    Provider = SupertonicAdapter.EffectiveProvider,
+                    Provider = WindowsExecutionCoordinator.EffectiveProvider,
+                    Engine = WindowsExecutionCoordinator.EffectiveEngine,
+                    Precision = WindowsExecutionCoordinator.EffectivePrecision,
+                    OnnxInterOpThreads = WindowsExecutionCoordinator.EffectiveInterOpThreads,
                     TotalStep = totalStep,
                     EngineSpeed = engineSpeed,
                     DspRate = dspRate,
@@ -166,19 +168,19 @@ internal static class TelemetryWriter
                     EngineRssMb = Finite(rssMb),
                     OnnxThreads = onnxThreads,
                     UnderrunCount = underrunCount,
-                    DeviceLossCount = SupertonicAdapter.DeviceLossCount,
-                    DmlLatchedOff = SupertonicAdapter.DmlLatchedOff,
+                    DeviceLossCount = WindowsExecutionCoordinator.DeviceLossCount,
+                    DmlLatchedOff = WindowsExecutionCoordinator.DmlLatchedOff,
                     // Read off the engine rather than passed in, same as the two
                     // above: it is a property of the process, and threading it
                     // through a thirteen-parameter call at every site would be noise
                     // for a field only the benchmark reads.
                     Unpaced = SapiEngine.UnpacedActive,
-                    ProfileApplied = SupertonicAdapter.ProfileApplied,
-                    GpuSkippedForBattery = SupertonicAdapter.GpuSkippedForBattery,
+                    ProfileApplied = WindowsExecutionCoordinator.ProfileApplied,
+                    GpuSkippedForBattery = WindowsExecutionCoordinator.GpuSkippedForBattery,
                     SampleTimeUtc = DateTime.UtcNow,
                 };
 
-                WriteAtomic(filePath, snap);
+                WindowsTelemetry.WriteSnapshot(filePath, snap);
             }
 
             // Successful write — clear the failure signature so a future
@@ -325,19 +327,13 @@ internal static class TelemetryWriter
             // Delete the marker first so a slow or locked filesystem cannot
             // double-trigger RequestReset on every 1 Hz tick.
             File.Delete(resetMarker);
-            SupertonicAdapter.RequestReset();
+            WindowsExecutionCoordinator.RequestReset();
         }
         catch { /* never let a marker check break telemetry; will retry next tick */ }
     }
 
     /// <summary>Collapse NaN/±Infinity to 0 so JSON serialization can't throw.</summary>
     private static double Finite(double d) => double.IsFinite(d) ? d : 0.0;
-
-    private static void WriteAtomic(string filePath, SessionSnapshot snap)
-    {
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(snap, SnapshotJsonContext.Default.SessionSnapshot);
-        AtomicFile.WriteAllBytes(filePath, bytes);
-    }
 
     /// <summary>
     /// Touch the snapshot file to refresh its mtime — the launcher uses mtime as

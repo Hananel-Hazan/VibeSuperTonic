@@ -23,18 +23,13 @@ namespace VibeSuperTonic.Core.Models;
 ///   <c>zh</c> or <c>ja</c> voice reclaims that language's lexicon).</item>
 /// </list>
 /// </summary>
-public sealed class KokoroVoiceInstaller
+public sealed class KokoroVoiceInstaller : VoiceInstallerBase
 {
     public const string StoreFolderName = KokoroAssets.StoreFolderName;
 
-    private readonly string _modelsRoot;
-    private readonly Func<Manifest, ModelDownloader> _downloaders;
-
     public KokoroVoiceInstaller(string modelsRoot, Func<Manifest, ModelDownloader>? downloaders = null)
+        : base(modelsRoot, downloaders)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(modelsRoot);
-        _modelsRoot = modelsRoot;
-        _downloaders = downloaders ?? (m => new ModelDownloader(modelsRoot, m, maxConcurrency: 1));
     }
 
     public string StoreRoot => KokoroAssets.DirectoryFor(_modelsRoot);
@@ -56,20 +51,9 @@ public sealed class KokoroVoiceInstaller
     /// <summary>Installed Kokoro bare voice ids, ordered.</summary>
     public IReadOnlyList<string> Installed()
     {
-        try
-        {
-            if (!KokoroAssets.HasModelOnDisk(_modelsRoot) || !Directory.Exists(VoicesRoot))
-                return Array.Empty<string>();
-
-            return Directory.EnumerateFiles(VoicesRoot, "*.bin", SearchOption.TopDirectoryOnly)
-                .Select(Path.GetFileNameWithoutExtension)
-                .Where(id => !string.IsNullOrEmpty(id) && StorePath.IsSafeVoiceId(id) && id!.Length == id.Trim().Length)
-                .Select(id => id!)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .OrderBy(id => id, StringComparer.Ordinal)
-                .ToArray();
-        }
-        catch { return Array.Empty<string>(); }
+        if (!KokoroAssets.HasModelOnDisk(_modelsRoot))
+            return Array.Empty<string>();
+        return ScanVoiceIds(VoicesRoot, "*.bin");
     }
 
     /// <summary>Size in bytes of this voice's <c>.bin</c> file on disk, or 0 when absent.</summary>
@@ -117,57 +101,22 @@ public sealed class KokoroVoiceInstaller
                 $"cannot prepare Kokoro manifest for '{voice.Id}': {ex.Message}");
         }
 
-        try
-        {
-            foreach (var entry in manifest.Files)
-            {
-                if (StorePath.Under(_modelsRoot, entry.Path) is not { } targetPath)
-                    return new VoiceInstallResult(false, voice.Id,
-                        $"the Kokoro catalog entry '{voice.Id}' names a path escaping the models directory. Nothing was downloaded.");
-                string? parent = Path.GetDirectoryName(targetPath);
-                if (!string.IsNullOrEmpty(parent))
-                    Directory.CreateDirectory(parent);
-            }
-        }
-        catch (Exception ex)
-        {
-            return new VoiceInstallResult(false, voice.Id,
-                $"cannot create Kokoro store directory under {StoreRoot}: {ex.Message}");
-        }
+        if (!PrepareManifestDirectories(manifest, voice.Id, "Kokoro store", out string? dirErr))
+            return new VoiceInstallResult(false, voice.Id, dirErr!);
 
         string? existingVoicePath = KokoroAssets.VoicePathFor(_modelsRoot, voice.Id);
         bool voiceExistedBefore = existingVoicePath is not null && File.Exists(existingVoicePath);
 
-        bool ok;
-        try
+        if (!await RunDownloadWithPruneAsync(
+                manifest, log, bytes, ct,
+                () => PruneAsync(voice, manifest, resolvedPrecision, voiceExistedBefore, CancellationToken.None)))
         {
-            ok = await _downloaders(manifest).EnsureAllAsync(log, bytes, ct);
-        }
-        catch (OperationCanceledException)
-        {
-            await PruneAsync(voice, manifest, resolvedPrecision, voiceExistedBefore, CancellationToken.None);
-            throw;
-        }
-
-        if (!ok)
-        {
-            await PruneAsync(voice, manifest, resolvedPrecision, voiceExistedBefore, CancellationToken.None);
             return new VoiceInstallResult(false, voice.Id,
                 $"{voice.Id} did not install — no source produced a verified file", VoicesRoot);
         }
 
         // Belt-and-braces verification that every manifest file landed where the store expects it.
-        bool allPresent = true;
-        foreach (var entry in manifest.Files)
-        {
-            if (StorePath.Under(_modelsRoot, entry.Path) is not { } full || !File.Exists(full))
-            {
-                allPresent = false;
-                break;
-            }
-        }
-
-        if (!allPresent || !IsInstalled(voice.Id, resolvedPrecision))
+        if (!AreAllManifestFilesPresent(manifest) || !IsInstalled(voice.Id, resolvedPrecision))
         {
             await PruneAsync(voice, manifest, resolvedPrecision, voiceExistedBefore, CancellationToken.None);
             return new VoiceInstallResult(false, voice.Id,
@@ -216,7 +165,7 @@ public sealed class KokoroVoiceInstaller
             // No Kokoro voices remain: reclaim shared ONNX weights and lexicons safely under models/kokoro/.
             freed += TryDeleteFile(KokoroAssets.ModelPathFor(_modelsRoot, EngineCapabilities.PrecisionFp32));
             freed += TryDeleteFile(KokoroAssets.ModelPathFor(_modelsRoot, EngineCapabilities.PrecisionInt8));
-            freed += TryDeleteDirIfUnderStore(LexiconsRoot);
+            freed += TryDeleteDirectoryIfUnder(LexiconsRoot, StoreRoot);
             TryDeleteEmptyDir(VoicesRoot);
             TryDeleteEmptyDir(StoreRoot);
         }
@@ -237,9 +186,7 @@ public sealed class KokoroVoiceInstaller
             TryDeleteEmptyDir(LexiconsRoot);
         }
 
-        long freedMb = freed / (1024 * 1024);
-        string sizeText = freedMb > 0 ? $"{freedMb} MB freed" : $"{Math.Max(1, freed / 1024)} KB freed";
-        return new VoiceInstallResult(true, id, $"{id} removed — {sizeText}", voicePath);
+        return new VoiceInstallResult(true, id, $"{id} removed — {FormatFreedBytes(freed)} freed", voicePath);
     }
 
     private async Task PruneAsync(
@@ -254,29 +201,9 @@ public sealed class KokoroVoiceInstaller
             string storePrefix = Path.GetFullPath(StoreRoot).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
             string? voiceFileFull = KokoroAssets.VoicePathFor(_modelsRoot, voice.Id);
 
-            bool allDepsVerified = true;
-            foreach (var entry in manifest.Files)
-            {
-                if (StorePath.Under(_modelsRoot, entry.Path) is not { } full)
-                    continue;
-                if (!full.StartsWith(storePrefix, StorePath.PathComparison))
-                    continue;
-
-                bool isVoiceFile = voiceFileFull is not null
-                    && string.Equals(Path.GetFullPath(full), Path.GetFullPath(voiceFileFull), StorePath.PathComparison);
-
-                if (!File.Exists(full))
-                {
-                    if (!isVoiceFile) allDepsVerified = false;
-                    continue;
-                }
-
-                if (await ModelDownloader.VerifyAsync(full, entry, ct))
-                    continue;
-
-                if (!isVoiceFile) allDepsVerified = false;
-                try { File.Delete(full); } catch { }
-            }
+            var (allDepsVerified, _) = voiceFileFull is not null
+                ? await VerifyAndDeleteCorruptUnderStoreAsync(manifest, storePrefix, voiceFileFull, ct)
+                : (false, false);
 
             // Never leave a newly downloaded voice .bin visible if its shared model or required lexicon failed verification.
             if (!voiceExistedBefore
@@ -290,80 +217,14 @@ public sealed class KokoroVoiceInstaller
             // model*.onnx and lexicon files from this failed manifest so 92-325 MB of orphans aren't
             // stranded with 0 installed voices (preserving *.part files for Range resume and NEVER
             // touching shared assets when any other voice .bin is already installed).
-            if (!HasAnyVoiceFilesRemaining())
+            if (!HasAnyVoiceFiles(VoicesRoot, "*.bin"))
             {
-                foreach (var entry in manifest.Files)
-                {
-                    if (StorePath.Under(_modelsRoot, entry.Path) is not { } full)
-                        continue;
-                    if (!full.StartsWith(storePrefix, StorePath.PathComparison))
-                        continue;
-                    if (File.Exists(full))
-                    {
-                        try { File.Delete(full); } catch { }
-                    }
-                }
+                DeleteManifestFilesUnderPrefix(manifest, storePrefix);
                 TryDeleteEmptyDir(LexiconsRoot);
                 TryDeleteEmptyDir(VoicesRoot);
                 TryDeleteEmptyDir(StoreRoot);
             }
         }
         catch { /* concurrent writer; store's rule still holds */ }
-    }
-
-    private bool HasAnyVoiceFilesRemaining()
-    {
-        try
-        {
-            if (!Directory.Exists(VoicesRoot)) return false;
-            foreach (string file in Directory.EnumerateFiles(VoicesRoot, "*.bin", SearchOption.TopDirectoryOnly))
-            {
-                string id = Path.GetFileNameWithoutExtension(file);
-                if (!string.IsNullOrEmpty(id) && StorePath.IsSafeVoiceId(id) && id.Length == id.Trim().Length)
-                    return true;
-            }
-            return false;
-        }
-        catch { return true; }
-    }
-
-    private static long TryDeleteFile(string path)
-    {
-        try
-        {
-            if (!File.Exists(path)) return 0;
-            long len = new FileInfo(path).Length;
-            File.Delete(path);
-            return len;
-        }
-        catch { return 0; }
-    }
-
-    private long TryDeleteDirIfUnderStore(string dir)
-    {
-        try
-        {
-            if (!Directory.Exists(dir)) return 0;
-            string storePrefix = Path.GetFullPath(StoreRoot).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-            string full = Path.GetFullPath(dir);
-            if (!full.StartsWith(storePrefix, StorePath.PathComparison)) return 0;
-
-            long len = new DirectoryInfo(full)
-                .EnumerateFiles("*", SearchOption.AllDirectories)
-                .Sum(f => f.Length);
-            Directory.Delete(full, recursive: true);
-            return len;
-        }
-        catch { return 0; }
-    }
-
-    private static void TryDeleteEmptyDir(string dir)
-    {
-        try
-        {
-            if (Directory.Exists(dir) && !Directory.EnumerateFileSystemEntries(dir).Any())
-                Directory.Delete(dir);
-        }
-        catch { }
     }
 }

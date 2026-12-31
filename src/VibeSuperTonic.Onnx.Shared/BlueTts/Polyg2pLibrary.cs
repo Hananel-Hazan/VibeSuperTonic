@@ -1,7 +1,8 @@
 using System.Runtime.InteropServices;
 using System.Text;
+using VibeSuperTonic.Core.Synthesis.BlueTts;
 
-namespace VibeSuperTonic.Core.Synthesis.BlueTts;
+namespace VibeSuperTonic.Onnx.Shared.BlueTts;
 
 /// <summary>
 /// <see cref="SafeHandle"/> owning a native <c>Polyg2pHandle*</c> allocated by

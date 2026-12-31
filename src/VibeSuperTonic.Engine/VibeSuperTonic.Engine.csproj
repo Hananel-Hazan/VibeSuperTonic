@@ -11,11 +11,10 @@
     <AssemblyName>VibeSuperTonic.Engine</AssemblyName>
     <RootNamespace>VibeSuperTonic.Engine</RootNamespace>
     <!--
-      Selects the DirectML code path in SupertonicSdk.LoadTextToSpeech.
+      Selects the DirectML code path in Onnx.Shared synthesizers / WindowsExecutionCoordinator.
       AppendExecutionProvider_DML ships ONLY in Microsoft.ML.OnnxRuntime.DirectML;
       the CPU-only package (which the Linux build must use) does not declare it, so
-      the call has to be compiled out rather than skipped at runtime. Defined here
-      means the Windows engine is unchanged — same IL as before the guard.
+      the call has to be compiled out rather than skipped at runtime.
     -->
     <DefineConstants>$(DefineConstants);ORT_DIRECTML</DefineConstants>
   </PropertyGroup>
@@ -54,6 +53,7 @@
       every SAPI host the engine loads into — see docs/LINUX-PORT-PLAN.md.
     -->
     <ProjectReference Include="..\VibeSuperTonic.Core\VibeSuperTonic.Core.csproj" />
+    <ProjectReference Include="..\VibeSuperTonic.Windows.Common\VibeSuperTonic.Windows.Common.csproj" />
   </ItemGroup>
 
   <ItemGroup>

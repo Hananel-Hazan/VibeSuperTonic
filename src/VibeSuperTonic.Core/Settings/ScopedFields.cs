@@ -50,8 +50,8 @@ public sealed class ScopedFields
     /// <summary>Currently active engine key for this scope.</summary>
     public string Engine => _engine;
 
-    /// <summary>Capability descriptor for the currently active engine.</summary>
-    public EngineDescriptor EngineDescriptor => EngineCapabilities.For(_engine);
+    /// <summary>Capability descriptor for the currently active engine, or null if unknown.</summary>
+    public EngineDescriptor? EngineDescriptor => EngineCapabilities.ForOrNull(_engine);
 
     /// <summary>Whether <paramref name="key"/> applies to the currently active engine.</summary>
     public bool AppliesToCurrentEngine(string key) => SettingsScope.AppliesTo(key, _engine);

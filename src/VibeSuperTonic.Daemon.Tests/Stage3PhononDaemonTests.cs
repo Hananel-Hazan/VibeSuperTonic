@@ -434,12 +434,12 @@ public sealed class Stage3PhononDaemonTests : IDisposable
         Assert.False(provider.OwnsVoice(VoiceId.ForKokoro("zoey")));
 
         string activePrecision = "auto";
-        using var registry = new EngineRegistry(
-            supertonic: new StubSupertonic(),
-            piperStore: piperStore,
-            buildPiper: _ => new StubSupertonic(),
-            sessionIdle: () => SpeechStateProbe.Idle,
-            log: _ => { },
+        using var registry = TestRegistryFactory.Create(
+            new StubSupertonic(),
+            piperStore,
+            _ => new StubSupertonic(),
+            () => SpeechStateProbe.Idle,
+            _ => { },
             precisionForVoice: _ => activePrecision,
             startIdleTimer: false);
         registry.RegisterProvider(provider);

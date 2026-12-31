@@ -75,12 +75,12 @@ public static class VoicePicker
     /// </summary>
     public static IReadOnlyList<PickerRow> Languages(IReadOnlyList<VoiceEntry>? installed, string engine)
     {
-        if (!EngineCapabilities.For(engine).HasLanguageLevel) return [];
+        if (!EngineCapabilities.TryGet(engine, out var desc) || !desc.HasLanguageLevel) return [];
 
         var rows = new List<PickerRow>();
         foreach (var entry in installed ?? [])
         {
-            if (!string.Equals(EngineOf(entry), engine, StringComparison.OrdinalIgnoreCase)) continue;
+            if (!string.Equals(EngineOf(entry), desc.Key, StringComparison.OrdinalIgnoreCase)) continue;
             string code = entry.LanguageCode ?? LanguageFromId(entry.Id);
             if (code.Length == 0 || rows.Any(r => r.Value == code)) continue;
             rows.Add(new PickerRow(code, entry.Language is { Length: > 0 } l ? l : code));
@@ -140,7 +140,7 @@ public static class VoicePicker
         foreach (var entry in installed ?? [])
         {
             string entryEngine = EngineOf(entry);
-            if (!EngineCapabilities.For(entryEngine).SupportsSpeakers) continue;
+            if (!EngineCapabilities.TryGet(entryEngine, out var desc) || !desc.SupportsSpeakers) continue;
             if (!MatchesVoice(entry, entryEngine, wanted)) continue;
             if (entry.SpeakerNames is not { Count: > 1 } names) return [];
 
@@ -153,44 +153,70 @@ public static class VoicePicker
     }
 
     /// <summary>
-    /// Where the cascade should stand for the voice currently in force.
-    ///
-    /// <para>A settings file written before engine-qualified ids holds a bare
-    /// <c>M4</c>, which parses to an id with no engine and matches nothing called
-    /// <c>supertonic:M4</c>. Resolving it against what is installed is what stops
-    /// the picker offering the same voice twice, once under each spelling.</para>
+    /// Try to resolve where the cascade should stand for <paramref name="inForce"/>
+    /// against <paramref name="installed"/>. Returns <c>false</c> (<paramref name="selection"/>
+    /// is <c>null</c>) when <paramref name="installed"/> is empty or <paramref name="inForce"/>
+    /// is blank or unmatched — with zero silent engine fallback.
     /// </summary>
-    public static VoiceSelection Locate(IReadOnlyList<VoiceEntry>? installed, string? inForce)
+    public static bool TryLocate(
+        IReadOnlyList<VoiceEntry>? installed,
+        string? inForce,
+        out VoiceSelection? selection)
     {
-        if (string.IsNullOrWhiteSpace(inForce))
-            return new VoiceSelection(EngineCapabilities.Supertonic.Key, "", "", null);
+        selection = null;
+        if (installed is not { Count: > 0 } || string.IsNullOrWhiteSpace(inForce))
+            return false;
 
         var wanted = VoiceId.Parse(inForce);
-        VoiceEngine resolvedEngine = wanted.Engine != VoiceEngine.Unspecified
-            ? wanted.Engine
-            : (EngineCapabilities.TryParseEngine(GuessEngine(installed, wanted), out var guessed)
-                ? guessed
-                : VoiceEngine.Supertonic);
+        EngineDescriptor? desc;
+        if (wanted.Engine != VoiceEngine.Unspecified)
+        {
+            desc = EngineCapabilities.ForOrNull(wanted.Engine);
+        }
+        else
+        {
+            string? guessed = GuessEngine(installed, wanted);
+            desc = guessed is not null ? EngineCapabilities.ForOrNull(guessed) : null;
+        }
 
-        var desc = EngineCapabilities.For(resolvedEngine);
-        string engine = desc.Key;
-        string voice = new VoiceId(resolvedEngine, wanted.Bare).ToString();
+        if (desc is null)
+            return false;
 
+        VoiceEntry? matched = null;
+        foreach (var entry in installed)
+        {
+            string entryEngine = EngineOf(entry);
+            if (!string.Equals(entryEngine, desc.Key, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            if (desc.ExpandsStylesAsVoices
+                && (entry.SpeakerNames ?? []).Contains(wanted.Bare, StringComparer.OrdinalIgnoreCase))
+            {
+                matched = entry;
+                break;
+            }
+
+            if (string.Equals(VoiceId.Parse(entry.Id).Bare, wanted.Bare, StringComparison.OrdinalIgnoreCase))
+            {
+                matched = entry;
+                break;
+            }
+        }
+
+        if (matched is null)
+            return false;
+
+        string voice = new VoiceId(desc.Engine, wanted.Bare).ToString();
         string language = "";
         if (desc.HasLanguageLevel)
         {
-            var resolvedId = new VoiceId(resolvedEngine, wanted.Bare);
-            foreach (var entry in installed ?? [])
-            {
-                if (!MatchesVoice(entry, EngineOf(entry), resolvedId)) continue;
-                language = entry.LanguageCode ?? LanguageFromId(entry.Id);
-                break;
-            }
+            language = matched.LanguageCode ?? LanguageFromId(matched.Id);
             if (language.Length == 0) language = LanguageFromId(voice);
         }
 
         int? speaker = desc.SupportsSpeakers ? wanted.Speaker : null;
-        return new VoiceSelection(engine, language, voice, speaker);
+        selection = new VoiceSelection(desc.Key, language, voice, speaker);
+        return true;
     }
 
     /// <summary>
@@ -219,7 +245,7 @@ public static class VoicePicker
         if (string.IsNullOrWhiteSpace(voice)) return "";
         var id = VoiceId.Parse(voice);
         bool supportsSpeakers = id.Engine == VoiceEngine.Unspecified
-            || EngineCapabilities.For(id.Engine).SupportsSpeakers;
+            || (EngineCapabilities.ForOrNull(id.Engine)?.SupportsSpeakers ?? false);
         return supportsSpeakers
             ? id.WithSpeaker(speaker).ToString()
             : id.WithSpeaker(null).ToString();
@@ -235,10 +261,13 @@ public static class VoicePicker
         return string.Equals(VoiceId.Parse(entry.Id).Bare, wanted.Bare, StringComparison.OrdinalIgnoreCase);
     }
 
-    private static string EngineOf(VoiceEntry entry) =>
-        entry.Engine is { Length: > 0 } e
-            ? (EngineCapabilities.TryGet(e, out var known) ? known.Key : e.Trim().ToLowerInvariant())
-            : EngineCapabilities.KeyFor(VoiceId.Parse(entry.Id).Engine);
+    private static string EngineOf(VoiceEntry entry)
+    {
+        if (entry.Engine is { Length: > 0 } e)
+            return EngineCapabilities.TryGet(e, out var known) ? known.Key : e.Trim().ToLowerInvariant();
+        var parsed = VoiceId.Parse(entry.Id).Engine;
+        return parsed != VoiceEngine.Unspecified ? EngineCapabilities.KeyFor(parsed) : "";
+    }
 
     private static string Pretty(string engine) =>
         EngineCapabilities.TryGet(engine, out var desc)
@@ -303,12 +332,12 @@ public static class VoicePicker
         _ => entry.Licence ?? "",
     };
 
-    private static string GuessEngine(IReadOnlyList<VoiceEntry>? installed, VoiceId wanted)
+    private static string? GuessEngine(IReadOnlyList<VoiceEntry>? installed, VoiceId wanted)
     {
         foreach (var entry in installed ?? [])
         {
             string entryEngine = EngineOf(entry);
-            var desc = EngineCapabilities.For(entryEngine);
+            if (!EngineCapabilities.TryGet(entryEngine, out var desc)) continue;
             var id = VoiceId.Parse(entry.Id);
             if (desc.ExpandsStylesAsVoices
                 && (entry.SpeakerNames ?? []).Contains(wanted.Bare, StringComparer.OrdinalIgnoreCase))
@@ -318,6 +347,6 @@ public static class VoicePicker
             if (string.Equals(id.Bare, wanted.Bare, StringComparison.OrdinalIgnoreCase))
                 return entryEngine;
         }
-        return EngineCapabilities.Supertonic.Key;
+        return null;
     }
 }

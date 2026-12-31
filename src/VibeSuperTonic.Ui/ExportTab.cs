@@ -5,6 +5,7 @@ using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
+using VibeSuperTonic.Core.Audio;
 using VibeSuperTonic.Core.Export;
 using VibeSuperTonic.Core.Ipc;
 using VibeSuperTonic.Core.Session;
@@ -333,7 +334,7 @@ public sealed class ExportTab : UserControl
             return DefaultVoiceLabel;
         var entry = _voices.FirstOrDefault(v => string.Equals(v.Id, id, StringComparison.OrdinalIgnoreCase));
         if (entry is null) return id;
-        string eng = EngineCapabilities.For(entry.Engine).DisplayName;
+        string eng = EngineCapabilities.ForOrNull(entry.Engine)?.DisplayName ?? entry.Engine ?? "unknown";
         string rate = entry.SampleRate is > 0 ? $" ({entry.SampleRate.Value / 1000} kHz)" : "";
         return $"[{eng}] {entry.Id}{rate}";
     }
@@ -804,9 +805,12 @@ public sealed class ExportTab : UserControl
     {
         if (targetEntry?.SampleRate is { } rate and > 0)
             return rate;
-        if (targetEntry is not null)
-            return EngineCapabilities.For(targetEntry.Engine).DefaultSampleRate;
-        return EngineCapabilities.For(
-            voice is not null ? VoiceId.Parse(voice).Engine : VoiceEngine.Supertonic).DefaultSampleRate;
+        if (targetEntry is not null && EngineCapabilities.TryGet(targetEntry.Engine, out var entryDesc))
+            return entryDesc.DefaultSampleRate;
+        if (!string.IsNullOrWhiteSpace(voice)
+            && VoiceId.TryParse(voice, out var parsed)
+            && EngineCapabilities.ForOrNull(parsed.Engine) is { } voiceDesc)
+            return voiceDesc.DefaultSampleRate;
+        return TimeStretch.SupertonicSampleRate;
     }
 }

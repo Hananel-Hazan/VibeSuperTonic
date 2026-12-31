@@ -511,7 +511,7 @@ public sealed class HotkeyVerbTests : IDisposable
         config.Reload(force: true);
 
         var synth = new UntilCancelled();
-        using var engines = new EngineRoutingSynthesizer(
+        using var engines = TestRegistryFactory.Create(
             synth, config.PiperVoices, _ => new UntilCancelled(), () => SpeechStateProbe.Idle, _ => { });
         using var session = new SpeechSession(engines, new Sink(), new SpeechSessionOptions(PrimeMs: 10));
         using var server = new DaemonServer(

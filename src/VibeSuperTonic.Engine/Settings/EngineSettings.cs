@@ -4,6 +4,7 @@ using System.Text.Json.Serialization;
 using Microsoft.Win32;
 using VibeSuperTonic.Core.Settings;
 using VibeSuperTonic.Core.Synthesis;
+using VibeSuperTonic.Windows.Common;
 
 namespace VibeSuperTonic.Engine.Settings;
 
@@ -23,23 +24,26 @@ namespace VibeSuperTonic.Engine.Settings;
 /// </summary>
 internal sealed class EngineSettings
 {
-    public int    TotalStep           { get; set; } = 8;
-    public string Language            { get; set; } = SupertonicLanguages.Default;
-    public float  EngineSpeed         { get; set; } = 1.05f;
-    public float  DspRate             { get; set; } = 1.0f;
-    public string DefaultVoice        { get; set; } = "M1";
-    public float  VolumeTrimDb        { get; set; } = 0f;
-    public int    MaxChunkChars       { get; set; } = 200;
-    public int    MinChunkChars       { get; set; } = 100;
+    public int    TotalStep           { get; set; } = SettingsSchema.DefaultTotalStep;
+    public string Language            { get; set; } = SettingsSchema.DefaultLanguage;
+    public float  EngineSpeed         { get; set; } = SettingsSchema.DefaultEngineSpeed;
+    public float  DspRate             { get; set; } = SettingsSchema.DefaultDspRate;
+    public string DefaultVoice        { get; set; } = SettingsSchema.DefaultVoice;
+    public string? VoiceId            { get; set; }
+    [JsonIgnore]
+    public string EffectiveVoice => !string.IsNullOrWhiteSpace(VoiceId) ? VoiceId! : DefaultVoice;
+    public float  VolumeTrimDb        { get; set; } = SettingsSchema.DefaultVolumeTrimDb;
+    public int    MaxChunkChars       { get; set; } = SettingsSchema.DefaultMaxChunkChars;
+    public int    MinChunkChars       { get; set; } = SettingsSchema.DefaultMinChunkChars;
     public int    InterChunkSilenceMs { get; set; } = SettingsSchema.DefaultInterChunkSilenceMs;
-    public float  SynthesisSilenceSec { get; set; } = 0.3f;
-    public float  RateClampCeiling    { get; set; } = 1.05f;
-    public int    OnnxThreads         { get; set; } = 0;
-    public int    OnnxInterOpThreads  { get; set; } = 1;
-    public bool   UseDirectML         { get; set; } = true;
-    public bool   GpuOnBattery        { get; set; } = false;
-    public int    DirectMLDeviceId    { get; set; } = 0;
-    public int    TailSilenceMs       { get; set; } = -1;
+    public float  SynthesisSilenceSec { get; set; } = SettingsSchema.DefaultSynthesisSilenceSec;
+    public float  RateClampCeiling    { get; set; } = SettingsSchema.DefaultRateClampCeiling;
+    public int    OnnxThreads         { get; set; } = SettingsSchema.DefaultOnnxThreads;
+    public int    OnnxInterOpThreads  { get; set; } = SettingsSchema.DefaultOnnxInterOpThreads;
+    public bool   UseDirectML         { get; set; } = WindowsSettingsDefaults.DefaultUseDirectMl;
+    public bool   GpuOnBattery        { get; set; } = WindowsSettingsDefaults.DefaultGpuOnBattery;
+    public int    DirectMLDeviceId    { get; set; } = WindowsSettingsDefaults.DefaultDirectMlDeviceId;
+    public int    TailSilenceMs       { get; set; } = WindowsSettingsDefaults.DefaultTailSilenceMs;
 
     // --- Schema v9 multilingual & audio parity settings ---
     public bool   AutoDetectLanguage  { get; set; } = false;
@@ -54,8 +58,8 @@ internal sealed class EngineSettings
     public int?    MaxResidentModelMb { get; set; }
     public int?    IdleUnloadSeconds  { get; set; }
     public int?    MaxOptCacheMb      { get; set; }
-    public string? Precision          { get; set; }
-    public float?  CfgScale           { get; set; }
+    public string? Precision          { get; set; } = SettingsSchema.DefaultPrecision;
+    public float?  CfgScale           { get; set; } = SettingsSchema.DefaultCfgScale;
 
     public Dictionary<string, VoiceOverride> PerEngine { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, VoiceOverride> PerVoice  { get; set; } = new(StringComparer.OrdinalIgnoreCase);
@@ -72,7 +76,7 @@ internal sealed class EngineSettings
     public EngineSettings ResolveFor(string voiceId)
     {
         if (string.IsNullOrWhiteSpace(voiceId)) return this;
-        var parsed = VoiceId.Parse(voiceId);
+        var parsed = Core.Synthesis.VoiceId.Parse(voiceId);
         string engineKey = SettingsScope.EngineNameFor(parsed);
         string voiceKey = SettingsScope.KeyFor(parsed);
 
@@ -93,6 +97,7 @@ internal sealed class EngineSettings
             EngineSpeed         = EngineSpeed,
             DspRate             = DspRate,
             DefaultVoice        = DefaultVoice,
+            VoiceId             = VoiceId,
             VolumeTrimDb        = VolumeTrimDb,
             MaxChunkChars       = MaxChunkChars,
             MinChunkChars       = MinChunkChars,

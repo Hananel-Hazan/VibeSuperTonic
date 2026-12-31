@@ -1,7 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using Microsoft.ML.OnnxRuntime;
-using Supertonic;
+using VibeSuperTonic.Core.Synthesis;
+using VibeSuperTonic.Onnx.Shared.Supertonic;
 
 // Phase 8b's GPU gate, measured rather than reasoned about.
 //
@@ -115,7 +115,7 @@ Console.WriteLine($"totalStep   {totalStep}   voice {voice}   lang {language}   
 Console.WriteLine($"LD_LIBRARY_PATH {(Environment.GetEnvironmentVariable("LD_LIBRARY_PATH") is { Length: > 0 } p ? p : "(unset)")}");
 Console.WriteLine();
 
-var style = Helper.LoadVoiceStyle([stylePath]);
+var synthOpts = new SupertonicOptions(voice, language, totalStep);
 
 // THE DAEMON'S QUESTION, not the gate's: the battery rule disposes a live CUDA
 // session and builds a CPU one in a process that then keeps running for days. If
@@ -126,14 +126,15 @@ if (switchRounds > 0)
 {
     for (int round = 1; round <= switchRounds; round++)
     {
-        foreach (string provider in new[] { "cuda", "cpu" })
+        foreach (string provider in new[] { ExecutionProviders.Cuda, ExecutionProviders.Cpu })
         {
             long t = Stopwatch.GetTimestamp();
-            using (var tts = provider == "cuda" ? BuildCuda() : Helper.LoadTextToSpeech(onnxDir, out _, useGpu: false, intraOpThreads: cpuThreads))
+            using (var tts = new SupertonicSynthesizer(modelsRoot, provider, cpuThreads))
             {
+                tts.PreloadAsync().GetAwaiter().GetResult();
                 double buildMs = Stopwatch.GetElapsedTime(t).TotalMilliseconds;
                 long r = Stopwatch.GetTimestamp();
-                var (wav, _) = tts.Call(FirstChunk, language, style, totalStep);
+                short[] wav = tts.Synthesize(FirstChunk, synthOpts);
                 Console.WriteLine($"round {round} {provider}: built in {buildMs:F0} ms, "
                                   + $"rendered {wav.Length / (double)tts.SampleRate:F2} s of audio in "
                                   + $"{Stopwatch.GetElapsedTime(r).TotalMilliseconds:F0} ms");
@@ -145,8 +146,8 @@ if (switchRounds > 0)
     return 0;
 }
 
-var cpu = Measure("cpu", () => Helper.LoadTextToSpeech(onnxDir, out _, useGpu: false, intraOpThreads: cpuThreads));
-var gpu = Measure("cuda", BuildCuda);
+var cpu = Measure("cpu", () => BuildSynth(ExecutionProviders.Cpu));
+var gpu = Measure("cuda", () => BuildSynth(ExecutionProviders.Cuda));
 
 Console.WriteLine();
 Console.WriteLine("provider   load      first-audio   RTF     audio");
@@ -183,36 +184,16 @@ Console.WriteLine();
 Console.WriteLine($"VERDICT: {(gate1 && gate2 ? "GPU wins its gate — build the backend." : "CPU-only. Record it and do not revisit until the hardware changes.")}");
 return 0;
 
-TextToSpeech BuildCuda()
+SupertonicSynthesizer BuildSynth(string provider)
 {
-    // A GPU session cannot use the CPU-optimised graph cache — the optimisation
-    // passes are provider-specific — so this loads from onnx/ with ORT_ENABLE_ALL
-    // and pays that cost every time, which is part of what the load column is
-    // measuring. Memory pattern and the CPU arena are off for the same reason
-    // LoadTextToSpeech turns them off on its DirectML path.
-    var opts = new SessionOptions
-    {
-        GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
-        ExecutionMode = ExecutionMode.ORT_SEQUENTIAL,
-        EnableMemoryPattern = false,
-        EnableCpuMemArena = false,
-        InterOpNumThreads = 1,
-        IntraOpNumThreads = cpuThreads,
-    };
-
-    // Throws if the provider cannot load — a missing libcudnn, a driver too old,
-    // no device. That throw is gate 3 and is caught by the caller.
-    opts.AppendExecutionProvider_CUDA(0);
-
-    var cfgs = Helper.LoadCfgs(onnxDir);
-    var (dp, enc, vec, voc) = Helper.LoadOnnxAll(onnxDir, opts);
-    var text = Helper.LoadTextProcessor(onnxDir);
-    return new TextToSpeech(cfgs, text, dp, enc, vec, voc);
+    var synth = new SupertonicSynthesizer(modelsRoot, provider, cpuThreads);
+    synth.PreloadAsync().GetAwaiter().GetResult();
+    return synth;
 }
 
-Result Measure(string name, Func<TextToSpeech> build)
+Result Measure(string name, Func<SupertonicSynthesizer> build)
 {
-    TextToSpeech? tts = null;
+    SupertonicSynthesizer? tts = null;
     try
     {
         long t0 = Stopwatch.GetTimestamp();
@@ -222,13 +203,13 @@ Result Measure(string name, Func<TextToSpeech> build)
         // Discarded, and it has to be: the first inference on a fresh CUDA
         // context pays kernel JIT and workspace allocation that a warm daemon
         // pays once in its life. Timing it would answer a question nobody asked.
-        tts.Call(FirstChunk, language, style, totalStep);
+        tts.Synthesize(FirstChunk, synthOpts);
 
         var first = new double[runs];
         for (int i = 0; i < runs; i++)
         {
             long t = Stopwatch.GetTimestamp();
-            tts.Call(FirstChunk, language, style, totalStep);
+            tts.Synthesize(FirstChunk, synthOpts);
             first[i] = Stopwatch.GetElapsedTime(t).TotalMilliseconds;
         }
 
@@ -237,7 +218,7 @@ Result Measure(string name, Func<TextToSpeech> build)
         for (int i = 0; i < runs; i++)
         {
             long t = Stopwatch.GetTimestamp();
-            var (wav, _) = tts.Call(Sample, language, style, totalStep);
+            short[] wav = tts.Synthesize(Sample, synthOpts);
             wall[i] = Stopwatch.GetElapsedTime(t).TotalMilliseconds;
             audioSeconds = (double)wav.Length / tts.SampleRate;
         }

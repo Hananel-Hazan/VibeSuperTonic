@@ -59,45 +59,9 @@ public static class SettingsScope
 
     public static bool IsScoped(string key) => Array.IndexOf(Keys, key) >= 0;
 
-    /// <summary>The engine name a Piper scope goes under.</summary>
-    public const string PiperEngine = "piper";
-
-    /// <summary>
-    /// Scoped keys that describe the SUPERTONIC MODEL and mean nothing to a
-    /// Piper voice.
-    ///
-    /// <para><c>TotalStep</c> is a diffusion step count and Piper has no
-    /// diffusion; <c>Language</c> selects one of Supertonic's 31 languages and a
-    /// Piper voice IS its language, baked into the model. The Tune tab greys both
-    /// out when a Piper voice is selected, for exactly this reason.</para>
-    ///
-    /// <para><b>Reported 2026-09-06, and it made a warning that could not be
-    /// cleared.</b> The tab greyed the field and saved it anyway, so
-    /// <c>PerEngine.piper.TotalStep 6</c> sat under a global 12 — and the
-    /// benchmark's staleness guard, which asks the voice in force for its step
-    /// count, compared a Supertonic profile's 12 against a number no Piper voice
-    /// has ever run at. The banner offered a re-measure, and the sweep it offered
-    /// could not run either (see <c>BenchmarkVoiceTests</c>).</para>
-    ///
-    /// <para><b>Filtered on the read, not only on the write.</b> Doing it here
-    /// means an install that already carries the key stops reporting a number
-    /// nothing uses, without anybody having to re-save the file — and a key that
-    /// an engine cannot act on is not a setting whose loss anyone can hear.</para>
-    ///
-    /// <para><c>RateClampCeiling</c> joined them when the Tune tab gained it: it
-    /// is the fastest the Supertonic <em>model</em> is asked to speak, and a Piper
-    /// voice takes its whole rate through <c>length_scale</c> (see
-    /// <c>PiperRateCalibration</c>), so a value scoped to Piper would save, read
-    /// back and change nothing anybody could hear.</para>
-    /// </summary>
-    public static readonly string[] SupertonicOnlyKeys = ["TotalStep", "Language", "RateClampCeiling"];
-
     /// <summary>Whether <paramref name="key"/> can do anything for an engine's voices.</summary>
     public static bool AppliesTo(string key, string engine) =>
-        EngineCapabilities.TryGet(engine, out var descriptor)
-            ? descriptor.SupportsSettingKey(key)
-            : !string.Equals(engine, PiperEngine, StringComparison.OrdinalIgnoreCase)
-              || Array.IndexOf(SupertonicOnlyKeys, key) < 0;
+        EngineCapabilities.TryGet(engine, out var descriptor) && descriptor.SupportsSettingKey(key);
 
     /// <summary>
     /// How a section names a voice: only Supertonic (and legacy unqualified ids)
@@ -110,15 +74,16 @@ public static class SettingsScope
     /// how, and 904 sections for one voice is not a file anybody can read.</para>
     /// </summary>
     public static string KeyFor(VoiceId voice) =>
-        voice.Engine is VoiceEngine.Supertonic or VoiceEngine.Unspecified
+        voice.Engine == VoiceEngine.Unspecified
+        || (EngineCapabilities.ForOrNull(voice.Engine)?.BareSettingsKey ?? false)
             ? voice.Bare
             : new VoiceId(voice.Engine, voice.Bare).ToString();
 
     /// <summary>The engine name a scope section uses.</summary>
-    public static string EngineNameFor(VoiceId voice, bool isPiper = false) =>
+    public static string EngineNameFor(VoiceId voice) =>
         voice.Engine != VoiceEngine.Unspecified
             ? EngineCapabilities.KeyFor(voice.Engine)
-            : (isPiper ? PiperEngine : EngineCapabilities.Supertonic.Key);
+            : EngineCapabilities.Supertonic.Key;
 
     /// <summary>One override section, or null when it is not there.</summary>
     public static JsonObject? Section(JsonObject? root, string section, string name) =>
@@ -169,8 +134,7 @@ public static class SettingsScope
             // which voice speaks, or what the machine does.
             if (!IsScoped(name)) continue;
 
-            // And only what this engine can act on — see SupertonicOnlyKeys
-            // for the warning a Piper scope's TotalStep made unclearable.
+            // And only what this engine can act on — per EngineDescriptor.SupportsSettingKey.
             if (!AppliesTo(name, engine)) continue;
 
             target[name] = value?.DeepClone();

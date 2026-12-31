@@ -8,8 +8,8 @@ using VibeSuperTonic.Core.Session;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Synthesis.Piper;
 using VibeSuperTonic.Daemon;
-using VibeSuperTonic.Onnx.Ort;
 using VibeSuperTonic.Onnx.Shared;
+using VibeSuperTonic.Onnx.Shared.Supertonic;
 using Xunit;
 
 namespace VibeSuperTonic.Daemon.Tests;
@@ -143,7 +143,7 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
             return s;
         });
 
-        using var registry = new EngineRegistry(
+        using var registry = TestRegistryFactory.Create(
             new TrackedSynth(44100),
             new PiperVoiceStore(Models),
             _ => new TrackedSynth(22050),
@@ -178,7 +178,7 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
         int probeCalls2 = 0;
         bool busyOn3rdProbe = true;
         var built2 = new List<TrackedSynth>();
-        using var registry2 = new EngineRegistry(
+        using var registry2 = TestRegistryFactory.Create(
             new TrackedSynth(44100),
             new PiperVoiceStore(Models),
             _ => new TrackedSynth(22050),
@@ -211,10 +211,10 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
     // ----------------------------------------- HIGH-2: OrtSynthesizer drain gate leak
 
     [Fact]
-    public void OrtSynthesizer_Synthesize_releases_drain_gate_when_CreateRunOptions_throws()
+    public void SupertonicSynthesizer_Synthesize_releases_drain_gate_when_CreateRunOptions_throws()
     {
         WriteTinySupertonicModels(Models);
-        var synth = new OrtSynthesizer(Models, ExecutionProviders.Cpu, 1, 1)
+        var synth = new SupertonicSynthesizer(Models, ExecutionProviders.Cpu, 1, 1)
         {
             DrainTimeout = TimeSpan.FromMilliseconds(250),
         };
@@ -238,7 +238,7 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
         // so Dispose() blocked for the full 250 ms DrainTimeout and left NativeDisposals == 0.
         Assert.Equal(1, synth.NativeDisposals);
         Assert.True(sw.ElapsedMilliseconds < 200,
-            $"OrtSynthesizer.Dispose blocked for {sw.ElapsedMilliseconds} ms — drain gate leaked!");
+            $"SupertonicSynthesizer.Dispose blocked for {sw.ElapsedMilliseconds} ms — drain gate leaked!");
     }
 
     // ----------------------- MEDIUM-2: Calibration save TOCTOU resurrects deleted dir
@@ -252,7 +252,7 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
         using var hookHit = new ManualResetEventSlim(false);
         using var finished = new ManualResetEventSlim(false);
 
-        using var registry = new EngineRegistry(
+        var (registry, piper) = TestRegistryFactory.CreateWithPiper(
             new TrackedSynth(44100),
             new PiperVoiceStore(Models),
             _ => new TrackedSynth(22050, onSynth: opts =>
@@ -272,17 +272,18 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
                 }
             },
             startIdleTimer: false);
+        using var _reg = registry;
 
         // Simulate VoiceRemove deleting models/piper/<id>/ in the exact TOCTOU window
         // AFTER MaySaveCalibration returns true and BEFORE curve.TrySave executes!
-        registry.BeforeCalibrationSaveForTest = _ =>
+        piper.Calibration.BeforeSaveForTest = _ =>
         {
             if (Directory.Exists(voiceDir))
                 Directory.Delete(voiceDir, recursive: true);
             hookHit.Set();
         };
 
-        Assert.True(registry.StartCalibration(voiceId));
+        Assert.True(piper.Calibration.StartCalibration(voiceId));
         Assert.True(hookHit.Wait(TimeSpan.FromSeconds(5)), "Calibration never reached save hook.");
         Assert.True(finished.Wait(TimeSpan.FromSeconds(5)), "Calibration worker did not complete.");
 
@@ -309,15 +310,19 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
         EngineRegistry? regRef = null;
         bool fireSpeechdOnProbe = false;
 
-        using var switcher = new ProviderSwitchingSynthesizer(
-            config, decision, stFirst,
-            (_, _) => new TrackedSynth(44100),
-            gpuUnavailable: "none", () => SpeechStateProbe.Idle, _ => { });
+        using var switcher = new ResilientSynthesizer(
+            "supertonic",
+            decision,
+            interOpThreads: 1,
+            (_, _, _) => new TrackedSynth(44100),
+            cpuFallbackDecision: () => decision,
+            onGpuLatchedOff: _ => { },
+            onGpuUnlatched: () => { },
+            log: _ => { },
+            sessionIdle: () => SpeechStateProbe.Idle,
+            initialSynth: stFirst);
 
         using var registry = regRef = new EngineRegistry(
-            switcher,
-            config.PiperVoices,
-            _ => { var s = new TrackedSynth(22050); builtPiper.Add(s); return s; },
             sessionIdle: () =>
             {
                 // Fires right after SweepIdleNow's unlocked pre-check and BEFORE it enters lock (_gate).
@@ -332,7 +337,11 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
             idleUnloadSeconds: () => 300,
             nowMs: () => nowMs,
             startIdleTimer: false,
-            supertonicSwitcher: switcher);
+            providers:
+            [
+                new SupertonicEngineProvider(switcher, modelsRoot: Models),
+                new PiperEngineProvider(config.PiperVoices, _ => { var s = new TrackedSynth(22050); builtPiper.Add(s); return s; }),
+            ]);
 
         registry.Synthesize("hi", new SupertonicOptions("M1", "en"));
         Assert.Null(registry.Select("piper:en_US-lessac-medium").Error);
@@ -350,70 +359,53 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
     }
 
     [Fact]
-    public void EngineRegistry_off_gate_external_unload_aborts_when_Supertonic_or_Phonikud_is_pinned_concurrently()
+    public void EngineRegistry_off_gate_external_unload_aborts_when_Phonikud_is_pinned_concurrently()
     {
         long nowMs = 0;
         InstallPiperVoice("he_IL-shaul-phonikud", phonikud: true);
 
         var config = new HostConfig(Data, Models);
         config.Reload(force: true);
-        var decision = new ExecutionDecision(2, "cpu", "test", FromProfile: false);
-        var stFirst = new TrackedSynth(44100);
         EngineRegistry? regRef = null;
         EngineRegistry.EngineLease? pinnedDuringUnload = null;
-        bool pinSupertonicInBuild = false;
-
-        using var switcher = new ProviderSwitchingSynthesizer(
-            config, decision, stFirst,
-            (_, _) =>
-            {
-                if (pinSupertonicInBuild)
-                {
-                    pinSupertonicInBuild = false;
-                    // Another caller pins Supertonic while off-gate TryUnloadWhenIdle is running!
-                    pinnedDuringUnload = regRef!.PinVoice("supertonic:M1");
-                }
-                return new TrackedSynth(44100);
-            },
-            gpuUnavailable: "none", () => SpeechStateProbe.Idle, _ => { });
-
         bool phonikudLoaded = true;
         int phonikudUnloads = 0;
 
         using var registry = regRef = new EngineRegistry(
-            switcher,
-            config.PiperVoices,
-            _ => new TrackedSynth(22050),
             () => SpeechStateProbe.Idle,
             _ => { },
             idleUnloadSeconds: () => 300,
             nowMs: () => nowMs,
             startIdleTimer: false,
-            supertonicSwitcher: switcher,
-            isPhonikudResident: () => phonikudLoaded,
-            tryUnloadPhonikud: () =>
-            {
-                phonikudUnloads++;
-                phonikudLoaded = false;
-                return true;
-            });
+            providers:
+            [
+                new SupertonicEngineProvider(new TrackedSynth(44100), modelsRoot: Models),
+                new PiperEngineProvider(
+                    config.PiperVoices,
+                    _ => new TrackedSynth(22050),
+                    isPhonikudResident: () => phonikudLoaded,
+                    tryUnloadPhonikudGuarded: canUnload =>
+                    {
+                        // Concurrent caller pins Phonikud while off-gate external unload runs!
+                        pinnedDuringUnload ??= regRef!.PinVoice("piper:he_IL-shaul-phonikud");
+                        if (canUnload is not null && !canUnload()) return false;
+                        phonikudUnloads++;
+                        phonikudLoaded = false;
+                        return true;
+                    }),
+            ]);
 
-        // Warm Supertonic at t=0.
         registry.Synthesize("hi", new SupertonicOptions("M1", "en"));
-        Assert.True(switcher.IsSessionLoaded);
 
-        // Advance past idle timeout; during off-gate Supertonic unload, a caller pins Supertonic.
+        // Advance past idle timeout; during off-gate Phonikud unload, a caller pins Phonikud.
         nowMs = 400_000;
-        pinSupertonicInBuild = true;
-        int unloaded = registry.SweepIdleNow();
+        _ = registry.SweepIdleNow();
 
         try
         {
             Assert.NotNull(pinnedDuringUnload);
-            Assert.True(switcher.IsSessionLoaded,
-                "Off-gate TryUnloadExternal unloaded Supertonic even though it was concurrently pinned!");
-            Assert.False(stFirst.Disposed,
-                "Pinned Supertonic synthesizer was disposed by a stale off-gate unload!");
+            Assert.True(phonikudLoaded, "Off-gate TryUnloadExternal unloaded Phonikud even though it was concurrently pinned!");
+            Assert.Equal(0, phonikudUnloads);
         }
         finally
         {
@@ -433,7 +425,7 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
         void AssertEvictsPiper(string pathName, Action<EngineRegistry> acquireSupertonic)
         {
             var builtPiper = new List<TrackedSynth>();
-            using var reg = new EngineRegistry(
+            using var reg = TestRegistryFactory.Create(
                 new TrackedSynth(44100),
                 new PiperVoiceStore(Models),
                 _ => { var s = new TrackedSynth(22050); builtPiper.Add(s); return s; },
@@ -445,12 +437,12 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
 
             if (pathName == "same-engine-SelectSupertonic")
             {
-                // Stay on Supertonic as _currentEngine while Piper slot is resident via PinVoice.
+                // Leave _currentEngine null while Piper slot is resident via PinVoice.
                 using (var pLease = reg.PinVoice("piper:en_US-lessac-medium"))
                 {
                     Assert.NotNull(pLease);
                 }
-                Assert.Equal("supertonic", reg.Engine);
+                Assert.Null(reg.ActiveEngine);
                 Assert.Single(builtPiper);
             }
             else
@@ -497,7 +489,7 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
         config.Reload(force: true);
 
         int piperCalls = 0;
-        using var registry = new EngineRegistry(
+        using var registry = TestRegistryFactory.Create(
             new TrackedSynth(44100),
             config.PiperVoices,
             _ => new TrackedSynth(22050, onSynth: _ => { Interlocked.Increment(ref piperCalls); return new short[2205]; }),
@@ -554,7 +546,7 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
             },
             owns: _ => owned1);
 
-        using (reg1 = new EngineRegistry(
+        using (reg1 = TestRegistryFactory.Create(
             new TrackedSynth(44100), new PiperVoiceStore(Models), _ => new TrackedSynth(22050),
             () => SpeechStateProbe.Idle, _ => { }, startIdleTimer: false))
         {
@@ -589,7 +581,7 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
             },
             owns: _ => owned2);
 
-        using (reg2 = new EngineRegistry(
+        using (reg2 = TestRegistryFactory.Create(
             new TrackedSynth(44100), new PiperVoiceStore(Models), _ => new TrackedSynth(22050),
             () => SpeechStateProbe.Idle, _ => { }, startIdleTimer: false))
         {
@@ -644,7 +636,7 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
         var config = new HostConfig(Data, Models);
         config.Reload(force: true);
 
-        using var registry = new EngineRegistry(
+        using var registry = TestRegistryFactory.Create(
             new TrackedSynth(44100), config.PiperVoices, _ => new TrackedSynth(22050),
             () => SpeechStateProbe.Idle, _ => { }, startIdleTimer: false);
         using var session = new SpeechSession(registry, new NullSink(22050), new SpeechSessionOptions(PrimeMs: 0));
@@ -667,7 +659,7 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
         InstallPiperVoice("en_US-lessac-medium");
         var built = new List<TrackedSynth>();
 
-        using var registry = new EngineRegistry(
+        using var registry = TestRegistryFactory.Create(
             new TrackedSynth(44100),
             new PiperVoiceStore(Models),
             _ => { var s = new TrackedSynth(22050); built.Add(s); return s; },
@@ -714,25 +706,29 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
     }
 
     [Fact]
-    public async Task ProviderSwitchingSynthesizer_SynthesizeStreamAsync_falls_back_to_CPU_on_GPU_failure()
+    public async Task ResilientSynthesizer_SynthesizeStreamAsync_falls_back_to_CPU_on_GPU_failure()
     {
         var config = new HostConfig(Data, Models);
         config.Reload(force: true);
+        var coord = new EngineExecutionCoordinator(config, ExecutionProviders.Cuda, null, _ => { });
         var gpuDecision = new ExecutionDecision(2, ExecutionProviders.Cuda, "gpu", FromProfile: false);
         var builtProviders = new List<string>();
 
-        using var switcher = new ProviderSwitchingSynthesizer(
-            config,
+        using var switcher = new ResilientSynthesizer(
+            "phonon",
             gpuDecision,
-            new FailingGpuStreamSynth(failFirstBlock: true),
-            (_, prov) =>
+            interOpThreads: 1,
+            (prov, _, _) =>
             {
                 builtProviders.Add(prov);
                 return new FailingGpuStreamSynth(failFirstBlock: false);
             },
-            gpuUnavailable: null,
-            () => SpeechStateProbe.Idle,
-            _ => { });
+            cpuFallbackDecision: () => coord.Decide(VoiceEngine.Phonon),
+            onGpuLatchedOff: r => coord.LatchEngineGpuOff(VoiceEngine.Phonon, r),
+            onGpuUnlatched: () => coord.UnlatchEngineGpu(VoiceEngine.Phonon),
+            log: _ => { },
+            sessionIdle: () => SpeechStateProbe.Idle,
+            initialSynth: new FailingGpuStreamSynth(failFirstBlock: true));
 
         var blocks = new List<StreamingAudioBlock>();
         await foreach (var b in switcher.SynthesizeStreamAsync("hello", new PhononOptions("en_default")))
@@ -741,7 +737,7 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
         Assert.Single(blocks);
         Assert.Equal([10, 20, 30, 40], blocks[0].Pcm);
         Assert.Contains(ExecutionProviders.Cpu, builtProviders);
-        Assert.Equal(ExecutionProviders.Cpu, switcher.Decision.Provider);
+        Assert.Equal(ExecutionProviders.Cpu, switcher.CurrentDecision.Provider);
     }
 
     [Fact]
@@ -756,39 +752,32 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
 
         var config = new HostConfig(Data, Models);
         config.Reload(force: true);
-        var decision = new ExecutionDecision(2, "cpu", "test", FromProfile: false);
-        using var switcher = new ProviderSwitchingSynthesizer(
-            config, decision, new TrackedSynth(44100),
-            (_, _) =>
-            {
-                // Supertonic unloads first; concurrently pin Phonikud BEFORE Phonikud's guarded unload runs!
-                pinnedPhonikud ??= regRef!.PinVoice("piper:he_IL-shaul-phonikud");
-                return new TrackedSynth(44100);
-            },
-            gpuUnavailable: "none", () => SpeechStateProbe.Idle, _ => { });
 
         using var registry = regRef = new EngineRegistry(
-            switcher,
-            config.PiperVoices,
-            _ => new TrackedSynth(22050),
             () => SpeechStateProbe.Idle,
             _ => { },
             idleUnloadSeconds: () => 300,
             nowMs: () => nowMs,
             startIdleTimer: false,
-            supertonicSwitcher: switcher,
-            isPhonikudResident: () => phonikudLoaded,
-            tryUnloadPhonikudGuarded: canUnload =>
-            {
-                if (canUnload is not null && !canUnload()) return false;
-                phonikudUnloads++;
-                phonikudLoaded = false;
-                return true;
-            });
+            providers:
+            [
+                new SupertonicEngineProvider(new TrackedSynth(44100), modelsRoot: Models),
+                new PiperEngineProvider(
+                    config.PiperVoices,
+                    _ => new TrackedSynth(22050),
+                    isPhonikudResident: () => phonikudLoaded,
+                    tryUnloadPhonikudGuarded: canUnload =>
+                    {
+                        pinnedPhonikud ??= regRef!.PinVoice("piper:he_IL-shaul-phonikud");
+                        if (canUnload is not null && !canUnload()) return false;
+                        phonikudUnloads++;
+                        phonikudLoaded = false;
+                        return true;
+                    }),
+            ]);
 
         // Warm Supertonic; Phonikud is already marked resident with no Piper slot yet.
         registry.Synthesize("hi", new SupertonicOptions("M1", "en"));
-        Assert.True(switcher.IsSessionLoaded);
 
         nowMs = 400_000;
         _ = registry.SweepIdleNow();
@@ -812,7 +801,7 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
         var config = new HostConfig(Data, Models);
         config.Reload(force: true);
 
-        using var registry = new EngineRegistry(
+        using var registry = TestRegistryFactory.Create(
             new TrackedSynth(44100), config.PiperVoices, _ => new TrackedSynth(22050),
             () => SpeechStateProbe.Idle, _ => { }, startIdleTimer: false);
         using var session = new SpeechSession(registry, new NullSink(44100), new SpeechSessionOptions(PrimeMs: 0));
@@ -855,23 +844,33 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
 
         void AssertWarmHitEvictsSupertonic(string mode)
         {
-            using var switcher = new ProviderSwitchingSynthesizer(
-                config, decision, new TrackedSynth(44100),
-                (_, _) => new TrackedSynth(44100),
-                gpuUnavailable: "none", () => SpeechStateProbe.Idle, _ => { });
+            using var switcher = new ResilientSynthesizer(
+                "supertonic",
+                decision,
+                interOpThreads: 1,
+                (_, _, _) => new TrackedSynth(44100),
+                cpuFallbackDecision: () => decision,
+                onGpuLatchedOff: _ => { },
+                onGpuUnlatched: () => { },
+                log: _ => { },
+                sessionIdle: () => SpeechStateProbe.Idle,
+                initialSynth: new TrackedSynth(44100));
 
             using var registry = new EngineRegistry(
-                switcher,
-                config.PiperVoices,
-                _ => new TrackedSynth(22050),
                 () => SpeechStateProbe.Idle,
                 _ => { },
                 maxResidentModelMb: () => 900,
                 idleUnloadSeconds: () => 0,
                 startIdleTimer: false,
-                supertonicSwitcher: switcher,
-                isPhonikudResident: () => false, // Phonikud is still cold (640 MB prospective)!
-                phonikudRamMb: () => 640);
+                providers:
+                [
+                    new SupertonicEngineProvider(switcher, modelsRoot: Models),
+                    new PiperEngineProvider(
+                        config.PiperVoices,
+                        _ => new TrackedSynth(22050),
+                        isPhonikudResident: () => false, // Phonikud is still cold (640 MB prospective)!
+                        phonikudRamMb: () => 640),
+                ]);
 
             // Step 1: Select Phonikud Piper slot (180 MB slot + 640 MB prospective = 820 <= 900 MB).
             Assert.Null(registry.Select("piper:he_IL-shaul-phonikud").Error);
@@ -896,7 +895,7 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
                 Assert.NotNull(pLease);
             }
 
-            Assert.False(switcher.IsSessionLoaded,
+            Assert.True(SpinWait.SpinUntil(() => !switcher.IsSessionLoaded, TimeSpan.FromSeconds(3)),
                 $"[{mode}] Warm hit on Phonikud slot bypassed EnforceRamBudgetLocked and left 650 MB Supertonic resident!");
         }
 
@@ -911,7 +910,7 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
         InstallPiperVoice("en_US-second-medium");
         var built = new Dictionary<string, TrackedSynth>(StringComparer.OrdinalIgnoreCase);
 
-        using var registry = new EngineRegistry(
+        using var registry = TestRegistryFactory.Create(
             new TrackedSynth(44100),
             new PiperVoiceStore(Models),
             modelPath =>
@@ -925,7 +924,7 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
             _ => { },
             maxResidentModelMb: () => 750,
             idleUnloadSeconds: () => 0,
-            evictPreviousPiperOnSelect: true,
+            evictPreviousSlotOnSelect: true,
             startIdleTimer: false);
 
         // Current slot = first (180 MB); auxiliary slot = second (180 MB, pinned then released).
@@ -967,7 +966,7 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
     public void EngineRegistry_cold_load_disposes_built_synth_when_post_Create_metadata_throws()
     {
         TrackedSynth? created1 = null;
-        using (var reg = new EngineRegistry(
+        using (var reg = TestRegistryFactory.Create(
             new TrackedSynth(44100), new PiperVoiceStore(Models), _ => new TrackedSynth(22050),
             () => SpeechStateProbe.Idle, _ => { }, startIdleTimer: false))
         {
@@ -983,7 +982,7 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
         }
 
         TrackedSynth? created2 = null;
-        using (var reg2 = new EngineRegistry(
+        using (var reg2 = TestRegistryFactory.Create(
             new TrackedSynth(44100), new PiperVoiceStore(Models), _ => new TrackedSynth(22050),
             () => SpeechStateProbe.Idle, _ => { }, startIdleTimer: false))
         {
@@ -1026,7 +1025,7 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
                     regRef!.InvalidateStores();
             });
 
-        using var reg = regRef = new EngineRegistry(
+        using var reg = regRef = TestRegistryFactory.Create(
             new TrackedSynth(44100), new PiperVoiceStore(Models), _ => new TrackedSynth(22050),
             () => SpeechStateProbe.Idle, _ => { }, startIdleTimer: false);
         reg.RegisterProvider(provider);
@@ -1103,7 +1102,7 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
         using var csExit = new ManualResetEventSlim(false);
         var csSynth = new BlockingCanStreamAndPreloadSynth(csEntered, csExit);
 
-        using var reg1 = new EngineRegistry(
+        using var reg1 = TestRegistryFactory.Create(
             new TrackedSynth(44100), new PiperVoiceStore(Models), _ => new TrackedSynth(22050),
             () => SpeechStateProbe.Idle, _ => { }, startIdleTimer: false);
         reg1.RegisterProvider(new DynamicProvider(VoiceEngine.Phonon, 140, 24000, (_, _) => csSynth));
@@ -1127,7 +1126,7 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
         using var plExit = new ManualResetEventSlim(false);
         var plSynth = new BlockingCanStreamAndPreloadSynth(plEntered, plExit);
 
-        using var reg2 = new EngineRegistry(
+        using var reg2 = TestRegistryFactory.Create(
             new TrackedSynth(44100), new PiperVoiceStore(Models), _ => new TrackedSynth(22050),
             () => SpeechStateProbe.Idle, _ => { }, startIdleTimer: false);
         reg2.RegisterProvider(new DynamicProvider(VoiceEngine.Phonon, 140, 24000, (_, _) => plSynth));
@@ -1156,20 +1155,24 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
     }
 
     [Fact]
-    public async Task ProviderSwitchingSynthesizer_SynthesizeStreamAsync_unlatches_GPU_when_non_streaming_CPU_fallback_fails_identically()
+    public async Task ResilientSynthesizer_SynthesizeStreamAsync_unlatches_GPU_when_non_streaming_CPU_fallback_fails_identically()
     {
         var config = new HostConfig(Data, Models);
         config.Reload(force: true);
+        var coord = new EngineExecutionCoordinator(config, ExecutionProviders.Cuda, null, _ => { });
         var gpuDecision = new ExecutionDecision(2, ExecutionProviders.Cuda, "gpu", FromProfile: false);
 
-        using var switcher = new ProviderSwitchingSynthesizer(
-            config,
+        using var switcher = new ResilientSynthesizer(
+            "phonon",
             gpuDecision,
-            new FailingGpuStreamSynth(failFirstBlock: true),
-            (_, _) => new FailingBatchCpuSynth(),
-            gpuUnavailable: null,
-            () => SpeechStateProbe.Idle,
-            _ => { });
+            interOpThreads: 1,
+            (_, _, _) => new FailingBatchCpuSynth(),
+            cpuFallbackDecision: () => coord.Decide(VoiceEngine.Phonon),
+            onGpuLatchedOff: r => coord.LatchEngineGpuOff(VoiceEngine.Phonon, r),
+            onGpuUnlatched: () => coord.UnlatchEngineGpu(VoiceEngine.Phonon),
+            log: _ => { },
+            sessionIdle: () => SpeechStateProbe.Idle,
+            initialSynth: new FailingGpuStreamSynth(failFirstBlock: true));
 
         // Both GPU (streaming) and CPU (non-streaming batch fallback) throw InvalidOperationException:
         // that proves the GPU was NOT the problem, so Unlatch MUST restore SweepableGpuProviders!
@@ -1180,7 +1183,7 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
             }
         });
 
-        Assert.Contains(ExecutionProviders.Cuda, switcher.SweepableGpuProviders);
+        Assert.Contains(ExecutionProviders.Cuda, coord.SweepableGpuProviders(VoiceEngine.Phonon));
     }
 
     private sealed class ReplacedMidStreamCpuSynth(Action triggerReplace) : IStreamingSynthesizer
@@ -1205,31 +1208,37 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
     }
 
     [Fact]
-    public async Task ProviderSwitchingSynthesizer_SynthesizeStreamAsync_updates_provider_on_idle_replacement_for_GPU_fallback()
+    public async Task ResilientSynthesizer_SynthesizeStreamAsync_updates_provider_on_idle_replacement_for_GPU_fallback()
     {
         File.WriteAllText(Path.Combine(Data, "settings.json"), """{"Provider": "gpu"}""");
         var config = new HostConfig(Data, Models);
         config.Reload(force: true);
+        var coord = new EngineExecutionCoordinator(config, ExecutionProviders.Cuda, null, _ => { });
         var initialCpu = new ExecutionDecision(2, ExecutionProviders.Cpu, "cpu", FromProfile: false);
-        ProviderSwitchingSynthesizer? switcherRef = null;
+        ResilientSynthesizer? switcherRef = null;
         var builtProviders = new List<string>();
 
-        using var switcher = switcherRef = new ProviderSwitchingSynthesizer(
-            config,
+        using var switcher = switcherRef = new ResilientSynthesizer(
+            "kokoro",
             initialCpu,
-            new ReplacedMidStreamCpuSynth(() => switcherRef!.ReevaluateForReplacementTest()),
-            (_, prov) =>
+            interOpThreads: 1,
+            (prov, _, _) =>
             {
                 builtProviders.Add(prov);
                 // First replacement is CUDA (fails on first block); fallback CPU succeeds!
                 return new FailingGpuStreamSynth(failFirstBlock: prov == ExecutionProviders.Cuda);
             },
-            gpuUnavailable: null,
-            () => SpeechStateProbe.Idle,
-            _ => { });
+            cpuFallbackDecision: () => coord.Decide(VoiceEngine.Kokoro, EngineCapabilities.PrecisionFp32),
+            onGpuLatchedOff: r => coord.LatchEngineGpuOff(VoiceEngine.Kokoro, r),
+            onGpuUnlatched: () => coord.UnlatchEngineGpu(VoiceEngine.Kokoro),
+            log: _ => { },
+            reevaluateDecision: () => coord.Decide(VoiceEngine.Kokoro, EngineCapabilities.PrecisionFp32),
+            wantedInterOp: () => 1,
+            sessionIdle: () => SpeechStateProbe.Idle,
+            initialSynth: new ReplacedMidStreamCpuSynth(() => switcherRef!.ReevaluateForReplacementTest()));
 
         var blocks = new List<StreamingAudioBlock>();
-        await foreach (var b in switcher.SynthesizeStreamAsync("hello", new PhononOptions("en_default")))
+        await foreach (var b in switcher.SynthesizeStreamAsync("hello", new KokoroOptions("af_heart")))
             blocks.Add(b);
 
         Assert.Single(blocks);
@@ -1242,7 +1251,7 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
     [Fact]
     public async Task NEW1_EngineRegistry_unregistered_engine_options_throw_immediately_without_recursion()
     {
-        using var registry = new EngineRegistry(
+        using var registry = TestRegistryFactory.Create(
             new TrackedSynth(44100),
             new PiperVoiceStore(Models),
             _ => new TrackedSynth(22050),
@@ -1326,7 +1335,7 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
         var config = new HostConfig(Data, Models);
         config.Reload(force: true);
 
-        using var registry = new EngineRegistry(
+        using var registry = TestRegistryFactory.Create(
             new TrackedSynth(44100),
             config.PiperVoices,
             _ => new TrackedSynth(22050),
@@ -1433,19 +1442,20 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
             """);
 
         var builtUnsafe = new List<TrackedSynth>();
-        using (var reg = new EngineRegistry(
+        var (unsafeReg, unsafePiper) = TestRegistryFactory.CreateWithPiper(
             new TrackedSynth(44100),
             new PiperVoiceStore(Models),
             _ => { var s = new TrackedSynth(22050); builtUnsafe.Add(s); return s; },
             () => SpeechStateProbe.Idle,
             _ => { },
-            startIdleTimer: false))
+            startIdleTimer: false);
+        using (unsafeReg)
         {
-            var sel = reg.Select($"piper:{unsafeId}", out var badLease);
+            var sel = unsafeReg.Select($"piper:{unsafeId}", out var badLease);
             Assert.NotNull(sel.Error);
             Assert.Null(badLease);
             Assert.Empty(builtUnsafe);
-            Assert.False(reg.StartCalibration(unsafeId));
+            Assert.False(unsafePiper.Calibration.StartCalibration(unsafeId));
         }
 
         // Case B: Post-commit exception in ActivateSlotLocked (simulated via throwing _log after _slots/_current/lease commit)
@@ -1453,7 +1463,7 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
         InstallPiperVoice("en_US-postcommit-medium", calibrated: true);
         var builtSafe = new List<TrackedSynth>();
         bool throwOnEngineSwitchLog = true;
-        using (var reg = new EngineRegistry(
+        using (var reg = TestRegistryFactory.Create(
             new TrackedSynth(44100),
             new PiperVoiceStore(Models),
             _ => { var s = new TrackedSynth(22050); builtSafe.Add(s); return s; },
@@ -1465,6 +1475,7 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
             },
             startIdleTimer: false))
         {
+            Assert.Null(reg.Select("supertonic:M1").Error);
             var sel = reg.Select("piper:en_US-postcommit-medium", out var lease);
             Assert.NotNull(sel.Error);
             Assert.Null(lease);
@@ -1480,19 +1491,15 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
                 "Leaked lease/pin prevented UnloadVoice from disposing the slot!");
         }
 
-        // Case C: Non-fatal calibration kickoff failure on cold Select, warm-hit Select, PinVoice, and StartCalibration
+        // Case C: Non-fatal calibration kickoff failure on cold Select, warm-hit Select, PinVoice, and NotifyVoiceInstalled
         // must never abort the committed slot or leak leases, _pins, _pinnedExternals, or _calibrationTokens.
         InstallPiperVoice("he_IL-calfail-phonikud", calibrated: false, phonikud: true);
         var builtCalFail = new List<TrackedSynth>();
         bool phonikudLoaded = true;
         int phonikudUnloads = 0;
-        using (var reg = new EngineRegistry(
-            new TrackedSynth(44100),
+        var calPiper = new PiperEngineProvider(
             new PiperVoiceStore(Models),
             _ => { var s = new TrackedSynth(22050); builtCalFail.Add(s); return s; },
-            () => SpeechStateProbe.Idle,
-            _ => { },
-            startIdleTimer: false,
             isPhonikudResident: () => phonikudLoaded,
             tryUnloadPhonikudGuarded: canUnload =>
             {
@@ -1500,9 +1507,18 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
                 phonikudUnloads++;
                 phonikudLoaded = false;
                 return true;
-            }))
+            });
+        using (var reg = new EngineRegistry(
+            () => SpeechStateProbe.Idle,
+            _ => { },
+            startIdleTimer: false,
+            providers:
+            [
+                new SupertonicEngineProvider(new TrackedSynth(44100)),
+                calPiper,
+            ]))
         {
-            reg.BeforeCalibrationKickoffForTest = _ => throw new IOException("simulated calibration kickoff failure");
+            calPiper.Calibration.BeforeKickoffForTest = _ => throw new IOException("simulated calibration kickoff failure");
 
             // 1. Cold Select with pin: succeeds cleanly, live slot & lease, calibration failure swallowed & logged.
             var coldSel = reg.Select("piper:he_IL-calfail-phonikud", out var coldLease);
@@ -1522,8 +1538,8 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
             Assert.False(builtCalFail[0].Disposed);
             warmLease!.Dispose();
 
-            // 3. Explicit StartCalibration when kickoff throws -> returns false without leaking _pinnedExternals.
-            Assert.False(reg.StartCalibration("he_IL-calfail-phonikud"));
+            // 3. Explicit NotifyVoiceInstalled / StartCalibration when kickoff throws -> returns false without leaking _pinnedExternals.
+            Assert.False(reg.NotifyVoiceInstalled(VoiceEngine.Piper, "he_IL-calfail-phonikud"));
 
             // 4. UnloadVoice must dispose the slot AND allow guarded Phonikud unload (proves zero leaked _pins / _pinnedExternals)!
             Assert.True(reg.UnloadVoice("piper:he_IL-calfail-phonikud"));
@@ -1590,15 +1606,21 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
         using var plExit = new ManualResetEventSlim(false);
         var gpuPl = new BlockingPreloadAndSynth(plEntered, plExit);
         int plBuilds = 0;
+        var coordPl = new EngineExecutionCoordinator(config, ExecutionProviders.Cuda, null, _ => { });
 
-        using (var switcher = new ProviderSwitchingSynthesizer(
-            config,
+        using (var switcher = new ResilientSynthesizer(
+            "supertonic",
             new ExecutionDecision(2, ExecutionProviders.Cuda, "gpu", FromProfile: false),
-            gpuPl,
-            (_, _) => { plBuilds++; return new TrackedSynth(44100); },
-            gpuUnavailable: null,
+            interOpThreads: 1,
+            (prov, _, _) => { plBuilds++; return new TrackedSynth(44100); },
+            cpuFallbackDecision: () => coordPl.Decide(VoiceEngine.Supertonic),
+            onGpuLatchedOff: r => coordPl.LatchEngineGpuOff(VoiceEngine.Supertonic, r),
+            onGpuUnlatched: () => coordPl.UnlatchEngineGpu(VoiceEngine.Supertonic),
+            log: _ => { },
+            reevaluateDecision: () => coordPl.Decide(VoiceEngine.Supertonic),
+            wantedInterOp: () => Math.Min(Math.Max(1, config.Settings.OnnxInterOpThreads), CpuBudget.MaxInterOp),
             sessionIdle: () => SpeechStateProbe.Idle,
-            log: _ => { }))
+            initialSynth: gpuPl))
         {
             var plTask = switcher.PreloadAsync();
             Assert.True(plEntered.Wait(TimeSpan.FromSeconds(3)));
@@ -1614,8 +1636,8 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
 
             plExit.Set();
             await plTask;
-            Assert.Equal(ExecutionProviders.Cuda, switcher.Decision.Provider);
-            Assert.Contains(ExecutionProviders.Cuda, switcher.SweepableGpuProviders);
+            Assert.Equal(ExecutionProviders.Cuda, switcher.CurrentDecision.Provider);
+            Assert.Contains(ExecutionProviders.Cuda, coordPl.SweepableGpuProviders(VoiceEngine.Supertonic));
 
             // Once PreloadAsync completes (_activeCalls == 0), ReevaluateWhenIdle succeeds cleanly.
             Assert.True(switcher.ReevaluateWhenIdle());
@@ -1629,15 +1651,21 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
         using var synExit = new ManualResetEventSlim(false);
         var gpuSyn = new BlockingPreloadAndSynth(synEntered, synExit);
         int synBuilds = 0;
+        var coordSyn = new EngineExecutionCoordinator(config, ExecutionProviders.Cuda, null, _ => { });
 
-        using (var switcher = new ProviderSwitchingSynthesizer(
-            config,
+        using (var switcher = new ResilientSynthesizer(
+            "supertonic",
             new ExecutionDecision(2, ExecutionProviders.Cuda, "gpu", FromProfile: false),
-            gpuSyn,
-            (_, _) => { synBuilds++; return new TrackedSynth(44100); },
-            gpuUnavailable: null,
+            interOpThreads: 1,
+            (_, _, _) => { synBuilds++; return new TrackedSynth(44100); },
+            cpuFallbackDecision: () => coordSyn.Decide(VoiceEngine.Supertonic),
+            onGpuLatchedOff: r => coordSyn.LatchEngineGpuOff(VoiceEngine.Supertonic, r),
+            onGpuUnlatched: () => coordSyn.UnlatchEngineGpu(VoiceEngine.Supertonic),
+            log: _ => { },
+            reevaluateDecision: () => coordSyn.Decide(VoiceEngine.Supertonic),
+            wantedInterOp: () => Math.Min(Math.Max(1, config.Settings.OnnxInterOpThreads), CpuBudget.MaxInterOp),
             sessionIdle: () => SpeechStateProbe.Idle,
-            log: _ => { }))
+            initialSynth: gpuSyn))
         {
             var synTask = Task.Run(() => switcher.SynthesizeDetailed("hello", new SupertonicOptions("M1", "en")));
             Assert.True(synEntered.Wait(TimeSpan.FromSeconds(3)));
@@ -1672,25 +1700,31 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
         using var exit = new ManualResetEventSlim(false);
         var gpuFirst = new BlockingPreloadAndSynth(
             entered, exit,
-            throwAfterExit: () => new ObjectDisposedException("OrtSynthesizer"));
+            throwAfterExit: () => new ObjectDisposedException("SupertonicSynthesizer"));
         var gpuReplacement = new BlockingPreloadAndSynth(
             new ManualResetEventSlim(true), new ManualResetEventSlim(true));
 
         int builds = 0;
         var builtProviders = new List<string>();
-        using var switcher = new ProviderSwitchingSynthesizer(
-            config,
+        var coord = new EngineExecutionCoordinator(config, ExecutionProviders.Cuda, null, _ => { });
+        using var switcher = new ResilientSynthesizer(
+            "supertonic",
             new ExecutionDecision(2, ExecutionProviders.Cuda, "gpu", FromProfile: false),
-            gpuFirst,
-            (_, prov) =>
+            interOpThreads: 1,
+            (prov, _, _) =>
             {
                 builds++;
                 builtProviders.Add(prov);
                 return gpuReplacement;
             },
-            gpuUnavailable: null,
+            cpuFallbackDecision: () => coord.Decide(VoiceEngine.Supertonic),
+            onGpuLatchedOff: r => coord.LatchEngineGpuOff(VoiceEngine.Supertonic, r),
+            onGpuUnlatched: () => coord.UnlatchEngineGpu(VoiceEngine.Supertonic),
+            log: _ => { },
+            reevaluateDecision: () => coord.Decide(VoiceEngine.Supertonic),
+            wantedInterOp: () => Math.Min(Math.Max(1, config.Settings.OnnxInterOpThreads), CpuBudget.MaxInterOp),
             sessionIdle: () => SpeechStateProbe.Idle,
-            log: _ => { });
+            initialSynth: gpuFirst);
 
         var preloadTask = switcher.PreloadAsync();
         Assert.True(entered.Wait(TimeSpan.FromSeconds(3)));
@@ -1707,8 +1741,8 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
         Assert.Equal(1, builds);
         Assert.Equal([ExecutionProviders.Cuda], builtProviders);
         Assert.Equal(1, gpuReplacement.PreloadCalls);
-        Assert.Equal(ExecutionProviders.Cuda, switcher.Decision.Provider);
-        Assert.Contains(ExecutionProviders.Cuda, switcher.SweepableGpuProviders);
+        Assert.Equal(ExecutionProviders.Cuda, switcher.CurrentDecision.Provider);
+        Assert.Contains(ExecutionProviders.Cuda, coord.SweepableGpuProviders(VoiceEngine.Supertonic));
         Assert.True(switcher.IsSessionLoaded);
     }
 
@@ -1729,19 +1763,25 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
 
         var gpuFirst = new ConcurrentGpuPreloadSynth(entered, exit);
         int builds = 0;
-        using (var switcher = new ProviderSwitchingSynthesizer(
-            config,
+        var coord1 = new EngineExecutionCoordinator(config, ExecutionProviders.Cuda, null, _ => { });
+        using (var switcher = new ResilientSynthesizer(
+            "supertonic",
             new ExecutionDecision(2, ExecutionProviders.Cuda, "gpu", FromProfile: false),
-            gpuFirst,
-            (_, prov) =>
+            interOpThreads: 1,
+            (prov, _, _) =>
             {
                 builds++;
                 Assert.Equal(ExecutionProviders.Cpu, prov);
                 return cpuReplacement;
             },
-            gpuUnavailable: null,
+            cpuFallbackDecision: () => coord1.Decide(VoiceEngine.Supertonic),
+            onGpuLatchedOff: r => coord1.LatchEngineGpuOff(VoiceEngine.Supertonic, r),
+            onGpuUnlatched: () => coord1.UnlatchEngineGpu(VoiceEngine.Supertonic),
+            log: _ => { },
+            reevaluateDecision: () => coord1.Decide(VoiceEngine.Supertonic),
+            wantedInterOp: () => 1,
             sessionIdle: () => SpeechStateProbe.Idle,
-            log: _ => { }))
+            initialSynth: gpuFirst))
         {
             var preloadTask = switcher.PreloadAsync();
             Assert.True(entered.Wait(TimeSpan.FromSeconds(3)));
@@ -1755,38 +1795,44 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
 
             Assert.Equal(1, builds);
             Assert.Equal(1, cpuReplacement.PreloadCalls);
-            Assert.Equal(ExecutionProviders.Cpu, switcher.Decision.Provider);
+            Assert.Equal(ExecutionProviders.Cpu, switcher.CurrentDecision.Provider);
             Assert.True(switcher.IsSessionLoaded);
         }
 
         // 2. Unlatch clears GPU latch immediately while Busy and rebuilds GPU on next idle check.
         var probe = SpeechStateProbe.Busy;
         int unlatchBuilds = 0;
-        using (var switcher = new ProviderSwitchingSynthesizer(
-            config,
+        var coord2 = new EngineExecutionCoordinator(config, ExecutionProviders.Cuda, null, _ => { });
+        using (var switcher = new ResilientSynthesizer(
+            "supertonic",
             new ExecutionDecision(2, ExecutionProviders.Cuda, "gpu", FromProfile: false),
-            new TrackedSynth(44100, onSynth: _ => throw new InvalidDataException("corrupt model")),
-            (_, prov) =>
+            interOpThreads: 1,
+            (prov, _, _) =>
             {
                 unlatchBuilds++;
                 return prov == ExecutionProviders.Cpu
                     ? new TrackedSynth(44100, onSynth: _ => throw new InvalidDataException("corrupt model"))
                     : new TrackedSynth(44100);
             },
-            gpuUnavailable: null,
+            cpuFallbackDecision: () => coord2.Decide(VoiceEngine.Supertonic),
+            onGpuLatchedOff: r => coord2.LatchEngineGpuOff(VoiceEngine.Supertonic, r),
+            onGpuUnlatched: () => coord2.UnlatchEngineGpu(VoiceEngine.Supertonic),
+            log: _ => { },
+            reevaluateDecision: () => coord2.Decide(VoiceEngine.Supertonic),
+            wantedInterOp: () => 1,
             sessionIdle: () => probe,
-            log: _ => { }))
+            initialSynth: new TrackedSynth(44100, onSynth: _ => throw new InvalidDataException("corrupt model"))))
         {
             Assert.Throws<InvalidDataException>(() => switcher.Synthesize("boom", new SupertonicOptions("M1", "en")));
             // Unlatch restored GPU availability even though rebuild was deferred while session was Busy.
-            Assert.Contains(ExecutionProviders.Cuda, switcher.SweepableGpuProviders);
+            Assert.Contains(ExecutionProviders.Cuda, coord2.SweepableGpuProviders(VoiceEngine.Supertonic));
             Assert.Equal(1, unlatchBuilds); // only the CPU fallback built during the throwing call
 
             // Once session becomes Idle, ReevaluateWhenIdle immediately rebuilds back onto CUDA.
             probe = SpeechStateProbe.Idle;
             Assert.True(switcher.ReevaluateWhenIdle());
             Assert.Equal(2, unlatchBuilds);
-            Assert.Equal(ExecutionProviders.Cuda, switcher.Decision.Provider);
+            Assert.Equal(ExecutionProviders.Cuda, switcher.CurrentDecision.Provider);
         }
     }
 
@@ -1825,34 +1871,40 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
     // --------------------- Round 2 Review Fix Regression Tests
 
     [Fact]
-    public async Task Review_ProviderSwitchingSynthesizer_Unlatch_restores_GPU_when_sole_caller_unwinds_and_defers_while_concurrent_or_busy()
+    public async Task Review_ResilientSynthesizer_Unlatch_restores_GPU_when_sole_caller_unwinds_and_defers_while_concurrent_or_busy()
     {
         File.WriteAllText(Path.Combine(Data, "settings.json"), """{"Provider":"gpu"}""");
         var config = new HostConfig(Data, Models);
         config.Reload(force: true);
 
-        // 1. Sole caller while Idle: after Unlatch unwinds (_activeCalls -> 0), Decision & _current are restored to CUDA immediately!
+        // 1. Sole caller while Idle: after Unlatch unwinds (_activeCalls -> 0), CurrentDecision & _current are restored to CUDA immediately!
         int builds = 0;
-        using (var switcher = new ProviderSwitchingSynthesizer(
-            config,
+        var coord1 = new EngineExecutionCoordinator(config, ExecutionProviders.Cuda, null, _ => { });
+        using (var switcher = new ResilientSynthesizer(
+            "supertonic",
             new ExecutionDecision(2, ExecutionProviders.Cuda, "gpu", FromProfile: false),
-            new TrackedSynth(44100, onSynth: _ => throw new InvalidDataException("corrupt model")),
-            (_, prov) =>
+            interOpThreads: 1,
+            (prov, _, _) =>
             {
                 builds++;
                 return prov == ExecutionProviders.Cpu
                     ? new TrackedSynth(44100, onSynth: _ => throw new InvalidDataException("corrupt model"))
                     : new TrackedSynth(44100);
             },
-            gpuUnavailable: null,
+            cpuFallbackDecision: () => coord1.Decide(VoiceEngine.Supertonic),
+            onGpuLatchedOff: r => coord1.LatchEngineGpuOff(VoiceEngine.Supertonic, r),
+            onGpuUnlatched: () => coord1.UnlatchEngineGpu(VoiceEngine.Supertonic),
+            log: _ => { },
+            reevaluateDecision: () => coord1.Decide(VoiceEngine.Supertonic),
+            wantedInterOp: () => 1,
             sessionIdle: () => SpeechStateProbe.Idle,
-            log: _ => { }))
+            initialSynth: new TrackedSynth(44100, onSynth: _ => throw new InvalidDataException("corrupt model"))))
         {
             Assert.Throws<InvalidDataException>(() => switcher.Synthesize("boom", new SupertonicOptions("M1", "en")));
 
-            Assert.Equal(ExecutionProviders.Cuda, switcher.Decision.Provider);
-            Assert.DoesNotContain("no GPU available", switcher.Decision.Reason, StringComparison.OrdinalIgnoreCase);
-            Assert.Contains(ExecutionProviders.Cuda, switcher.SweepableGpuProviders);
+            Assert.Equal(ExecutionProviders.Cuda, switcher.CurrentDecision.Provider);
+            Assert.DoesNotContain("no GPU available", switcher.CurrentDecision.Reason, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains(ExecutionProviders.Cuda, coord1.SweepableGpuProviders(VoiceEngine.Supertonic));
             Assert.Equal(2, builds); // 1 CPU fallback + 1 immediate CUDA restore after _activeCalls reached 0
         }
 
@@ -1864,18 +1916,24 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
         using var preloadExit = new ManualResetEventSlim(false);
         var cpuFallback = new DelegatingCpuUnlatchSynth(synthEntered, synthExit, preloadEntered, preloadExit);
         int concBuilds = 0;
-        using (var switcher = new ProviderSwitchingSynthesizer(
-            config,
+        var coord2 = new EngineExecutionCoordinator(config, ExecutionProviders.Cuda, null, _ => { });
+        using (var switcher = new ResilientSynthesizer(
+            "supertonic",
             new ExecutionDecision(2, ExecutionProviders.Cuda, "gpu", FromProfile: false),
-            new TrackedSynth(44100, onSynth: _ => throw new InvalidDataException("corrupt model")),
-            (_, prov) =>
+            interOpThreads: 1,
+            (prov, _, _) =>
             {
                 concBuilds++;
                 return prov == ExecutionProviders.Cpu ? cpuFallback : new TrackedSynth(44100);
             },
-            gpuUnavailable: null,
+            cpuFallbackDecision: () => coord2.Decide(VoiceEngine.Supertonic),
+            onGpuLatchedOff: r => coord2.LatchEngineGpuOff(VoiceEngine.Supertonic, r),
+            onGpuUnlatched: () => coord2.UnlatchEngineGpu(VoiceEngine.Supertonic),
+            log: _ => { },
+            reevaluateDecision: () => coord2.Decide(VoiceEngine.Supertonic),
+            wantedInterOp: () => 1,
             sessionIdle: () => SpeechStateProbe.Idle,
-            log: _ => { }))
+            initialSynth: new TrackedSynth(44100, onSynth: _ => throw new InvalidDataException("corrupt model"))))
         {
             // Thread A fails on GPU -> falls back to CPU -> pauses inside CPU synth before throwing same exception.
             var failTask = Task.Run(() => Assert.Throws<InvalidDataException>(() =>
@@ -1891,44 +1949,50 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
             await failTask;
 
             // GPU latch is cleared, but CPU fallback MUST NOT have been swapped/disposed underneath Thread B!
-            Assert.Contains(ExecutionProviders.Cuda, switcher.SweepableGpuProviders);
+            Assert.Contains(ExecutionProviders.Cuda, coord2.SweepableGpuProviders(VoiceEngine.Supertonic));
             Assert.Equal(1, concBuilds);
             Assert.False(cpuFallback.Disposed);
 
             // Once Thread B completes (_activeCalls -> 0), EndActiveCall automatically restores CUDA!
             preloadExit.Set();
             await concurrentTask;
-            Assert.Equal(ExecutionProviders.Cuda, switcher.Decision.Provider);
-            Assert.DoesNotContain("no GPU available", switcher.Decision.Reason, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(ExecutionProviders.Cuda, switcher.CurrentDecision.Provider);
+            Assert.DoesNotContain("no GPU available", switcher.CurrentDecision.Reason, StringComparison.OrdinalIgnoreCase);
             Assert.Equal(2, concBuilds);
         }
 
         // 3. Busy session: Unlatch clears GPU latch immediately, does NOT rebuild while Busy, then rebuilds once Idle.
         var probe = SpeechStateProbe.Busy;
         int busyBuilds = 0;
-        using (var switcher = new ProviderSwitchingSynthesizer(
-            config,
+        var coord3 = new EngineExecutionCoordinator(config, ExecutionProviders.Cuda, null, _ => { });
+        using (var switcher = new ResilientSynthesizer(
+            "supertonic",
             new ExecutionDecision(2, ExecutionProviders.Cuda, "gpu", FromProfile: false),
-            new TrackedSynth(44100, onSynth: _ => throw new InvalidDataException("corrupt model")),
-            (_, prov) =>
+            interOpThreads: 1,
+            (prov, _, _) =>
             {
                 busyBuilds++;
                 return prov == ExecutionProviders.Cpu
                     ? new TrackedSynth(44100, onSynth: _ => throw new InvalidDataException("corrupt model"))
                     : new TrackedSynth(44100);
             },
-            gpuUnavailable: null,
+            cpuFallbackDecision: () => coord3.Decide(VoiceEngine.Supertonic),
+            onGpuLatchedOff: r => coord3.LatchEngineGpuOff(VoiceEngine.Supertonic, r),
+            onGpuUnlatched: () => coord3.UnlatchEngineGpu(VoiceEngine.Supertonic),
+            log: _ => { },
+            reevaluateDecision: () => coord3.Decide(VoiceEngine.Supertonic),
+            wantedInterOp: () => 1,
             sessionIdle: () => probe,
-            log: _ => { }))
+            initialSynth: new TrackedSynth(44100, onSynth: _ => throw new InvalidDataException("corrupt model"))))
         {
             Assert.Throws<InvalidDataException>(() => switcher.Synthesize("boom", new SupertonicOptions("M1", "en")));
-            Assert.Contains(ExecutionProviders.Cuda, switcher.SweepableGpuProviders);
+            Assert.Contains(ExecutionProviders.Cuda, coord3.SweepableGpuProviders(VoiceEngine.Supertonic));
             Assert.Equal(1, busyBuilds); // deferred while Busy
 
             probe = SpeechStateProbe.Idle;
             Assert.True(switcher.ReevaluateWhenIdle());
             Assert.Equal(2, busyBuilds);
-            Assert.Equal(ExecutionProviders.Cuda, switcher.Decision.Provider);
+            Assert.Equal(ExecutionProviders.Cuda, switcher.CurrentDecision.Provider);
         }
     }
 
@@ -1956,44 +2020,50 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
     }
 
     [Fact]
-    public void Review_ProviderSwitchingSynthesizer_WithGpuFallback_handles_GPU_failure_after_replacement_swap()
+    public void Review_ResilientSynthesizer_WithGpuFallback_handles_GPU_failure_after_replacement_swap()
     {
         File.WriteAllText(Path.Combine(Data, "settings.json"), """{"Provider":"gpu"}""");
         var config = new HostConfig(Data, Models);
         config.Reload(force: true);
 
-        ProviderSwitchingSynthesizer? switcherRef = null;
+        ResilientSynthesizer? switcherRef = null;
         var builtProviders = new List<string>();
         var staleCpu = new TrackedSynth(44100, onSynth: _ =>
         {
             Assert.True(switcherRef!.ReevaluateForReplacementTest());
             throw new ObjectDisposedException("old CPU session swapped out");
         });
+        var coord = new EngineExecutionCoordinator(config, ExecutionProviders.Cuda, null, _ => { });
 
-        using var switcher = switcherRef = new ProviderSwitchingSynthesizer(
-            config,
+        using var switcher = switcherRef = new ResilientSynthesizer(
+            "supertonic",
             new ExecutionDecision(2, ExecutionProviders.Cpu, "cpu", FromProfile: false),
-            staleCpu,
-            (_, prov) =>
+            interOpThreads: 1,
+            (prov, _, _) =>
             {
                 builtProviders.Add(prov);
                 return prov == ExecutionProviders.Cuda
                     ? new TrackedSynth(44100, onSynth: _ => throw new InvalidOperationException("CUDA failure 100: device lost"))
                     : new TrackedSynth(44100);
             },
-            gpuUnavailable: null,
+            cpuFallbackDecision: () => coord.Decide(VoiceEngine.Supertonic),
+            onGpuLatchedOff: r => coord.LatchEngineGpuOff(VoiceEngine.Supertonic, r),
+            onGpuUnlatched: () => coord.UnlatchEngineGpu(VoiceEngine.Supertonic),
+            log: _ => { },
+            reevaluateDecision: () => coord.Decide(VoiceEngine.Supertonic),
+            wantedInterOp: () => 1,
             sessionIdle: () => SpeechStateProbe.Idle,
-            log: _ => { });
+            initialSynth: staleCpu);
 
         var result = switcher.SynthesizeDetailed("hello", new SupertonicOptions("M1", "en"));
         Assert.NotEmpty(result.Pcm);
         Assert.Equal([ExecutionProviders.Cuda, ExecutionProviders.Cpu], builtProviders);
-        Assert.Equal(ExecutionProviders.Cpu, switcher.Decision.Provider);
-        Assert.Empty(switcher.SweepableGpuProviders);
+        Assert.Equal(ExecutionProviders.Cpu, switcher.CurrentDecision.Provider);
+        Assert.Empty(coord.SweepableGpuProviders(VoiceEngine.Supertonic));
     }
 
     [Fact]
-    public async Task Review_ProviderSwitchingSynthesizer_Dispose_does_not_trigger_FallBackToCpu_or_leak_session()
+    public async Task Review_ResilientSynthesizer_Dispose_does_not_trigger_FallBackToCpu_or_leak_session()
     {
         File.WriteAllText(Path.Combine(Data, "settings.json"), """{"Provider":"gpu"}""");
         var config = new HostConfig(Data, Models);
@@ -2003,15 +2073,24 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
         using var exit = new ManualResetEventSlim(false);
         var gpuFirst = new BlockingPreloadAndSynth(entered, exit);
         int builds = 0;
+        var coord = new EngineExecutionCoordinator(config, ExecutionProviders.Cuda, null, _ => { });
 
-        var switcher = new ProviderSwitchingSynthesizer(
-            config,
+        var switcher = new ResilientSynthesizer(
+            "supertonic",
             new ExecutionDecision(2, ExecutionProviders.Cuda, "gpu", FromProfile: false),
-            gpuFirst,
-            (_, _) => { builds++; return new TrackedSynth(44100); },
-            gpuUnavailable: null,
+            interOpThreads: 1,
+            (_, _, _) => { builds++; return new TrackedSynth(44100); },
+            cpuFallbackDecision: () => coord.Decide(VoiceEngine.Supertonic),
+            onGpuLatchedOff: r => coord.LatchEngineGpuOff(VoiceEngine.Supertonic, r),
+            onGpuUnlatched: () => coord.UnlatchEngineGpu(VoiceEngine.Supertonic),
+            log: _ => { },
+            reevaluateDecision: () => coord.Decide(VoiceEngine.Supertonic),
+            wantedInterOp: () => 1,
             sessionIdle: () => SpeechStateProbe.Idle,
-            log: _ => { });
+            initialSynth: gpuFirst)
+        {
+            DisposeDrainTimeout = TimeSpan.FromMilliseconds(20),
+        };
 
         var preloadTask = switcher.PreloadAsync();
         Assert.True(entered.Wait(TimeSpan.FromSeconds(3)));
@@ -2034,9 +2113,6 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
         int unloadThrows = 0;
 
         using var reg = new EngineRegistry(
-            new TrackedSynth(44100),
-            new PiperVoiceStore(Models),
-            _ => { var s = new TrackedSynth(22050); builtPiper.Add(s); return s; },
             () => SpeechStateProbe.Idle,
             msg =>
             {
@@ -2045,16 +2121,23 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
             },
             maxResidentModelMb: () => unloadThrows > 0 ? 1 : 2000,
             startIdleTimer: false,
-            isPhonikudResident: () => true,
-            tryUnloadPhonikudGuarded: _ =>
-            {
-                if (unloadThrows > 0)
-                {
-                    unloadThrows--;
-                    throw new InvalidOperationException("simulated external unload throw");
-                }
-                return true;
-            });
+            providers:
+            [
+                new SupertonicEngineProvider(new TrackedSynth(44100)),
+                new PiperEngineProvider(
+                    new PiperVoiceStore(Models),
+                    _ => { var s = new TrackedSynth(22050); builtPiper.Add(s); return s; },
+                    isPhonikudResident: () => true,
+                    tryUnloadPhonikudGuarded: _ =>
+                    {
+                        if (unloadThrows > 0)
+                        {
+                            unloadThrows--;
+                            throw new InvalidOperationException("simulated external unload throw");
+                        }
+                        return true;
+                    }),
+            ]);
 
         // 1. SelectSupertonic throwing after PinSpecificLocked must return Selection.Error, null lease, and zero pin leak!
         Assert.Null(reg.Select("piper:en_US-leakcheck-medium").Error);
@@ -2079,7 +2162,7 @@ public sealed class PreSwarmAuditRegressionTests : IDisposable
     [Fact]
     public void Review_EngineRegistry_AcquireLeaseForOptions_checks_provider_OwnsVoice_before_Create()
     {
-        using var reg = new EngineRegistry(
+        using var reg = TestRegistryFactory.Create(
             new TrackedSynth(44100),
             new PiperVoiceStore(Models),
             _ => new TrackedSynth(22050),

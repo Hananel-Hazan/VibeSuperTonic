@@ -40,10 +40,10 @@ internal static class MachineFacts
     {
         VoiceEngine parsedEngine = EngineCapabilities.TryParseEngine(engine, out var e)
             ? e
-            : VoiceEngine.Supertonic;
-        string modelFingerprint = parsedEngine == VoiceEngine.Supertonic
-            ? ModelSet.Fingerprint(modelsRoot)
-            : ModelSet.FingerprintFor(modelsRoot, parsedEngine, voice);
+            : VoiceEngine.Unspecified;
+        string modelFingerprint = parsedEngine != VoiceEngine.Unspecified
+            ? ModelSet.FingerprintFor(modelsRoot, parsedEngine, voice)
+            : ModelSet.Fingerprint(modelsRoot);
 
         return new(
             MachineId: MachineId(),

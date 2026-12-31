@@ -161,29 +161,33 @@ public sealed class SupertonicVoiceLifecycleTests : IDisposable
         var initialSt = new TrackedSynth(44100);
         builtSynths.Add(initialSt);
         int builtSupertonicSessions = 1;
-        using var switcher = new ProviderSwitchingSynthesizer(
-            config,
+        using var switcher = new ResilientSynthesizer(
+            "supertonic",
             initialDecision,
-            initialSt,
-            (_, _) =>
+            interOpThreads: 1,
+            (_, _, _) =>
             {
                 builtSupertonicSessions++;
                 var s = new TrackedSynth(44100);
                 builtSynths.Add(s);
                 return s;
             },
-            gpuUnavailable: "none",
-            () => SpeechStateProbe.Idle,
-            _ => { });
+            cpuFallbackDecision: () => initialDecision,
+            onGpuLatchedOff: _ => { },
+            onGpuUnlatched: () => { },
+            log: _ => { },
+            sessionIdle: () => SpeechStateProbe.Idle,
+            initialSynth: initialSt);
 
         using var registry = new EngineRegistry(
-            switcher,
-            config.PiperVoices,
-            _ => new TrackedSynth(22050),
             () => SpeechStateProbe.Idle,
             _ => { },
             startIdleTimer: false,
-            supertonicSwitcher: switcher);
+            providers:
+            [
+                new SupertonicEngineProvider(() => switcher, modelsRoot: Models),
+                new PiperEngineProvider(config.PiperVoices, _ => new TrackedSynth(22050)),
+            ]);
         using var session = new SpeechSession(registry, new NullSink(44100), new SpeechSessionOptions(PrimeMs: 0));
         using var server = new DaemonServer(new DaemonOptions(Version: "test"), config, registry, session, engines: registry);
         server.SetCatalogForTest(new PiperCatalog());
@@ -266,10 +270,11 @@ public sealed class SupertonicVoiceLifecycleTests : IDisposable
                 ["supertonic:F2", "supertonic:M1"],
                 VoicePicker.Voices(afterInstall.Voices.Installed, "supertonic", "").Select(r => r.Value).ToArray());
 
-            // Warm Supertonic session so IsSessionLoaded is true before removal.
-            switcher.Synthesize("hello", new SupertonicOptions("F2", "en", 8, 1.0f, 0f));
+            // Warm Supertonic session via registry so slot and ResilientSynthesizer are active before removal.
+            Assert.Null(registry.Select("supertonic:F2").Error);
+            registry.Synthesize("hello", new SupertonicOptions("F2", "en", 8, 1.0f, 0f));
             Assert.True(switcher.IsSessionLoaded);
-            int sessionsBeforeRemove = builtSupertonicSessions;
+            Assert.Contains("supertonic", registry.LoadedEnginesSnapshot);
 
             // Plant .optcache entries for supertonic and piper, PLUS a legacy
             // models/onnx-optimized/ keyed file, to verify complete purge on last voice removal.
@@ -309,8 +314,10 @@ public sealed class SupertonicVoiceLifecycleTests : IDisposable
             Assert.True(rmLast.Ok, rmLast.Error);
             Assert.False(config.IsVoiceInstalled("supertonic:F2"));
             Assert.False(Directory.Exists(Path.Combine(Models, "onnx")), "Removing last Supertonic style must reclaim models/onnx/.");
+            Assert.DoesNotContain("supertonic", registry.LoadedEnginesSnapshot);
             Assert.False(switcher.IsSessionLoaded, "Removing last Supertonic style must unload resident Supertonic session.");
-            Assert.True(builtSupertonicSessions > sessionsBeforeRemove);
+            Assert.Null(registry.ActiveEngine);
+            Assert.True(SpinWait.SpinUntil(() => initialSt.Disposed, TimeSpan.FromSeconds(5)));
             Assert.False(File.Exists(stCache), "Supertonic optcache must be purged when last style is removed.");
             Assert.False(File.Exists(legacyKeyed), "Legacy models/onnx-optimized/ keyed graphs must be purged when last style is removed.");
             Assert.False(Directory.Exists(legacyOpt), "Empty models/onnx-optimized/ directory must be removed.");

@@ -13,5 +13,6 @@
     <Project Path="src/VibeSuperTonic.Launcher.Tests/VibeSuperTonic.Launcher.Tests.csproj" />
     <Project Path="src/VibeSuperTonic.RenderHost/VibeSuperTonic.RenderHost.csproj" />
     <Project Path="src/VibeSuperTonic.TestHarness/VibeSuperTonic.TestHarness.csproj" />
+    <Project Path="src/VibeSuperTonic.Windows.Common/VibeSuperTonic.Windows.Common.csproj" />
   </Folder>
 </Solution>

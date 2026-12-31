@@ -69,6 +69,17 @@ public static class PiperPhonemes
 public interface IPhonemizer
 {
     /// <summary>
+    /// Normalized phonemizer kind matching <see cref="PiperVoiceConfig.PhonemeType"/>
+    /// (e.g. <c>"espeak"</c> or <c>"phonikud"</c>).
+    /// </summary>
+    string PhonemeType => PiperVoiceConfig.EspeakPhonemeType;
+
+    /// <summary>
+    /// Optionally pre-warm native or ONNX phonemizer assets on a worker thread.
+    /// </summary>
+    Task PreloadAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+    /// <summary>
     /// Phonemise <paramref name="text"/> in <paramref name="voice"/> (an espeak
     /// voice name, e.g. "en-us"), one list per SENTENCE.
     ///
@@ -77,4 +88,11 @@ public interface IPhonemizer
     /// Each sentence becomes one model render.</para>
     /// </summary>
     IReadOnlyList<IReadOnlyList<string>> Phonemize(string voice, string text);
+
+    /// <summary>
+    /// Cancellable variant of <see cref="Phonemize(string, string)"/>.
+    /// </summary>
+    IReadOnlyList<IReadOnlyList<string>> Phonemize(
+        string voice, string text, CancellationToken cancellationToken) =>
+        Phonemize(voice, text);
 }

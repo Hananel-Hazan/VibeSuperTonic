@@ -127,25 +127,18 @@ public sealed class RenikudPlusPhonemizer : IBlueTtsHebrewPhonemizer
         public bool[] Forbidden { get; init; } = []; // [27 * C]
     }
 
-    private sealed class SessionHolder : IDisposable
+    private sealed class LoadedModel : IDisposable
     {
-        private readonly OrtDrainGate _drain = new();
-        private InferenceSession? _session;
-        private int _inFlight;
-
+        public InferenceSession Session { get; }
         public ModelMetadataCache Meta { get; }
         public string[] OutputNames { get; }
         public int ConsonantIndex { get; }
         public int VowelIndex { get; }
         public int StressIndex { get; }
-        public bool HasInFlightCalls => Volatile.Read(ref _inFlight) > 0;
-        public int NativeDisposals => _drain.NativeDisposals;
 
-        public SessionHolder(InferenceSession session, TimeSpan drainTimeout)
+        public LoadedModel(InferenceSession session)
         {
-            _session = session;
-            _drain.DrainTimeout = drainTimeout;
-
+            Session = session;
             OutputNames = ["consonant_logits", "vowel_logits", "stress_logits"];
             foreach (string req in OutputNames)
             {
@@ -171,48 +164,7 @@ public sealed class RenikudPlusPhonemizer : IBlueTtsHebrewPhonemizer
             }
         }
 
-        public bool TryAcquire(out InferenceSession session)
-        {
-            lock (_drain.SyncRoot)
-            {
-                if (_drain.IsDisposedLocked || _session is null)
-                {
-                    session = null!;
-                    return false;
-                }
-            }
-
-            try
-            {
-                session = _drain.AcquireForCall(this, () =>
-                {
-                    if (_session is null)
-                        throw new ObjectDisposedException(nameof(SessionHolder));
-                    Interlocked.Increment(ref _inFlight);
-                    return _session;
-                });
-                return true;
-            }
-            catch (ObjectDisposedException)
-            {
-                session = null!;
-                return false;
-            }
-        }
-
-        public void Release()
-        {
-            Interlocked.Decrement(ref _inFlight);
-            _drain.ReleaseAfterCall();
-        }
-
-        public void Dispose() =>
-            _drain.Dispose(_ =>
-            {
-                InferenceSession? s = _session;
-                _session = null;
-                return s is null ? null : s.Dispose;
-            });
+        public void Dispose() => Session.Dispose();
     }
 
     private readonly string _modelPath;
@@ -224,19 +176,22 @@ public sealed class RenikudPlusPhonemizer : IBlueTtsHebrewPhonemizer
     private readonly long _maxOptCacheBytes;
     private readonly GraphOptimizationLevel _graphOptimizationLevel;
 
-    private readonly object _gate = new();
-    private readonly SemaphoreSlim _loadGate = new(1, 1);
-    private SessionHolder? _holder;
-    private bool _disposed;
-    private int _nativeDisposals;
-    private int _loadCount;
+    private readonly UnloadableOnnxSession<LoadedModel> _session;
 
-    internal TimeSpan DrainTimeout { get; set; } = OrtDrainGate.DefaultDrainTimeout;
-    internal Action? BeforeRunForTest { get; set; }
-    internal int NativeDisposals => Volatile.Read(ref _nativeDisposals) + (_holder?.NativeDisposals ?? 0);
-    internal int LoadCount => Volatile.Read(ref _loadCount);
+    internal TimeSpan DrainTimeout
+    {
+        get => _session.DrainTimeout;
+        set => _session.DrainTimeout = value;
+    }
+    internal Action? BeforeRunForTest
+    {
+        get => _session.BeforeCallForTest;
+        set => _session.BeforeCallForTest = value;
+    }
+    internal int NativeDisposals => _session.NativeDisposals;
+    internal int LoadCount => _session.LoadCount;
 
-    public bool IsLoaded => !Volatile.Read(ref _disposed) && Volatile.Read(ref _holder) is not null;
+    public bool IsLoaded => _session.IsLoaded;
     public int ResidentRamMb => IsLoaded ? DefaultEstimatedRamMb : 0;
 
     public RenikudPlusPhonemizer(
@@ -266,6 +221,7 @@ public sealed class RenikudPlusPhonemizer : IBlueTtsHebrewPhonemizer
         _enableOptCache = enableOptCache;
         _maxOptCacheBytes = maxOptCacheBytes;
         _graphOptimizationLevel = graphOptimizationLevel;
+        _session = new UnloadableOnnxSession<LoadedModel>(this, CreateLoadedModel);
     }
 
     public static RenikudPlusPhonemizer FromModelsRoot(
@@ -332,81 +288,47 @@ public sealed class RenikudPlusPhonemizer : IBlueTtsHebrewPhonemizer
             return string.Empty;
 
         List<string> windows = SplitForDecode(bare, SafeChunkChars);
-        var (holder, session) = AcquireSession(cancellationToken);
         try
         {
-            var (runOptions, reg) = OrtDrainGate.CreateRunOptions(cancellationToken);
-            using var _1 = runOptions;
-            using var _2 = reg;
-
-            if (windows.Count == 1)
-                return PhonemizeWindow(holder, session, windows[0], constraints, speaker, targetSpeaker, exactMap, runOptions, cancellationToken);
-
-            var sb = new StringBuilder(bare.Length * 2);
-            int offset = 0;
-            foreach (string w in windows)
+            return _session.RunWithSession((model, runOptions) =>
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                Dictionary<int, NiqqudConstraint>? winConstraints = null;
-                if (constraints is not null && constraints.Count > 0)
+                if (windows.Count == 1)
+                    return PhonemizeWindow(model, windows[0], constraints, speaker, targetSpeaker, exactMap, runOptions, cancellationToken);
+
+                var sb = new StringBuilder(bare.Length * 2);
+                int offset = 0;
+                foreach (string w in windows)
                 {
-                    winConstraints = new Dictionary<int, NiqqudConstraint>();
-                    foreach (var (idx, c) in constraints)
+                    cancellationToken.ThrowIfCancellationRequested();
+                    Dictionary<int, NiqqudConstraint>? winConstraints = null;
+                    if (constraints is not null && constraints.Count > 0)
                     {
-                        if (idx >= offset && idx < offset + w.Length)
-                            winConstraints[idx - offset] = c;
+                        winConstraints = new Dictionary<int, NiqqudConstraint>();
+                        foreach (var (idx, c) in constraints)
+                        {
+                            if (idx >= offset && idx < offset + w.Length)
+                                winConstraints[idx - offset] = c;
+                        }
                     }
+                    sb.Append(PhonemizeWindow(model, w, winConstraints, speaker, targetSpeaker, exactMap, runOptions, cancellationToken));
+                    offset += w.Length;
                 }
-                sb.Append(PhonemizeWindow(holder, session, w, winConstraints, speaker, targetSpeaker, exactMap, runOptions, cancellationToken));
-                offset += w.Length;
-            }
-            return sb.ToString();
+                return sb.ToString();
+            }, cancellationToken);
         }
         catch (OnnxRuntimeException) when (cancellationToken.IsCancellationRequested)
         {
             throw new OperationCanceledException("RenikudPlus inference cancelled: ONNX Run terminated.", cancellationToken);
         }
-        finally
-        {
-            holder.Release();
-        }
     }
 
-    public bool TryUnloadWhenIdle(Func<bool>? canUnload = null)
-    {
-        SessionHolder? detached;
-        lock (_gate)
-        {
-            if (_disposed || _holder is null || _holder.HasInFlightCalls)
-                return false;
-            if (canUnload is not null && !canUnload())
-                return false;
-            detached = _holder;
-            Volatile.Write(ref _holder, null);
-        }
+    public Task PreloadAsync(CancellationToken cancellationToken = default) =>
+        _session.PreloadAsync(cancellationToken);
 
-        detached.Dispose();
-        Interlocked.Add(ref _nativeDisposals, detached.NativeDisposals);
-        return true;
-    }
+    public bool TryUnloadWhenIdle(Func<bool>? canUnload = null) =>
+        _session.TryUnloadWhenIdle(canUnload);
 
-    public void Dispose()
-    {
-        SessionHolder? detached;
-        lock (_gate)
-        {
-            if (_disposed) return;
-            Volatile.Write(ref _disposed, true);
-            detached = _holder;
-            Volatile.Write(ref _holder, null);
-        }
-
-        if (detached is not null)
-        {
-            detached.Dispose();
-            Interlocked.Add(ref _nativeDisposals, detached.NativeDisposals);
-        }
-    }
+    public void Dispose() => _session.Dispose();
 
     // -------------------------------------------------------- public helpers for testing
 
@@ -629,8 +551,7 @@ public sealed class RenikudPlusPhonemizer : IBlueTtsHebrewPhonemizer
     // -------------------------------------------------------- window inference
 
     private string PhonemizeWindow(
-        SessionHolder holder,
-        InferenceSession session,
+        LoadedModel model,
         string normalized,
         Dictionary<int, NiqqudConstraint>? constraints,
         int speaker,
@@ -639,7 +560,7 @@ public sealed class RenikudPlusPhonemizer : IBlueTtsHebrewPhonemizer
         RunOptions runOptions,
         CancellationToken cancellationToken)
     {
-        ModelMetadataCache meta = holder.Meta;
+        ModelMetadataCache meta = model.Meta;
         // Tokenize char-by-char matching renikud_onnx._tokenize (already NFD).
         string nfd = normalized.Normalize(NormalizationForm.FormD);
         int n = nfd.Length;
@@ -675,14 +596,13 @@ public sealed class RenikudPlusPhonemizer : IBlueTtsHebrewPhonemizer
             feeds.Add(NamedOnnxValue.CreateFromTensor("target_speaker", new DenseTensor<long>(new long[] { targetSpeaker }, new[] { 1 })));
         }
 
-        BeforeRunForTest?.Invoke();
         cancellationToken.ThrowIfCancellationRequested();
-        using var results = session.Run(feeds, holder.OutputNames, runOptions);
+        using var results = model.Session.Run(feeds, model.OutputNames, runOptions);
         cancellationToken.ThrowIfCancellationRequested();
 
-        var consTensor = results[holder.ConsonantIndex].AsTensor<float>();
-        var vowTensor = results[holder.VowelIndex].AsTensor<float>();
-        var strTensor = results[holder.StressIndex].AsTensor<float>();
+        var consTensor = results[model.ConsonantIndex].AsTensor<float>();
+        var vowTensor = results[model.VowelIndex].AsTensor<float>();
+        var strTensor = results[model.StressIndex].AsTensor<float>();
 
         int numC = consTensor.Dimensions[2];
         int numV = vowTensor.Dimensions[2];
@@ -1055,77 +975,29 @@ public sealed class RenikudPlusPhonemizer : IBlueTtsHebrewPhonemizer
 
     // -------------------------------------------------------- session loading & metadata
 
-    private (SessionHolder Holder, InferenceSession Session) AcquireSession(CancellationToken cancellationToken)
+    private LoadedModel CreateLoadedModel(CancellationToken cancellationToken)
     {
-        lock (_gate)
-        {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_holder is not null && _holder.TryAcquire(out var fastSession))
-                return (_holder, fastSession);
-        }
+        cancellationToken.ThrowIfCancellationRequested();
 
-        _loadGate.Wait(cancellationToken);
-        try
-        {
-            lock (_gate)
-            {
-                ObjectDisposedException.ThrowIf(_disposed, this);
-                if (_holder is not null && _holder.TryAcquire(out var racedSession))
-                    return (_holder, racedSession);
-            }
+        if (!File.Exists(_modelPath))
+            throw new FileNotFoundException(
+                $"RenikudPlus Hebrew G2P model not found at '{_modelPath}'. " +
+                "Download the BlueTTS Hebrew pack from the Voices tab first.",
+                _modelPath);
 
-            if (!File.Exists(_modelPath))
-                throw new FileNotFoundException(
-                    $"RenikudPlus Hebrew G2P model not found at '{_modelPath}'. " +
-                    "Download the BlueTTS Hebrew pack from the Voices tab first.",
-                    _modelPath);
+        var sessionConfig = new OrtSessionConfig(
+            Provider: _provider,
+            DeviceId: 0,
+            IntraOpThreads: _intraOpThreads,
+            InterOpThreads: _interOpThreads,
+            EnableOptCache: _enableOptCache,
+            OptCacheDir: _optCacheDir,
+            CacheOwnerTag: "bluetts-renikud",
+            MaxOptCacheBytes: _maxOptCacheBytes,
+            GraphOptimizationLevel: _graphOptimizationLevel);
 
-            var sessionConfig = new OrtSessionConfig(
-                Provider: _provider,
-                DeviceId: 0,
-                IntraOpThreads: _intraOpThreads,
-                InterOpThreads: _interOpThreads,
-                EnableOptCache: _enableOptCache,
-                OptCacheDir: _optCacheDir,
-                CacheOwnerTag: "bluetts-renikud",
-                MaxOptCacheBytes: _maxOptCacheBytes,
-                GraphOptimizationLevel: _graphOptimizationLevel);
-
-            var createdSession = OrtSessionFactory.Create(_modelPath, sessionConfig, out _);
-            var createdHolder = new SessionHolder(createdSession, DrainTimeout);
-
-            bool disposedAfterLoad = false;
-            SessionHolder? acquiredHolder = null;
-            InferenceSession? acquiredSession = null;
-            lock (_gate)
-            {
-                if (_disposed)
-                {
-                    disposedAfterLoad = true;
-                }
-                else
-                {
-                    Volatile.Write(ref _holder, createdHolder);
-                    Interlocked.Increment(ref _loadCount);
-                    if (!createdHolder.TryAcquire(out acquiredSession))
-                        disposedAfterLoad = true;
-                    else
-                        acquiredHolder = createdHolder;
-                }
-            }
-
-            if (disposedAfterLoad)
-            {
-                createdHolder.Dispose();
-                throw new ObjectDisposedException(nameof(RenikudPlusPhonemizer));
-            }
-
-            return (acquiredHolder!, acquiredSession!);
-        }
-        finally
-        {
-            _loadGate.Release();
-        }
+        var createdSession = OrtSessionFactory.Create(_modelPath, sessionConfig, out _);
+        return new LoadedModel(createdSession);
     }
 
     private static ModelMetadataCache ParseMetadata(InferenceSession session)

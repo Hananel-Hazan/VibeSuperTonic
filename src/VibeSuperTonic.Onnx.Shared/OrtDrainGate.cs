@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using Microsoft.ML.OnnxRuntime;
 
 namespace VibeSuperTonic.Onnx.Shared;
@@ -26,6 +27,7 @@ public sealed class OrtDrainGate
     public int NativeDisposals => Volatile.Read(ref _nativeDisposals);
     public bool IsDisposed => Volatile.Read(ref _disposed);
     public bool IsDisposedLocked => _disposed;
+    internal bool HasInFlightLocked => _inFlight > 0;
 
     public T AcquireForCall<T>(object owner, Func<T> acquireLocked)
     {
@@ -38,6 +40,24 @@ public sealed class OrtDrainGate
             T state = acquireLocked();
             if (_inFlight++ == 0) _drained.Reset();
             return state;
+        }
+    }
+
+    internal bool TryAcquireForCall<T>(
+        object owner,
+        Func<T?> tryAcquireLocked,
+        [NotNullWhen(true)] out T? state) where T : class
+    {
+        ArgumentNullException.ThrowIfNull(owner);
+        ArgumentNullException.ThrowIfNull(tryAcquireLocked);
+
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, owner);
+            state = tryAcquireLocked();
+            if (state is null) return false;
+            if (_inFlight++ == 0) _drained.Reset();
+            return true;
         }
     }
 

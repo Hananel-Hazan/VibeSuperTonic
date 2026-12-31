@@ -1,6 +1,7 @@
 using System.Windows.Forms;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Launcher.Bench;
+using VibeSuperTonic.Windows.Common;
 
 namespace VibeSuperTonic.Launcher.Ui;
 
@@ -181,7 +182,6 @@ internal sealed class MachineSweepPanel : UserControl
         try
         {
             var settings = EngineSettingsRegistry.Load();
-            var stored = BenchmarkStore.Load(DataPaths.BenchmarkFilePath);
 
             if (settings.OnnxThreads != CpuBudget.Auto)
             {
@@ -192,6 +192,35 @@ internal sealed class MachineSweepPanel : UserControl
                 return;
             }
 
+            string? voiceId = VoiceId();
+            if (voiceId is null)
+            {
+                var rawStored = BenchmarkStore.Load(DataPaths.BenchmarkFilePath);
+                if (rawStored is null)
+                {
+                    _current.Text =
+                        "Never measured on this machine. The engine is using ONNX Runtime's own thread pick, "
+                      + "which measured as the worst configuration on the machine that motivated this feature.";
+                    return;
+                }
+
+                string storedMeasured = rawStored.MeasuredUtc.Length >= 10 ? rawStored.MeasuredUtc[..10] : rawStored.MeasuredUtc;
+                string storedPick = rawStored.Threads == CpuBudget.Auto ? "auto threads" : $"{rawStored.Threads} threads";
+                _current.Text =
+                    $"Stored profile: {rawStored.Provider.ToUpperInvariant()}, {storedPick} (benchmark {storedMeasured}). "
+                  + "No voices installed yet — install a voice from the Voices tab before measuring.";
+                return;
+            }
+
+            var activeEngine = WindowsSapiVoices.ResolveVoiceEngine(voiceId, DataPaths.BaseDir);
+            var desc = EngineCapabilities.For(activeEngine);
+            var effective = settings.ResolveFor(voiceId);
+            string precision = WindowsSapiVoices.ResolveInstalledPrecision(
+                activeEngine, MachineFacts.ModelsRoot, effective.Precision);
+            var now = MachineFacts.Current(
+                MachineFacts.ModelsRoot, settings.TotalStep, voiceId, settings.Language, desc.Key, precision);
+
+            var stored = BenchmarkStore.LoadFor(DataPaths.BenchmarkFilePath, now);
             if (stored is null)
             {
                 _current.Text =
@@ -200,19 +229,6 @@ internal sealed class MachineSweepPanel : UserControl
                 return;
             }
 
-            string? voiceId = VoiceId();
-            if (voiceId is null)
-            {
-                string storedMeasured = stored.MeasuredUtc.Length >= 10 ? stored.MeasuredUtc[..10] : stored.MeasuredUtc;
-                string storedPick = stored.Threads == CpuBudget.Auto ? "auto threads" : $"{stored.Threads} threads";
-                _current.Text =
-                    $"Stored profile: {stored.Provider.ToUpperInvariant()}, {storedPick} (benchmark {storedMeasured}). "
-                  + "No voices installed yet — install a voice from the Voices tab before measuring.";
-                return;
-            }
-
-            var now = MachineFacts.Current(
-                MachineFacts.ModelsRoot, settings.TotalStep, voiceId, settings.Language);
             var stale = stored.StalenessAgainst(now);
 
             string measured = stored.MeasuredUtc.Length >= 10 ? stored.MeasuredUtc[..10] : stored.MeasuredUtc;

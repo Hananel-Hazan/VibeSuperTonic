@@ -25,20 +25,14 @@ namespace VibeSuperTonic.Core.Models;
 /// pruning of unverified voice and shared model artifacts on failure or cancellation,
 /// and automatic reclamation of shared weights when the last Phonon voice is removed.</para>
 /// </summary>
-public sealed class PhononVoiceInstaller
+public sealed class PhononVoiceInstaller : VoiceInstallerBase
 {
     public const string StoreFolderName = PhononAssets.FolderName;
     public const string VoicesSubfolder = PhononAssets.VoicesSubfolder;
 
-    private readonly string _modelsRoot;
-    private readonly Func<Manifest, ModelDownloader> _downloaders;
-
     public PhononVoiceInstaller(string modelsRoot, Func<Manifest, ModelDownloader>? downloaders = null)
+        : base(modelsRoot, downloaders)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(modelsRoot);
-        _modelsRoot = modelsRoot;
-        // Concurrency 1 preserves .onnx_data -> .onnx -> tokenizer.json -> voice.bin order.
-        _downloaders = downloaders ?? (m => new ModelDownloader(modelsRoot, m, maxConcurrency: 1));
     }
 
     public string StoreRoot => PhononAssets.DirectoryFor(_modelsRoot);
@@ -82,24 +76,9 @@ public sealed class PhononVoiceInstaller
     /// <summary>Ordered installed Phonon voice IDs (empty if shared model files are incomplete).</summary>
     public IReadOnlyList<string> Installed()
     {
-        try
-        {
-            if (!IsModelInstalled() || !Directory.Exists(VoicesRoot))
-                return Array.Empty<string>();
-
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var ids = new List<string>();
-            foreach (string file in Directory.EnumerateFiles(VoicesRoot, "*.bin", SearchOption.TopDirectoryOnly))
-            {
-                string id = Path.GetFileNameWithoutExtension(file);
-                if (StorePath.IsSafeVoiceId(id) && id.Length == id.Trim().Length && seen.Add(id))
-                    ids.Add(id);
-            }
-
-            ids.Sort(StringComparer.Ordinal);
-            return ids;
-        }
-        catch { return Array.Empty<string>(); }
+        if (!IsModelInstalled())
+            return Array.Empty<string>();
+        return ScanVoiceIds(VoicesRoot, "*.bin");
     }
 
     /// <summary>Bytes occupied on disk by <paramref name="voiceId"/>'s prompt file (0 if absent or unsafe).</summary>
@@ -159,17 +138,6 @@ public sealed class PhononVoiceInstaller
         {
             Directory.CreateDirectory(StoreRoot);
             Directory.CreateDirectory(VoicesRoot);
-
-            foreach (var entry in manifest.Files)
-            {
-                if (StorePath.Under(_modelsRoot, entry.Path) is not { } targetPath)
-                    return new VoiceInstallResult(false, voice.Id,
-                        $"the catalog entry '{voice.Id}' names a path escaping the models directory. Nothing was downloaded.");
-
-                string? parent = Path.GetDirectoryName(targetPath);
-                if (!string.IsNullOrEmpty(parent))
-                    Directory.CreateDirectory(parent);
-            }
         }
         catch (Exception ex)
         {
@@ -177,22 +145,15 @@ public sealed class PhononVoiceInstaller
                 $"cannot prepare Phonon store directory: {ex.Message}");
         }
 
+        if (!PrepareManifestDirectories(manifest, voice.Id, "Phonon store", out string? dirErr))
+            return new VoiceInstallResult(false, voice.Id, dirErr!);
+
         bool voiceExistedBefore = File.Exists(voicePath);
         bool modelExistedBefore = IsModelInstalled();
-        bool ok;
-        try
+        if (!await RunDownloadWithPruneAsync(
+                manifest, log, bytes, ct,
+                () => PruneAsync(voicePath, manifest, resolvedPrecision, voiceExistedBefore, modelExistedBefore, CancellationToken.None)))
         {
-            ok = await _downloaders(manifest).EnsureAllAsync(log, bytes, ct);
-        }
-        catch (OperationCanceledException)
-        {
-            await PruneAsync(voicePath, manifest, resolvedPrecision, voiceExistedBefore, modelExistedBefore, CancellationToken.None);
-            throw;
-        }
-
-        if (!ok)
-        {
-            await PruneAsync(voicePath, manifest, resolvedPrecision, voiceExistedBefore, modelExistedBefore, CancellationToken.None);
             return new VoiceInstallResult(false, voice.Id,
                 $"{voice.Id} did not install — no source produced a verified file", StoreRoot);
         }
@@ -237,36 +198,12 @@ public sealed class PhononVoiceInstaller
         }
 
         // Reclaim shared models/phonon/ weights (~79–200 MB) if no Phonon voice remains.
-        if (!HasAnyVoiceFilesRemaining())
+        if (!HasAnyVoiceFiles(VoicesRoot, "*.bin"))
         {
-            try
-            {
-                if (Directory.Exists(StoreRoot))
-                {
-                    long sharedBytes = new DirectoryInfo(StoreRoot)
-                        .EnumerateFiles("*", SearchOption.AllDirectories)
-                        .Sum(f => f.Length);
-                    Directory.Delete(StoreRoot, recursive: true);
-                    freed += sharedBytes;
-                }
-            }
-            catch { /* non-fatal; voice file is already removed */ }
+            freed += TryDeleteDirectoryIfUnder(StoreRoot, StoreRoot);
         }
 
-        string freedLabel = freed >= 1024 * 1024
-            ? $"{freed / (1024 * 1024)} MB"
-            : $"{Math.Max(1, freed / 1024)} KB";
-        return new VoiceInstallResult(true, id, $"{id} removed — {freedLabel} freed", StoreRoot);
-    }
-
-    private bool HasAnyVoiceFilesRemaining()
-    {
-        try
-        {
-            return Directory.Exists(VoicesRoot)
-                   && Directory.EnumerateFiles(VoicesRoot, "*.bin", SearchOption.TopDirectoryOnly).Any();
-        }
-        catch { return true; }
+        return new VoiceInstallResult(true, id, $"{id} removed — {FormatFreedBytes(freed)} freed", StoreRoot);
     }
 
     /// <summary>
@@ -288,32 +225,8 @@ public sealed class PhononVoiceInstaller
                                  + Path.DirectorySeparatorChar;
             string fullVoicePath = Path.GetFullPath(voicePath);
 
-            bool allSharedVerified = true;
-            bool voiceVerified = false;
-
-            foreach (var entry in manifest.Files)
-            {
-                if (StorePath.Under(_modelsRoot, entry.Path) is not { } full)
-                    continue;
-                if (!full.StartsWith(storePrefix, StorePath.PathComparison))
-                    continue;
-
-                bool isVoiceFile = string.Equals(full, fullVoicePath, StorePath.PathComparison);
-                if (!File.Exists(full))
-                {
-                    if (!isVoiceFile) allSharedVerified = false;
-                    continue;
-                }
-
-                if (await ModelDownloader.VerifyAsync(full, entry, ct))
-                {
-                    if (isVoiceFile) voiceVerified = true;
-                    continue;
-                }
-
-                if (!isVoiceFile) allSharedVerified = false;
-                try { File.Delete(full); } catch { }
-            }
+            var (allSharedVerified, voiceVerified) =
+                await VerifyAndDeleteCorruptUnderStoreAsync(manifest, storePrefix, fullVoicePath, ct);
 
             if (voiceVerified && allSharedVerified && PhononAssets.HasPrecisionAssets(_modelsRoot, resolvedPrecision))
                 return;
@@ -328,34 +241,14 @@ public sealed class PhononVoiceInstaller
             // If no other installed Phonon voices rely on shared assets (and no working shared
             // model existed prior to this attempt), prune any non-.part shared files left behind
             // by this failed/cancelled install so we never strand 79-165 MB of orphan weights.
-            if (!modelExistedBefore && !HasAnyVoiceFilesRemaining())
+            if (!modelExistedBefore && !HasAnyVoiceFiles(VoicesRoot, "*.bin"))
             {
-                foreach (var entry in manifest.Files)
-                {
-                    if (StorePath.Under(_modelsRoot, entry.Path) is not { } full)
-                        continue;
-                    if (!full.StartsWith(storePrefix, StorePath.PathComparison))
-                        continue;
-                    if (File.Exists(full))
-                    {
-                        try { File.Delete(full); } catch { }
-                    }
-                }
+                DeleteManifestFilesUnderPrefix(manifest, storePrefix);
             }
 
             TryDeleteEmptyDir(VoicesRoot);
             TryDeleteEmptyDir(StoreRoot);
         }
         catch { /* concurrent writer; store rule still holds */ }
-    }
-
-    private static void TryDeleteEmptyDir(string dir)
-    {
-        try
-        {
-            if (Directory.Exists(dir) && !Directory.EnumerateFileSystemEntries(dir).Any())
-                Directory.Delete(dir);
-        }
-        catch { }
     }
 }

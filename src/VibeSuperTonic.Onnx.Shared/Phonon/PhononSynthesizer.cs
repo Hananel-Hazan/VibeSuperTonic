@@ -60,7 +60,9 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
         long LastWriteTicks,
         PhononVoicePrompt Prompt);
 
-    private sealed class LoadedSessions
+    private const int MaxCachedVoices = 32;
+
+    private sealed class LoadedSessions : IDisposable
     {
         public required InferenceSession LmSession { get; init; }
         public required InferenceSession MimiSession { get; init; }
@@ -76,6 +78,12 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
         public required int LatentDim { get; init; }
         public required int VoiceDim { get; init; }
         public required string ModelFingerprint { get; init; }
+
+        public void Dispose()
+        {
+            try { LmSession.Dispose(); } catch { }
+            try { MimiSession.Dispose(); } catch { }
+        }
     }
 
     private readonly PhononModelPaths _paths;
@@ -88,15 +96,17 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
     private readonly bool _expandNumbers;
     private readonly int _mimiContextFrames;
 
-    private readonly OrtDrainGate _lifecycle = new();
+    private readonly UnloadableOnnxSession<LoadedSessions> _session;
     private readonly PhononVoicePrefixCache _prefixCache;
-    private readonly object _voiceCacheGate = new();
-    private readonly Dictionary<string, CachedVoiceFile> _voiceCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly VoiceCache<CachedVoiceFile> _voiceCache =
+        new(MaxCachedVoices, StringComparer.OrdinalIgnoreCase);
 
-    private LoadedSessions? _loaded;
     private PhononKvSlab? _pooledSlab;
     private int _activeMimiOrtValues;
     private int _overlapDecodesObserved;
+
+    /// <summary>True when the Phonon LM + Mimi sessions are currently loaded.</summary>
+    public bool IsLoaded => _session.IsLoaded;
 
     /// <summary>Toggle cached 125-frame voice-prompt KV prefix reuse (default true).</summary>
     public bool EnableVoicePrefixCache { get; set; } = true;
@@ -125,11 +135,11 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
 
     internal TimeSpan DrainTimeout
     {
-        get => _lifecycle.DrainTimeout;
-        set => _lifecycle.DrainTimeout = value;
+        get => _session.DrainTimeout;
+        set => _session.DrainTimeout = value;
     }
 
-    internal int NativeDisposals => _lifecycle.NativeDisposals;
+    internal int NativeDisposals => _session.NativeDisposals;
 
     /// <summary>Optional test hook invoked before each LM block step (stepIndex, cancellationToken).</summary>
     internal Action<int, CancellationToken>? BeforeLmStepForTest { get; set; }
@@ -174,23 +184,18 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
         _mimiContextFrames = mimiContextFrames;
         _prefixCache = new PhononVoicePrefixCache(maxCachedVoicePrefixes);
         _voicePathResolver = voicePathResolver ?? DefaultResolveVoicePath;
+        _session = new UnloadableOnnxSession<LoadedSessions>(this, CreateSessions, OnSessionsUnloaded);
     }
 
     /// <inheritdoc/>
     public bool CanStream(SynthesisOptions options) => options is PhononOptions;
 
     /// <inheritdoc/>
-    public Task PreloadAsync(CancellationToken cancellationToken = default)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        return Task.Run(() =>
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var sessions = _lifecycle.AcquireForCall(this, EnsureLoadedLocked);
-            try { _ = sessions; }
-            finally { _lifecycle.ReleaseAfterCall(); }
-        }, cancellationToken);
-    }
+    public Task PreloadAsync(CancellationToken cancellationToken = default) =>
+        _session.PreloadAsync(cancellationToken);
+
+    public bool TryUnloadWhenIdle(Func<bool>? canUnload = null) =>
+        _session.TryUnloadWhenIdle(canUnload);
 
     /// <summary>
     /// Pre-warm and cache the 125-frame voice-prompt KV prefix for <paramref name="voiceId"/>
@@ -201,8 +206,7 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
         ArgumentException.ThrowIfNullOrWhiteSpace(voiceId);
         cancellationToken.ThrowIfCancellationRequested();
 
-        var loaded = _lifecycle.AcquireForCall(this, EnsureLoadedLocked);
-        try
+        _session.RunWithSession((loaded, runOptions) =>
         {
             var voice = LoadVoiceFile(voiceId);
             var slab = RentSlab(loaded);
@@ -211,10 +215,6 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
                 int totalSeq = checked(voice.Prompt.Frames + loaded.BlockFrames);
                 slab.PrepareForUtterance(totalSeq, loaded.BlockFrames);
                 slab.NoiseSpan.Clear();
-
-                var (runOptions, reg) = OrtDrainGate.CreateRunOptions(cancellationToken);
-                using var _1 = runOptions;
-                using var _2 = reg;
 
                 try
                 {
@@ -251,11 +251,8 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
             {
                 ReturnSlab(slab);
             }
-        }
-        finally
-        {
-            _lifecycle.ReleaseAfterCall();
-        }
+            return true;
+        }, cancellationToken);
     }
 
     /// <inheritdoc/>
@@ -274,59 +271,54 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
         if (string.IsNullOrWhiteSpace(text))
             return new SynthesisResult([], SampleRate, WordTimings: null);
 
-        var loaded = _lifecycle.AcquireForCall(this, EnsureLoadedLocked);
-        try
+        using var lease = _session.AcquireLease(cancellationToken);
+        var loaded = lease.Session;
+
+        var subChunks = PhononTextPreprocessor.SplitSubChunks(
+            text, loaded.Tokenizer, PhononConstants.MaxTokensPerSubChunk, _expandNumbers);
+        if (subChunks.Count == 0)
+            return new SynthesisResult([], SampleRate, WordTimings: null);
+
+        var voice = LoadVoiceFile(opts.VoiceId);
+        Random rng = PhononSampler.CreateRng(opts.Seed);
+        int silenceSamples = opts.SilenceSeconds > 0f && float.IsFinite(opts.SilenceSeconds)
+            ? (int)Math.Round(opts.SilenceSeconds * SampleRate)
+            : 0;
+
+        var pieces = new List<short[]>(subChunks.Count * 2);
+        int totalSamples = 0;
+
+        for (int c = 0; c < subChunks.Count; c++)
         {
-            var subChunks = PhononTextPreprocessor.SplitSubChunks(
-                text, loaded.Tokenizer, PhononConstants.MaxTokensPerSubChunk, _expandNumbers);
-            if (subChunks.Count == 0)
-                return new SynthesisResult([], SampleRate, WordTimings: null);
-
-            var voice = LoadVoiceFile(opts.VoiceId);
-            Random rng = PhononSampler.CreateRng(opts.Seed);
-            int silenceSamples = opts.SilenceSeconds > 0f && float.IsFinite(opts.SilenceSeconds)
-                ? (int)Math.Round(opts.SilenceSeconds * SampleRate)
-                : 0;
-
-            var pieces = new List<short[]>(subChunks.Count * 2);
-            int totalSamples = 0;
-
-            for (int c = 0; c < subChunks.Count; c++)
+            cancellationToken.ThrowIfCancellationRequested();
+            if (c > 0 && silenceSamples > 0)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (c > 0 && silenceSamples > 0)
-                {
-                    var gap = new short[silenceSamples];
-                    pieces.Add(gap);
-                    totalSamples += gap.Length;
-                }
-
-                short[] chunkPcm = SynthesizeSubChunkBatch(loaded, voice, subChunks[c], opts, rng, cancellationToken);
-                if (chunkPcm.Length > 0)
-                {
-                    pieces.Add(chunkPcm);
-                    totalSamples += chunkPcm.Length;
-                }
+                var gap = new short[silenceSamples];
+                pieces.Add(gap);
+                totalSamples += gap.Length;
             }
 
-            if (pieces.Count == 0)
-                return new SynthesisResult([], SampleRate, WordTimings: null);
-            if (pieces.Count == 1)
-                return new SynthesisResult(pieces[0], SampleRate, WordTimings: null);
-
-            var combined = new short[totalSamples];
-            int offset = 0;
-            foreach (var p in pieces)
+            short[] chunkPcm = SynthesizeSubChunkBatch(loaded, voice, subChunks[c], opts, rng, cancellationToken);
+            if (chunkPcm.Length > 0)
             {
-                p.CopyTo(combined, offset);
-                offset += p.Length;
+                pieces.Add(chunkPcm);
+                totalSamples += chunkPcm.Length;
             }
-            return new SynthesisResult(combined, SampleRate, WordTimings: null);
         }
-        finally
+
+        if (pieces.Count == 0)
+            return new SynthesisResult([], SampleRate, WordTimings: null);
+        if (pieces.Count == 1)
+            return new SynthesisResult(pieces[0], SampleRate, WordTimings: null);
+
+        var combined = new short[totalSamples];
+        int offset = 0;
+        foreach (var p in pieces)
         {
-            _lifecycle.ReleaseAfterCall();
+            p.CopyTo(combined, offset);
+            offset += p.Length;
         }
+        return new SynthesisResult(combined, SampleRate, WordTimings: null);
     }
 
     /// <inheritdoc/>
@@ -341,40 +333,35 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
         if (string.IsNullOrWhiteSpace(text))
             yield break;
 
-        var loaded = _lifecycle.AcquireForCall(this, EnsureLoadedLocked);
-        try
+        using var lease = _session.AcquireLease(cancellationToken);
+        var loaded = lease.Session;
+
+        var subChunks = PhononTextPreprocessor.SplitSubChunks(
+            text, loaded.Tokenizer, PhononConstants.MaxTokensPerSubChunk, _expandNumbers);
+        if (subChunks.Count == 0)
+            yield break;
+
+        var voice = LoadVoiceFile(opts.VoiceId);
+        Random rng = PhononSampler.CreateRng(opts.Seed);
+        int silenceSamples = opts.SilenceSeconds > 0f && float.IsFinite(opts.SilenceSeconds)
+            ? (int)Math.Round(opts.SilenceSeconds * SampleRate)
+            : 0;
+
+        for (int c = 0; c < subChunks.Count; c++)
         {
-            var subChunks = PhononTextPreprocessor.SplitSubChunks(
-                text, loaded.Tokenizer, PhononConstants.MaxTokensPerSubChunk, _expandNumbers);
-            if (subChunks.Count == 0)
-                yield break;
+            cancellationToken.ThrowIfCancellationRequested();
+            bool isLastSubChunk = c == subChunks.Count - 1;
 
-            var voice = LoadVoiceFile(opts.VoiceId);
-            Random rng = PhononSampler.CreateRng(opts.Seed);
-            int silenceSamples = opts.SilenceSeconds > 0f && float.IsFinite(opts.SilenceSeconds)
-                ? (int)Math.Round(opts.SilenceSeconds * SampleRate)
-                : 0;
-
-            for (int c = 0; c < subChunks.Count; c++)
+            if (c > 0 && silenceSamples > 0)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                bool isLastSubChunk = c == subChunks.Count - 1;
-
-                if (c > 0 && silenceSamples > 0)
-                {
-                    yield return new StreamingAudioBlock(new short[silenceSamples], SampleRate, IsFinal: false);
-                }
-
-                await foreach (var block in StreamSubChunkOverlappedAsync(
-                    loaded, voice, subChunks[c], opts, rng, isLastSubChunk, cancellationToken).ConfigureAwait(false))
-                {
-                    yield return block;
-                }
+                yield return new StreamingAudioBlock(new short[silenceSamples], SampleRate, IsFinal: false);
             }
-        }
-        finally
-        {
-            _lifecycle.ReleaseAfterCall();
+
+            await foreach (var block in StreamSubChunkOverlappedAsync(
+                loaded, voice, subChunks[c], opts, rng, isLastSubChunk, cancellationToken).ConfigureAwait(false))
+            {
+                yield return block;
+            }
         }
     }
 
@@ -868,7 +855,7 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
 
     private void ReturnSlab(PhononKvSlab slab)
     {
-        if (_lifecycle.IsDisposed
+        if (_session.IsDisposed
             || Interlocked.CompareExchange(ref _pooledSlab, slab, null) is not null)
         {
             slab.Dispose();
@@ -896,33 +883,20 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
         long len = fi.Length;
         long ticks = fi.LastWriteTimeUtc.Ticks;
 
-        lock (_voiceCacheGate)
-        {
-            if (_voiceCache.TryGetValue(fullPath, out var cached)
-                && cached.Length == len
-                && cached.LastWriteTicks == ticks)
+        return _voiceCache.GetOrAdd(
+            fullPath,
+            ticks,
+            len,
+            () =>
             {
-                return cached;
-            }
-        }
-
-        var prompt = PhononVoiceLoader.LoadFromFile(fullPath, PhononConstants.VoicePromptDim);
-        var loaded = new CachedVoiceFile(fullPath, len, ticks, prompt);
-
-        lock (_voiceCacheGate)
-        {
-            if (_voiceCache.Count >= 32)
-                _voiceCache.Clear();
-            _voiceCache[fullPath] = loaded;
-        }
-
-        return loaded;
+                var prompt = PhononVoiceLoader.LoadFromFile(fullPath, PhononConstants.VoicePromptDim);
+                return new CachedVoiceFile(fullPath, len, ticks, prompt);
+            });
     }
 
-    private LoadedSessions EnsureLoadedLocked()
+    private LoadedSessions CreateSessions(CancellationToken cancellationToken)
     {
-        if (_loaded is not null)
-            return _loaded;
+        cancellationToken.ThrowIfCancellationRequested();
 
         if (!File.Exists(_paths.LmModelPath))
             throw new FileNotFoundException($"Phonon LM model not found: '{_paths.LmModelPath}'.", _paths.LmModelPath);
@@ -966,7 +940,7 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
             mimi = OrtSessionFactory.Create(_paths.MimiDecoderPath, mimiConfig);
 
             var meta = InspectGraphContract(lm, mimi, _paths.LmModelPath);
-            _loaded = new LoadedSessions
+            return new LoadedSessions
             {
                 LmSession = lm,
                 MimiSession = mimi,
@@ -983,7 +957,6 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
                 VoiceDim = meta.VoiceDim,
                 ModelFingerprint = meta.ModelFingerprint,
             };
-            return _loaded;
         }
         catch
         {
@@ -991,6 +964,12 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
             mimi?.Dispose();
             throw;
         }
+    }
+
+    private void OnSessionsUnloaded(LoadedSessions _)
+    {
+        Interlocked.Exchange(ref _pooledSlab, null)?.Dispose();
+        _prefixCache.Clear();
     }
 
     private static (
@@ -1099,23 +1078,8 @@ public sealed class PhononSynthesizer : IStreamingSynthesizer
 
     public void Dispose()
     {
-        _lifecycle.Dispose(_ =>
-        {
-            LoadedSessions? loaded = _loaded;
-            _loaded = null;
-            PhononKvSlab? slab = Interlocked.Exchange(ref _pooledSlab, null);
-            _prefixCache.Clear();
-            lock (_voiceCacheGate) _voiceCache.Clear();
-
-            if (loaded is null && slab is null)
-                return null;
-
-            return () =>
-            {
-                slab?.Dispose();
-                loaded?.LmSession.Dispose();
-                loaded?.MimiSession.Dispose();
-            };
-        });
+        _session.Dispose();
+        _prefixCache.Clear();
+        _voiceCache.Clear();
     }
 }

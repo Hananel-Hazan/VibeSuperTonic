@@ -112,11 +112,16 @@ public static class BenchmarkStore
     /// </summary>
     public static string KeyFor(string machineId, VoiceEngine engine, string? precision, string modelFingerprint)
     {
-        var desc = EngineCapabilities.For(engine);
-        string resolvedPrecision = desc.ResolvePrecision(precision);
+        var desc = EngineCapabilities.ForOrNull(engine);
+        string resolvedPrecision = desc is not null
+            ? desc.ResolvePrecision(precision)
+            : (string.IsNullOrWhiteSpace(precision)
+                ? EngineCapabilities.PrecisionFp32
+                : precision.Trim().ToLowerInvariant());
+        string engineKey = desc?.Key ?? EngineCapabilities.Supertonic.Key;
         string mid = string.IsNullOrWhiteSpace(machineId) ? "unknown-machine" : machineId.Trim();
         string fp = string.IsNullOrWhiteSpace(modelFingerprint) ? "none" : modelFingerprint.Trim();
-        return $"{mid}|{desc.Key}|{resolvedPrecision}|{fp}";
+        return $"{mid}|{engineKey}|{resolvedPrecision}|{fp}";
     }
 
     /// <summary>Composite key derived from a <see cref="BenchmarkMachine"/> snapshot.</summary>
@@ -159,9 +164,11 @@ public static class BenchmarkStore
 
         // Fall back to a profile for the same engine in the map (so StalenessAgainst
         // can explain why a precision/model change made it stale) or the top-level root.
-        string targetEngine = EngineCapabilities.TryParseEngine(current.Engine, out var e)
-            ? EngineCapabilities.KeyFor(e)
-            : EngineCapabilities.Supertonic.Key;
+        string targetEngine = string.IsNullOrWhiteSpace(current.Engine)
+            ? EngineCapabilities.Supertonic.Key
+            : (EngineCapabilities.TryGet(current.Engine, out var desc)
+                ? desc.Key
+                : current.Engine.Trim().ToLowerInvariant());
 
         if (root.Profiles is not null)
         {

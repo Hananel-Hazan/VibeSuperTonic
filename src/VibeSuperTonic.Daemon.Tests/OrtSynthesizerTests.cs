@@ -1,7 +1,8 @@
 using System.Text;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Synthesis.Piper;
-using VibeSuperTonic.Onnx.Ort;
+using VibeSuperTonic.Onnx.Shared.Piper;
+using VibeSuperTonic.Onnx.Shared.Supertonic;
 using Xunit;
 
 namespace VibeSuperTonic.Daemon.Tests;
@@ -24,14 +25,14 @@ public sealed class OrtSynthesizerTests : IDisposable
         File.WriteAllText(Path.Combine(onnxDir, "tts.json"),
             """{"ae":{"sample_rate":44100,"base_chunk_size":512},"ttl":{"chunk_compress_factor":6,"latent_dim":24}}""");
 
-        using var synth = new OrtSynthesizer(_models);
+        using var synth = new SupertonicSynthesizer(_models);
         Assert.Equal(44100, synth.SampleRate);
     }
 
     [Fact]
     public void SampleRate_throws_DirectoryNotFoundException_when_onnx_dir_missing()
     {
-        using var synth = new OrtSynthesizer(_models);
+        using var synth = new SupertonicSynthesizer(_models);
         var ex = Assert.Throws<DirectoryNotFoundException>(() => _ = synth.SampleRate);
         Assert.Contains("Models download on first run", ex.Message);
     }
@@ -44,7 +45,7 @@ public sealed class OrtSynthesizerTests : IDisposable
         File.WriteAllText(Path.Combine(onnxDir, "tts.json"),
             """{"ae":{"sample_rate":44100,"base_chunk_size":512},"ttl":{"chunk_compress_factor":6,"latent_dim":24}}""");
 
-        var synth = new OrtSynthesizer(_models);
+        var synth = new SupertonicSynthesizer(_models);
         synth.Dispose();
         Assert.Throws<ObjectDisposedException>(() => _ = synth.SampleRate);
     }
@@ -52,10 +53,10 @@ public sealed class OrtSynthesizerTests : IDisposable
     // --------------------------------------------------- #156 drain-timeout UAF
 
     [Fact]
-    public async Task OrtSynthesizer_Dispose_skips_native_dispose_when_render_does_not_drain_in_time()
+    public async Task SupertonicSynthesizer_Dispose_skips_native_dispose_when_render_does_not_drain_in_time()
     {
         WriteTinySupertonicModels(_models);
-        var synth = new OrtSynthesizer(_models, ExecutionProviders.Cpu, 1, 1)
+        var synth = new SupertonicSynthesizer(_models, ExecutionProviders.Cpu, 1, 1)
         {
             DrainTimeout = TimeSpan.FromMilliseconds(40),
         };
@@ -84,10 +85,10 @@ public sealed class OrtSynthesizerTests : IDisposable
     }
 
     [Fact]
-    public async Task OrtSynthesizer_Dispose_disposes_native_sessions_when_render_drains_in_time()
+    public async Task SupertonicSynthesizer_Dispose_disposes_native_sessions_when_render_drains_in_time()
     {
         WriteTinySupertonicModels(_models);
-        var synth = new OrtSynthesizer(_models, ExecutionProviders.Cpu, 1, 1);
+        var synth = new SupertonicSynthesizer(_models, ExecutionProviders.Cpu, 1, 1);
         await synth.PreloadAsync();
 
         synth.Dispose();
@@ -98,7 +99,7 @@ public sealed class OrtSynthesizerTests : IDisposable
     public async Task PiperSynthesizer_Dispose_skips_native_dispose_when_render_does_not_drain_in_time()
     {
         string model = WriteTinyPiperModel(_models);
-        var synth = new PiperSynthesizer(model, new OnePhoneme(), ExecutionProviders.Cpu, 1, 1)
+        var synth = new VibeSuperTonic.Onnx.Shared.Piper.PiperSynthesizer(model, new OnePhoneme(), ExecutionProviders.Cpu, 1, 1)
         {
             DrainTimeout = TimeSpan.FromMilliseconds(40),
         };
@@ -130,7 +131,7 @@ public sealed class OrtSynthesizerTests : IDisposable
     public async Task PiperSynthesizer_Dispose_disposes_native_session_when_render_drains_in_time()
     {
         string model = WriteTinyPiperModel(_models);
-        var synth = new PiperSynthesizer(model, new OnePhoneme(), ExecutionProviders.Cpu, 1, 1);
+        var synth = new VibeSuperTonic.Onnx.Shared.Piper.PiperSynthesizer(model, new OnePhoneme(), ExecutionProviders.Cpu, 1, 1);
         await synth.PreloadAsync();
 
         synth.Dispose();

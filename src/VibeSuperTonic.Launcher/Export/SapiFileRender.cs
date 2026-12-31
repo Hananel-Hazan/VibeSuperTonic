@@ -106,7 +106,7 @@ internal static class SapiFileRender
         snapshot.EngineSpeed = 1.0f; // locked — see TuneTab notes
         snapshot.DspRate = req.DspRate;
         snapshot.VolumeTrimDb = req.VolumeTrimDb;
-        snapshot.DefaultVoice = req.VoiceId;
+        snapshot.SetVoice(req.VoiceId);
         if (req.ForceDirectML) snapshot.UseDirectML = true;
         snapshot.Preset = QualityPreset.Custom;
         // Clear ONLY the knobs Export explicitly overrides on matching PerEngine/PerVoice

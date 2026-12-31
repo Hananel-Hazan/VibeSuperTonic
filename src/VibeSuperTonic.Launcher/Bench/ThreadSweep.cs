@@ -1,6 +1,7 @@
 using VibeSuperTonic.Core.Settings;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Launcher.Host;
+using VibeSuperTonic.Windows.Common;
 
 namespace VibeSuperTonic.Launcher.Bench;
 
@@ -229,14 +230,20 @@ internal static class ThreadSweep
 
         var settings = EngineSettingsRegistry.Load();
         var effective = settings.ResolveFor(voiceId);
+        var activeEngine = WindowsSapiVoices.ResolveVoiceEngine(voiceId, DataPaths.BaseDir);
+        var desc = EngineCapabilities.For(activeEngine);
+        string activePrecision = WindowsSapiVoices.ResolveInstalledPrecision(activeEngine, MachineFacts.ModelsRoot, effective.Precision);
         // Stamp global settings.TotalStep (and clear scoped TotalStep during Measure below)
         // so the saved profile genuinely measures at global TotalStep and matches the
         // staleness checks in BenchmarkProfileCache, MachineSweepPanel, Checks, and InferenceReport.
         var machine = MachineFacts.Current(
-            MachineFacts.ModelsRoot, settings.TotalStep, voiceId, effective.Language, Math.Max(load, 0));
+            MachineFacts.ModelsRoot, settings.TotalStep, voiceId, effective.Language,
+            desc.Key, activePrecision, Math.Max(load, 0));
         string sampleText = SampleTextForVoice(voiceId);
 
-        var candidates = Candidates(machine.LogicalProcessors, includeGpu);
+        bool gpuAllowedForEngine = includeGpu
+            && EngineExecutionPolicy.IsGpuEligible(desc, activePrecision, ExecutionProviders.DirectMl);
+        var candidates = Candidates(machine.LogicalProcessors, gpuAllowedForEngine);
         log?.Report($"Sweeping {candidates.Count} configurations on {machine.LogicalProcessors} logical processors " +
                     $"({machine.Cpu}), TotalStep {machine.TotalStep}, voice {voiceId}.");
 
@@ -304,7 +311,7 @@ internal static class ThreadSweep
                 "before treating a close result as a finding.");
 
         string path = DataPaths.BenchmarkFilePath;
-        if (!BenchmarkStore.TrySave(path, profile, out string? saveError))
+        if (!BenchmarkStore.TrySaveFor(path, profile, out string? saveError))
             notes.Add($"Could not save the profile to {path}: {saveError}. " +
                       "The measurement above is still correct; it just will not survive a restart.");
         else

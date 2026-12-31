@@ -257,7 +257,7 @@ public sealed class MultiEngineStressTests : IDisposable
 
         var calls = new ConcurrentQueue<(string Engine, string Text)>();
         var supertonic = new MultiRateSynth("supertonic", 44100, (e, t) => calls.Enqueue((e, t)));
-        using var engines = new EngineRegistry(
+        using var engines = TestRegistryFactory.Create(
             supertonic,
             config.PiperVoices,
             _ => new MultiRateSynth("phonikud", 22050, (e, t) => calls.Enqueue((e, t))),
@@ -678,7 +678,7 @@ public sealed class MultiEngineStressTests : IDisposable
         var builtSynths = new ConcurrentBag<MultiRateSynth>();
         var supertonic = new MultiRateSynth("supertonic", 44100);
 
-        using var engines = new EngineRegistry(
+        using var engines = TestRegistryFactory.Create(
             supertonic,
             config.PiperVoices,
             _ => { var s = new MultiRateSynth("piper", 22050, delayMs: 8); builtSynths.Add(s); return s; },

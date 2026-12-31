@@ -21,6 +21,7 @@ using VibeSuperTonic.Onnx.Shared.BlueTts;
 using VibeSuperTonic.Onnx.Shared.Kokoro;
 using VibeSuperTonic.Onnx.Shared.Phonon;
 using VibeSuperTonic.Onnx.Shared.Piper;
+using VibeSuperTonic.Onnx.Shared.Supertonic;
 using VibeSuperTonic.Piper;
 
 // vibesupertonicd — holds the warm model for the life of the login session.
@@ -232,7 +233,7 @@ var options = new DaemonOptions(voice, language, Version: version);
 // `vst-ctl config` reports which of the two is in force, with its reason.
 //
 // This is the decision the FIRST session is built from. It is not the last word
-// any more: ProviderSwitchingSynthesizer asks again before each utterance, which
+// any more: ResilientSynthesizer asks again before each utterance, which
 // is what lets the battery rule, an edited Provider setting and a freshly
 // written benchmark take effect without a restart. Until Phase 8b that was
 // impossible and this comment said so — ORT does size its pool at session
@@ -248,7 +249,7 @@ Func<SpeechStateProbe>? sessionState = null;
 // and reports one sentence when it cannot — the default install has no provider
 // pack, so "cannot" is the ordinary answer rather than an error, and the daemon
 // logs which it got because "why is my GPU idle" needs somewhere to look.
-string? gpuUnavailable = OrtSynthesizer.ProbeGpu(gpuProvider);
+string? gpuUnavailable = SupertonicSynthesizer.ProbeGpu(gpuProvider);
 string gpuName = ExecutionProviders.Display(gpuProvider);
 DaemonLog.Write(gpuUnavailable is null
     ? $"gpu: {gpuName} provider available"
@@ -265,11 +266,18 @@ if (gpuPack is null && gpuUnavailable is not null
     DaemonLog.Write($"gpu: {gpuHint}");
 }
 
-var startupVoice = config.BenchmarkVoiceFor(voice);
-var machineNow = MachineFacts.Current(modelsRoot, config.TotalStepFor(startupVoice),
-    startupVoice, language ?? config.Settings.Language,
-    engine: EngineCapabilities.Supertonic.Key,
-    precision: EngineCapabilities.Supertonic.DefaultPrecision);
+var startupTarget = config.ResolveBenchmarkTarget(voice, language);
+var startupVoice = startupTarget?.VoiceId ?? (string.IsNullOrWhiteSpace(voice) ? config.ConfiguredVoice : voice.Trim());
+var startupEngine = startupTarget?.Engine ?? config.ResolveEngine(startupVoice);
+var startupDesc = EngineCapabilities.ForOrNull(startupEngine) ?? EngineCapabilities.Supertonic;
+var machineNow = startupTarget is not null
+    ? MachineFacts.Current(modelsRoot, startupTarget.TotalStep, startupTarget.VoiceId, startupTarget.Language,
+        engine: startupDesc.Key,
+        precision: startupTarget.Precision)
+    : MachineFacts.Current(modelsRoot, config.TotalStepFor(startupVoice),
+        startupVoice, language ?? config.LanguageForVoice(startupVoice),
+        engine: startupDesc.Key,
+        precision: config.PrecisionFor(startupVoice));
 var storedProfile = BenchmarkStore.LoadFor(LinuxDataPaths.BenchmarkFile(dataDir), machineNow);
 var startupDecision = ExecutionDecision.Decide(
     storedProfile,
@@ -293,12 +301,7 @@ DaemonLog.Write($"version {version}, inference {startupDecision.Describe()} " +
 // and the desktop entry live in the desktop's own configuration, and this
 // project has already learned what happens when this program writes those
 // itself. The UI reads the result through `config` and puts it in a banner.
-var startupTarget = config.ResolveBenchmarkTarget(voice, language);
-var installMachineNow = startupTarget is not null
-    ? MachineFacts.Current(modelsRoot, startupTarget.TotalStep, startupTarget.VoiceId, startupTarget.Language,
-        engine: EngineCapabilities.KeyFor(startupTarget.Engine),
-        precision: startupTarget.Precision)
-    : machineNow;
+var installMachineNow = machineNow;
 var installProfile = startupTarget is not null
     ? BenchmarkStore.LoadFor(LinuxDataPaths.BenchmarkFile(dataDir), installMachineNow)
     : null;
@@ -314,18 +317,15 @@ long MaxOptCacheBytes() => Math.Clamp(config.Settings.MaxOptCacheMb, 0, KnobRang
 // rebuilds through — the same constructor the daemon's own session uses, so a
 // row measures what the daemon would actually get.
 Func<int, string, ISynthesizer> synthesizerFor =
-    (threads, provider) => new OrtSynthesizer(
+    (threads, provider) => new SupertonicSynthesizer(
         modelsRoot, provider, intraOpThreads: threads,
-        // Read from the config as it is NOW, not captured: ProviderSwitchingSynthesizer
-        // rebuilds between utterances when this changes, and a captured value
-        // would rebuild into the same number forever.
         interOpThreads: CpuBudget.InterOpThreads(config.Settings.OnnxInterOpThreads),
         optCacheDir: optCacheDir,
         maxOptCacheBytes: MaxOptCacheBytes());
 
 // Run the daemon body inside a dedicated async local function so EVERY `using`
 // resource (server, session, audio sink, tray/MPRIS/shortcuts, EngineRegistry +
-// drained background disposals, phonemizers, and ProviderSwitchingSynthesizer)
+// drained background disposals, and phonemizers)
 // completes deterministic Dispose() BEFORE we return or invoke _exit().
 string? pendingRestartAppImage = null;
 int finalExitCode = await RunDaemonAsync();
@@ -356,68 +356,22 @@ return finalExitCode;
 
 async Task<int> RunDaemonAsync()
 {
-// The session speaks through the switch, not through a fixed backend: the
-// battery rule, an edited Provider setting and a freshly written benchmark all
-// take effect on the next utterance rather than the next daemon start. It owns
-// the inner synthesizer's lifetime, which is why only this one is `using`.
-ProviderSwitchingSynthesizer? switcher = null;
-using ISynthesizer synth = switcher = new ProviderSwitchingSynthesizer(
-    config,
-    startupDecision,
-    synthesizerFor(startupDecision.Threads, startupDecision.Provider),
-    synthesizerFor,
-    gpuUnavailable,
-    () => sessionState?.Invoke() ?? SpeechStateProbe.Idle,
-    DaemonLog.Write,
-    voice,
-    language,
-    gpuProvider);
-
-// ------------------------------------------------------------------ Piper
-//
-// The second engine. Which voice speaks decides which engine renders — a voice
-// belongs to exactly one of them, so an Engine setting that could disagree with
-// the voice is a setting that eventually would.
-//
-// PROBED AT STARTUP AND LOGGED, because the difference between our espeak-ng and
-// a distro one is inaudible right up until it is a report about prosody:
-// espeak_TextToPhonemesWithTerminator does not exist at the 1.52.0 TAG, and
-// without it every input collapses to one sentence and the trailing punctuation
-// the models were trained on is missing. Whether a distro package has it is a
-// separate question the version string does not answer — Ubuntu 26.04's 1.52.0
-// package DOES export it, Debian 12's 1.51 does not — so the phonemizer asks the
-// library it bound rather than reasoning from the version. See EspeakLibrary.
 var espeak = EspeakLibrary.Probe();
 DaemonLog.Write(config.PiperVoices.Voices.Count > 0 || espeak.Path is not null
     ? espeak.Describe()
     : $"piper: no voices in {config.PiperVoices.Root}");
 
-// Built on first use rather than at startup: it loads dictionaries and
-// initialises process-global state in a native library, and an install with no
-// Piper voices should pay none of that. One per process — espeak_Initialize is
-// global and a second one with a different data directory silently rebinds the
-// first.
 var phonemizer = new Lazy<EspeakPhonemizer>(
     () => new EspeakPhonemizer(espeak), LazyThreadSafetyMode.ExecutionAndPublication);
 
-// Per-engine execution policy coordinator: resolves provider + intra-op threads
-// independently per engine so GPU-eligible engines (Kokoro FP32, Piper, BlueTTS) use
-// the installed GPU pack with automatic CPU fallback while CPU-only engines (Phonon,
-// Kokoro INT8, Phonikud, RenikudPlus) never inherit Supertonic's tiny GPU thread count.
 var executionCoordinator = new EngineExecutionCoordinator(
     config,
-    switcher,
     gpuProvider,
     gpuUnavailable,
     DaemonLog.Write,
     voice,
     language);
 
-// Pure-C# Phonikud Hebrew diacritizer + IPA phonemizer. Construction performs
-// zero disk I/O and loads zero weights; the ~294 MB INT8 ONNX model loads lazily
-// on the first Phonikud voice utterance (or active-voice preload) and unloads cleanly
-// under LRU/idle sweeps. Stays on CPU (empirically faster than CUDA with 0 VRAM).
-// Declared before `engines` so `engines.Dispose()` drains Piper synthesizers first.
 using var phonikudPhonemizer = PhonikudPhonemizer.FromModelsRoot(
     modelsRoot,
     ExecutionProviders.Cpu,
@@ -426,10 +380,6 @@ using var phonikudPhonemizer = PhonikudPhonemizer.FromModelsRoot(
     optCacheDir: optCacheDir,
     maxOptCacheBytes: MaxOptCacheBytes());
 
-// BlueTTS V3 phonemizers (zero eager startup cost: neither opens libpolyg2p.so,
-// polyg2p_data, nor RenikudPlus model_int8.onnx until a BlueTTS utterance arrives).
-// RenikudPlus stays on CPU (empirically faster than CUDA with 0 VRAM).
-// Declared before `engines` so `engines.Dispose()` drains BlueTTS synthesizers first.
 using var blueTtsPolyg2p = new LazyPolyg2pPhonemizer(modelsRoot, LinuxDataPaths.BaseDir);
 using var blueTtsRenikud = RenikudPlusPhonemizer.FromModelsRoot(
     modelsRoot,
@@ -440,12 +390,37 @@ using var blueTtsRenikud = RenikudPlusPhonemizer.FromModelsRoot(
     maxOptCacheBytes: MaxOptCacheBytes());
 
 using var engines = new EngineRegistry(
-    synth,
+    () => sessionState?.Invoke() ?? SpeechStateProbe.Idle,
+    DaemonLog.Write,
+    maxResidentModelMb: () => config.Settings.MaxResidentModelMb,
+    idleUnloadSeconds: () => config.Settings.IdleUnloadSeconds,
+    precisionForVoice: v => config.PrecisionFor(v),
+    resolveWarmupSteps: (eng, bare) => config.BuildStartupWarmupSteps(eng, bare, voice, language));
+
+engines.RegisterProvider(new SupertonicEngineProvider(
+    () => executionCoordinator.BuildWithFallback(
+        VoiceEngine.Supertonic,
+        EngineCapabilities.Supertonic.DefaultPrecision,
+        (prov, intra, inter) => new SupertonicSynthesizer(
+            modelsRoot,
+            prov,
+            intraOpThreads: intra,
+            interOpThreads: inter,
+            optCacheDir: optCacheDir,
+            maxOptCacheBytes: MaxOptCacheBytes()),
+        () => sessionState?.Invoke() ?? SpeechStateProbe.Idle,
+        enableIdleReevaluate: true),
+    modelsRoot: modelsRoot,
+    resolveExecution: p => executionCoordinator.Decide(VoiceEngine.Supertonic, p),
+    resolveInterOp: () => executionCoordinator.InterOpThreads,
+    buildForBenchmark: synthesizerFor));
+
+engines.RegisterProvider(new PiperEngineProvider(
     config.PiperVoices,
     modelPath => executionCoordinator.BuildWithFallback(
         VoiceEngine.Piper,
         EngineCapabilities.PrecisionFp32,
-        (prov, intra, inter) => new PiperSynthesizer(
+        (prov, intra, inter) => new VibeSuperTonic.Onnx.Shared.Piper.PiperSynthesizer(
             modelPath,
             cfg => cfg.IsPhonikud ? (IPhonemizer)phonikudPhonemizer : phonemizer.Value,
             prov,
@@ -454,20 +429,13 @@ using var engines = new EngineRegistry(
             optCacheDir: optCacheDir,
             cacheOwnerTag: "piper-" + Path.GetFileNameWithoutExtension(modelPath),
             maxOptCacheBytes: MaxOptCacheBytes())),
-    () => sessionState?.Invoke() ?? SpeechStateProbe.Idle,
-    DaemonLog.Write,
-    maxResidentModelMb: () => config.Settings.MaxResidentModelMb,
-    idleUnloadSeconds: () => config.Settings.IdleUnloadSeconds,
-    precisionForVoice: v => config.PrecisionFor(v),
-    supertonicSwitcher: switcher,
+    log: DaemonLog.Write,
     isPhonikudResident: () => phonikudPhonemizer.IsLoaded,
     tryUnloadPhonikudGuarded: canUnload => phonikudPhonemizer.TryUnloadWhenIdle(canUnload),
     phonikudRamMb: () => phonikudPhonemizer.ResidentRamMb,
-    resolvePiperExecution: p => executionCoordinator.Decide(VoiceEngine.Piper, p),
-    resolvePiperInterOp: () => executionCoordinator.InterOpThreads,
-    resolveWarmupSteps: (eng, bare) => config.BuildStartupWarmupSteps(eng, bare, voice, language),
-    buildSupertonicForBenchmark: synthesizerFor,
-    buildPiperForBenchmark: (modelPath, prov, intra, inter) => new PiperSynthesizer(
+    resolveExecution: p => executionCoordinator.Decide(VoiceEngine.Piper, p),
+    resolveInterOp: () => executionCoordinator.InterOpThreads,
+    buildPiperForBenchmark: (modelPath, prov, intra, inter) => new VibeSuperTonic.Onnx.Shared.Piper.PiperSynthesizer(
         modelPath,
         cfg => cfg.IsPhonikud ? (IPhonemizer)phonikudPhonemizer : phonemizer.Value,
         prov,
@@ -475,7 +443,7 @@ using var engines = new EngineRegistry(
         interOpThreads: inter,
         optCacheDir: optCacheDir,
         cacheOwnerTag: "piper-" + Path.GetFileNameWithoutExtension(modelPath),
-        maxOptCacheBytes: MaxOptCacheBytes()));
+        maxOptCacheBytes: MaxOptCacheBytes())));
 
 // ------------------------------------------------------------ Kokoro & Phonon
 //
@@ -572,13 +540,9 @@ engines.RegisterProvider(new BlueTtsEngineProvider(
     if (activeStartupEngine != VoiceEngine.Supertonic)
     {
         string requestedPrecision = config.PrecisionFor(activeStartupVoice);
-        string resolvedPrecision = activeStartupEngine switch
-        {
-            VoiceEngine.Kokoro => config.KokoroVoices.ResolvePrecision(requestedPrecision),
-            VoiceEngine.Phonon => config.PhononVoices.ResolveEffectivePrecision(requestedPrecision) ?? requestedPrecision,
-            VoiceEngine.BlueTts => config.BlueTtsVoices.ResolveEffectivePrecision(requestedPrecision) ?? requestedPrecision,
-            _ => requestedPrecision,
-        };
+        string resolvedPrecision = engines.TryGetProvider(activeStartupEngine, out var startupProv)
+            ? startupProv.ResolveEffectivePrecision(requestedPrecision) ?? requestedPrecision
+            : requestedPrecision;
         var (activeDecision, _) = engines.ResolveExecutionFor(activeStartupEngine, requestedPrecision);
         activeDecision ??= executionCoordinator.Decide(activeStartupEngine, resolvedPrecision);
         DaemonLog.Write(
@@ -669,8 +633,11 @@ DaemonLog.Write($"selection source: {(useWayland ? "wayland (ext-data-control-v1
 using var server = serverRef = new DaemonServer(
     options, config, engines, session,
     selectionSource, sink,
-    synthesizerFor, switcher, engines, installCheck, diagnostics,
-    auxiliaryCpuThreads: () => executionCoordinator.AuxiliaryCpuThreads);
+    engines: engines,
+    installCheck: installCheck,
+    diagnostics: diagnostics,
+    auxiliaryCpuThreads: () => executionCoordinator.AuxiliaryCpuThreads,
+    sweepableGpuProviders: eng => executionCoordinator.SweepableGpuProviders(eng));
 
 using var earconGate = new SemaphoreSlim(1, 1);
 server.EarconPlayer = kind => _ = Task.Run(() =>
@@ -888,7 +855,6 @@ finally
 
     foreach (var registration in signals) registration.Dispose();
 
-    switcher?.FlushUsage();
     executionCoordinator.FlushUsage();
 }
 

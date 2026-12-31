@@ -1,10 +1,7 @@
-using System.Buffers.Binary;
-using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
-using Microsoft.Win32.SafeHandles;
 using VibeSuperTonic.Core.Models;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Synthesis.BlueTts;
@@ -43,26 +40,8 @@ public static class BlueTtsVoiceCloner
     private const double Rolloff = 0.9475937167399596;
     private const double KaiserBeta = 14.769656459379492;
 
-    // Linux statx / open(2) constants (architecture-independent ABI for statx).
-    private const int AtFdcwd = -100;
-    private const int AtEmptyPath = 0x1000;
-    private const uint StatxType = 0x0001;
-    private const uint StatxSize = 0x0200;
-    private const ushort SIfmt = 0xF000;
-    private const ushort SIfreg = 0x8000;
-    private const int LinuxORdonly = 0;
-    private const int LinuxONonblock = 0x800;
-    private const int LinuxOCloexec = 0x80000;
-    private const int Enoent = 2;
-
-    [DllImport("libc", EntryPoint = "statx", SetLastError = true)]
-    private static extern int LinuxStatx(int dirfd, string pathname, int flags, uint mask, byte[] statxbuf);
-
-    [DllImport("libc", EntryPoint = "open", SetLastError = true)]
-    private static extern int LinuxOpen(string pathname, int flags);
-
-    [DllImport("libc", EntryPoint = "close", SetLastError = true)]
-    private static extern int LinuxClose(int fd);
+    internal static Action<string>? PlatformValidateRegularFile { get; set; }
+    internal static Func<string, FileStream>? PlatformOpenRegularFile { get; set; }
 
     /// <summary>
     /// Fast, non-blocking validation that <paramref name="wavPath"/> points to an existing
@@ -73,17 +52,9 @@ public static class BlueTtsVoiceCloner
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(wavPath);
 
-        if (OperatingSystem.IsLinux())
+        if (PlatformValidateRegularFile is { } platformValidate)
         {
-            var buf = new byte[256];
-            if (LinuxStatx(AtFdcwd, wavPath, 0, StatxType | StatxSize, buf) != 0)
-            {
-                int err = Marshal.GetLastPInvokeError();
-                if (err == Enoent)
-                    throw new FileNotFoundException($"Reference WAV file not found: '{wavPath}'.", wavPath);
-                throw new IOException($"Cannot stat reference WAV file '{wavPath}' (errno {err}).");
-            }
-            ValidateStatxRegularAndBounded(buf, wavPath);
+            platformValidate(wavPath);
             return;
         }
 
@@ -101,59 +72,10 @@ public static class BlueTtsVoiceCloner
             throw new InvalidDataException($"Reference WAV file exceeds the {MaxWavFileBytes / (1024 * 1024)} MB safety limit.");
     }
 
-    private static void ValidateStatxRegularAndBounded(byte[] statxBuf, string wavPath)
-    {
-        uint mask = BinaryPrimitives.ReadUInt32LittleEndian(statxBuf.AsSpan(0, 4));
-        if ((mask & (StatxType | StatxSize)) != (StatxType | StatxSize))
-            throw new InvalidDataException($"Could not determine regular-file type and size for '{Path.GetFileName(wavPath)}'.");
-
-        ushort mode = BinaryPrimitives.ReadUInt16LittleEndian(statxBuf.AsSpan(28, 2));
-        if ((mode & SIfmt) != SIfreg)
-            throw new InvalidDataException(
-                $"Reference audio '{Path.GetFileName(wavPath)}' must be a regular local .wav file (pipes, devices, and sockets are not supported).");
-
-        ulong size = BinaryPrimitives.ReadUInt64LittleEndian(statxBuf.AsSpan(40, 8));
-        if (size < 44)
-            throw new InvalidDataException("File is too small to be a valid WAV file.");
-        if (size > (ulong)MaxWavFileBytes)
-            throw new InvalidDataException($"Reference WAV file exceeds the {MaxWavFileBytes / (1024 * 1024)} MB safety limit.");
-    }
-
     private static FileStream OpenRegularWavStream(string wavPath)
     {
-        if (OperatingSystem.IsLinux())
-        {
-            int fd = LinuxOpen(wavPath, LinuxORdonly | LinuxONonblock | LinuxOCloexec);
-            if (fd < 0)
-            {
-                int err = Marshal.GetLastPInvokeError();
-                if (err == Enoent)
-                    throw new FileNotFoundException($"Reference WAV file not found: '{wavPath}'.", wavPath);
-                throw new IOException($"Cannot open reference WAV file '{wavPath}' (errno {err}).");
-            }
-
-            SafeFileHandle? safeHandle = null;
-            try
-            {
-                var buf = new byte[256];
-                if (LinuxStatx(fd, string.Empty, AtEmptyPath, StatxType | StatxSize, buf) != 0)
-                {
-                    int err = Marshal.GetLastPInvokeError();
-                    throw new IOException($"Cannot inspect reference WAV file '{wavPath}' (errno {err}).");
-                }
-                ValidateStatxRegularAndBounded(buf, wavPath);
-                safeHandle = new SafeFileHandle((nint)fd, ownsHandle: true);
-                return new FileStream(safeHandle, FileAccess.Read);
-            }
-            catch
-            {
-                if (safeHandle is not null)
-                    safeHandle.Dispose();
-                else
-                    LinuxClose(fd);
-                throw;
-            }
-        }
+        if (PlatformOpenRegularFile is { } platformOpen)
+            return platformOpen(wavPath);
 
         ValidateReferenceFile(wavPath);
         return File.OpenRead(wavPath);

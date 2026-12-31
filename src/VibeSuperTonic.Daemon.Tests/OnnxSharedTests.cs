@@ -3,8 +3,8 @@ using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Synthesis.Piper;
-using VibeSuperTonic.Onnx.Ort;
 using VibeSuperTonic.Onnx.Shared;
+using VibeSuperTonic.Onnx.Shared.Piper;
 using Xunit;
 
 namespace VibeSuperTonic.Daemon.Tests;
@@ -395,6 +395,7 @@ public sealed class OnnxSharedTests : IDisposable
 
     private sealed class NoPhonemes : IPhonemizer
     {
+        public string PhonemeType => PiperVoiceConfig.PhonikudPhonemeType;
         public IReadOnlyList<IReadOnlyList<string>> Phonemize(string voice, string text) => [];
     }
 

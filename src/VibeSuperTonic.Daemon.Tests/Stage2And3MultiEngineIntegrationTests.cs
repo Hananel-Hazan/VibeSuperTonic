@@ -244,7 +244,7 @@ public sealed class Stage2And3MultiEngineIntegrationTests : IDisposable
         int streamedBlocks = 0;
 
         var supertonicSynth = new SyntheticEngineSynth("supertonic", 44100, Record);
-        using var engines = new EngineRegistry(
+        using var engines = TestRegistryFactory.Create(
             supertonicSynth,
             config.PiperVoices,
             modelPath =>
@@ -478,7 +478,7 @@ public sealed class Stage2And3MultiEngineIntegrationTests : IDisposable
         var config = new HostConfig(Data, Models);
         config.Reload(force: true);
 
-        using var engines = new EngineRegistry(
+        using var engines = TestRegistryFactory.Create(
             new SyntheticEngineSynth("supertonic", 44100, (_, _) => { }),
             config.PiperVoices,
             _ => new SyntheticEngineSynth("piper", 22050, (_, _) => { }),
@@ -643,7 +643,7 @@ public sealed class Stage2And3MultiEngineIntegrationTests : IDisposable
         int kokoroCreates = 0;
         int phononCreates = 0;
 
-        using var engines = new EngineRegistry(
+        using var engines = TestRegistryFactory.Create(
             new DisposableTrackedSynth(44100),
             config.PiperVoices,
             _ => new DisposableTrackedSynth(22050),

@@ -12,9 +12,8 @@ namespace VibeSuperTonic.Daemon;
 /// sample rates, or streaming blocks.
 ///
 /// <para><b>Why a wrapper at the top.</b> The only other place that times a render
-/// is <see cref="ProviderSwitchingSynthesizer"/>, which sits below the engine
-/// registry and therefore never sees Piper/Kokoro/Phonon/BlueTTS voices — a
-/// diagnostics panel built on it would go blank the moment somebody chose one.
+/// is <see cref="ResilientSynthesizer"/>, which sits inside individual engine
+/// slots rather than above <see cref="EngineRegistry"/>.
 /// This decorator wraps what the <see cref="Core.Session.SpeechSession"/> holds,
 /// so every engine passes through it.</para>
 ///

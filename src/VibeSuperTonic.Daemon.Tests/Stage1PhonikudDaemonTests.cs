@@ -7,7 +7,6 @@ using VibeSuperTonic.Core.Session;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Synthesis.Piper;
 using VibeSuperTonic.Daemon;
-using VibeSuperTonic.Onnx.Ort;
 using VibeSuperTonic.Onnx.Shared;
 using VibeSuperTonic.Onnx.Shared.Piper;
 using Xunit;
@@ -87,6 +86,7 @@ public sealed class Stage1PhonikudDaemonTests : IDisposable
 
     private sealed class FakePhonemizer : IPhonemizer
     {
+        public string PhonemeType => PiperVoiceConfig.PhonikudPhonemeType;
         public List<(string Voice, string Text)> Calls { get; } = [];
 
         public IReadOnlyList<IReadOnlyList<string>> Phonemize(string voice, string text)
@@ -200,29 +200,33 @@ public sealed class Stage1PhonikudDaemonTests : IDisposable
         int phonikudUnloadCount = 0;
 
         using var registry = new EngineRegistry(
-            new StubSupertonic(),
-            store,
-            modelPath =>
-            {
-                if (modelPath.Contains("shaul", StringComparison.OrdinalIgnoreCase))
-                    phonikudLoaded = true;
-                return new CalibrationRecordingSynth(22050);
-            },
             () => SpeechStateProbe.Idle,
             _ => { },
             maxResidentModelMb: () => 900,
             idleUnloadSeconds: () => 300,
             nowMs: () => nowMs,
             startIdleTimer: false,
-            isPhonikudResident: () => phonikudLoaded,
-            tryUnloadPhonikud: () =>
-            {
-                if (!phonikudLoaded) return false;
-                phonikudLoaded = false;
-                phonikudUnloadCount++;
-                return true;
-            },
-            phonikudRamMb: () => phonikudLoaded ? 640 : 0);
+            providers:
+            [
+                new SupertonicEngineProvider(new StubSupertonic()),
+                new PiperEngineProvider(
+                    store,
+                    modelPath =>
+                    {
+                        if (modelPath.Contains("shaul", StringComparison.OrdinalIgnoreCase))
+                            phonikudLoaded = true;
+                        return new CalibrationRecordingSynth(22050);
+                    },
+                    isPhonikudResident: () => phonikudLoaded,
+                    tryUnloadPhonikud: () =>
+                    {
+                        if (!phonikudLoaded) return false;
+                        phonikudLoaded = false;
+                        phonikudUnloadCount++;
+                        return true;
+                    },
+                    phonikudRamMb: () => phonikudLoaded ? 640 : 0),
+            ]);
 
         // Selecting Phonikud voice loads Piper (180 MB) + Phonikud (640 MB) = 820 MB <= 900 MB.
         int piperMb = EngineCapabilities.Piper.EstimatedRamMb();
@@ -271,18 +275,22 @@ public sealed class Stage1PhonikudDaemonTests : IDisposable
         bool phonikudLoaded = false;
 
         using var registry = new EngineRegistry(
-            new StubSupertonic(),
-            store,
-            _ => new CalibrationRecordingSynth(22050),
             () => SpeechStateProbe.Idle,
             _ => { },
             maxResidentModelMb: () => 900,
             idleUnloadSeconds: () => 300,
             nowMs: () => nowMs,
             startIdleTimer: false,
-            isPhonikudResident: () => phonikudLoaded,
-            tryUnloadPhonikud: () => { phonikudLoaded = false; return true; },
-            phonikudRamMb: () => phonikudLoaded ? 640 : 0);
+            providers:
+            [
+                new SupertonicEngineProvider(new StubSupertonic()),
+                new PiperEngineProvider(
+                    store,
+                    _ => new CalibrationRecordingSynth(22050),
+                    isPhonikudResident: () => phonikudLoaded,
+                    tryUnloadPhonikud: () => { phonikudLoaded = false; return true; },
+                    phonikudRamMb: () => phonikudLoaded ? 640 : 0),
+            ]);
 
         // Load English Piper voice first (180 MB).
         Assert.Null(registry.Select("piper:en_US-lessac-medium").Error);
@@ -307,16 +315,17 @@ public sealed class Stage1PhonikudDaemonTests : IDisposable
         var store = new PiperVoiceStore(Models);
         var synth = new CalibrationRecordingSynth(22050);
 
-        using var registry = new EngineRegistry(
+        var (registry, piper) = TestRegistryFactory.CreateWithPiper(
             new StubSupertonic(),
             store,
             _ => synth,
             () => SpeechStateProbe.Idle,
             _ => { },
             startIdleTimer: false);
+        using var _ = registry;
 
         var done = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-        bool started = registry.StartCalibration("he_IL-shaul-phonikud", msg =>
+        bool started = piper.Calibration.StartCalibration("he_IL-shaul-phonikud", msg =>
         {
             if (msg.StartsWith("calibrated ", StringComparison.Ordinal))
                 done.TrySetResult(msg);
@@ -443,15 +452,19 @@ public sealed class Stage1PhonikudDaemonTests : IDisposable
         bool phonikudLoaded = true;
         int phonikudUnloads = 0;
         using var engines = new EngineRegistry(
-            new StubSupertonic(),
-            config.PiperVoices,
-            _ => new CalibrationRecordingSynth(22050),
             () => SpeechStateProbe.Idle,
             _ => { },
             startIdleTimer: false,
-            isPhonikudResident: () => phonikudLoaded,
-            tryUnloadPhonikud: () => { phonikudLoaded = false; phonikudUnloads++; return true; },
-            phonikudRamMb: () => phonikudLoaded ? 640 : 0);
+            providers:
+            [
+                new SupertonicEngineProvider(new StubSupertonic()),
+                new PiperEngineProvider(
+                    config.PiperVoices,
+                    _ => new CalibrationRecordingSynth(22050),
+                    isPhonikudResident: () => phonikudLoaded,
+                    tryUnloadPhonikud: () => { phonikudLoaded = false; phonikudUnloads++; return true; },
+                    phonikudRamMb: () => phonikudLoaded ? 640 : 0),
+            ]);
         using var session = new SpeechSession(engines, new NullAudioSink());
         using var server = new DaemonServer(new DaemonOptions(Version: "test"), config, engines, session, engines: engines);
         server.SetCatalogForTest(catalog);
@@ -700,18 +713,11 @@ public sealed class Stage1PhonikudDaemonTests : IDisposable
             releaseCal.Wait(TimeSpan.FromSeconds(5));
         });
 
-        using var registry = new EngineRegistry(
-            new StubSupertonic(),
+        var piper = new PiperEngineProvider(
             store,
             modelPath => modelPath.Contains("shaul", StringComparison.OrdinalIgnoreCase)
                 ? blockingSynth
                 : new CalibrationRecordingSynth(22050),
-            () => SpeechStateProbe.Idle,
-            _ => { },
-            maxResidentModelMb: () => 900,
-            idleUnloadSeconds: () => 300,
-            nowMs: () => nowMs,
-            startIdleTimer: false,
             isPhonikudResident: () => Volatile.Read(ref phonikudLoaded),
             tryUnloadPhonikud: () =>
             {
@@ -722,10 +728,23 @@ public sealed class Stage1PhonikudDaemonTests : IDisposable
             },
             phonikudRamMb: () => Volatile.Read(ref phonikudLoaded) ? 640 : 0);
 
-        Assert.True(registry.StartCalibration("he_IL-shaul-phonikud"));
+        using var registry = new EngineRegistry(
+            () => SpeechStateProbe.Idle,
+            _ => { },
+            maxResidentModelMb: () => 900,
+            idleUnloadSeconds: () => 300,
+            nowMs: () => nowMs,
+            startIdleTimer: false,
+            providers:
+            [
+                new SupertonicEngineProvider(new StubSupertonic()),
+                piper,
+            ]);
+
+        Assert.True(registry.NotifyVoiceInstalled(VoiceEngine.Piper, "he_IL-shaul-phonikud"));
         Assert.True(enteredCal.Wait(TimeSpan.FromSeconds(5)));
 
-        // Advance well past IdleUnloadSeconds while StartCalibration is in-flight -> MUST NOT unload Phonikud!
+        // Advance well past IdleUnloadSeconds while calibration is in-flight -> MUST NOT unload Phonikud!
         nowMs += 600_000;
         registry.SweepIdleNow();
         Assert.True(Volatile.Read(ref phonikudLoaded), "SweepIdleNow must not unload Phonikud during active StartCalibration!");
@@ -736,7 +755,7 @@ public sealed class Stage1PhonikudDaemonTests : IDisposable
         Assert.True(Volatile.Read(ref phonikudLoaded), "LRU eviction must not unload Phonikud during active StartCalibration!");
 
         // Now simulate VoiceRemove cancelling calibration + calling UnloadVoice while calibration still unwinding.
-        registry.ForgetCalibration("he_IL-shaul-phonikud");
+        registry.NotifyBeforeVoiceRemove(VoiceEngine.Piper, "he_IL-shaul-phonikud");
         registry.UnloadVoice("piper:he_IL-shaul-phonikud");
         // Still pinned until calibration exits:
         Assert.True(Volatile.Read(ref phonikudLoaded));

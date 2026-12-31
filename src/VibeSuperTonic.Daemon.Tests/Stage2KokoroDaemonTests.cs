@@ -156,7 +156,7 @@ public sealed class Stage2KokoroDaemonTests : IDisposable
         int createCount = 0;
         var createdSynths = new List<RecordingKokoroSynth>();
 
-        using var registry = new EngineRegistry(
+        using var registry = TestRegistryFactory.Create(
             new StubSupertonic(),
             piperStore,
             _ => throw new InvalidOperationException("Piper should not be created"),

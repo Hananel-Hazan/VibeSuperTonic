@@ -3,7 +3,7 @@ using VibeSuperTonic.Core.Audio;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Text;
 using VibeSuperTonic.Linux.Audio;
-using VibeSuperTonic.Onnx.Ort;
+using VibeSuperTonic.Onnx.Shared.Supertonic;
 
 // Phase 2 end to end. See LinuxPlay.csproj for what the two modes are for.
 //
@@ -169,7 +169,7 @@ static int Speak(string[] args)
     var chunks = SentenceChunker.ChunkWithOffsets(spoken);
     Console.WriteLine($"chunks      : {chunks.Count}");
 
-    using ISynthesizer synth = new OrtSynthesizer(modelsRoot);
+    using ISynthesizer synth = new SupertonicSynthesizer(modelsRoot);
     var loadWatch = Stopwatch.StartNew();
     int rate = synth.SampleRate;
     loadWatch.Stop();

@@ -475,7 +475,7 @@ public sealed class AppUpdateAndHygieneTests : IDisposable
         cfg.Reload(force: true);
 
         var coordinator = new EngineExecutionCoordinator(
-            cfg, supertonicSwitcher: null, gpuProvider: ExecutionProviders.Cuda,
+            cfg, gpuProvider: ExecutionProviders.Cuda,
             startupGpuUnavailable: null, log: _ => { });
         Assert.True(coordinator.IsGpuHealthy);
 
@@ -486,7 +486,7 @@ public sealed class AppUpdateAndHygieneTests : IDisposable
         Assert.True(coordinator.IsGpuHealthy);
 
         var unhealthyStartup = new EngineExecutionCoordinator(
-            cfg, supertonicSwitcher: null, gpuProvider: ExecutionProviders.Cuda,
+            cfg, gpuProvider: ExecutionProviders.Cuda,
             startupGpuUnavailable: "no GPU", log: _ => { });
         Assert.False(unhealthyStartup.IsGpuHealthy);
     }

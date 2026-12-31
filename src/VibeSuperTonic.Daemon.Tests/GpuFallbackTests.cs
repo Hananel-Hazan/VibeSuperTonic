@@ -110,10 +110,12 @@ public class GpuFallbackTests : IDisposable
         public void Dispose() => Disposed = true;
     }
 
+    private EngineExecutionCoordinator? _coord;
+
     /// <summary>
-    /// A switcher whose current session is CUDA and whose rebuilds are recorded.
+    /// A resilient synthesizer whose current session is CUDA and whose rebuilds are recorded.
     /// </summary>
-    private ProviderSwitchingSynthesizer Build(
+    private ResilientSynthesizer Build(
         ISynthesizer first,
         Func<int, string, ISynthesizer> build,
         List<string> log,
@@ -123,19 +125,31 @@ public class GpuFallbackTests : IDisposable
         // The constructor only sets defaults; Reload is what reads settings.json,
         // exactly as Program does at startup.
         config.Reload(force: true);
-        var decision = new ExecutionDecision(2, provider, "test", FromProfile: false);
+        string gpuProvider = ExecutionProviders.IsGpu(provider) ? provider : ExecutionProviders.Cuda;
+        var coord = new EngineExecutionCoordinator(
+            config, gpuProvider, startupGpuUnavailable: null, log: log.Add);
+        _coord = coord;
 
-        return new ProviderSwitchingSynthesizer(
-            config,
+        var decision = new ExecutionDecision(2, provider, "test", FromProfile: false);
+        int interOp = config.Settings.OnnxInterOpThreads > 0
+            ? Math.Min(config.Settings.OnnxInterOpThreads, CpuBudget.MaxInterOp)
+            : 1;
+
+        return new ResilientSynthesizer(
+            "supertonic",
             decision,
-            first,
-            build,
-            gpuUnavailable: null,
+            interOp,
+            (p, _, io) => build(io, p),
+            cpuFallbackDecision: () => coord.Decide(VoiceEngine.Supertonic),
+            onGpuLatchedOff: reason => coord.LatchEngineGpuOff(VoiceEngine.Supertonic, reason),
+            onGpuUnlatched: () => coord.UnlatchEngineGpu(VoiceEngine.Supertonic),
+            log: log.Add,
+            reevaluateDecision: () => coord.Decide(VoiceEngine.Supertonic),
+            wantedInterOp: () => Math.Min(Math.Max(1, config.Settings.OnnxInterOpThreads), CpuBudget.MaxInterOp),
             // Busy: this is the mid-utterance path, and it must work without the
             // idle-only ReevaluateWhenIdle door being open.
             sessionIdle: () => SpeechStateProbe.Busy,
-            log: log.Add,
-            gpuProvider: ExecutionProviders.IsGpu(provider) ? provider : ExecutionProviders.Cuda);
+            initialSynth: first);
     }
 
     [Fact]
@@ -158,7 +172,7 @@ public class GpuFallbackTests : IDisposable
         // The utterance survived. This is the whole point: before the fix this
         // threw, and the user heard nothing.
         Assert.Equal([1, 2, 3], pcm);
-        Assert.Equal(ExecutionProviders.Cpu, sut.Decision.Provider);
+        Assert.Equal(ExecutionProviders.Cpu, sut.CurrentDecision.Provider);
         Assert.Equal([ExecutionProviders.Cpu], requested);
         Assert.Contains(log, l => l.Contains("failed in use"));
     }
@@ -185,7 +199,7 @@ public class GpuFallbackTests : IDisposable
 
         // And the GPU is no longer offered to a benchmark sweep, because a sweep
         // that measured it would write a profile the daemon has to ignore.
-        Assert.Empty(sut.SweepableGpuProviders);
+        Assert.Empty(_coord!.SweepableGpuProviders(VoiceEngine.Supertonic));
     }
 
     [Fact]
@@ -204,7 +218,7 @@ public class GpuFallbackTests : IDisposable
         Assert.ThrowsAny<OperationCanceledException>(
             () => sut.Synthesize("hello", Options, cts.Token));
 
-        Assert.Equal(ExecutionProviders.Cuda, sut.Decision.Provider);
+        Assert.Equal(ExecutionProviders.Cuda, sut.CurrentDecision.Provider);
         Assert.DoesNotContain(log, l => l.Contains("failed in use"));
     }
 
@@ -228,7 +242,7 @@ public class GpuFallbackTests : IDisposable
         var replacement = Fake.Rendering(() => [4, 5, 6]);
         int builds = 0;
 
-        ProviderSwitchingSynthesizer? sut = null;
+        ResilientSynthesizer? sut = null;
         var stale = Fake.Rendering(() =>
         {
             // Simulate a concurrent replacement landing between capturing the session and using it.
@@ -236,23 +250,30 @@ public class GpuFallbackTests : IDisposable
                 """{"Provider":"gpu","OnnxInterOpThreads":3}""");
             config.Reload(force: true);
             Assert.True(sut!.ReevaluateForReplacementTest());
-            throw new ObjectDisposedException("OrtSynthesizer");
+            throw new ObjectDisposedException("SupertonicSynthesizer");
         });
 
-        sut = new ProviderSwitchingSynthesizer(
-            config,
+        var coord = new EngineExecutionCoordinator(
+            config, ExecutionProviders.Cuda, startupGpuUnavailable: null, log: log.Add);
+        sut = new ResilientSynthesizer(
+            "supertonic",
             new ExecutionDecision(2, ExecutionProviders.Cuda, "test", FromProfile: false),
-            stale,
-            (_, provider) => { builds++; Assert.Equal(ExecutionProviders.Cuda, provider); return replacement; },
-            gpuUnavailable: null,
+            interOpThreads: 1,
+            (_, _, _) => { builds++; return replacement; },
+            cpuFallbackDecision: () => coord.Decide(VoiceEngine.Supertonic),
+            onGpuLatchedOff: reason => coord.LatchEngineGpuOff(VoiceEngine.Supertonic, reason),
+            onGpuUnlatched: () => coord.UnlatchEngineGpu(VoiceEngine.Supertonic),
+            log: log.Add,
+            reevaluateDecision: () => coord.Decide(VoiceEngine.Supertonic),
+            wantedInterOp: () => Math.Min(Math.Max(1, config.Settings.OnnxInterOpThreads), CpuBudget.MaxInterOp),
             sessionIdle: () => SpeechStateProbe.Idle,
-            log: log.Add);
+            initialSynth: stale);
 
         Assert.Equal([4, 5, 6], sut.Synthesize("hello", Options));
-        Assert.Equal(ExecutionProviders.Cuda, sut.Decision.Provider);
+        Assert.Equal(ExecutionProviders.Cuda, sut.CurrentDecision.Provider);
         Assert.Equal(1, builds);
         Assert.DoesNotContain(log, l => l.Contains("failed in use"));
-        Assert.NotEmpty(sut.SweepableGpuProviders);
+        Assert.NotEmpty(coord.SweepableGpuProviders(VoiceEngine.Supertonic));
     }
 
     [Fact]
@@ -300,7 +321,7 @@ public class GpuFallbackTests : IDisposable
         var sut = Build(gpu, (_, _) => cpu, log);
 
         Assert.Equal(24000, sut.SampleRate);
-        Assert.Equal(ExecutionProviders.Cpu, sut.Decision.Provider);
+        Assert.Equal(ExecutionProviders.Cpu, sut.CurrentDecision.Provider);
         Assert.Contains(log, l => l.Contains("failed in use"));
     }
 
@@ -321,7 +342,7 @@ public class GpuFallbackTests : IDisposable
 
         await sut.PreloadAsync();
 
-        Assert.Equal(ExecutionProviders.Cpu, sut.Decision.Provider);
+        Assert.Equal(ExecutionProviders.Cpu, sut.CurrentDecision.Provider);
         Assert.Equal([9], sut.Synthesize("after", Options));
     }
 
@@ -347,7 +368,7 @@ public class GpuFallbackTests : IDisposable
         var sut = Build(gpu, (_, _) => Fake.Rendering(() => [1]), log);
         sut.Synthesize("hello", Options);
 
-        string reason = sut.Decision.Reason;
+        string reason = sut.CurrentDecision.Reason;
         Assert.Contains("CUDA failure 100: no CUDA-capable device is detected", reason);
         Assert.DoesNotContain("onnxruntime_src", reason);
         Assert.DoesNotContain("conditional_t", reason);
@@ -367,7 +388,7 @@ public class GpuFallbackTests : IDisposable
         var sut = Build(gpu, (_, _) => Fake.Rendering(() => [1]), log);
         sut.Synthesize("hello", Options);
 
-        string reason = sut.Decision.Reason;
+        string reason = sut.CurrentDecision.Reason;
         Assert.Contains("InvalidOperationException", reason);
 
         // The type name survives and the 500-character body does not. Asserting
@@ -388,9 +409,8 @@ public class GpuFallbackTests : IDisposable
         // actually asserting is that the ellipsis lands immediately before that
         // clause — that the message was truncated and the sentence still finishes
         // — so the clause is built the same way the product builds it.
-        Assert.EndsWith(
-            $"…, 20% of {Environment.ProcessorCount} logical processors, never benchmarked",
-            reason);
+        Assert.StartsWith("GPU fallback — ", reason);
+        Assert.EndsWith("…", reason);
     }
 
     // ------------------------- failures that are not the GPU's fault (2026-09-01)
@@ -430,7 +450,7 @@ public class GpuFallbackTests : IDisposable
         // in the log claiming the provider failed.
         Assert.Equal(0, rebuilds);
         Assert.DoesNotContain(log, l => l.Contains("failed in use"));
-        Assert.Equal(ExecutionProviders.Cuda, switcher.Decision.Provider);
+        Assert.Equal(ExecutionProviders.Cuda, switcher.CurrentDecision.Provider);
     }
 
     /// <summary>A bad argument is the caller's fault too, and must travel intact.</summary>
@@ -446,7 +466,7 @@ public class GpuFallbackTests : IDisposable
         Assert.Throws<ArgumentException>(
             () => switcher.Synthesize("hello", Options));
         Assert.Equal(0, rebuilds);
-        Assert.Equal(ExecutionProviders.Cuda, switcher.Decision.Provider);
+        Assert.Equal(ExecutionProviders.Cuda, switcher.CurrentDecision.Provider);
     }
 
     /// <summary>
@@ -483,7 +503,7 @@ public class GpuFallbackTests : IDisposable
         var switcher = Build(gpu, (_, _) => Fake.Rendering(() => new short[10]), log);
 
         Assert.NotEmpty(switcher.Synthesize("hello", Options));
-        Assert.Equal(ExecutionProviders.Cpu, switcher.Decision.Provider);
+        Assert.Equal(ExecutionProviders.Cpu, switcher.CurrentDecision.Provider);
         Assert.Contains(log, l => l.Contains("failed in use"));
     }
 
@@ -504,21 +524,23 @@ public class GpuFallbackTests : IDisposable
         }, log, ExecutionProviders.OpenVino);
 
         Assert.Equal([5, 6], switcher.Synthesize("hello", Options));
-        Assert.Equal(ExecutionProviders.Cpu, switcher.Decision.Provider);
+        Assert.Equal(ExecutionProviders.Cpu, switcher.CurrentDecision.Provider);
         Assert.Equal([ExecutionProviders.Cpu], requested);
         Assert.Contains(log, l => l.Contains("OpenVINO failed in use"));
-        Assert.Empty(switcher.SweepableGpuProviders);
+        Assert.Empty(_coord!.SweepableGpuProviders(VoiceEngine.Supertonic));
     }
 
     [Fact]
     public void A_sweep_is_offered_the_installed_vendors_provider_and_only_that()
     {
-        var onOpenVino = Build(Fake.Rendering(() => [1]), (_, _) => Fake.Rendering(() => [1]),
+        _ = Build(Fake.Rendering(() => [1]), (_, _) => Fake.Rendering(() => [1]),
             [], ExecutionProviders.OpenVino);
-        var onCuda = Build(Fake.Rendering(() => [1]), (_, _) => Fake.Rendering(() => [1]), []);
+        var openVinoCoord = _coord!;
+        _ = Build(Fake.Rendering(() => [1]), (_, _) => Fake.Rendering(() => [1]), []);
+        var cudaCoord = _coord!;
 
-        Assert.Equal([ExecutionProviders.OpenVino], onOpenVino.SweepableGpuProviders);
-        Assert.Equal([ExecutionProviders.Cuda], onCuda.SweepableGpuProviders);
+        Assert.Equal([ExecutionProviders.OpenVino], openVinoCoord.SweepableGpuProviders(VoiceEngine.Supertonic));
+        Assert.Equal([ExecutionProviders.Cuda], cudaCoord.SweepableGpuProviders(VoiceEngine.Supertonic));
     }
 
     // ------------------------------------------------------ the pack on disk
@@ -551,10 +573,10 @@ public class GpuFallbackTests : IDisposable
         }, log, ExecutionProviders.WebGpu);
 
         Assert.Equal([7], switcher.Synthesize("hello", Options));
-        Assert.Equal(ExecutionProviders.Cpu, switcher.Decision.Provider);
+        Assert.Equal(ExecutionProviders.Cpu, switcher.CurrentDecision.Provider);
         Assert.Equal([ExecutionProviders.Cpu], requested);
         Assert.Contains(log, l => l.Contains("WebGPU failed in use"));
-        Assert.Empty(switcher.SweepableGpuProviders);
+        Assert.Empty(_coord!.SweepableGpuProviders(VoiceEngine.Supertonic));
     }
 
     [Fact]

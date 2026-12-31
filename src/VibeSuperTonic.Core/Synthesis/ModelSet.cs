@@ -40,39 +40,48 @@ public static class ModelSet
     /// measured against real weights.</para>
     /// </summary>
     public static string Fingerprint(string modelsRoot) =>
-        FingerprintDirectory(Path.Combine(modelsRoot, "onnx"));
+        FingerprintFor(modelsRoot, EngineCapabilities.Supertonic);
 
     /// <summary>
     /// Engine-aware model fingerprint for multi-engine benchmark profiles.
-    /// Supertonic hashes <c>models/onnx/*.onnx</c>; Piper hashes either one voice
-    /// folder (<c>models/piper/&lt;name&gt;/</c>) or all installed Piper voices;
-    /// Kokoro, Phonon, and BlueTTS hash their respective engine folders under
-    /// <paramref name="modelsRoot"/>.
     /// </summary>
     public static string FingerprintFor(string modelsRoot, VoiceEngine engine, string? voiceId = null)
     {
         if (string.IsNullOrWhiteSpace(modelsRoot)) return "none";
+        var desc = EngineCapabilities.ForOrNull(engine);
+        return desc is not null ? FingerprintFor(modelsRoot, desc, voiceId) : "none";
+    }
 
-        string targetDir = engine switch
-        {
-            VoiceEngine.Piper => ResolvePiperDir(modelsRoot, voiceId),
-            VoiceEngine.Kokoro => Path.Combine(modelsRoot, "kokoro"),
-            VoiceEngine.Phonon => Path.Combine(modelsRoot, "phonon"),
-            VoiceEngine.BlueTts => Path.Combine(modelsRoot, "bluetts"),
-            _ => Path.Combine(modelsRoot, "onnx"),
-        };
+    /// <summary>
+    /// Descriptor-driven model fingerprint for multi-engine benchmark profiles.
+    /// Derives the target directory solely from <see cref="EngineDescriptor.OnnxFolderName"/>,
+    /// <see cref="EngineDescriptor.StoreFolderName"/>, and <see cref="EngineDescriptor.StoreLayout"/>.
+    /// </summary>
+    public static string FingerprintFor(string modelsRoot, EngineDescriptor desc, string? voiceId = null)
+    {
+        ArgumentNullException.ThrowIfNull(desc);
+        if (string.IsNullOrWhiteSpace(modelsRoot)) return "none";
+
+        string folder = !string.IsNullOrWhiteSpace(desc.OnnxFolderName)
+            ? desc.OnnxFolderName
+            : desc.StoreFolderName;
+        if (string.IsNullOrWhiteSpace(folder)) return "none";
+
+        string baseDir = Path.Combine(modelsRoot, folder);
+        string targetDir = desc.StoreLayout == VoiceStoreLayout.PerVoiceSubdir
+            ? ResolvePerVoiceDir(baseDir, voiceId)
+            : baseDir;
 
         return FingerprintDirectory(targetDir);
     }
 
-    private static string ResolvePiperDir(string modelsRoot, string? voiceId)
+    private static string ResolvePerVoiceDir(string storeRoot, string? voiceId)
     {
-        string piperRoot = Path.Combine(modelsRoot, "piper");
-        if (string.IsNullOrWhiteSpace(voiceId)) return piperRoot;
+        if (string.IsNullOrWhiteSpace(voiceId)) return storeRoot;
         string name = VoiceId.Parse(voiceId).Bare;
-        if (!StorePath.IsSafeVoiceId(name)) return piperRoot;
-        string? voiceDir = StorePath.Under(piperRoot, name);
-        return voiceDir is not null && Directory.Exists(voiceDir) ? voiceDir : piperRoot;
+        if (!StorePath.IsSafeVoiceId(name)) return storeRoot;
+        string? voiceDir = StorePath.Under(storeRoot, name);
+        return voiceDir is not null && Directory.Exists(voiceDir) ? voiceDir : storeRoot;
     }
 
     private static string FingerprintDirectory(string dir)

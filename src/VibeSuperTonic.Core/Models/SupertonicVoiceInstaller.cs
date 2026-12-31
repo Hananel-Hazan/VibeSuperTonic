@@ -30,7 +30,7 @@ public sealed record SupertonicCatalogVoice(string Id, string Name, ManifestEntr
 ///   last Supertonic style also reclaims the shared <c>models/onnx/</c> directory.</item>
 /// </list>
 /// </summary>
-public sealed class SupertonicVoiceInstaller
+public sealed class SupertonicVoiceInstaller : VoiceInstallerBase
 {
     public const string OnnxFolderName = "onnx";
     public const string StylesFolderName = SupertonicVoiceStore.StylesFolderName;
@@ -49,16 +49,9 @@ public sealed class SupertonicVoiceInstaller
         "vocoder.onnx",
     ];
 
-    private readonly string _modelsRoot;
-    private readonly Func<Manifest, ModelDownloader> _downloaders;
-
     public SupertonicVoiceInstaller(string modelsRoot, Func<Manifest, ModelDownloader>? downloaders = null)
+        : base(modelsRoot, downloaders)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(modelsRoot);
-        _modelsRoot = modelsRoot;
-        // Concurrency 1 preserves onnx/* -> voice_styles/<id>.json order so a style file
-        // is never exposed before its shared ONNX weights are verified on disk.
-        _downloaders = downloaders ?? (m => new ModelDownloader(modelsRoot, m, maxConcurrency: 1));
     }
 
     public string OnnxRoot => Path.Combine(_modelsRoot, OnnxFolderName);
@@ -175,29 +168,9 @@ public sealed class SupertonicVoiceInstaller
     /// <summary>Ordered installed Supertonic style IDs (empty when shared ONNX weights are incomplete).</summary>
     public IReadOnlyList<string> Installed()
     {
-        try
-        {
-            if (!IsModelInstalled() || !Directory.Exists(StylesRoot))
-                return Array.Empty<string>();
-
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var ids = new List<string>();
-            foreach (string file in Directory.EnumerateFiles(StylesRoot, "*.json", SearchOption.TopDirectoryOnly))
-            {
-                string id = Path.GetFileNameWithoutExtension(file);
-                if (!string.IsNullOrEmpty(id)
-                    && StorePath.IsSafeVoiceId(id)
-                    && id.Length == id.Trim().Length
-                    && seen.Add(id))
-                {
-                    ids.Add(id);
-                }
-            }
-
-            ids.Sort(StringComparer.Ordinal);
-            return ids;
-        }
-        catch { return Array.Empty<string>(); }
+        if (!IsModelInstalled())
+            return Array.Empty<string>();
+        return ScanVoiceIds(StylesRoot, "*.json");
     }
 
     /// <summary>Bytes occupied on disk by <paramref name="styleId"/>'s style JSON (0 if absent or unsafe).</summary>
@@ -389,20 +362,10 @@ public sealed class SupertonicVoiceInstaller
         bool voiceExistedBefore = File.Exists(voicePath);
         bool modelExistedBefore = IsModelInstalled();
 
-        bool ok;
-        try
+        if (!await RunDownloadWithPruneAsync(
+                manifest, log, bytes, ct,
+                () => PruneAsync(voicePath, manifest, voiceExistedBefore, modelExistedBefore, CancellationToken.None)))
         {
-            ok = await _downloaders(manifest).EnsureAllAsync(log, bytes, ct);
-        }
-        catch (OperationCanceledException)
-        {
-            await PruneAsync(voicePath, manifest, voiceExistedBefore, modelExistedBefore, CancellationToken.None);
-            throw;
-        }
-
-        if (!ok)
-        {
-            await PruneAsync(voicePath, manifest, voiceExistedBefore, modelExistedBefore, CancellationToken.None);
             return new VoiceInstallResult(false, voice.Id,
                 $"{voice.Id} did not install — no source produced a verified file", StylesRoot);
         }
@@ -449,16 +412,13 @@ public sealed class SupertonicVoiceInstaller
             return new VoiceInstallResult(false, canonicalId, $"could not remove {canonicalId}: {ex.Message}", stylePath);
         }
 
-        if (!HasAnyStyleFilesRemaining())
+        if (!HasAnyVoiceFiles(StylesRoot, "*.json"))
         {
-            freed += TryDeleteOnnxDir();
+            freed += TryDeleteDirectoryIfUnder(OnnxRoot, OnnxRoot);
             TryDeleteEmptyDir(StylesRoot);
         }
 
-        string freedLabel = freed >= 1024 * 1024
-            ? $"{freed / (1024 * 1024)} MB"
-            : $"{Math.Max(1, freed / 1024)} KB";
-        return new VoiceInstallResult(true, canonicalId, $"{canonicalId} removed — {freedLabel} freed", stylePath);
+        return new VoiceInstallResult(true, canonicalId, $"{canonicalId} removed — {FormatFreedBytes(freed)} freed", stylePath);
     }
 
     public static string DisplayNameFor(string styleId)
@@ -469,26 +429,6 @@ public sealed class SupertonicVoiceInstaller
             if (styleId[0] is 'F' or 'f') return $"{styleId} (Female)";
         }
         return styleId;
-    }
-
-    private bool HasAnyStyleFilesRemaining()
-    {
-        try
-        {
-            if (!Directory.Exists(StylesRoot)) return false;
-            foreach (string file in Directory.EnumerateFiles(StylesRoot, "*.json", SearchOption.TopDirectoryOnly))
-            {
-                string stem = Path.GetFileNameWithoutExtension(file);
-                if (!string.IsNullOrEmpty(stem)
-                    && StorePath.IsSafeVoiceId(stem)
-                    && stem.Length == stem.Trim().Length)
-                {
-                    return true;
-                }
-            }
-            return false;
-        }
-        catch { return true; }
     }
 
     private async Task PruneAsync(
@@ -537,7 +477,7 @@ public sealed class SupertonicVoiceInstaller
             // On a clean store where no working Supertonic model existed before and no style
             // remains, reclaim any verified shared ONNX files downloaded by this failed/cancelled
             // attempt (preserving *.part files for Range resume) so ~398 MB is never stranded.
-            if (!modelExistedBefore && !HasAnyStyleFilesRemaining())
+            if (!modelExistedBefore && !HasAnyVoiceFiles(StylesRoot, "*.json"))
             {
                 foreach (var entry in manifest.Files)
                 {
@@ -565,32 +505,6 @@ public sealed class SupertonicVoiceInstaller
         string stylesPrefix = Path.GetFullPath(StylesRoot).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
         return fullPath.StartsWith(onnxPrefix, StorePath.PathComparison)
                || fullPath.StartsWith(stylesPrefix, StorePath.PathComparison);
-    }
-
-    private long TryDeleteOnnxDir()
-    {
-        try
-        {
-            string? safeOnnx = StorePath.Under(_modelsRoot, OnnxFolderName);
-            if (safeOnnx is null || !Directory.Exists(safeOnnx)) return 0;
-
-            long len = new DirectoryInfo(safeOnnx)
-                .EnumerateFiles("*", SearchOption.AllDirectories)
-                .Sum(f => f.Length);
-            Directory.Delete(safeOnnx, recursive: true);
-            return len;
-        }
-        catch { return 0; }
-    }
-
-    private static void TryDeleteEmptyDir(string dir)
-    {
-        try
-        {
-            if (Directory.Exists(dir) && !Directory.EnumerateFileSystemEntries(dir).Any())
-                Directory.Delete(dir);
-        }
-        catch { }
     }
 
     private static bool TryParseEntry(

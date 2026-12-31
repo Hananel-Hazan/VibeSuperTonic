@@ -36,6 +36,7 @@
       section in docs/LINUX-PORT-PLAN.md.
     -->
     <ProjectReference Include="..\VibeSuperTonic.Core\VibeSuperTonic.Core.csproj" />
+    <ProjectReference Include="..\VibeSuperTonic.Windows.Common\VibeSuperTonic.Windows.Common.csproj" />
   </ItemGroup>
 
 </Project>

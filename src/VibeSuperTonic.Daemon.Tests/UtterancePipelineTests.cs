@@ -208,19 +208,30 @@ public sealed class UtterancePipelineTests : IDisposable
 
     // ------------------------------------------------------------------ #114
 
-    private (ProviderSwitchingSynthesizer Switch, List<(int Threads, string Provider)> Builds) BuildSwitch(
-        HostConfig config, Func<SpeechStateProbe> sessionIdle)
+    private (EngineRegistry Registry, EngineExecutionCoordinator Coord, List<(int Threads, string Provider)> Builds) BuildRegistryForSwitchTest(
+        HostConfig config, Func<SpeechStateProbe> sessionIdle, Func<ISynthesizer> innerFactory)
     {
         var builds = new List<(int, string)>();
-        var machine = MachineFacts.Current(Models, config.Settings.TotalStep, "M1", config.Settings.Language);
-        var initial = ExecutionDecision.Decide(
-            null, machine, config.Settings.MaxCpuPercent, Environment.ProcessorCount,
-            ProviderPreference.Auto, "no gpu in tests", machine.PowerState, config.Settings.GpuOnBattery);
-        var sw = new ProviderSwitchingSynthesizer(
-            config, initial, new BlockingSynth(),
-            (threads, provider) => { builds.Add((threads, provider)); return new BlockingSynth(); },
-            "no gpu in tests", sessionIdle, _ => { });
-        return (sw, builds);
+        var coord = new EngineExecutionCoordinator(
+            config, gpuProvider: "", startupGpuUnavailable: "no gpu in tests", log: _ => { });
+        bool initialConsumed = false;
+        var sup = new SupertonicEngineProvider(
+            () => coord.BuildWithFallback(
+                VoiceEngine.Supertonic,
+                null,
+                (provider, threads, io) =>
+                {
+                    if (!initialConsumed) initialConsumed = true;
+                    else builds.Add((io, provider));
+                    return innerFactory();
+                },
+                sessionIdle),
+            modelsRoot: Models,
+            resolveExecution: p => coord.Decide(VoiceEngine.Supertonic, p),
+            resolveInterOp: () => coord.InterOpThreads);
+        var piper = new PiperEngineProvider(config.PiperVoices, _ => new BlockingSynth());
+        var reg = new EngineRegistry(sessionIdle, _ => { }, startIdleTimer: false, providers: [sup, piper]);
+        return (reg, coord, builds);
     }
 
     [Fact]
@@ -229,17 +240,16 @@ public sealed class UtterancePipelineTests : IDisposable
         WriteSettings("""{ "OnnxInterOpThreads": 1 }""");
         var config = LoadedConfig();
         SpeechSession? sessionRef = null;
-        var (switcher, builds) = BuildSwitch(
-            config, () => sessionRef?.State == SpeechState.Idle ? SpeechStateProbe.Idle : SpeechStateProbe.Busy);
-        using var _sw = switcher;
-        using var engines = new EngineRoutingSynthesizer(
-            switcher, config.PiperVoices, _ => new BlockingSynth(),
-            () => sessionRef?.State == SpeechState.Idle ? SpeechStateProbe.Idle : SpeechStateProbe.Busy, _ => { });
+        var (engines, _, builds) = BuildRegistryForSwitchTest(
+            config,
+            () => sessionRef?.State == SpeechState.Idle ? SpeechStateProbe.Idle : SpeechStateProbe.Busy,
+            () => new BlockingSynth());
+        using var _eng = engines;
         using var session = sessionRef = new SpeechSession(engines, new NoDevice(), new SpeechSessionOptions(PrimeMs: 10));
         using var server = new DaemonServer(
             new DaemonOptions(Version: "test"), config, engines, session,
             new StaticSelection("Second sentence. Third sentence."),
-            providerSwitch: switcher, engines: engines);
+            engines: engines);
 
         Assert.True(server.Invoke(new Request { Verb = RequestVerb.Speak, Text = "First sentence. Another one." }).Ok);
         Assert.Empty(builds);
@@ -248,20 +258,20 @@ public sealed class UtterancePipelineTests : IDisposable
         var read = server.Invoke(new Request { Verb = RequestVerb.Read, Text = "First is here. Second is there." });
         Assert.True(read.Ok, read.Error);
         Assert.Single(builds);
-        Assert.Equal(3, switcher.InterOpThreads);
+        Assert.Equal(3, engines.ResolveExecutionFor(VoiceEngine.Supertonic).InterOpThreads);
 
         WriteSettings("""{ "OnnxInterOpThreads": 2 }""", bumpSeconds: 4);
         var seek = server.Invoke(new Request { Verb = RequestVerb.Seek, Offset = 15 });
         Assert.True(seek.Ok, seek.Error);
         Assert.Equal(2, builds.Count);
-        Assert.Equal(2, switcher.InterOpThreads);
+        Assert.Equal(2, engines.ResolveExecutionFor(VoiceEngine.Supertonic).InterOpThreads);
 
         // Seek set CurrentStartOffset = 15 while State == Preparing.
         WriteSettings("""{ "OnnxInterOpThreads": 4 }""", bumpSeconds: 6);
         var rate = server.Invoke(new Request { Verb = RequestVerb.Rate, RateSteps = 1 });
         Assert.True(rate.Ok, rate.Error);
         Assert.Equal(3, builds.Count);
-        Assert.Equal(4, switcher.InterOpThreads);
+        Assert.Equal(4, engines.ResolveExecutionFor(VoiceEngine.Supertonic).InterOpThreads);
 
         session.Stop();
         await session.Completion.WaitAsync(TimeSpan.FromSeconds(5));
@@ -274,26 +284,18 @@ public sealed class UtterancePipelineTests : IDisposable
         WriteSettings("""{ "OnnxInterOpThreads": 1 }""");
         var config = LoadedConfig();
 
-        var builds = new List<(int Threads, string Provider)>();
-        var machine = MachineFacts.Current(Models, config.Settings.TotalStep, "M1", config.Settings.Language);
-        var initial = ExecutionDecision.Decide(
-            null, machine, config.Settings.MaxCpuPercent, Environment.ProcessorCount,
-            ProviderPreference.Auto, "no gpu in tests", machine.PowerState, config.Settings.GpuOnBattery);
-
         SpeechSession? sessionRef = null;
         Func<SpeechStateProbe> idle = () =>
             sessionRef?.State == SpeechState.Idle ? SpeechStateProbe.Idle : SpeechStateProbe.Busy;
 
-        using var switcher = new ProviderSwitchingSynthesizer(
-            config, initial, new ImmediateSamplesSynth(44100),
-            (threads, provider) => { builds.Add((threads, provider)); return new ImmediateSamplesSynth(44100); },
-            "no gpu in tests", idle, _ => { });
-        using var engines = new EngineRoutingSynthesizer(
-            switcher, config.PiperVoices, _ => new ImmediateSamplesSynth(22050), idle, _ => { });
+        var (engines, _, builds) = BuildRegistryForSwitchTest(
+            config, idle, () => new ImmediateSamplesSynth(44100));
+        using var _eng = engines;
+        engines.SelectAtStartup("M1");
         using var session = sessionRef = new SpeechSession(engines, new NoDevice());
         using var server = new DaemonServer(
             new DaemonOptions(Version: "test"), config, engines, session,
-            providerSwitch: switcher, engines: engines);
+            engines: engines);
 
         server.Bind();
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
@@ -317,7 +319,7 @@ public sealed class UtterancePipelineTests : IDisposable
         }
 
         Assert.Single(builds);
-        Assert.Equal(3, switcher.InterOpThreads);
+        Assert.Equal(3, engines.ResolveExecutionFor(VoiceEngine.Supertonic).InterOpThreads);
 
         cts.Cancel();
         try { await serving; } catch (OperationCanceledException) { }
@@ -337,7 +339,7 @@ public sealed class UtterancePipelineTests : IDisposable
         Func<SpeechStateProbe> idle = () =>
             sessionRef?.State == SpeechState.Idle ? SpeechStateProbe.Idle : SpeechStateProbe.Busy;
 
-        using var engines = new EngineRoutingSynthesizer(
+        using var engines = TestRegistryFactory.Create(
             new TaggedEngine(44100, piper: false),
             config.PiperVoices,
             _ => new TaggedEngine(22050, piper: true),
@@ -500,7 +502,7 @@ public sealed class UtterancePipelineTests : IDisposable
         Assert.True(BenchmarkStore.TrySave(LinuxDataPaths.BenchmarkFile(Data), profile, out var err), err);
 
         var synth = new ImmediateSamplesSynth(44100);
-        using var engines = new EngineRoutingSynthesizer(
+        using var engines = TestRegistryFactory.Create(
             synth, config.PiperVoices, _ => new ImmediateSamplesSynth(22050), () => SpeechStateProbe.Idle, _ => { });
 
         using (var session1 = new SpeechSession(engines, new NoDevice()))
@@ -539,7 +541,7 @@ public sealed class UtterancePipelineTests : IDisposable
         Func<SpeechStateProbe> idle = () =>
             sessionRef?.State == SpeechState.Idle ? SpeechStateProbe.Idle : SpeechStateProbe.Busy;
 
-        using var engines = new EngineRoutingSynthesizer(
+        using var engines = TestRegistryFactory.Create(
             new ImmediateSamplesSynth(44100),
             config.PiperVoices,
             _ =>
@@ -596,7 +598,7 @@ public sealed class UtterancePipelineTests : IDisposable
             """);
         var config = LoadedConfig();
         var synth = new ImmediateSamplesSynth(44100);
-        using var engines = new EngineRoutingSynthesizer(
+        using var engines = TestRegistryFactory.Create(
             synth, config.PiperVoices, _ => new ImmediateSamplesSynth(22050), () => SpeechStateProbe.Idle, _ => { });
         using var session = new SpeechSession(engines, new NoDevice(), new SpeechSessionOptions(PrimeMs: 10));
         using var server = new DaemonServer(
@@ -666,7 +668,7 @@ public sealed class UtterancePipelineTests : IDisposable
             """);
         var config = LoadedConfig();
         var synth = new ImmediateSamplesSynth(44100);
-        using var engines = new EngineRoutingSynthesizer(
+        using var engines = TestRegistryFactory.Create(
             synth, config.PiperVoices, _ => new ImmediateSamplesSynth(22050), () => SpeechStateProbe.Idle, _ => { });
         using var session = new SpeechSession(engines, new NoDevice(), new SpeechSessionOptions(PrimeMs: 10));
         using var server = new DaemonServer(
@@ -771,7 +773,7 @@ public sealed class UtterancePipelineTests : IDisposable
             """);
         var config = LoadedConfig();
         var synth = new ImmediateSamplesSynth(44100);
-        using var engines = new EngineRoutingSynthesizer(
+        using var engines = TestRegistryFactory.Create(
             synth, config.PiperVoices, _ => new ImmediateSamplesSynth(22050), () => SpeechStateProbe.Idle, _ => { });
         using var session = new SpeechSession(engines, new NoDevice(), new SpeechSessionOptions(PrimeMs: 10));
         using var server = new DaemonServer(
@@ -924,7 +926,7 @@ public sealed class UtterancePipelineTests : IDisposable
             sessionRef?.State == SpeechState.Idle ? SpeechStateProbe.Idle : SpeechStateProbe.Busy;
 
         var supertonic = new MultiEngineTaggedSynth(44100, piper: false, calls, () => lazyRef!.SampleRate);
-        using var engines = new EngineRoutingSynthesizer(
+        using var engines = TestRegistryFactory.Create(
             supertonic,
             config.PiperVoices,
             _ => new MultiEngineTaggedSynth(22050, piper: true, calls, () => lazyRef!.SampleRate),
@@ -1039,7 +1041,7 @@ public sealed class UtterancePipelineTests : IDisposable
         var config = LoadedConfig();
 
         var calls = new ConcurrentQueue<(bool Piper, string VoiceId, string Language, int SinkRate)>();
-        using var engines = new EngineRoutingSynthesizer(
+        using var engines = TestRegistryFactory.Create(
             new MultiEngineTaggedSynth(44100, piper: false, calls, () => 44100),
             config.PiperVoices,
             _ => new MultiEngineTaggedSynth(22050, piper: true, calls, () => 22050),
@@ -1111,7 +1113,7 @@ public sealed class UtterancePipelineTests : IDisposable
             sessionRef?.State == SpeechState.Idle ? SpeechStateProbe.Idle : SpeechStateProbe.Busy;
 
         var calls = new ConcurrentQueue<(bool Piper, string VoiceId, string Language, int SinkRate)>();
-        using var engines = new EngineRoutingSynthesizer(
+        using var engines = TestRegistryFactory.Create(
             new MultiEngineTaggedSynth(44100, piper: false, calls, () => 44100),
             config.PiperVoices,
             _ => new MultiEngineTaggedSynth(22050, piper: true, calls, () => 22050),
@@ -1134,7 +1136,7 @@ public sealed class UtterancePipelineTests : IDisposable
             InstallPiperVoice(piperVoice, 22050);
             config.PiperVoices.Invalidate();
             config.PiperVoices.Config(piperVoice);
-            engines.Voices.Invalidate();
+            engines.InvalidateStores();
 
             using var start = new Barrier(2);
 
@@ -1226,7 +1228,7 @@ public sealed class UtterancePipelineTests : IDisposable
         Func<SpeechStateProbe> idle = () =>
             sessionRef?.State == SpeechState.Idle ? SpeechStateProbe.Idle : SpeechStateProbe.Busy;
 
-        using var engines = new EngineRoutingSynthesizer(
+        using var engines = TestRegistryFactory.Create(
             new MultiEngineTaggedSynth(44100, piper: false, calls, () => lazyRef!.SampleRate),
             config.PiperVoices,
             _ => new MultiEngineTaggedSynth(22050, piper: true, calls, () => lazyRef!.SampleRate),

@@ -56,53 +56,17 @@ public sealed class PiperSharedDependency
 /// One downloadable file of a voice. Deliberately the same five fields
 /// <see cref="ManifestEntry"/> carries, because it becomes one.
 /// </summary>
-public sealed class PiperCatalogFile
+public sealed class PiperCatalogFile : CatalogFile
 {
-    /// <summary>Filename inside the voice's directory — <c>&lt;id&gt;.onnx</c> or <c>&lt;id&gt;.onnx.json</c>.</summary>
-    [JsonPropertyName("name")]    public string Name { get; set; } = "";
-    [JsonPropertyName("url")]     public string Url { get; set; } = "";
-    [JsonPropertyName("mirrors")] public List<string> Mirrors { get; set; } = new();
-    [JsonPropertyName("sha256")]  public string Sha256 { get; set; } = "";
-    [JsonPropertyName("bytes")]   public long Bytes { get; set; }
 }
 
 /// <summary>
 /// A voice's licence, as its own <c>MODEL_CARD</c> stated it.
-///
-/// <para>The second licence axis, and not the engine's (trap 7). This is what the
-/// Voices tab shows <b>before</b> any bytes arrive and what the download is gated
-/// on — the same principle as the OpenRAIL-M screen, a different licence, and a
-/// different one per voice.</para>
 /// </summary>
-/// <param name="Name">The terms as written — "CC0", "CC BY 4.0", a URL for some.</param>
-/// <param name="Class">
-/// The normalised family: <c>public</c>, <c>by</c>, <c>apache</c>, <c>by-sa</c>,
-/// <c>agpl</c>, <c>nc</c>. What a filter and a warning can be written against;
-/// <paramref name="Name"/> is what a person reads.
-/// </param>
-/// <param name="Url">Where the dataset and its terms live.</param>
-public sealed record PiperLicence(
-    [property: JsonPropertyName("name")]  string Name,
-    [property: JsonPropertyName("class")] string Class,
-    [property: JsonPropertyName("url")]   string Url)
+public sealed record PiperLicence : CatalogLicence
 {
-    /// <summary>
-    /// True when the terms restrict the user commercially. The one class that
-    /// needs saying out loud at the moment of choosing, because unlike every
-    /// other difference here it constrains what the person may do with the audio
-    /// rather than what we may do with the model.
-    /// </summary>
-    [JsonIgnore]
-    public bool IsNonCommercial =>
-        string.Equals(Class, "nc", StringComparison.OrdinalIgnoreCase);
-
-    /// <summary>True when reuse requires crediting the dataset.</summary>
-    [JsonIgnore]
-    public bool RequiresAttribution =>
-        string.Equals(Class, "by", StringComparison.OrdinalIgnoreCase)
-        || string.Equals(Class, "by-sa", StringComparison.OrdinalIgnoreCase)
-        || string.Equals(Class, "apache", StringComparison.OrdinalIgnoreCase)
-        || string.Equals(Class, "nc", StringComparison.OrdinalIgnoreCase);
+    public PiperLicence() { }
+    public PiperLicence(string name, string @class, string url) : base(name, @class, url) { }
 }
 
 /// <summary>The language a voice speaks. A Piper voice is exactly one.</summary>
@@ -124,7 +88,7 @@ public sealed record PiperCatalogLanguage(
 }
 
 /// <summary>One voice at one quality tier — the unit that is installed and removed.</summary>
-public sealed class PiperCatalogVoice
+public sealed class PiperCatalogVoice : ICatalogVoice
 {
     [JsonPropertyName("id")]           public string Id { get; set; } = "";
 
@@ -232,51 +196,19 @@ public sealed class PiperCatalogVoice
 /// implementation. This type turns a catalog entry into the
 /// <see cref="Manifest"/> that downloader already understands.</para>
 /// </summary>
-public sealed class PiperCatalog
+public sealed class PiperCatalog : CatalogBase<PiperCatalogVoice>
 {
     public const string FileName = "piper-voices.json";
 
-    [JsonPropertyName("version")]            public string Version { get; set; } = "1";
     [JsonPropertyName("source")]             public PiperCatalogSource? Source { get; set; }
     [JsonPropertyName("sharedDependencies")] public Dictionary<string, PiperSharedDependency> SharedDependencies { get; set; } = new(StringComparer.OrdinalIgnoreCase);
-    [JsonPropertyName("voices")]             public List<PiperCatalogVoice> Voices { get; set; } = new();
 
-    public static PiperCatalog? TryLoad(string baseDir)
-    {
-        if (string.IsNullOrWhiteSpace(baseDir)) return null;
-        string path = System.IO.Path.Combine(baseDir, FileName);
-        if (!File.Exists(path)) return null;
-        try
-        {
-            using var fs = File.OpenRead(path);
-            var loaded = JsonSerializer.Deserialize(fs, PiperCatalogJsonContext.Default.PiperCatalog);
-            return loaded is null ? null : Sanitised(loaded);
-        }
-        catch { return null; }
-    }
+    public static PiperCatalog? TryLoad(string baseDir) =>
+        TryLoadCore(baseDir, FileName, PiperCatalogJsonContext.Default.PiperCatalog, Sanitised);
 
     /// <summary>Parse from a string. Same contract; used by tests and by the daemon's reply path.</summary>
-    public static PiperCatalog? TryParse(string json)
-    {
-        if (string.IsNullOrWhiteSpace(json)) return null;
-        try
-        {
-            var loaded = JsonSerializer.Deserialize(json, PiperCatalogJsonContext.Default.PiperCatalog);
-            return loaded is null ? null : Sanitised(loaded);
-        }
-        catch { return null; }
-    }
-
-    /// <summary>
-    /// Drop entries that cannot be acted on, rather than carrying them to the UI
-    /// to fail there. A voice with no id, no files, an unsafe file name, or a
-    /// file with no source is not a thing that can be downloaded, and a
-    /// hand-edited catalog is the likely author of all four.
-    /// </summary>
-    private static bool IsHttpOrHttpsUrl(string? url) =>
-        Uri.TryCreate(url, UriKind.Absolute, out var uri)
-        && (string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase));
+    public static PiperCatalog? TryParse(string json) =>
+        TryParseCore(json, PiperCatalogJsonContext.Default.PiperCatalog, Sanitised);
 
     private static PiperCatalog Sanitised(PiperCatalog c)
     {
@@ -291,7 +223,7 @@ public sealed class PiperCatalog
                 if (!dep.Files.All(f => f is not null && StorePath.IsSafeFileName(f.Name) && IsHttpOrHttpsUrl(f.Url)))
                     continue;
                 foreach (var f in dep.Files)
-                    f.Mirrors = f.Mirrors?.Where(IsHttpOrHttpsUrl).ToList() ?? [];
+                    f.Mirrors = SanitizeMirrors(f.Mirrors);
                 if (string.IsNullOrWhiteSpace(dep.Id)) dep.Id = key;
                 cleanDeps[key] = dep;
             }
@@ -309,16 +241,10 @@ public sealed class PiperCatalog
         foreach (var v in c.Voices)
         {
             foreach (var f in v.Files)
-                f.Mirrors = f.Mirrors?.Where(IsHttpOrHttpsUrl).ToList() ?? [];
+                f.Mirrors = SanitizeMirrors(f.Mirrors);
         }
         return c;
     }
-
-    /// <summary>The entry for an id, or null. Case-insensitive: ids come from settings files people type into.</summary>
-    public PiperCatalogVoice? Find(string? id) =>
-        string.IsNullOrWhiteSpace(id)
-            ? null
-            : Voices.FirstOrDefault(v => string.Equals(v.Id, id.Trim(), StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
     /// Every tier of one voice name in one language, best first. What the Voices
@@ -351,23 +277,6 @@ public sealed class PiperCatalog
             .ToArray();
 
     /// <summary>
-    /// One voice as a <see cref="Manifest"/> rooted at the models directory —
-    /// the whole bridge to <see cref="ModelDownloader"/>, and the reason there is
-    /// no second downloader in this codebase.
-    ///
-    /// <para><b>The <c>.onnx</c> is first and that is not cosmetic.</b> The
-    /// store's rule is "both files or neither": a directory holding weights with
-    /// no config is a half-finished download and is not a voice, which is what
-    /// stops an interrupted fetch from shadowing a Supertonic voice of the same
-    /// name. Downloading the weights first means an interruption always leaves
-    /// the store in that safe state rather than briefly in the other one.</para>
-    /// </summary>
-    /// <param name="voice">The entry to install.</param>
-    /// <param name="storeFolder">
-    /// The models-root-relative folder holding voices — <c>piper</c>. Passed
-    /// rather than assumed so Core need not know the store's layout.
-    /// </param>
-    /// <summary>
     /// Total bytes to download for <paramref name="voice"/>, including any
     /// required shared dependencies that are not already present under
     /// <paramref name="modelsRoot"/>.
@@ -381,17 +290,7 @@ public sealed class PiperCatalog
         foreach (string depId in voice.SharedDependencies)
         {
             if (!SharedDependencies.TryGetValue(depId, out var dep)) continue;
-            foreach (var f in dep.Files)
-            {
-                if (!string.IsNullOrWhiteSpace(modelsRoot)
-                    && StorePath.Under(modelsRoot, $"{dep.Folder}/{f.Name}") is { } existing
-                    && File.Exists(existing)
-                    && (f.Bytes <= 0 || new FileInfo(existing).Length == f.Bytes))
-                {
-                    continue;
-                }
-                total += f.Bytes;
-            }
+            total += SumMissingFileBytes(dep.Folder, dep.Files, modelsRoot);
         }
         return total;
     }
@@ -494,11 +393,8 @@ public sealed class PiperCatalog
 internal partial class PiperCatalogJsonContext : JsonSerializerContext { }
 
 /// <summary>Where the catalog came from, so a stale one is diagnosable.</summary>
-public sealed class PiperCatalogSource
+public sealed class PiperCatalogSource : CatalogSource
 {
-    [JsonPropertyName("repo")]          public string Repo { get; set; } = "";
-    [JsonPropertyName("revision")]      public string Revision { get; set; } = "";
-    [JsonPropertyName("generated")]     public string Generated { get; set; } = "";
     [JsonPropertyName("policy")]        public string Policy { get; set; } = "";
     [JsonPropertyName("policyClasses")] public List<string> PolicyClasses { get; set; } = new();
 }

@@ -3,8 +3,9 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
-using VibeSuperTonic.Core.Synthesis; // BenchSwitches (linked source)
+using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Launcher.Export; // ExportFormat + MfAudioEncoder (linked sources)
+using VibeSuperTonic.Windows.Common;
 
 namespace VibeSuperTonic.RenderHost;
 
@@ -506,7 +507,7 @@ internal static class Program
     private static void BindVoice(dynamic voice, string voiceId)
     {
         string trimmed = voiceId.Trim();
-        string tokenName = TokenNameFor(trimmed);
+        string tokenName = WindowsSapiVoices.TokenNameFor(trimmed);
         string tokenSuffix = $"\\{tokenName}";
         string legacyTokenName = $"VibeSuperTonic_{trimmed}";
         string legacySuffix = $"\\{legacyTokenName}";
@@ -569,34 +570,6 @@ internal static class Program
         {
             if (tokens is not null) { try { Marshal.FinalReleaseComObject(tokens); } catch { } }
         }
-    }
-
-    private static string TokenNameFor(string voiceId)
-    {
-        int colon = voiceId.IndexOf(':');
-        if (colon > 0 && colon < voiceId.Length - 1)
-        {
-            string prefix = voiceId[..colon].Trim().ToLowerInvariant();
-            string bare = voiceId[(colon + 1)..].Trim();
-            int hash = bare.IndexOf('#');
-            if (hash > 0) bare = bare[..hash];
-            string safeBare = SanitizeTokenSegment(bare);
-            if (prefix is "supertonic" or "st")
-                return $"VibeSuperTonic_{safeBare}";
-            return $"VibeSuperTonic_{prefix}_{safeBare}";
-        }
-        return $"VibeSuperTonic_{SanitizeTokenSegment(voiceId)}";
-    }
-
-    private static string SanitizeTokenSegment(string raw)
-    {
-        var chars = new char[raw.Length];
-        for (int i = 0; i < raw.Length; i++)
-        {
-            char c = raw[i];
-            chars[i] = char.IsLetterOrDigit(c) || c is '_' or '-' or '.' ? c : '_';
-        }
-        return new string(chars);
     }
 
     /// <summary>

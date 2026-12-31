@@ -130,12 +130,12 @@ public class EngineRoutingTests : IDisposable
         Assert.Contains("(default)", selection.Error);
     }
 
-    private EngineRoutingSynthesizer Router(
+    private EngineRegistry Router(
         ISynthesizer supertonic,
         Func<string, ISynthesizer> buildPiper,
         Func<SpeechStateProbe> idle,
         List<string>? log = null)
-        => new(supertonic, new PiperVoiceStore(_models), buildPiper, idle, m => log?.Add(m));
+        => TestRegistryFactory.Create(supertonic, new PiperVoiceStore(_models), buildPiper, idle, m => log?.Add(m));
 
     [Fact]
     public void A_voice_that_is_not_installed_as_piper_stays_on_supertonic()
@@ -149,8 +149,13 @@ public class EngineRoutingTests : IDisposable
 
         var selection = router.Select("M1");
 
-        Assert.False(selection.Changed);
+        Assert.Null(selection.Error);
         Assert.Equal(44100, selection.SampleRate);
+        Assert.Equal("supertonic", router.Engine);
+
+        // Selecting another Supertonic voice while already on Supertonic does not swap engines.
+        var sameEngine = router.Select("M2");
+        Assert.False(sameEngine.Changed);
         Assert.Equal("supertonic", router.Engine);
     }
 
@@ -166,7 +171,7 @@ public class EngineRoutingTests : IDisposable
         Assert.True(selection.Changed);
         Assert.Equal(22050, selection.SampleRate);
         Assert.Equal("piper", router.Engine);
-        Assert.Equal("en_US-lessac-medium", router.PiperVoice);
+        Assert.Equal("en_US-lessac-medium", router.ActiveVoice);
         Assert.Equal(22050, router.SampleRate);
     }
 
@@ -184,6 +189,7 @@ public class EngineRoutingTests : IDisposable
             _ => throw new Xunit.Sdk.XunitException("must not build Piper"),
             () => SpeechStateProbe.Idle);
 
+        Assert.Equal("supertonic", router.Select("M1").Error is null ? router.Engine : "");
         Assert.False(router.Select("en_US-half-medium").Changed);
         Assert.Equal("supertonic", router.Engine);
     }
@@ -196,8 +202,10 @@ public class EngineRoutingTests : IDisposable
         // inside an utterance would play the remainder at the wrong speed as
         // well as putting every boundary permanently wrong.
         InstallVoice("en_US-lessac-medium");
-        var state = SpeechStateProbe.Busy;
+        var state = SpeechStateProbe.Idle;
         using var router = Router(new FakeSynth(44100), _ => new FakeSynth(22050), () => state);
+        Assert.Null(router.Select("M1").Error);
+        state = SpeechStateProbe.Busy;
 
         var busy = router.Select("en_US-lessac-medium");
 
@@ -220,6 +228,7 @@ public class EngineRoutingTests : IDisposable
         using var router = Router(new FakeSynth(44100),
             _ => throw new FileNotFoundException("libespeak-ng.so is missing"),
             () => SpeechStateProbe.Idle, log);
+        Assert.Null(router.Select("M1").Error);
 
         var selection = router.Select("en_US-lessac-medium");
 
@@ -259,25 +268,25 @@ public class EngineRoutingTests : IDisposable
 
         Assert.True(back.Changed);
         Assert.Equal(44100, back.SampleRate);
-        Assert.Null(router.PiperVoice);
+        Assert.Equal(VoiceEngine.Supertonic, router.ActiveEngine);
         Assert.Contains(log, m => m.Contains("piper -> supertonic"));
     }
 
     [Fact]
-    public void Disposing_the_router_does_not_dispose_supertonic()
+    public void Disposing_the_registry_disposes_both_active_piper_and_loaded_supertonic()
     {
-        // It belongs to Program's `using`, and disposing it twice would tear the
-        // default engine down on the ordinary shutdown path.
+        // Supertonic now lives in EngineRegistry._slots (OwnsInstances => true) just like other engines.
         InstallVoice("en_US-lessac-medium");
         var supertonic = new TrackingSynth(44100);
         var piper = new TrackingSynth(22050);
         var router = Router(supertonic, _ => piper, () => SpeechStateProbe.Idle);
 
+        router.Select("M1");
         router.Select("en_US-lessac-medium");
         router.Dispose();
 
         Assert.True(piper.Disposed);
-        Assert.False(supertonic.Disposed);
+        Assert.True(supertonic.Disposed);
     }
 
     // ------------------------------------------------------------------ #134
@@ -307,7 +316,7 @@ public class EngineRoutingTests : IDisposable
                 new DaemonOptions(Version: "test"), config, router, session, engines: router);
 
             Assert.Equal("piper", router.Select(id).Error is null ? router.Engine : "");
-            Assert.Equal(id, router.PiperVoice);
+            Assert.Equal(id, router.ActiveVoice);
 
             var removed = server.Invoke(new VibeSuperTonic.Core.Ipc.Request
             {
@@ -316,8 +325,8 @@ public class EngineRoutingTests : IDisposable
                 Force = true,
             });
             Assert.True(removed.Ok, removed.Error);
-            Assert.Equal("supertonic", router.Engine);
-            Assert.Null(router.PiperVoice);
+            Assert.Null(router.ActiveEngine);
+            Assert.Null(router.ActiveVoice);
             Assert.True(SpinWait.SpinUntil(() => piper.Disposed, TimeSpan.FromSeconds(5)),
                 "removed Piper voice was never unloaded/disposed");
         }
@@ -340,7 +349,7 @@ public class EngineRoutingTests : IDisposable
     }
 
     [Fact]
-    public void Unloading_the_active_piper_voice_disposes_it_switches_to_supertonic_and_allows_fresh_reload()
+    public void Unloading_the_active_piper_voice_disposes_it_clears_active_engine_and_allows_fresh_reload()
     {
         const string id = "en_US-lessac-medium";
         InstallVoice(id);
@@ -356,11 +365,11 @@ public class EngineRoutingTests : IDisposable
 
         Assert.True(router.Select(id).Changed);
         Assert.Equal("piper", router.Engine);
-        Assert.Equal(id, router.PiperVoice);
+        Assert.Equal(id, router.ActiveVoice);
 
-        Assert.True(router.UnloadPiperVoice(id));
-        Assert.Equal("supertonic", router.Engine);
-        Assert.Null(router.PiperVoice);
+        Assert.True(router.UnloadVoice(id));
+        Assert.Null(router.ActiveEngine);
+        Assert.Null(router.ActiveVoice);
         Assert.True(SpinWait.SpinUntil(() => builtSynths[0].Disposed, TimeSpan.FromSeconds(5)));
 
         // Re-selecting builds a fresh instance instead of reusing the unloaded one.
@@ -371,7 +380,7 @@ public class EngineRoutingTests : IDisposable
         // An active render lease defers disposal until the lease is disposed.
         Assert.Null(router.Select(id, out var lease).Error);
         Assert.NotNull(lease);
-        Assert.True(router.UnloadPiperVoice(id));
+        Assert.True(router.UnloadVoice(id));
         Assert.False(builtSynths[1].Disposed);
         lease.Dispose();
         Assert.True(SpinWait.SpinUntil(() => builtSynths[1].Disposed, TimeSpan.FromSeconds(5)));
@@ -387,26 +396,26 @@ public class EngineRoutingTests : IDisposable
     }
 
     [Fact]
-    public void UnloadPiperVoice_accepts_qualified_piper_ids_and_rejects_supertonic_ids()
+    public void UnloadVoice_accepts_qualified_piper_ids_and_rejects_supertonic_ids()
     {
         const string id = "en_US-lessac-medium";
         InstallVoice(id);
         using var router = Router(new UnloadableSynth(), _ => new TrackingSynth(22050), () => SpeechStateProbe.Idle);
 
         Assert.True(router.Select(id).Changed);
-        Assert.True(router.UnloadPiperVoice($"piper:{id}"));
-        Assert.Equal("supertonic", router.Engine);
+        Assert.True(router.UnloadVoice($"piper:{id}"));
+        Assert.Null(router.ActiveEngine);
 
         Assert.True(router.Select(id).Changed);
-        Assert.True(router.UnloadPiperVoice($"  PIPER:{id}  "));
-        Assert.Equal("supertonic", router.Engine);
+        Assert.True(router.UnloadVoice($"  PIPER:{id}  "));
+        Assert.Null(router.ActiveEngine);
 
         Assert.True(router.Select(id).Changed);
-        Assert.False(router.UnloadPiperVoice($"supertonic:{id}"));
-        Assert.False(router.UnloadPiperVoice("supertonic:M1"));
+        Assert.False(router.UnloadVoice($"supertonic:{id}"));
+        Assert.False(router.UnloadVoice("supertonic:M1"));
         Assert.Equal("piper", router.Engine);
 
-        Assert.True(router.UnloadPiperVoice(id));
-        Assert.Equal("supertonic", router.Engine);
+        Assert.True(router.UnloadVoice(id));
+        Assert.Null(router.ActiveEngine);
     }
 }

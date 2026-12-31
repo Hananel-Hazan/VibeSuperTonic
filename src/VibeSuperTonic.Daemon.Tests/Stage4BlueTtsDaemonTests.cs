@@ -274,7 +274,7 @@ public sealed class Stage4BlueTtsDaemonTests : IDisposable
         var config = new HostConfig(Data, Models);
         config.Reload(force: true);
 
-        using var engines = new EngineRegistry(
+        using var engines = TestRegistryFactory.Create(
             new DummySynth(44100),
             config.PiperVoices,
             _ => new DummySynth(22050),
@@ -433,7 +433,7 @@ public sealed class Stage4BlueTtsDaemonTests : IDisposable
         var gate = new object();
         void Rec(string tag, int sr, bool cs) { lock (gate) called.Add((tag, sr, cs)); }
 
-        using var engines = new EngineRegistry(
+        using var engines = TestRegistryFactory.Create(
             new DummySynth(44100),
             config.PiperVoices,
             _ => new TrackingSynth("piper", 22050, Rec),
@@ -603,7 +603,7 @@ public sealed class Stage4BlueTtsDaemonTests : IDisposable
         config.Reload(force: true);
 
         long nowMs = 1_000_000;
-        using var engines = new EngineRegistry(
+        using var engines = TestRegistryFactory.Create(
             new DummySynth(44100),
             config.PiperVoices,
             _ => new DummySynth(22050),
@@ -652,7 +652,7 @@ public sealed class Stage4BlueTtsDaemonTests : IDisposable
 
         var config = new HostConfig(Data, Models);
         config.Reload(force: true);
-        using var engines = new EngineRegistry(
+        using var engines = TestRegistryFactory.Create(
             new DummySynth(44100), config.PiperVoices, _ => new DummySynth(22050),
             () => SpeechStateProbe.Idle, _ => { }, startIdleTimer: false);
         engines.RegisterProvider(new BlueTtsEngineProvider(config.BlueTtsVoices, _ => new DummySynth(44100)));
@@ -935,16 +935,23 @@ public sealed class Stage4BlueTtsDaemonTests : IDisposable
 
         // Supertonic switcher intentionally reports Threads == 2 while auxiliaryCpuThreads returns 4.
         var supertonicDecision = new ExecutionDecision(2, ExecutionProviders.Cpu, "test", FromProfile: false);
-        using var switcher = new ProviderSwitchingSynthesizer(
-            cfg, supertonicDecision, new DummySynth(44100), (_, _) => new DummySynth(44100),
-            gpuUnavailable: "none", () => SpeechStateProbe.Idle, _ => { });
+        using var switcher = new ResilientSynthesizer(
+            "supertonic",
+            supertonicDecision,
+            interOpThreads: 1,
+            (_, _, _) => new DummySynth(44100),
+            cpuFallbackDecision: () => supertonicDecision,
+            onGpuLatchedOff: _ => { },
+            onGpuUnlatched: () => { },
+            log: _ => { },
+            sessionIdle: () => SpeechStateProbe.Idle,
+            initialSynth: new DummySynth(44100));
         using var session = new SpeechSession(switcher, new RecordingSink(44100), new SpeechSessionOptions(PrimeMs: 0));
         using var server = new DaemonServer(
             new DaemonOptions(Version: "test"),
             cfg,
             switcher,
             session,
-            providerSwitch: switcher,
             auxiliaryCpuThreads: () => 4);
 
         int capturedThreads = -1;
@@ -994,5 +1001,165 @@ public sealed class Stage4BlueTtsDaemonTests : IDisposable
             cts.Cancel();
             try { await run; } catch { }
         }
+    }
+
+    // --------------------------------------------------- polyg2p SafeHandle concurrency, fuzz & dispose-race (moved from Core.Tests)
+
+    [Fact]
+    public void Polyg2pLibrary_phonemizes_all_non_Hebrew_languages_when_native_lib_present()
+    {
+        string? libPath = Polyg2pLibrary.ProbeLibraryPath();
+        if (libPath is null) return; // Windows CI or pre-build environment without libpolyg2p.so
+
+        using var poly = new Polyg2pLibrary(libPath, dataDirectory: null);
+        Assert.False(poly.IsDisposed);
+
+        foreach (var (lang, text) in new[]
+        {
+            ("en", "Hello world, this is BlueTTS."),
+            ("es", "Hola mundo, buenos días."),
+            ("es-419", "Hola amigos, buenas tardes."),
+            ("it", "Ciao mondo, come stai?"),
+            ("de", "Hallo Welt, guten Morgen."),
+            ("ru", "Привет мир, добрый день."),
+        })
+        {
+            string ipa = poly.Phonemize(text, lang);
+            Assert.False(string.IsNullOrWhiteSpace(ipa), $"polyg2p returned empty IPA for {lang}");
+        }
+    }
+
+    [Fact]
+    public void Polyg2pLibrary_SafeHandle_survives_16_thread_parallel_stress_deterministically()
+    {
+        string? libPath = Polyg2pLibrary.ProbeLibraryPath();
+        if (libPath is null) return;
+
+        using var poly = new Polyg2pLibrary(libPath, dataDirectory: null);
+        string[] samples =
+        [
+            "The quick brown fox jumps over the lazy dog.",
+            "Please verify version 2.4.1 on March 15, 2026.",
+            "Hola mundo, la reunión empieza a las nueve.",
+            "Guten Morgen! Wie spät ist es heute?",
+            "Ciao mondo, questa è una prova in italiano.",
+            "Привет мир, это тест на русском языке.",
+        ];
+        string[] langs = ["en", "en", "es", "de", "it", "ru"];
+        string[] expected = Enumerable.Range(0, samples.Length)
+            .Select(i => poly.Phonemize(samples[i], langs[i]))
+            .ToArray();
+
+        const int threads = 16;
+        const int iters = 150;
+        var errors = new System.Collections.Concurrent.ConcurrentBag<string>();
+
+        Parallel.For(0, threads, t =>
+        {
+            for (int i = 0; i < iters; i++)
+            {
+                int idx = (t + i) % samples.Length;
+                string got = poly.Phonemize(samples[idx], langs[idx]);
+                if (!string.Equals(got, expected[idx], StringComparison.Ordinal))
+                {
+                    errors.Add($"thread={t} iter={i} idx={idx}: got='{got}' expected='{expected[idx]}'");
+                    break;
+                }
+            }
+        });
+
+        Assert.Empty(errors);
+    }
+
+    [Fact]
+    public void Polyg2pLibrary_SafeHandle_fuzz_inputs_never_crash_or_leak()
+    {
+        string? libPath = Polyg2pLibrary.ProbeLibraryPath();
+        if (libPath is null) return;
+
+        using var poly = new Polyg2pLibrary(libPath, dataDirectory: null);
+
+        string[] fuzzInputs =
+        [
+            "",
+            "   \t\r\n  ",
+            "hello\0world\0tail",
+            "😀🔥🚀🎉✨",
+            "lone high surrogate \uD800 and low \uDC00 end",
+            "שלום עולם مرحبا بالعالم 你好世界",
+            "((( [[[ {{{ <> \"\" '' ;;; --- ... !!! ???",
+            "<en>nested</en> [laugh] {pause}",
+            new string('a', 100_000),
+            string.Join(" ", Enumerable.Repeat("testing 123!", 500)),
+        ];
+
+        foreach (string input in fuzzInputs)
+        {
+            string res = poly.Phonemize(input, "en");
+            Assert.NotNull(res);
+        }
+
+        // Unknown language code must fail cleanly with ArgumentException (never segfault or leak).
+        Assert.Throws<ArgumentException>(() => poly.Phonemize("Hello world", "zz-unknown"));
+    }
+
+    [Fact]
+    public async Task Polyg2pLibrary_SafeHandle_concurrent_dispose_during_calls_never_crashes_and_rejects_after()
+    {
+        string? libPath = Polyg2pLibrary.ProbeLibraryPath();
+        if (libPath is null) return;
+
+        for (int round = 0; round < 20; round++)
+        {
+            var poly = new Polyg2pLibrary(libPath, dataDirectory: null);
+            using var start = new ManualResetEventSlim(false);
+            var tasks = Enumerable.Range(0, 8).Select(workerIdx => Task.Run(() =>
+            {
+                _ = workerIdx;
+                start.Wait();
+                for (int i = 0; i < 40; i++)
+                {
+                    try
+                    {
+                        string ipa = poly.Phonemize("The quick brown fox jumps over the lazy dog.", "en");
+                        Assert.NotNull(ipa);
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        return;
+                    }
+                }
+            })).ToArray();
+
+            start.Set();
+            Thread.SpinWait(500);
+            poly.Dispose();
+            poly.Dispose(); // double dispose must be idempotent
+
+            await Task.WhenAll(tasks);
+            Assert.True(poly.IsDisposed);
+            Assert.Throws<ObjectDisposedException>(() => poly.Phonemize("after dispose", "en"));
+        }
+    }
+
+    [Fact]
+    public void H5_Polyg2pLibrary_catches_panic_from_corrupt_truncated_data_files_instead_of_aborting()
+    {
+        string? libPath = Polyg2pLibrary.ProbeLibraryPath();
+        if (libPath is null) return;
+
+        string badData = Path.Combine(_root, "corrupt_polyg2p_data");
+        Directory.CreateDirectory(badData);
+        // Craft a magic-matched PGLX header claiming fst_len = 1 MiB in a 24-byte file:
+        // triggers a genuine slice out-of-bounds panic in upstream polyg2p::lexicon::from_backing!
+        byte[] corruptLex = new byte[24];
+        Encoding.ASCII.GetBytes("PGLX").CopyTo(corruptLex, 0);
+        BitConverter.GetBytes(1u).CopyTo(corruptLex, 4);
+        BitConverter.GetBytes(1024UL * 1024UL).CopyTo(corruptLex, 8);
+        File.WriteAllBytes(Path.Combine(badData, "en.lex"), corruptLex);
+
+        using var poly = new Polyg2pLibrary(libPath, badData);
+        // Must throw clean managed exception (from NULL return via catch_unwind), NEVER SIGABRT!
+        Assert.Throws<ArgumentException>(() => poly.Phonemize("hello world", "en"));
     }
 }

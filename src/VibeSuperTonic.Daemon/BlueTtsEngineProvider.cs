@@ -5,12 +5,7 @@ namespace VibeSuperTonic.Daemon;
 
 /// <summary>
 /// <see cref="IEngineProvider"/> adapter for BlueTTS V3 (44.1 kHz, multilingual
-/// EN/HE/ES/IT/DE/RU + inline HE/EN code-switching + Stage 4B local cloned voices).
-///
-/// <para>Maps all built-in and local cloned BlueTTS voices onto one shared resident
-/// slot per precision (<c>"bluetts:int8"</c> default or optional <c>"bluetts:fp32"</c>),
-/// and wires the lazy-loaded <see cref="IBlueTtsHebrewPhonemizer"/> (<c>RenikudPlus</c>)
-/// into <see cref="EngineRegistry"/>'s external-resource LRU and idle-unload hooks.</para>
+/// EN/HE/ES/IT/DE/RU + inline HE/EN code-switching + local cloned voices).
 /// </summary>
 public sealed class BlueTtsEngineProvider : IEngineProvider
 {
@@ -44,8 +39,10 @@ public sealed class BlueTtsEngineProvider : IEngineProvider
 
     public BlueTtsVoiceStore Store => _store;
     public VoiceEngine Engine => VoiceEngine.BlueTts;
-    public string Key => EngineCapabilities.BlueTts.Key;
+    public EngineDescriptor Descriptor => EngineCapabilities.BlueTts;
+    public string Key => Descriptor.Key;
     public bool SupportsStreaming => false;
+    public bool IsInstalled => _store.HasAnyModel && _store.Voices.Count > 0;
 
     public bool OwnsVoice(VoiceId voice) =>
         voice.Engine is VoiceEngine.BlueTts or VoiceEngine.Unspecified
@@ -53,21 +50,110 @@ public sealed class BlueTtsEngineProvider : IEngineProvider
 
     public string SlotKey(VoiceId voice, string? precision)
     {
-        string resolved = _store.ResolveEffectivePrecision(precision)
+        string resolved = ResolveEffectivePrecision(precision)
             ?? BlueTtsAssets.NormalizePrecision(precision);
         return $"{Key}:{resolved}";
     }
 
     public int EstimatedRamMb(VoiceId voice, string? precision)
     {
-        string resolved = _store.ResolveEffectivePrecision(precision)
+        string resolved = ResolveEffectivePrecision(precision)
             ?? BlueTtsAssets.NormalizePrecision(precision);
-        return string.Equals(resolved, BlueTtsAssets.PrecisionFp32, StringComparison.OrdinalIgnoreCase)
-            ? BlueTtsAssets.DefaultEstimatedRamMbFp32
-            : BlueTtsAssets.DefaultEstimatedRamMbInt8;
+        return Descriptor.EstimatedRamMb(resolved);
     }
 
     public int KnownSampleRate(VoiceId voice) => BlueTtsAssets.SampleRate;
+
+    public string? ResolveEffectivePrecision(string? requestedPrecision) =>
+        _store.ResolveEffectivePrecision(requestedPrecision)
+        ?? BlueTtsAssets.NormalizePrecision(requestedPrecision);
+
+    public string? ResolveRepresentativeVoice(string? preferredVoice = null)
+    {
+        if (!string.IsNullOrWhiteSpace(preferredVoice))
+        {
+            string bare = VoiceId.Parse(preferredVoice).Bare;
+            if (_store.HasVoice(bare)) return bare;
+        }
+        return _store.Voices.FirstOrDefault();
+    }
+
+    public SynthesisOptions? BuildSynthesisOptions(
+        string bareVoice, string? language, float speedOrRate, int totalStep,
+        float cfgScale, float silenceSeconds, string? precision) =>
+        new BlueTtsOptions(
+            bareVoice,
+            string.IsNullOrWhiteSpace(language) ? (Descriptor.SupportedLanguages.FirstOrDefault() ?? "he") : language,
+            Math.Max(1, totalStep),
+            speedOrRate,
+            cfgScale > 0f ? cfgScale : BlueTtsAssets.DefaultCfgScale,
+            SilenceSeconds: silenceSeconds);
+
+    public IReadOnlyList<PreloadWarmupStep> BuildStartupWarmupSteps(WarmupContext context)
+    {
+        if (string.IsNullOrWhiteSpace(context.BareVoice)) return [];
+
+        bool hebrewAvailable = _store.HasHebrewPack;
+        string? primary = VoiceSampleText.NormalizePrimary(context.Language);
+        bool wantHe = false;
+        bool wantEn = context.AutoDetectLanguage
+            || !string.Equals(primary, "he", StringComparison.Ordinal)
+            || !hebrewAvailable;
+
+        if (hebrewAvailable)
+        {
+            if (string.Equals(primary, "he", StringComparison.Ordinal))
+            {
+                wantHe = true;
+            }
+            else if (context.AutoDetectLanguage && context.VoiceForLanguage is not null)
+            {
+                string? heTarget = context.VoiceForLanguage("he");
+                if (string.IsNullOrWhiteSpace(heTarget))
+                {
+                    wantHe = true;
+                }
+                else if (VoiceId.TryParse(heTarget, out var heVid)
+                         && (heVid.Engine == VoiceEngine.BlueTts
+                             || (heVid.Engine == VoiceEngine.Unspecified && _store.HasVoice(heVid.Bare))))
+                {
+                    wantHe = true;
+                }
+            }
+        }
+
+        float cfg = context.CfgScale > 0f ? context.CfgScale : BlueTtsAssets.DefaultCfgScale;
+        var steps = new List<PreloadWarmupStep>(2);
+        if (wantEn)
+        {
+            steps.Add(new PreloadWarmupStep(
+                VoiceSampleText.WarmupWordForLanguage("en"),
+                new BlueTtsOptions(
+                    context.BareVoice,
+                    Language: "en",
+                    TotalStep: 1,
+                    Speed: 1.0f,
+                    CfgScale: cfg,
+                    SilenceSeconds: 0f),
+                GpuOnly: true));
+        }
+
+        if (wantHe)
+        {
+            steps.Add(new PreloadWarmupStep(
+                VoiceSampleText.WarmupWordForLanguage("he"),
+                new BlueTtsOptions(
+                    context.BareVoice,
+                    Language: "he",
+                    TotalStep: 1,
+                    Speed: 1.0f,
+                    CfgScale: cfg,
+                    SilenceSeconds: 0f),
+                GpuOnly: true));
+        }
+
+        return steps;
+    }
 
     public bool IsExternalResident() => _renikud?.IsLoaded ?? false;
 
@@ -82,8 +168,6 @@ public sealed class BlueTtsEngineProvider : IEngineProvider
     public bool TryUnloadExternal(Func<bool>? canUnload) =>
         _renikud?.TryUnloadWhenIdle(canUnload) ?? false;
 
-    // Protect RenikudPlus from LRU/idle eviction whenever a BlueTTS voice is actively
-    // pinned and the Hebrew pack is loaded or installed (EN-only users reserve 0 MB).
     public bool UsesExternalResource(VoiceId voice) =>
         _renikud is not null && (_renikud.IsLoaded || _store.HasHebrewPack);
 
@@ -106,9 +190,15 @@ public sealed class BlueTtsEngineProvider : IEngineProvider
         _onStoreInvalidated?.Invoke();
     }
 
+    public void OnPostInstall(string voiceId, Action<string>? progress = null, Func<bool, IDisposable?>? pinExternal = null) =>
+        InvalidateStore();
+
+    public void OnAfterRemove(string voiceId, ISynthesizer? residentSlotSynth) =>
+        InvalidateStore();
+
     public ExecutionDecision? ResolveExecution(string? precision)
     {
-        string resolved = _store.ResolveEffectivePrecision(precision)
+        string resolved = ResolveEffectivePrecision(precision)
             ?? BlueTtsAssets.NormalizePrecision(precision);
         return _resolveExecution?.Invoke(resolved);
     }

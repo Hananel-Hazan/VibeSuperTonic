@@ -2,7 +2,7 @@
 // writes <outDir>/<idx>_r<rep>.wav (16-bit mono)
 using VibeSuperTonic.Core.Audio;
 using VibeSuperTonic.Core.Synthesis;
-using VibeSuperTonic.Onnx.Ort;
+using VibeSuperTonic.Onnx.Shared.Supertonic;
 
 var (root, outDir, voice) = (args[0], args[1], args[2]);
 int steps = int.Parse(args[3]);
@@ -11,7 +11,7 @@ double stretch = double.Parse(args[5], System.Globalization.CultureInfo.Invarian
 int reps = int.Parse(args[6]);
 var texts = File.ReadAllLines(args[7]).Where(l => l.Trim().Length > 0).ToArray();
 Directory.CreateDirectory(outDir);
-using var synth = new OrtSynthesizer(root, ExecutionProviders.Cpu, 4, 1);
+using var synth = new SupertonicSynthesizer(root, ExecutionProviders.Cpu, 4, 1);
 var opts = new SupertonicOptions(voice, "en", steps, speed, 0.3f);
 int sr = synth.SampleRate;
 for (int i = 0; i < texts.Length; i++)

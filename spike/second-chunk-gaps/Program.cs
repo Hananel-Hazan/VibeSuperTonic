@@ -8,7 +8,7 @@ using System.Diagnostics;
 using System.Globalization;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Text;
-using VibeSuperTonic.Onnx.Ort;
+using VibeSuperTonic.Onnx.Shared.Supertonic;
 
 var (root, voice) = (args[0], args[1]);
 int steps = int.Parse(args[2]);
@@ -17,7 +17,7 @@ if (args.Length > 5 && args[4] != "listen") paras = paras.Take(int.Parse(args[5]
 const int Max = 200, Min = 100, Lead = 64;
 string[] caps = ["today", "punct3"];
 
-using var synth = new OrtSynthesizer(root, ExecutionProviders.Cpu, 4, 1);
+using var synth = new SupertonicSynthesizer(root, ExecutionProviders.Cpu, 4, 1);
 var opts = new SupertonicOptions(voice, "en", steps, 1.05f, 0.3f);
 int sr = synth.SampleRate;
 for (int w = 0; w < 3; w++) synth.Synthesize("Warming up the model before anything is timed.", opts);

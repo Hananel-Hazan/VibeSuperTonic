@@ -24,7 +24,6 @@ using System.Diagnostics;
 using System.Text.Json;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Synthesis.Piper;
-using VibeSuperTonic.Onnx.Ort;
 using VibeSuperTonic.Onnx.Shared;
 using VibeSuperTonic.Onnx.Shared.Piper;
 

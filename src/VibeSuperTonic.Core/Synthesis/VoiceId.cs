@@ -83,31 +83,23 @@ public readonly record struct VoiceId(VoiceEngine Engine, string Bare, int? Spea
         ArgumentException.ThrowIfNullOrWhiteSpace(id);
         string s = id.Trim();
 
-        if (s.StartsWith(PiperPrefix, StringComparison.OrdinalIgnoreCase))
-            return Qualified(VoiceEngine.Piper, s[PiperPrefix.Length..], s);
-        if (s.StartsWith(SupertonicPrefix, StringComparison.OrdinalIgnoreCase))
-            return Qualified(VoiceEngine.Supertonic, s[SupertonicPrefix.Length..], s);
-        if (s.StartsWith(KokoroPrefix, StringComparison.OrdinalIgnoreCase))
-            return Qualified(VoiceEngine.Kokoro, s[KokoroPrefix.Length..], s);
-        if (s.StartsWith(PhononPrefix, StringComparison.OrdinalIgnoreCase))
-            return Qualified(VoiceEngine.Phonon, s[PhononPrefix.Length..], s);
-        if (s.StartsWith(BlueTtsPrefix, StringComparison.OrdinalIgnoreCase))
-            return Qualified(VoiceEngine.BlueTts, s[BlueTtsPrefix.Length..], s);
+        int colon = s.IndexOf(':');
+        if (colon > 0)
+        {
+            string prefix = s[..colon];
+            if (EngineCapabilities.TryGet(prefix, out var desc))
+            {
+                string rest = s[(colon + 1)..].Trim();
+                if (rest.Length == 0)
+                    return new VoiceId(VoiceEngine.Unspecified, s);
+
+                var (qBare, qSpeaker) = SplitSpeaker(rest);
+                return new VoiceId(desc.Engine, qBare, qSpeaker);
+            }
+        }
 
         var (bare, speaker) = SplitSpeaker(s);
         return new VoiceId(VoiceEngine.Unspecified, bare, speaker);
-
-        // "piper:" with nothing after it names no voice. Treating it as the bare
-        // id keeps the "never throws on shape" promise, and the lookup that
-        // follows fails with the string the user actually wrote.
-        static VoiceId Qualified(VoiceEngine engine, string rest, string whole)
-        {
-            rest = rest.Trim();
-            if (rest.Length == 0) return new VoiceId(VoiceEngine.Unspecified, whole);
-
-            var (bare, speaker) = SplitSpeaker(rest);
-            return new VoiceId(engine, bare, speaker);
-        }
     }
 
     /// <summary>
@@ -161,28 +153,15 @@ public readonly record struct VoiceId(VoiceEngine Engine, string Bare, int? Spea
     }
 
     /// <summary>
-    /// Whether this id could name a Piper voice at all — true only when it is
-    /// explicitly Piper or left unqualified (legacy bare id). Explicit ids for
-    /// Supertonic, Kokoro, Phonon, and BlueTTS rule out querying the Piper store.
-    /// </summary>
-    public bool MayBePiper => Engine is VoiceEngine.Unspecified or VoiceEngine.Piper;
-
-    /// <summary>
     /// The canonical string: qualified when the engine is known, bare when it is
     /// not. Round-trips through <see cref="Parse"/>.
     /// </summary>
     public override string ToString()
     {
         string tail = Speaker is { } n ? Bare + SpeakerSeparator + n : Bare;
-        return Engine switch
-        {
-            VoiceEngine.Piper => PiperPrefix + tail,
-            VoiceEngine.Supertonic => SupertonicPrefix + tail,
-            VoiceEngine.Kokoro => KokoroPrefix + tail,
-            VoiceEngine.Phonon => PhononPrefix + tail,
-            VoiceEngine.BlueTts => BlueTtsPrefix + tail,
-            _ => tail,
-        };
+        return Engine == VoiceEngine.Unspecified
+            ? tail
+            : EngineCapabilities.KeyFor(Engine) + ":" + tail;
     }
 
     /// <summary>The same voice with a speaker chosen, or with none.</summary>

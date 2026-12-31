@@ -32,50 +32,46 @@ public static class EngineExecutionPolicy
     /// </summary>
     public static bool IsGpuEligible(VoiceEngine engine, string? precision, string gpuProvider)
     {
-        if (!ExecutionProviders.IsGpu(gpuProvider))
-            return false;
+        var desc = EngineCapabilities.ForOrNull(engine);
+        return desc is not null && desc.IsGpuEligible(precision, gpuProvider);
+    }
 
-        string resolvedPrecision = EngineCapabilities.For(engine).ResolvePrecision(precision);
-        return engine switch
-        {
-            VoiceEngine.Supertonic or VoiceEngine.Unspecified => true,
-            VoiceEngine.Piper => true,
-            VoiceEngine.BlueTts => true,
-            VoiceEngine.Kokoro => !string.Equals(
-                resolvedPrecision, EngineCapabilities.PrecisionInt8, StringComparison.OrdinalIgnoreCase),
-            VoiceEngine.Phonon => false,
-            _ => false,
-        };
+    /// <summary>
+    /// Descriptor-driven overload of <see cref="IsGpuEligible(VoiceEngine, string?, string)"/>.
+    /// </summary>
+    public static bool IsGpuEligible(EngineDescriptor descriptor, string? precision, string? provider)
+    {
+        ArgumentNullException.ThrowIfNull(descriptor);
+        return descriptor.IsGpuEligible(precision, provider);
     }
 
     /// <summary>
     /// Resolve the active <see cref="ExecutionDecision"/> (provider, intra-op threads,
-    /// and truthful reason) for <paramref name="engine"/> at <paramref name="precision"/>.
-    ///
-    /// <para>For <see cref="VoiceEngine.Supertonic"/> this delegates straight to
-    /// <see cref="ExecutionDecision.Decide"/> so every existing benchmark/staleness rule
-    /// stays unchanged. For all other engines it chooses an independent thread count
-    /// via <see cref="CpuBudget.NonSupertonicIntraOpThreads"/> and applies GPU eligibility,
-    /// per-engine runtime fallback latches, provider preference, and the battery rule.</para>
+    /// and truthful reason) uniformly for any <see cref="EngineDescriptor"/> without
+    /// cross-engine profile leakage.
     /// </summary>
     public static ExecutionDecision DecideForEngine(
-        VoiceEngine engine,
+        EngineDescriptor descriptor,
         string? precision,
-        BenchmarkProfile? storedSupertonicProfile,
-        BenchmarkMachine? supertonicMachineNow,
+        BenchmarkProfile? engineProfile,
+        BenchmarkMachine? engineMachineNow,
         int maxCpuPercent,
         int processorCount,
-        string preference = ProviderPreference.Auto,
-        string? gpuUnavailable = null,
-        string powerState = PowerStates.Unknown,
-        bool gpuOnBattery = false,
-        string gpuProvider = ExecutionProviders.Cuda,
+        string? preference,
+        string? gpuUnavailable,
+        string powerState,
+        bool gpuOnBattery,
+        string? gpuProvider = null,
         string? engineGpuFallbackReason = null,
-        BenchmarkProfile? engineProfile = null,
-        BenchmarkMachine? engineMachineNow = null)
+        bool threadsSetByHand = false,
+        int explicitThreads = 0)
     {
-        if (!ExecutionProviders.IsGpu(gpuProvider))
-            gpuProvider = ExecutionProviders.Cuda;
+        ArgumentNullException.ThrowIfNull(descriptor);
+
+        int safeProcs = Math.Max(1, processorCount);
+        string resolvedGpuProvider = !string.IsNullOrWhiteSpace(gpuProvider) && ExecutionProviders.IsGpu(gpuProvider)
+            ? gpuProvider
+            : ExecutionProviders.Cuda;
 
         string pref = string.IsNullOrWhiteSpace(preference)
             ? ProviderPreference.Auto
@@ -83,50 +79,24 @@ public static class EngineExecutionPolicy
         if (!ProviderPreference.IsKnown(pref))
             pref = ProviderPreference.Auto;
 
-        if (engine is VoiceEngine.Supertonic or VoiceEngine.Unspecified)
-        {
-            string? effectiveGpuUnavailable = gpuUnavailable
-                ?? (string.IsNullOrWhiteSpace(engineGpuFallbackReason) ? null : engineGpuFallbackReason);
-            if (supertonicMachineNow is not null)
-            {
-                return ExecutionDecision.Decide(
-                    storedSupertonicProfile,
-                    supertonicMachineNow,
-                    maxCpuPercent,
-                    processorCount,
-                    pref,
-                    effectiveGpuUnavailable,
-                    powerState,
-                    gpuOnBattery,
-                    gpuProvider);
-            }
-
-            // Defensive fallback when a caller has no machine fingerprint.
-            var fallbackMachine = new BenchmarkMachine(
-                "", "", Math.Max(1, processorCount), "", 8, "M1", "en", powerState, 0,
-                EngineCapabilities.Supertonic.Key, EngineCapabilities.Supertonic.DefaultPrecision);
-            return ExecutionDecision.Decide(
-                stored: null,
-                fallbackMachine,
-                maxCpuPercent,
-                processorCount,
-                pref,
-                effectiveGpuUnavailable,
-                powerState,
-                gpuOnBattery,
-                gpuProvider);
-        }
-
-        var descriptor = EngineCapabilities.For(engine);
         string resolvedPrecision = descriptor.ResolvePrecision(precision);
-        int threads = CpuBudget.NonSupertonicIntraOpThreads(maxCpuPercent, processorCount);
-        string threadNote = maxCpuPercent == CpuBudget.DefaultMaxCpuPercent
-            ? "default"
-            : $"{maxCpuPercent}% of {Math.Max(1, processorCount)} logical processors";
+        int threads = threadsSetByHand
+            ? (explicitThreads > 0 ? explicitThreads : CpuBudget.Auto)
+            : (descriptor.UsesCpuPercentBaseline
+                ? CpuBudget.IntraOpThreads(maxCpuPercent, safeProcs)
+                : CpuBudget.WorkerIntraOpThreads(maxCpuPercent, safeProcs));
 
-        bool hasEngineProfile = engineProfile is not null
+        string threadNote = threadsSetByHand
+            ? (explicitThreads > 0 ? $"{explicitThreads} manual threads" : "manual auto threads")
+            : (!descriptor.UsesCpuPercentBaseline && maxCpuPercent == CpuBudget.DefaultMaxCpuPercent
+                ? "default"
+                : $"{maxCpuPercent}% of {safeProcs} logical processors");
+
+        bool hasEngineProfile = !threadsSetByHand
+            && engineProfile is not null
             && engineMachineNow is not null
             && engineProfile.StalenessAgainst(engineMachineNow).Count == 0;
+
         string measuredDate = "";
         int? profileCpuThreads = null;
         int? profileGpuThreads = null;
@@ -134,24 +104,35 @@ public static class EngineExecutionPolicy
         {
             string rawDate = engineProfile.MeasuredUtc ?? "";
             measuredDate = rawDate.Length >= 10 ? rawDate[..10] : rawDate;
-            profileCpuThreads = ExecutionDecision.ThreadsFor(engineProfile, ExecutionProviders.Cpu, processorCount);
-            profileGpuThreads = ExecutionDecision.ThreadsFor(engineProfile, gpuProvider, processorCount);
+            profileCpuThreads = ExecutionDecision.ThreadsFor(engineProfile, ExecutionProviders.Cpu, safeProcs);
+            profileGpuThreads = ExecutionDecision.ThreadsFor(engineProfile, resolvedGpuProvider, safeProcs);
         }
 
-        // 1. Engine/precision-level GPU eligibility (Phonon, Kokoro INT8 stay on CPU).
-        if (!IsGpuEligible(engine, resolvedPrecision, gpuProvider))
+        // 1. Engine/precision-level GPU eligibility (e.g. Phonon, Kokoro INT8 stay on CPU).
+        if (!descriptor.IsGpuEligible(resolvedPrecision, resolvedGpuProvider))
         {
+            bool precisionSpecificCpuOnly = descriptor.SupportsPrecisionOverride
+                && descriptor.SupportsGpuFp32
+                && !descriptor.SupportsGpuInt8
+                && string.Equals(resolvedPrecision, EngineCapabilities.PrecisionInt8, StringComparison.OrdinalIgnoreCase);
+            string subject = precisionSpecificCpuOnly
+                ? $"{descriptor.DisplayName} INT8"
+                : descriptor.DisplayName;
+
             if (profileCpuThreads is { } measuredCpuThreads)
             {
-                string measuredNote = engine == VoiceEngine.Kokoro
-                    ? $"Kokoro INT8 runs on CPU (benchmark {measuredDate})"
-                    : $"{descriptor.DisplayName} runs on CPU (benchmark {measuredDate})";
-                return new ExecutionDecision(measuredCpuThreads, ExecutionProviders.Cpu, measuredNote, FromProfile: true);
+                return new ExecutionDecision(
+                    measuredCpuThreads,
+                    ExecutionProviders.Cpu,
+                    $"{subject} runs on CPU (benchmark {measuredDate})",
+                    FromProfile: true);
             }
-            string cpuOnlyReason = engine == VoiceEngine.Kokoro
-                ? $"Kokoro INT8 runs on CPU ({threadNote})"
-                : $"{descriptor.DisplayName} runs on CPU ({threadNote})";
-            return new ExecutionDecision(threads, ExecutionProviders.Cpu, cpuOnlyReason, FromProfile: false);
+
+            return new ExecutionDecision(
+                threads,
+                ExecutionProviders.Cpu,
+                $"{subject} runs on CPU ({threadNote})",
+                FromProfile: false);
         }
 
         // 2. Per-engine runtime GPU failure latch.
@@ -174,6 +155,51 @@ public static class EngineExecutionPolicy
             return new ExecutionDecision(cpuThreads, ExecutionProviders.Cpu, why, FromProfile: profileCpuThreads.HasValue);
         }
 
+        // Determine whether this call actually intends to run on GPU (before GPU-specific vetoes).
+        bool profilePickedGpu = hasEngineProfile
+            && engineProfile is not null
+            && string.Equals(engineProfile.Provider, resolvedGpuProvider, StringComparison.Ordinal);
+        bool profilePickedOtherGpu = hasEngineProfile
+            && engineProfile is not null
+            && ExecutionProviders.IsGpu(engineProfile.Provider)
+            && !string.Equals(engineProfile.Provider, resolvedGpuProvider, StringComparison.Ordinal);
+
+        bool wantsGpu = pref == ProviderPreference.Gpu
+            || (pref == ProviderPreference.Auto && (hasEngineProfile
+                ? (profilePickedGpu || (profilePickedOtherGpu && !descriptor.AutoRequiresBenchmarkForGpu))
+                : !descriptor.AutoRequiresBenchmarkForGpu));
+
+        if (!wantsGpu)
+        {
+            if (hasEngineProfile && engineProfile is not null)
+            {
+                if (string.Equals(engineProfile.Provider, ExecutionProviders.Cpu, StringComparison.Ordinal))
+                {
+                    int cpuThreads = profileCpuThreads ?? engineProfile.Threads;
+                    bool gpuTriedAndLost = engineProfile.Table is { Count: > 0 }
+                        && engineProfile.Table.Any(r => !r.Failed && ExecutionProviders.IsGpu(r.Provider));
+                    string why = gpuTriedAndLost
+                        ? $"benchmark {measuredDate}, GPU measured slower"
+                        : $"benchmark {measuredDate}";
+                    return new ExecutionDecision(cpuThreads, ExecutionProviders.Cpu, why, FromProfile: true);
+                }
+
+                if (profilePickedOtherGpu)
+                {
+                    int cpuThreads = profileCpuThreads ?? threads;
+                    string why = profileCpuThreads.HasValue
+                        ? $"benchmark measured {ExecutionProviders.Display(engineProfile.Provider)} but this machine has the {ExecutionProviders.Display(resolvedGpuProvider)} pack — benchmark again, benchmark {measuredDate}"
+                        : $"benchmark measured {ExecutionProviders.Display(engineProfile.Provider)} but this machine has the {ExecutionProviders.Display(resolvedGpuProvider)} pack — benchmark again, {threadNote}";
+                    return new ExecutionDecision(cpuThreads, ExecutionProviders.Cpu, why, FromProfile: profileCpuThreads.HasValue);
+                }
+            }
+
+            string fallback = engineProfile is null
+                ? $"{threadNote}, never benchmarked"
+                : $"{threadNote}, stored benchmark does not apply";
+            return new ExecutionDecision(threads, ExecutionProviders.Cpu, fallback, FromProfile: false);
+        }
+
         // 4. Machine-level GPU unavailability.
         if (gpuUnavailable is not null)
         {
@@ -187,7 +213,7 @@ public static class EngineExecutionPolicy
         }
 
         // 5. Battery veto (unless GpuOnBattery is enabled).
-        if (powerState == PowerStates.Battery && !gpuOnBattery)
+        if (string.Equals(powerState, PowerStates.Battery, StringComparison.Ordinal) && !gpuOnBattery)
         {
             int cpuThreads = profileCpuThreads ?? threads;
             string why = profileCpuThreads.HasValue
@@ -206,63 +232,18 @@ public static class EngineExecutionPolicy
             string why = profileGpuThreads.HasValue
                 ? $"gpu requested, benchmark {measuredDate}"
                 : "gpu requested";
-            return new ExecutionDecision(gpuThreads, gpuProvider, why, FromProfile: profileGpuThreads.HasValue);
+            return new ExecutionDecision(gpuThreads, resolvedGpuProvider, why, FromProfile: profileGpuThreads.HasValue);
         }
 
-        // 7. Under `auto`, a valid per-engine benchmark governs BOTH provider and threads.
-        if (hasEngineProfile && engineProfile is not null)
+        // 7. Auto + valid GPU benchmark for this engine.
+        if (profilePickedGpu && engineProfile is not null)
         {
-            if (string.Equals(engineProfile.Provider, gpuProvider, StringComparison.Ordinal))
-            {
-                int gpuThreads = profileGpuThreads ?? engineProfile.Threads;
-                return new ExecutionDecision(gpuThreads, gpuProvider, $"benchmark {measuredDate}", FromProfile: true);
-            }
-
-            if (string.Equals(engineProfile.Provider, ExecutionProviders.Cpu, StringComparison.Ordinal))
-            {
-                int cpuThreads = profileCpuThreads ?? engineProfile.Threads;
-                bool gpuTriedAndLost = engineProfile.Table is { Count: > 0 }
-                    && engineProfile.Table.Any(r => !r.Failed && ExecutionProviders.IsGpu(r.Provider));
-                string why = gpuTriedAndLost
-                    ? $"benchmark {measuredDate}, GPU measured slower"
-                    : $"benchmark {measuredDate}";
-                return new ExecutionDecision(cpuThreads, ExecutionProviders.Cpu, why, FromProfile: true);
-            }
-            // If engineProfile measured a different GPU provider (e.g. OpenVINO vs CUDA),
-            // fall through to the installed GPU pack honestly without claiming FromProfile.
+            int gpuThreads = profileGpuThreads ?? engineProfile.Threads;
+            return new ExecutionDecision(gpuThreads, resolvedGpuProvider, $"benchmark {measuredDate}", FromProfile: true);
         }
 
-        // 8. Under `auto` with no per-engine benchmark yet, if a valid Supertonic machine
-        //    benchmark specifically measured this GPU provider and found it slower than CPU,
-        //    respect that measurement.
-        bool profileValid = storedSupertonicProfile is not null
-            && supertonicMachineNow is not null
-            && storedSupertonicProfile.StalenessAgainst(supertonicMachineNow).Count == 0;
-
-        if (profileValid && storedSupertonicProfile is not null)
-        {
-            bool gpuMeasuredAndLost =
-                string.Equals(storedSupertonicProfile.Provider, ExecutionProviders.Cpu, StringComparison.Ordinal)
-                && storedSupertonicProfile.Table is { Count: > 0 }
-                && storedSupertonicProfile.Table.Any(r =>
-                    !r.Failed && string.Equals(r.Provider, gpuProvider, StringComparison.Ordinal));
-            if (gpuMeasuredAndLost)
-            {
-                return new ExecutionDecision(
-                    threads,
-                    ExecutionProviders.Cpu,
-                    $"benchmark measured {ExecutionProviders.Display(gpuProvider)} slower ({threadNote})",
-                    FromProfile: false);
-            }
-        }
-
-        // 9. GPU enabled!
-        string gpuReason = profileValid && storedSupertonicProfile is not null
-            && string.Equals(storedSupertonicProfile.Provider, gpuProvider, StringComparison.Ordinal)
-            ? "GPU active (benchmark verified)"
-            : "GPU pack active";
-
-        return new ExecutionDecision(threads, gpuProvider, gpuReason, FromProfile: false);
+        // 8. Auto + unbenchmarked GPU-eligible worker engine.
+        return new ExecutionDecision(threads, resolvedGpuProvider, "GPU pack active", FromProfile: false);
     }
 
     /// <summary>
@@ -288,14 +269,14 @@ public static class EngineExecutionPolicy
                 : $"unknown — {staleReasons[0]}";
         }
 
-        if (activeEngine is VoiceEngine.Supertonic or VoiceEngine.Unspecified)
+        var descriptor = EngineCapabilities.ForOrNull(activeEngine);
+        if (descriptor is null || descriptor.UsesCpuPercentBaseline)
         {
             return threadsSetByHand
                 ? "yes, but it is not in force — ONNX threads is set by hand, which wins by design"
                 : "yes";
         }
 
-        var descriptor = EngineCapabilities.For(activeEngine);
         string resolvedPrecision = descriptor.ResolvePrecision(precision);
         string engineLabel = $"{descriptor.DisplayName} ({resolvedPrecision})";
 

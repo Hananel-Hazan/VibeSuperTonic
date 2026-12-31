@@ -23,19 +23,14 @@ namespace VibeSuperTonic.Core.Models;
 ///                   /voices/&lt;voiceId&gt;.json       (built-in + local cloned voices)
 /// </code>
 /// </summary>
-public sealed class BlueTtsVoiceInstaller
+public sealed class BlueTtsVoiceInstaller : VoiceInstallerBase
 {
     public const string StoreFolderName = BlueTtsAssets.FolderName;
     public const string VoicesSubfolder = BlueTtsAssets.VoicesFolderName;
 
-    private readonly string _modelsRoot;
-    private readonly Func<Manifest, ModelDownloader> _downloaders;
-
     public BlueTtsVoiceInstaller(string modelsRoot, Func<Manifest, ModelDownloader>? downloaders = null)
+        : base(modelsRoot, downloaders)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(modelsRoot);
-        _modelsRoot = modelsRoot;
-        _downloaders = downloaders ?? (m => new ModelDownloader(modelsRoot, m, maxConcurrency: 1));
     }
 
     public string StoreRoot => BlueTtsAssets.DirectoryFor(_modelsRoot);
@@ -61,23 +56,9 @@ public sealed class BlueTtsVoiceInstaller
 
     public IReadOnlyList<string> Installed()
     {
-        try
-        {
-            if (!IsModelInstalled() || !Directory.Exists(VoicesRoot))
-                return Array.Empty<string>();
-
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var ids = new List<string>();
-            foreach (string file in Directory.EnumerateFiles(VoicesRoot, "*.json", SearchOption.TopDirectoryOnly))
-            {
-                string id = Path.GetFileNameWithoutExtension(file);
-                if (StorePath.IsSafeVoiceId(id) && id.Length == id.Trim().Length && seen.Add(id))
-                    ids.Add(id);
-            }
-            ids.Sort(StringComparer.Ordinal);
-            return ids;
-        }
-        catch { return Array.Empty<string>(); }
+        if (!IsModelInstalled())
+            return Array.Empty<string>();
+        return ScanVoiceIds(VoicesRoot, "*.json");
     }
 
     public long BytesOnDisk(string voiceId)
@@ -128,20 +109,10 @@ public sealed class BlueTtsVoiceInstaller
 
         bool voiceExistedBefore = File.Exists(voicePath);
         bool modelExistedBefore = IsModelInstalled();
-        bool ok;
-        try
+        if (!await RunDownloadWithPruneAsync(
+                manifest, log, bytes, ct,
+                () => PruneAsync(voicePath, manifest, resolvedPrecision, voiceExistedBefore, modelExistedBefore, CancellationToken.None)))
         {
-            ok = await _downloaders(manifest).EnsureAllAsync(log, bytes, ct);
-        }
-        catch (OperationCanceledException)
-        {
-            await PruneAsync(voicePath, manifest, resolvedPrecision, voiceExistedBefore, modelExistedBefore, CancellationToken.None);
-            throw;
-        }
-
-        if (!ok)
-        {
-            await PruneAsync(voicePath, manifest, resolvedPrecision, voiceExistedBefore, modelExistedBefore, CancellationToken.None);
             return new VoiceInstallResult(false, voice.Id,
                 $"{voice.Id} did not install — no source produced a verified file", StoreRoot);
         }
@@ -204,20 +175,10 @@ public sealed class BlueTtsVoiceInstaller
         if (!PrepareDirectories(manifest, out string? dirErr))
             return new VoiceInstallResult(false, packId, dirErr!);
 
-        bool ok;
-        try
+        if (!await RunDownloadWithPruneAsync(
+                manifest, log, bytes, ct,
+                () => PrunePackAsync(manifest, CancellationToken.None)))
         {
-            ok = await _downloaders(manifest).EnsureAllAsync(log, bytes, ct);
-        }
-        catch (OperationCanceledException)
-        {
-            await PrunePackAsync(manifest, CancellationToken.None);
-            throw;
-        }
-
-        if (!ok)
-        {
-            await PrunePackAsync(manifest, CancellationToken.None);
             return new VoiceInstallResult(false, packId,
                 $"{displayName} did not install — no source produced a verified file", StoreRoot);
         }
@@ -254,26 +215,12 @@ public sealed class BlueTtsVoiceInstaller
             return new VoiceInstallResult(false, id, $"could not remove {id}: {ex.Message}", voicePath);
         }
 
-        if (!HasAnyVoiceFilesRemaining())
+        if (!HasAnyVoiceFiles(VoicesRoot, "*.json"))
         {
-            try
-            {
-                if (Directory.Exists(StoreRoot))
-                {
-                    long sharedBytes = new DirectoryInfo(StoreRoot)
-                        .EnumerateFiles("*", SearchOption.AllDirectories)
-                        .Sum(f => f.Length);
-                    Directory.Delete(StoreRoot, recursive: true);
-                    freed += sharedBytes;
-                }
-            }
-            catch { /* non-fatal; voice file is already deleted */ }
+            freed += TryDeleteDirectoryIfUnder(StoreRoot, StoreRoot);
         }
 
-        string freedLabel = freed >= 1024 * 1024
-            ? $"{freed / (1024 * 1024)} MB"
-            : $"{Math.Max(1, freed / 1024)} KB";
-        return new VoiceInstallResult(true, id, $"{id} removed — {freedLabel} freed", StoreRoot);
+        return new VoiceInstallResult(true, id, $"{id} removed — {FormatFreedBytes(freed)} freed", StoreRoot);
     }
 
     private bool PrepareDirectories(Manifest manifest, out string? error)
@@ -282,35 +229,13 @@ public sealed class BlueTtsVoiceInstaller
         {
             Directory.CreateDirectory(StoreRoot);
             Directory.CreateDirectory(VoicesRoot);
-            foreach (var entry in manifest.Files)
-            {
-                if (StorePath.Under(_modelsRoot, entry.Path) is not { } targetPath)
-                {
-                    error = $"catalog entry '{entry.Path}' escapes the models directory. Nothing was downloaded.";
-                    return false;
-                }
-                string? parent = Path.GetDirectoryName(targetPath);
-                if (!string.IsNullOrEmpty(parent))
-                    Directory.CreateDirectory(parent);
-            }
-            error = null;
-            return true;
+            return PrepareManifestDirectories(manifest, StoreFolderName, "BlueTTS store", out error);
         }
         catch (Exception ex)
         {
             error = $"cannot prepare BlueTTS store directory: {ex.Message}";
             return false;
         }
-    }
-
-    private bool HasAnyVoiceFilesRemaining()
-    {
-        try
-        {
-            return Directory.Exists(VoicesRoot)
-                   && Directory.EnumerateFiles(VoicesRoot, "*.json", SearchOption.TopDirectoryOnly).Any();
-        }
-        catch { return true; }
     }
 
     private async Task PrunePackAsync(Manifest manifest, CancellationToken ct)
@@ -349,30 +274,8 @@ public sealed class BlueTtsVoiceInstaller
                                  + Path.DirectorySeparatorChar;
             string fullVoicePath = Path.GetFullPath(voicePath);
 
-            bool allSharedVerified = true;
-            bool voiceVerified = false;
-
-            foreach (var entry in manifest.Files)
-            {
-                if (StorePath.Under(_modelsRoot, entry.Path) is not { } full) continue;
-                if (!full.StartsWith(storePrefix, StorePath.PathComparison)) continue;
-
-                bool isVoiceFile = string.Equals(full, fullVoicePath, StorePath.PathComparison);
-                if (!File.Exists(full))
-                {
-                    if (!isVoiceFile) allSharedVerified = false;
-                    continue;
-                }
-
-                if (await ModelDownloader.VerifyAsync(full, entry, ct))
-                {
-                    if (isVoiceFile) voiceVerified = true;
-                    continue;
-                }
-
-                if (!isVoiceFile) allSharedVerified = false;
-                try { File.Delete(full); } catch { }
-            }
+            var (allSharedVerified, voiceVerified) =
+                await VerifyAndDeleteCorruptUnderStoreAsync(manifest, storePrefix, fullVoicePath, ct);
 
             if (voiceVerified && allSharedVerified && BlueTtsAssets.IsCoreInstalled(_modelsRoot, resolvedPrecision))
                 return;
@@ -380,31 +283,13 @@ public sealed class BlueTtsVoiceInstaller
             if (!voiceExistedBefore && File.Exists(fullVoicePath))
                 try { File.Delete(fullVoicePath); } catch { }
 
-            if (!modelExistedBefore && !HasAnyVoiceFilesRemaining())
-            {
-                foreach (var entry in manifest.Files)
-                {
-                    if (StorePath.Under(_modelsRoot, entry.Path) is not { } full) continue;
-                    if (!full.StartsWith(storePrefix, StorePath.PathComparison)) continue;
-                    if (File.Exists(full))
-                        try { File.Delete(full); } catch { }
-                }
-            }
+            if (!modelExistedBefore && !HasAnyVoiceFiles(VoicesRoot, "*.json"))
+                DeleteManifestFilesUnderPrefix(manifest, storePrefix);
 
             TryDeleteEmptyDir(BlueTtsAssets.RenikudDirectoryFor(_modelsRoot));
             TryDeleteEmptyDir(BlueTtsAssets.Polyg2pDataDirectoryFor(_modelsRoot));
             TryDeleteEmptyDir(VoicesRoot);
             TryDeleteEmptyDir(StoreRoot);
-        }
-        catch { }
-    }
-
-    private static void TryDeleteEmptyDir(string dir)
-    {
-        try
-        {
-            if (Directory.Exists(dir) && !Directory.EnumerateFileSystemEntries(dir).Any())
-                Directory.Delete(dir);
         }
         catch { }
     }

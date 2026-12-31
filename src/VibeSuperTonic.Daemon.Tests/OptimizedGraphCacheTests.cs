@@ -1,10 +1,10 @@
 using System.Text;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
-using Supertonic;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Synthesis.Piper;
-using VibeSuperTonic.Onnx.Ort;
+using VibeSuperTonic.Onnx.Shared;
+using VibeSuperTonic.Onnx.Shared.Piper;
 using Xunit;
 
 namespace VibeSuperTonic.Daemon.Tests;
@@ -51,7 +51,7 @@ public class OptimizedGraphCacheTests : IDisposable
         File.WriteAllBytes(model, TinyOnnx.Build("Identity", padding: 0));
         File.SetLastWriteTimeUtc(model, FixedMtime);
 
-        using (var first = OptimizedGraphCache.Load(model, _dir, "m", CpuOptions, out bool hit1))
+        using (var first = OptCacheManager.Load(model, _dir, "m", CpuOptions, out bool hit1))
         {
             Assert.False(hit1);
             Assert.Equal(2f, RunOnce(first, 2f));
@@ -62,7 +62,7 @@ public class OptimizedGraphCacheTests : IDisposable
         File.WriteAllBytes(model, TinyOnnx.Build("Neg", padding: 64));
         File.SetLastWriteTimeUtc(model, FixedMtime);
 
-        using (var second = OptimizedGraphCache.Load(model, _dir, "m", CpuOptions, out bool hit2))
+        using (var second = OptCacheManager.Load(model, _dir, "m", CpuOptions, out bool hit2))
         {
             Assert.False(hit2);
             Assert.Equal(-2f, RunOnce(second, 2f));
@@ -78,7 +78,7 @@ public class OptimizedGraphCacheTests : IDisposable
         string model = Path.Combine(_dir, "m.onnx");
         File.WriteAllBytes(model, TinyOnnx.Build("Identity", padding: 3));
         File.SetLastWriteTimeUtc(model, FixedMtime);
-        using (OptimizedGraphCache.Load(model, _dir, "m", CpuOptions, out _)) { }
+        using (OptCacheManager.Load(model, _dir, "m", CpuOptions, out _)) { }
 
         // "Neg" plus 8 bytes of padding is the same length as "Identity" plus 3.
         byte[] neg = TinyOnnx.Build("Neg", padding: 8);
@@ -86,7 +86,7 @@ public class OptimizedGraphCacheTests : IDisposable
         File.WriteAllBytes(model, neg);
         File.SetLastWriteTimeUtc(model, FixedMtime.AddSeconds(1));
 
-        using var session = OptimizedGraphCache.Load(model, _dir, "m", CpuOptions, out bool hit);
+        using var session = OptCacheManager.Load(model, _dir, "m", CpuOptions, out bool hit);
         Assert.False(hit);
         Assert.Equal(-2f, RunOnce(session, 2f));
     }
@@ -97,8 +97,8 @@ public class OptimizedGraphCacheTests : IDisposable
         string model = Path.Combine(_dir, "m.onnx");
         File.WriteAllBytes(model, TinyOnnx.Build("Neg", padding: 0));
 
-        using (OptimizedGraphCache.Load(model, _dir, "m", CpuOptions, out bool cold)) Assert.False(cold);
-        using var warm = OptimizedGraphCache.Load(model, _dir, "m", CpuOptions, out bool hit);
+        using (OptCacheManager.Load(model, _dir, "m", CpuOptions, out bool cold)) Assert.False(cold);
+        using var warm = OptCacheManager.Load(model, _dir, "m", CpuOptions, out bool hit);
 
         Assert.True(hit);
         Assert.Equal(-2f, RunOnce(warm, 2f));
@@ -116,7 +116,7 @@ public class OptimizedGraphCacheTests : IDisposable
         string model = Path.Combine(_dir, "m.onnx");
         File.WriteAllBytes(model, TinyOnnx.Build("Neg", padding: 0));
 
-        using (OptimizedGraphCache.Load(model, _dir, "m", CpuOptions, out _)) { }
+        using (OptCacheManager.Load(model, _dir, "m", CpuOptions, out _)) { }
 
         Assert.True(File.Exists(foreign));
         Assert.Equal(2, CacheFiles("m").Length);
@@ -130,7 +130,7 @@ public class OptimizedGraphCacheTests : IDisposable
 
         var outputs = Enumerable.Range(0, 8).AsParallel().WithDegreeOfParallelism(8).Select(i =>
         {
-            using var s = OptimizedGraphCache.Load(model, _dir, "m", CpuOptions, out _);
+            using var s = OptCacheManager.Load(model, _dir, "m", CpuOptions, out _);
             return RunOnce(s, 2f);
         }).ToArray();
 
@@ -153,7 +153,7 @@ public class OptimizedGraphCacheTests : IDisposable
             catch (UnauthorizedAccessException) { writable = false; }
             if (writable) return;
 
-            using var session = OptimizedGraphCache.Load(model, _dir, "m", CpuOptions, out bool hit);
+            using var session = OptCacheManager.Load(model, _dir, "m", CpuOptions, out bool hit);
             Assert.False(hit);
             Assert.Equal(-2f, RunOnce(session, 2f));
             Assert.Empty(CacheFiles("m"));
@@ -186,7 +186,7 @@ public class OptimizedGraphCacheTests : IDisposable
 
         string[] saved = Directory.GetFiles(voiceDir, "xx_XX-test-low.optimized-*.onnx");
         Assert.Single(saved);
-        Assert.Equal(OptimizedGraphCache.PathFor(model, voiceDir, "xx_XX-test-low"), saved[0]);
+        Assert.Equal(OptCacheManager.PathFor(model, voiceDir, "xx_XX-test-low"), saved[0]);
         Assert.Empty(Directory.GetFiles(voiceDir, "*.tmp"));
     }
 

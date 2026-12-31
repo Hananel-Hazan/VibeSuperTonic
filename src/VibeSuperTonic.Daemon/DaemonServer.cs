@@ -5,6 +5,7 @@ using System.Threading.Channels;
 using VibeSuperTonic.Core.Audio;
 using VibeSuperTonic.Core.Install;
 using VibeSuperTonic.Core.Ipc;
+using VibeSuperTonic.Core.Models;
 using VibeSuperTonic.Core.Session;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Telemetry;
@@ -73,15 +74,8 @@ public sealed partial class DaemonServer : IDisposable
     private readonly ConcurrentDictionary<Guid, Subscriber> _subscribers = new();
     private volatile bool _modelLoaded;
 
-    private readonly Func<int, string, ISynthesizer>? _synthesizerFor;
-    private readonly ProviderSwitchingSynthesizer? _switch;
-
-    /// <summary>
-    /// Routes each utterance to the engine its voice belongs to, and is null in
-    /// tests that drive one synthesizer directly. When it is null every voice is
-    /// Supertonic's, which is exactly what those tests mean.
-    /// </summary>
     private readonly EngineRegistry? _engines;
+    private readonly Func<VoiceEngine, IReadOnlyList<string>>? _sweepableGpuProviders;
 
     /// <summary>
     /// What the startup check concluded about this install, computed once in
@@ -105,42 +99,24 @@ public sealed partial class DaemonServer : IDisposable
     private readonly DiagnosticsTracker _diagnostics;
     private readonly DateTime _startedUtc = DateTime.UtcNow;
 
-    /// <summary>
-    /// What is in force right now — asked of the switch rather than remembered,
-    /// because it changes between utterances as of Phase 8b. A field holding the
-    /// startup answer would report "CUDA" for the rest of the session to a user
-    /// who unplugged their laptop an hour ago.
-    /// </summary>
     private ExecutionDecision Execution =>
-        _switch?.Decision ?? new ExecutionDecision(CpuBudget.Auto, "cpu", "not recorded", FromProfile: false);
+        _engines?.ResolveExecutionFor(_config.ResolveEngine(EffectiveVoice), _config.PrecisionFor(EffectiveVoice)).Decision
+        ?? new ExecutionDecision(CpuBudget.Auto, "cpu", "not recorded", FromProfile: false);
 
-    /// <summary>
-    /// Resolve the actual <see cref="ExecutionDecision"/> and ONNX inter-op thread count
-    /// for <paramref name="engineKey"/> at <paramref name="precision"/>. Returns null
-    /// when neither the engine registry nor a provider switch tracks execution policy
-    /// (e.g. unit tests driving a bare fake synthesizer).
-    /// </summary>
     private (ExecutionDecision? Decision, int InterOpThreads) ExecutionAndInterOpFor(
         string? engineKey, string? precision)
     {
-        VoiceEngine engine = EngineCapabilities.TryParseEngine(engineKey, out var parsed)
-            ? parsed
-            : VoiceEngine.Supertonic;
+        if (_engines is null || !EngineCapabilities.TryParseEngine(engineKey, out var engine))
+            return (null, 0);
 
-        if (_engines is not null)
+        var (engDecision, engInterOp) = _engines.ResolveExecutionFor(engine, precision);
+        if (engDecision is not null)
         {
-            var (engDecision, engInterOp) = _engines.ResolveExecutionFor(engine, precision);
-            if (engDecision is not null)
-            {
-                int interOp = engInterOp > 0
-                    ? engInterOp
-                    : CpuBudget.InterOpThreads(_config.Settings.OnnxInterOpThreads);
-                return (engDecision, interOp);
-            }
+            int interOp = engInterOp > 0
+                ? engInterOp
+                : CpuBudget.InterOpThreads(_config.Settings.OnnxInterOpThreads);
+            return (engDecision, interOp);
         }
-
-        if (_switch is not null)
-            return (_switch.Decision, _switch.InterOpThreads);
 
         return (null, 0);
     }
@@ -178,35 +154,13 @@ public sealed partial class DaemonServer : IDisposable
 
     /// <summary>The revision last reported through <see cref="UpdatePending"/>, or 0.</summary>
     private int _pendingRevision;
-    /// <param name="sink">
-    /// The deferred audio device, so the speak path can open it and report a
-    /// failure to the caller. Null in tests that drive the session directly.
-    /// </param>
-    /// <param name="synthesizerFor">
-    /// Builds a synthesizer for a given intra-op thread count and provider, for
-    /// <see cref="RequestVerb.Benchmark"/>. Null disables the verb — which is the
-    /// right answer for a test that has no models, and the reason the failure is
-    /// a sentence rather than a NullReferenceException.
-    /// </param>
-    /// <param name="providerSwitch">
-    /// The synthesizer the session speaks through, which owns the provider and
-    /// thread count in force and can change them between utterances. Null in
-    /// tests that drive a fixed synthesizer directly, where "not recorded" is the
-    /// honest answer to <c>config</c>.
-    /// </param>
-    /// <param name="engines">
-    /// Routes each utterance to the engine its voice belongs to. Null in tests
-    /// that drive one synthesizer directly, which is what "every voice is
-    /// Supertonic's" means there.
-    /// </param>
     public DaemonServer(DaemonOptions options, HostConfig config, ISynthesizer synth,
         SpeechSession session, ISelectionSource? selection = null, LazyAudioSink? sink = null,
-        Func<int, string, ISynthesizer>? synthesizerFor = null,
-        ProviderSwitchingSynthesizer? providerSwitch = null,
         EngineRegistry? engines = null,
         VibeSuperTonic.Core.Install.InstallCheck? installCheck = null,
         DiagnosticsTracker? diagnostics = null,
-        Func<int>? auxiliaryCpuThreads = null)
+        Func<int>? auxiliaryCpuThreads = null,
+        Func<VoiceEngine, IReadOnlyList<string>>? sweepableGpuProviders = null)
     {
         _diagnostics = diagnostics ?? new DiagnosticsTracker();
         _options = options;
@@ -215,11 +169,10 @@ public sealed partial class DaemonServer : IDisposable
         _session = session;
         _selection = selection ?? new NullSelectionSource();
         _sink = sink;
-        _synthesizerFor = synthesizerFor;
-        _switch = providerSwitch;
         _engines = engines;
         _installCheck = installCheck;
         _auxiliaryCpuThreads = auxiliaryCpuThreads;
+        _sweepableGpuProviders = sweepableGpuProviders;
 
         _session.Emitted += OnSessionEvent;
     }
@@ -1499,9 +1452,7 @@ public sealed partial class DaemonServer : IDisposable
             maxChunkChars = _config.Settings.MaxChunkChars;
             minChunkChars = _config.Settings.MinChunkChars;
             interChunkSilenceMs = _config.Settings.InterChunkSilenceMs;
-            activeEngine = _engines is not null
-                ? _config.Utterance(NonBlank(_options.VoiceOverride), NonBlank(_options.LanguageOverride)).Engine
-                : EngineCapabilities.Supertonic.Key;
+            activeEngine = _config.Utterance(NonBlank(_options.VoiceOverride), NonBlank(_options.LanguageOverride)).Engine;
             activePrecision = _config.PrecisionFor(effectiveVoice);
             benchmarkVoice = _config.BenchmarkVoiceFor(effectiveVoice);
             benchmarkTotalStep = _config.TotalStepFor(benchmarkVoice);
@@ -1531,8 +1482,8 @@ public sealed partial class DaemonServer : IDisposable
                     .ToList()
                 : configNotes;
 
-        var supertonicExec = Execution;
-        var exec = ExecutionFor(activeEngine, activePrecision) ?? supertonicExec;
+        var fallbackExec = new ExecutionDecision(CpuBudget.Auto, ExecutionProviders.Cpu, "not recorded", FromProfile: false);
+        var exec = ExecutionFor(activeEngine, activePrecision) ?? fallbackExec;
         HostConfig.BenchmarkTarget? activeTarget;
         lock (_configGate)
         {
@@ -1556,15 +1507,6 @@ public sealed partial class DaemonServer : IDisposable
                 precision: activeTarget.Precision);
             storedProfile = BenchmarkStore.SelectFor(rawBenchmark, machineNow);
         }
-        else if (_engines is null)
-        {
-            snapshotExec = supertonicExec;
-            machineNow = MachineFacts.Current(
-                _config.ModelsRoot, benchmarkTotalStep, benchmarkVoice, effectiveLanguage,
-                engine: EngineCapabilities.Supertonic.Key,
-                precision: EngineCapabilities.Supertonic.DefaultPrecision);
-            storedProfile = BenchmarkStore.SelectFor(rawBenchmark, machineNow);
-        }
         else
         {
             snapshotExec = exec;
@@ -1574,14 +1516,14 @@ public sealed partial class DaemonServer : IDisposable
 
         if (storedProfile is null && rawBenchmark is { Machine: not null })
         {
-            string otherEngine = rawBenchmark.Machine.Engine is { Length: > 0 } e
-                ? e
-                : EngineCapabilities.Supertonic.Key;
-            if (!string.Equals(otherEngine, activeEngine, StringComparison.Ordinal))
+            string otherEngine = rawBenchmark.Machine.Engine;
+            if (!string.IsNullOrWhiteSpace(otherEngine)
+                && !string.Equals(otherEngine, activeEngine, StringComparison.Ordinal))
             {
+                string displayName = EngineCapabilities.ForOrNull(activeEngine)?.DisplayName ?? activeEngine;
                 notes = notes.Append(
                     $"the stored benchmark was measured on {otherEngine} and this daemon is speaking through {activeEngine}. " +
-                    $"Run a measurement to tune {EngineCapabilities.For(activeEngine).DisplayName} directly; " +
+                    $"Run a measurement to tune {displayName} directly; " +
                     $"until then it uses {exec.Describe()}.")
                     .ToList();
             }
@@ -1683,7 +1625,7 @@ public sealed partial class DaemonServer : IDisposable
     /// </summary>
     private async Task BenchmarkAsync(StreamWriter writer, Request request, CancellationToken token)
     {
-        if (_synthesizerFor is null && _engines is null)
+        if (_engines is null)
         {
             await WriteAsync(writer, Response.Fail("this daemon was built without a benchmark backend"));
             return;
@@ -1722,23 +1664,16 @@ public sealed partial class DaemonServer : IDisposable
                 return;
             }
 
-            Func<int, string, ISynthesizer>? factory = null;
-            if (_engines is not null && _engines.SupportsBenchmark(target.Engine))
+            if (_engines is null || !_engines.SupportsBenchmark(target.Engine))
             {
-                var parsedTargetVoice = VoiceId.Parse(target.VoiceId);
-                factory = (threads, prov) => _engines.CreateForBenchmark(parsedTargetVoice, target.Precision, threads, prov);
-            }
-            else if (target.Engine == VoiceEngine.Supertonic && _synthesizerFor is not null)
-            {
-                factory = _synthesizerFor;
-            }
-
-            if (factory is null)
-            {
+                string displayName = EngineCapabilities.ForOrNull(target.Engine)?.DisplayName ?? target.Engine.ToString();
                 await WriteAsync(writer, Response.Fail(
-                    $"this daemon was built without a benchmark backend for {EngineCapabilities.For(target.Engine).DisplayName}"));
+                    $"this daemon was built without a benchmark backend for {displayName}"));
                 return;
             }
+            var parsedTargetVoice = VoiceId.Parse(target.VoiceId);
+            Func<int, string, ISynthesizer> factory = (threads, prov) =>
+                _engines.CreateForBenchmark(parsedTargetVoice, target.Precision, threads, prov);
 
             // Speaking is the most obvious form of "this machine is busy", and it
             // is also the one case where the load is ours: the sweep would both
@@ -1774,7 +1709,7 @@ public sealed partial class DaemonServer : IDisposable
                 target.VoiceId, target.Language, Math.Max(load, 0),
                 engine: targetEngineKey,
                 precision: target.Precision);
-            IReadOnlyList<string> eligibleGpuProviders = (_switch?.SweepableGpuProviders ?? [])
+            IReadOnlyList<string> eligibleGpuProviders = (_sweepableGpuProviders?.Invoke(target.Engine) ?? [])
                 .Where(p => EngineExecutionPolicy.IsGpuEligible(target.Engine, target.Precision, p))
                 .ToList();
             var writeLock = new object();
@@ -1805,7 +1740,8 @@ public sealed partial class DaemonServer : IDisposable
                 cancellationToken: token,
                 sampleText: target.SampleText), token);
 
-            notes.Insert(0, $"measured {EngineCapabilities.For(target.Engine).DisplayName} ({target.VoiceId}, {target.Precision}).");
+            string targetDisplayName = EngineCapabilities.ForOrNull(target.Engine)?.DisplayName ?? targetEngineKey;
+            notes.Insert(0, $"measured {targetDisplayName} ({target.VoiceId}, {target.Precision}).");
 
             foreach (var failed in profile.Table.Where(r => r.Failed))
                 notes.Add($"{failed.Label} threads could not be measured: {failed.Error}");
@@ -1822,8 +1758,6 @@ public sealed partial class DaemonServer : IDisposable
             bool rebuilt = false;
             lock (_utteranceGate)
             {
-                if (target.Engine == VoiceEngine.Supertonic)
-                    rebuilt = _switch?.ReevaluateWhenIdle() ?? false;
                 if (_engines?.RetireStaleSlotsWhenIdle() == true)
                     rebuilt = true;
             }
@@ -2568,7 +2502,7 @@ public sealed partial class DaemonServer : IDisposable
         if (CheckModelsReadyLocked(request.Voice, request.Language, out configReloaded) is { } refusal)
             return refusal;
 
-        _switch?.ReevaluateWhenIdle();
+        _engines?.RetireStaleSlotsWhenIdle();
 
         string planSlice = startOffset > 0 && startOffset < text.Length ? text[startOffset..] : text;
         var options = PlanUtterance(planSlice, request.Voice, request.Language,
@@ -2751,19 +2685,13 @@ public sealed partial class DaemonServer : IDisposable
     /// </summary>
     public async Task PreloadActiveIfInstalledAsync(CancellationToken token)
     {
-        bool installed;
-        if (_engines is { ActiveEngine: not VoiceEngine.Supertonic })
-        {
-            installed = true;
-        }
-        else
-        {
-            string onnxDir = Path.Combine(_config.ModelsRoot, "onnx");
-            installed = File.Exists(Path.Combine(onnxDir, "tts.json"))
-                && File.Exists(Path.Combine(onnxDir, "vocoder.onnx"));
-        }
+        VoiceEngine active = _engines?.ActiveEngine ?? _config.ResolveEngine(EffectiveVoice);
+        if (EngineCapabilities.ForOrNull(active) is not { } desc)
+            return;
 
-        if (!installed) return;
+        if (!new StampCachedVoiceStore(_config.ModelsRoot, desc).HasModel)
+            return;
+
         await PreloadAsync(token).ConfigureAwait(false);
     }
 

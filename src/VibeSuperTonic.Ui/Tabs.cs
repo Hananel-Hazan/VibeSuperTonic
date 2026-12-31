@@ -110,7 +110,7 @@ public sealed class StatusTab : UserControl
               + (s.LoadedEngines is { Count: > 0 } loaded ? $" ({string.Join(", ", loaded)})" : "")
             : "";
 
-        string stepsLine = EngineCapabilities.For(s.Engine).SupportsDiffusionSteps
+        string stepsLine = EngineCapabilities.TryGet(s.Engine, out var stepsDesc) && stepsDesc.SupportsDiffusionSteps
             ? $"\nsteps       {c.TotalStep}"
             : "";
 
@@ -146,7 +146,11 @@ public sealed class StatusTab : UserControl
     /// </summary>
     private static string EngineSuffix(StatusPayload s)
     {
-        var desc = EngineCapabilities.For(s.Engine);
+        if (!EngineCapabilities.TryGet(s.Engine, out var desc))
+        {
+            string unknownLabel = string.IsNullOrWhiteSpace(s.Engine) ? "unknown" : s.Engine;
+            return $"   ({unknownLabel})";
+        }
         string prec = !string.IsNullOrWhiteSpace(s.Precision) && desc.SupportsPrecisionOverride
             ? $", {s.Precision}"
             : "";
@@ -200,7 +204,8 @@ public sealed class StatusTab : UserControl
         }
         if (entry?.SampleRate is not { } rate) return "unknown";
 
-        string calibration = EngineCapabilities.For(entry.Engine).SpeedMode == EngineSpeedMode.CalibratedLengthScale
+        string calibration = EngineCapabilities.TryGet(entry.Engine, out var entryCap)
+                             && entryCap.SpeedMode == EngineSpeedMode.CalibratedLengthScale
                              && entry.Calibrated == false
             ? "   (rate curve not yet measured — a requested speed is approximate)"
             : "";

@@ -123,7 +123,7 @@ public sealed class Batch1DaemonFixesTests : IDisposable
         var supertonic = new BlockingSynth();
         supertonic.Release.Set();
         var config = new HostConfig(Data, Models);
-        using var engines = new EngineRoutingSynthesizer(
+        using var engines = TestRegistryFactory.Create(
             supertonic,
             config.PiperVoices,
             _ => new FixedRateSynth(22050),
@@ -157,7 +157,7 @@ public sealed class Batch1DaemonFixesTests : IDisposable
         supertonic.Release.Set();
         var config = new HostConfig(Data, Models);
         config.Reload(force: true);
-        using var engines = new EngineRoutingSynthesizer(
+        using var engines = TestRegistryFactory.Create(
             supertonic,
             config.PiperVoices,
             _ => new FixedRateSynth(22050),
@@ -183,7 +183,7 @@ public sealed class Batch1DaemonFixesTests : IDisposable
         var supertonic = new BlockingSynth();
         supertonic.Release.Set();
         var config = new HostConfig(Data, Models);
-        using var engines = new EngineRoutingSynthesizer(
+        using var engines = TestRegistryFactory.Create(
             supertonic,
             config.PiperVoices,
             _ => new FixedRateSynth(22050),
@@ -291,19 +291,20 @@ public sealed class Batch1DaemonFixesTests : IDisposable
         var config = new HostConfig(Data, Models);
         var supertonic = new BlockingSynth();
         supertonic.Release.Set();
-        using var engines = new EngineRoutingSynthesizer(
+        var (engines, piper) = TestRegistryFactory.CreateWithPiper(
             supertonic,
             config.PiperVoices,
             _ => new VaryingPiperSynth(calEntered, calRelease),
             () => SpeechStateProbe.Idle,
             msg => { lock (calLogs) calLogs.Add(msg); });
+        using var _ = engines;
         using var sink = new LazyAudioSink(44100, r => new CountingSink(r));
         using var session = new SpeechSession(engines, sink, config.SessionOptions);
         using var server = new DaemonServer(new DaemonOptions(), config, engines, session,
             new WaylandSelectionSource(false, _ => new(false, false, false, null, null)), sink,
             engines: engines);
 
-        Assert.True(engines.StartCalibration(voiceId));
+        Assert.True(piper.Calibration.StartCalibration(voiceId));
         Assert.True(calEntered.Wait(TimeSpan.FromSeconds(5)));
 
         var remove = server.Invoke(new Request { Verb = RequestVerb.VoiceRemove, Voice = voiceId, Force = true });

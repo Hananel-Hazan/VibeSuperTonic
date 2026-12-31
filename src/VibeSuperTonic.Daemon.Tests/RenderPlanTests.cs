@@ -249,7 +249,7 @@ public sealed class RenderChunkingTests : IDisposable
 
         const int totalSamples = 24_576; // > 16,384 samples -> must emit >= 3 chunks of <= 8,192 samples
         var synth = new FixedSamplesSynth(44100, totalSamples);
-        using var engines = new EngineRegistry(
+        using var engines = TestRegistryFactory.Create(
             synth, config.PiperVoices, _ => new FixedSamplesSynth(22050, 100),
             () => SpeechStateProbe.Idle, _ => { }, startIdleTimer: false);
         using var session = new SpeechSession(engines, new NullAudioSink(44100), new SpeechSessionOptions(PrimeMs: 0));

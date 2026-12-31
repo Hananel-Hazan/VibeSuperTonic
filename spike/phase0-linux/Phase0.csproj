@@ -31,13 +31,8 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.22.1" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <!-- The real engine SDK file, unmodified and unforked. Measuring a copy would
-         measure the copy. -->
-    <Compile Include="..\..\src\VibeSuperTonic.Engine\Synth\SupertonicSdk.cs" Link="SupertonicSdk.cs" />
+    <ProjectReference Include="..\..\src\VibeSuperTonic.Core\VibeSuperTonic.Core.csproj" />
+    <ProjectReference Include="..\..\src\VibeSuperTonic.Onnx.Ort\VibeSuperTonic.Onnx.Ort.csproj" />
   </ItemGroup>
 
   <ItemGroup>

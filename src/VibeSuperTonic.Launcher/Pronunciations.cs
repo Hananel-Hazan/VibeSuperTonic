@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using VibeSuperTonic.Core.IO;
 using VibeSuperTonic.Core.Text;
 
 namespace VibeSuperTonic.Launcher;
@@ -48,7 +49,7 @@ internal static class PronunciationsRegistry
         var bytes = JsonSerializer.SerializeToUtf8Bytes(c, PronunciationsJsonContext.Default.PronunciationsConfig);
         lock (_writeGate)
         {
-            EngineSettingsRegistry.WriteReplacing(Path, bytes);
+            AtomicFile.WriteAllBytes(Path, bytes);
         }
     }
 }

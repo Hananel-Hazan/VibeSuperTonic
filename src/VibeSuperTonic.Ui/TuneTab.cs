@@ -884,7 +884,9 @@ public sealed class TuneTab : UserControl
         // When zero voices are installed, stay blank instead of synthesizing supertonic:M1.
         _at = _installedVoices.Count == 0
             ? new("", "", "", null)
-            : VoicePicker.Locate(_installedVoices, inForce);
+            : VoicePicker.TryLocate(_installedVoices, inForce, out var located) && located is not null
+                ? located
+                : new("", "", "", null);
         _voiceTouched = false;
 
         _loading = true;
@@ -998,7 +1000,7 @@ public sealed class TuneTab : UserControl
         };
         if (!string.IsNullOrWhiteSpace(engine) && !string.IsNullOrWhiteSpace(voiceKey))
         {
-            string engineLabel = EngineCapabilities.For(engine).DisplayName;
+            string engineLabel = EngineCapabilities.ForOrNull(engine)?.DisplayName ?? engine;
             rows.Add(new(nameof(SettingsScopeKind.Engine), $"All {engineLabel} voices"));
             rows.Add(new(nameof(SettingsScopeKind.Voice), $"Only {ShortVoiceName(voiceKey)}"));
         }
@@ -1387,11 +1389,11 @@ public sealed class TuneTab : UserControl
         if (!string.IsNullOrWhiteSpace(chosenVoice))
         {
             var parsed = VoiceId.Parse(chosenVoice);
-            var desc = EngineCapabilities.For(parsed.Engine);
+            var desc = EngineCapabilities.ForOrNull(parsed.Engine);
 
             // Engines that take language per utterance (Supertonic, BlueTTS) honor the
             // Language field first so testing BlueTTS in English/German speaks that language.
-            if (desc.SupportsPerUtteranceLanguage)
+            if (desc?.SupportsPerUtteranceLanguage == true)
             {
                 string typedLang = _fields["Language"].Text?.Trim() ?? "";
                 if (typedLang.Length > 0) return typedLang;
@@ -1634,7 +1636,7 @@ public sealed class TuneTab : UserControl
             force: false,
             formatStatus: after =>
             {
-                string stepsPart = ResolveEngineDescriptor(after.Voice).SupportsDiffusionSteps
+                string stepsPart = ResolveEngineDescriptor(after.Voice)?.SupportsDiffusionSteps == true
                     ? $"{after.TotalStep} steps, "
                     : "";
                 return $"saved. In force now: voice {after.Voice}/{after.Language}, "
@@ -1646,7 +1648,7 @@ public sealed class TuneTab : UserControl
         return _refreshSeq == beforeRefreshSeq + 1;
     }
 
-    private EngineDescriptor ResolveEngineDescriptor(string? voiceId)
+    private EngineDescriptor? ResolveEngineDescriptor(string? voiceId)
     {
         if (!string.IsNullOrWhiteSpace(voiceId))
         {
@@ -1660,7 +1662,8 @@ public sealed class TuneTab : UserControl
                 string noSpeaker = parsed.WithSpeaker(null).ToString();
                 var byVoice = _installedVoices.FirstOrDefault(v =>
                 {
-                    var vd = EngineCapabilities.For(v.Engine);
+                    var vd = EngineCapabilities.ForOrNull(v.Engine);
+                    if (vd is null) return false;
                     if (vd.ExpandsStylesAsVoices
                         && (v.SpeakerNames ?? []).Any(s => string.Equals(s, parsed.Bare, StringComparison.OrdinalIgnoreCase)))
                         return true;
@@ -1672,10 +1675,10 @@ public sealed class TuneTab : UserControl
                     return byVoiceDesc;
 
                 if (parsed.Engine != VoiceEngine.Unspecified)
-                    return EngineCapabilities.For(parsed.Engine);
+                    return EngineCapabilities.ForOrNull(parsed.Engine);
             }
         }
-        return EngineCapabilities.Supertonic;
+        return null;
     }
 
     /// <summary>

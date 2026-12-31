@@ -24,6 +24,21 @@ namespace VibeSuperTonic.Onnx.Shared.Kokoro;
 /// </summary>
 public sealed class KokoroSynthesizer : ISynthesizer
 {
+    private const int MaxCachedVoices = 64;
+
+    private sealed class LoadedSession(
+        InferenceSession session,
+        string[] outputNames,
+        int waveformOutputIndex,
+        int durationsOutputIndex) : IDisposable
+    {
+        public InferenceSession Session { get; } = session;
+        public string[] OutputNames { get; } = outputNames;
+        public int WaveformOutputIndex { get; } = waveformOutputIndex;
+        public int DurationsOutputIndex { get; } = durationsOutputIndex;
+        public void Dispose() => Session.Dispose();
+    }
+
     private readonly string _modelPath;
     private readonly string _voicesDir;
     private readonly IKokoroPhonemizer _phonemizer;
@@ -38,36 +53,26 @@ public sealed class KokoroSynthesizer : ISynthesizer
     private readonly long _maxOptCacheBytes;
     private readonly GraphOptimizationLevel _graphOptimizationLevel;
 
-    private readonly OrtDrainGate _lifecycle = new();
-    private readonly object _voiceCacheGate = new();
-    private readonly Dictionary<string, (long MtimeTicks, float[] StylePack)> _voiceCache =
-        new(StringComparer.OrdinalIgnoreCase);
-
-    private InferenceSession? _session;
-    private string[]? _outputNames;
-    private int _waveformOutputIndex = -1;
-    private int _durationsOutputIndex = -1;
+    private readonly UnloadableOnnxSession<LoadedSession> _session;
+    private readonly VoiceCache<float[]> _voiceCache = new(MaxCachedVoices, StringComparer.OrdinalIgnoreCase);
     private bool _cacheHit;
 
     internal TimeSpan DrainTimeout
     {
-        get => _lifecycle.DrainTimeout;
-        set => _lifecycle.DrainTimeout = value;
+        get => _session.DrainTimeout;
+        set => _session.DrainTimeout = value;
     }
 
-    internal Action? BeforeCallForTest { get; set; }
-    internal int NativeDisposals => _lifecycle.NativeDisposals;
+    internal Action? BeforeCallForTest
+    {
+        get => _session.BeforeCallForTest;
+        set => _session.BeforeCallForTest = value;
+    }
+    internal int NativeDisposals => _session.NativeDisposals;
     internal bool CacheHit => Volatile.Read(ref _cacheHit);
 
     /// <summary>True when the ONNX <see cref="InferenceSession"/> is currently loaded.</summary>
-    public bool IsLoaded
-    {
-        get
-        {
-            lock (_lifecycle.SyncRoot)
-                return !_lifecycle.IsDisposedLocked && _session is not null;
-        }
-    }
+    public bool IsLoaded => _session.IsLoaded;
 
     /// <summary>Concrete precision (<c>"fp32"</c> or <c>"int8"</c>) served by this instance.</summary>
     public string Precision => _precision;
@@ -118,6 +123,7 @@ public sealed class KokoroSynthesizer : ISynthesizer
         _enableOptCache = enableOptCache;
         _maxOptCacheBytes = maxOptCacheBytes;
         _graphOptimizationLevel = graphOptimizationLevel;
+        _session = new UnloadableOnnxSession<LoadedSession>(this, CreateSession);
     }
 
     /// <summary>
@@ -207,87 +213,78 @@ public sealed class KokoroSynthesizer : ISynthesizer
             0,
             KokoroVocab.SampleRate * 10);
 
-        var (session, outputNames, waveformIdx, durationsIdx) = _lifecycle.AcquireForCall(this, () =>
-        {
-            var s = EnsureLoadedLocked();
-            return (s, _outputNames!, _waveformOutputIndex, _durationsOutputIndex);
-        });
-
         try
         {
-            var (runOptions, registration) = OrtDrainGate.CreateRunOptions(cancellationToken);
-            using var _1 = runOptions;
-            using var _2 = registration;
-
-            BeforeCallForTest?.Invoke();
-
-            // Fast path: single sub-chunk avoids intermediate list copying.
-            if (subChunks.Count == 1)
+            return _session.RunWithSession((loaded, runOptions) =>
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                var sub = subChunks[0];
-                using var results = RunSubChunk(session, outputNames, sub, voicePack, speed, runOptions);
-                cancellationToken.ThrowIfCancellationRequested();
+                // Fast path: single sub-chunk avoids intermediate list copying.
+                if (subChunks.Count == 1)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var sub = subChunks[0];
+                    using var results = RunSubChunk(loaded.Session, loaded.OutputNames, sub, voicePack, speed, runOptions);
+                    cancellationToken.ThrowIfCancellationRequested();
 
-                ReadOnlySpan<float> wf = GetFloatTensorSpan(results[waveformIdx]);
-                short[] pcm = AudioBuffer.FloatToPcm16(wf);
-                var timings = new List<WordTiming>(sub.Tokens.Count);
-                ReadOnlySpan<float> dur = durationsIdx >= 0 ? GetFloatTensorSpan(results[durationsIdx]) : default;
-                KokoroTimingMapper.AppendSubChunkTimings(sub, dur, pcm.Length, sampleOffset: 0, timings);
+                    ReadOnlySpan<float> wf = GetFloatTensorSpan(results[loaded.WaveformOutputIndex]);
+                    short[] pcm = AudioBuffer.FloatToPcm16(wf);
+                    var timings = new List<WordTiming>(sub.Tokens.Count);
+                    ReadOnlySpan<float> dur = loaded.DurationsOutputIndex >= 0
+                        ? GetFloatTensorSpan(results[loaded.DurationsOutputIndex])
+                        : default;
+                    KokoroTimingMapper.AppendSubChunkTimings(sub, dur, pcm.Length, sampleOffset: 0, timings);
 
-                return new SynthesisResult(pcm, KokoroVocab.SampleRate, timings.Count > 0 ? timings : null);
-            }
+                    return new SynthesisResult(pcm, KokoroVocab.SampleRate, timings.Count > 0 ? timings : null);
+                }
 
-            // Multi-sub-chunk (>510 phoneme tokens): stitch PCM with SilenceSeconds gaps and
-            // offset-map dynamic durations cleanly across every sub-chunk.
-            var subBuffers = new List<short[]>(subChunks.Count);
-            var allTimings = new List<WordTiming>(phon.Tokens.Count);
-            int totalSamples = 0;
+                // Multi-sub-chunk (>510 phoneme tokens): stitch PCM with SilenceSeconds gaps and
+                // offset-map dynamic durations cleanly across every sub-chunk.
+                var subBuffers = new List<short[]>(subChunks.Count);
+                var allTimings = new List<WordTiming>(phon.Tokens.Count);
+                int totalSamples = 0;
 
-            for (int i = 0; i < subChunks.Count; i++)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var sub = subChunks[i];
+                for (int i = 0; i < subChunks.Count; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var sub = subChunks[i];
 
-                if (i > 0 && silenceSamples > 0)
-                    totalSamples += silenceSamples;
+                    if (i > 0 && silenceSamples > 0)
+                        totalSamples += silenceSamples;
 
-                using var results = RunSubChunk(session, outputNames, sub, voicePack, speed, runOptions);
-                cancellationToken.ThrowIfCancellationRequested();
+                    using var results = RunSubChunk(loaded.Session, loaded.OutputNames, sub, voicePack, speed, runOptions);
+                    cancellationToken.ThrowIfCancellationRequested();
 
-                ReadOnlySpan<float> wf = GetFloatTensorSpan(results[waveformIdx]);
-                short[] subPcm = AudioBuffer.FloatToPcm16(wf);
-                ReadOnlySpan<float> dur = durationsIdx >= 0 ? GetFloatTensorSpan(results[durationsIdx]) : default;
-                KokoroTimingMapper.AppendSubChunkTimings(sub, dur, subPcm.Length, sampleOffset: totalSamples, allTimings);
+                    ReadOnlySpan<float> wf = GetFloatTensorSpan(results[loaded.WaveformOutputIndex]);
+                    short[] subPcm = AudioBuffer.FloatToPcm16(wf);
+                    ReadOnlySpan<float> dur = loaded.DurationsOutputIndex >= 0
+                        ? GetFloatTensorSpan(results[loaded.DurationsOutputIndex])
+                        : default;
+                    KokoroTimingMapper.AppendSubChunkTimings(sub, dur, subPcm.Length, sampleOffset: totalSamples, allTimings);
 
-                subBuffers.Add(subPcm);
-                totalSamples += subPcm.Length;
-            }
+                    subBuffers.Add(subPcm);
+                    totalSamples += subPcm.Length;
+                }
 
-            var combined = new short[totalSamples];
-            int dstOffset = 0;
-            for (int i = 0; i < subBuffers.Count; i++)
-            {
-                if (i > 0 && silenceSamples > 0)
-                    dstOffset += silenceSamples; // zero-initialized silence
-                short[] piece = subBuffers[i];
-                piece.CopyTo(combined.AsSpan(dstOffset));
-                dstOffset += piece.Length;
-            }
+                var combined = new short[totalSamples];
+                int dstOffset = 0;
+                for (int i = 0; i < subBuffers.Count; i++)
+                {
+                    if (i > 0 && silenceSamples > 0)
+                        dstOffset += silenceSamples; // zero-initialized silence
+                    short[] piece = subBuffers[i];
+                    piece.CopyTo(combined.AsSpan(dstOffset));
+                    dstOffset += piece.Length;
+                }
 
-            return new SynthesisResult(
-                combined,
-                KokoroVocab.SampleRate,
-                allTimings.Count > 0 ? allTimings : null);
+                return new SynthesisResult(
+                    combined,
+                    KokoroVocab.SampleRate,
+                    allTimings.Count > 0 ? allTimings : null);
+            }, cancellationToken);
         }
         catch (OnnxRuntimeException) when (cancellationToken.IsCancellationRequested)
         {
             throw new OperationCanceledException(
                 "Kokoro synthesis cancelled: ONNX Run terminated.", cancellationToken);
-        }
-        finally
-        {
-            _lifecycle.ReleaseAfterCall();
         }
     }
 
@@ -321,20 +318,14 @@ public sealed class KokoroSynthesizer : ISynthesizer
 
     /// <inheritdoc/>
     public Task PreloadAsync(CancellationToken cancellationToken = default) =>
-        Task.Run(() =>
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            lock (_lifecycle.SyncRoot)
-            {
-                ObjectDisposedException.ThrowIf(_lifecycle.IsDisposedLocked, this);
-                EnsureLoadedLocked();
-            }
-        }, cancellationToken);
+        _session.PreloadAsync(cancellationToken);
 
-    /// <summary>Caller holds <c>_lifecycle.SyncRoot</c>.</summary>
-    private InferenceSession EnsureLoadedLocked()
+    public bool TryUnloadWhenIdle(Func<bool>? canUnload = null) =>
+        _session.TryUnloadWhenIdle(canUnload);
+
+    private LoadedSession CreateSession(CancellationToken cancellationToken)
     {
-        if (_session is not null) return _session;
+        cancellationToken.ThrowIfCancellationRequested();
 
         var sessionConfig = new OrtSessionConfig(
             Provider: _provider,
@@ -366,12 +357,8 @@ public sealed class KokoroSynthesizer : ISynthesizer
                 || string.Equals(n, "duration", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(n, "pred_dur", StringComparison.OrdinalIgnoreCase));
 
-            _session = created;
-            _outputNames = names;
-            _waveformOutputIndex = wfIdx;
-            _durationsOutputIndex = durIdx;
             Volatile.Write(ref _cacheHit, hit);
-            return created;
+            return new LoadedSession(created, names, wfIdx, durIdx);
         }
         catch
         {
@@ -383,27 +370,17 @@ public sealed class KokoroSynthesizer : ISynthesizer
     private float[] LoadVoicePackCached(string voiceBare)
     {
         string? binPath = StorePath.Under(_voicesDir, voiceBare + ".bin");
-        if (binPath is null || !File.Exists(binPath))
+        var fi = binPath is null ? null : new FileInfo(binPath);
+        if (fi is null || !fi.Exists)
             throw new FileNotFoundException(
                 $"Kokoro voice style '{voiceBare}.bin' not found under '{_voicesDir}'.",
                 binPath ?? Path.Combine(_voicesDir, voiceBare + ".bin"));
 
-        long mtime = File.GetLastWriteTimeUtc(binPath).Ticks;
-        lock (_voiceCacheGate)
-        {
-            if (_voiceCache.TryGetValue(voiceBare, out var cached) && cached.MtimeTicks == mtime)
-                return cached.StylePack;
-        }
-
-        float[] loaded = KokoroVocab.LoadVoiceStyle(binPath);
-        lock (_voiceCacheGate)
-        {
-            // Keep cache bounded (all 54 voices together are ~27 MB; cap at 64 entries).
-            if (_voiceCache.Count >= 64 && !_voiceCache.ContainsKey(voiceBare))
-                _voiceCache.Clear();
-            _voiceCache[voiceBare] = (mtime, loaded);
-        }
-        return loaded;
+        return _voiceCache.GetOrAdd(
+            voiceBare,
+            fi.LastWriteTimeUtc.Ticks,
+            fi.Length,
+            () => KokoroVocab.LoadVoiceStyle(fi.FullName));
     }
 
     private static ReadOnlySpan<float> GetFloatTensorSpan(DisposableNamedOnnxValue value)
@@ -434,17 +411,7 @@ public sealed class KokoroSynthesizer : ISynthesizer
     /// </summary>
     public void Dispose()
     {
-        _lifecycle.Dispose(_ =>
-        {
-            InferenceSession? session = _session;
-            _session = null;
-            _outputNames = null;
-            _waveformOutputIndex = -1;
-            _durationsOutputIndex = -1;
-            return session is null ? null : session.Dispose;
-        });
-
-        lock (_voiceCacheGate)
-            _voiceCache.Clear();
+        _session.Dispose();
+        _voiceCache.Clear();
     }
 }

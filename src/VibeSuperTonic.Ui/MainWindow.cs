@@ -448,85 +448,8 @@ public sealed class MainWindow : Window
         _screen.Content = first;
     }
 
-    internal static bool HasAnyInstalledEngine(string modelsRoot)
-    {
-        if (string.IsNullOrWhiteSpace(modelsRoot)) return false;
-        if (Directory.Exists(Path.Combine(modelsRoot, "onnx"))) return true;
-
-        try
-        {
-            string piperDir = Path.Combine(modelsRoot, "piper");
-            if (Directory.Exists(piperDir))
-            {
-                foreach (string sub in Directory.EnumerateDirectories(piperDir))
-                {
-                    string name = Path.GetFileName(sub);
-                    if (!StorePath.IsSafeVoiceId(name) || name.Length != name.Trim().Length) continue;
-                    string onnx = Path.Combine(sub, name + ".onnx");
-                    if (File.Exists(onnx) && File.Exists(onnx + ".json"))
-                        return true;
-                }
-            }
-        }
-        catch { }
-
-        foreach (var (engineDir, patterns) in new (string, string[])[]
-        {
-            ("kokoro", ["*.bin"]),
-            ("phonon", ["*.bin", "*.json"]),
-            ("bluetts", ["*.json", "*.bin"]),
-        })
-        {
-            try
-            {
-                string dir = Path.Combine(modelsRoot, engineDir);
-                if (!Directory.Exists(dir)
-                    || !Directory.EnumerateFiles(dir, "*.onnx", SearchOption.TopDirectoryOnly).Any())
-                {
-                    continue;
-                }
-
-                if (engineDir == "phonon")
-                {
-                    bool hasRealMarker = File.Exists(PhononAssets.Int8ModelPathFor(modelsRoot))
-                                         || File.Exists(PhononAssets.Fp32ModelPathFor(modelsRoot))
-                                         || File.Exists(PhononAssets.MimiDecoderPathFor(modelsRoot));
-                    if (hasRealMarker && !PhononAssets.HasAnyModelAssets(modelsRoot))
-                        continue;
-                }
-                else if (engineDir == "bluetts")
-                {
-                    bool hasRealMarker = File.Exists(Path.Combine(dir, BlueTtsAssets.TextEncoderFileName))
-                                         || File.Exists(Path.Combine(dir, BlueTtsAssets.DurationPredictorFileName))
-                                         || File.Exists(Path.Combine(dir, BlueTtsAssets.VectorEstimatorInt8FileName))
-                                         || File.Exists(Path.Combine(dir, BlueTtsAssets.VectorEstimatorFp32FileName))
-                                         || File.Exists(Path.Combine(dir, BlueTtsAssets.VocoderFileName));
-                    if (hasRealMarker && !BlueTtsAssets.IsCoreInstalled(modelsRoot))
-                        continue;
-                }
-
-                if (engineDir == "kokoro" && File.Exists(Path.Combine(dir, "voices.bin")))
-                    return true;
-
-                string voicesDir = Path.Combine(dir, "voices");
-                if (!Directory.Exists(voicesDir))
-                    continue;
-
-                foreach (string pattern in patterns)
-                {
-                    foreach (string vf in Directory.EnumerateFiles(voicesDir, pattern, SearchOption.TopDirectoryOnly))
-                    {
-                        string stem = Path.GetFileNameWithoutExtension(vf);
-                        if (!string.IsNullOrEmpty(stem) && StorePath.IsSafeVoiceId(stem) && stem.Length == stem.Trim().Length)
-                            return true;
-                    }
-                }
-            }
-            catch { }
-        }
-
-        return false;
-    }
+    internal static bool HasAnyInstalledEngine(string modelsRoot) =>
+        EngineInstallState.HasAnyInstalledEngine(modelsRoot);
 
     /// <summary>
     /// A button is a verb with a label on it. Written this way so that adding a

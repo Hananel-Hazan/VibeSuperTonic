@@ -76,7 +76,6 @@
   </ItemGroup>
 
   <ItemGroup>
-    <Compile Include="..\VibeSuperTonic.Engine\Synth\SupertonicSdk.cs" Link="Shared\SupertonicSdk.cs" />
     <Compile Include="..\VibeSuperTonic.Onnx.Shared\**\*.cs" Link="Shared\%(RecursiveDir)%(Filename)%(Extension)" />
   </ItemGroup>
 

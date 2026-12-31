@@ -184,7 +184,7 @@ public sealed record BenchmarkProfile(
         // BlueTTS) and legacy pre-P4 profiles where Engine is empty (always Supertonic).
         bool checkSteps = string.IsNullOrEmpty(now.Engine)
             || (EngineCapabilities.TryParseEngine(now.Engine, out var nowEngine)
-                && EngineCapabilities.For(nowEngine).SupportsDiffusionSteps);
+                && (EngineCapabilities.ForOrNull(nowEngine)?.SupportsDiffusionSteps ?? false));
         if (checkSteps && Machine.TotalStep != now.TotalStep)
             reasons.Add($"measured at TotalStep {Machine.TotalStep}, this daemon runs {now.TotalStep}");
 

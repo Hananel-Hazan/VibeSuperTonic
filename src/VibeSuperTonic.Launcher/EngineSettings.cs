@@ -3,9 +3,11 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Win32;
 using VibeSuperTonic.Core.Audio;
+using VibeSuperTonic.Core.IO;
 using VibeSuperTonic.Core.Settings;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Synthesis.BlueTts;
+using VibeSuperTonic.Windows.Common;
 
 namespace VibeSuperTonic.Launcher;
 
@@ -18,39 +20,56 @@ internal enum QualityPreset { Draft, Balanced, Quality, HiFi, Custom }
 /// </summary>
 internal sealed class EngineSettings : IWindowsMigratableSettings
 {
-    public QualityPreset Preset { get; set; } = QualityPreset.Balanced;
-    public int TotalStep { get; set; } = 6;
+    public QualityPreset Preset { get; set; } = QualityPreset.Quality;
+    public int TotalStep { get; set; } = SettingsSchema.DefaultTotalStep;
     public float EngineSpeed { get; set; } = SettingsSchema.WindowsDefaultEngineSpeed;
-    public float DspRate { get; set; } = 1.0f;
-    public string DefaultVoice { get; set; } = "M1";
+    public float DspRate { get; set; } = SettingsSchema.DefaultDspRate;
+    public string DefaultVoice { get; set; } = SettingsSchema.DefaultVoice;
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? VoiceId { get; set; }
+
+    [JsonIgnore]
+    public string EffectiveVoice => !string.IsNullOrWhiteSpace(VoiceId) ? VoiceId! : DefaultVoice;
+
+    public void SetVoice(string canonicalVoiceId)
+    {
+        VoiceId = canonicalVoiceId;
+        DefaultVoice = VibeSuperTonic.Core.Synthesis.VoiceId.TryParse(canonicalVoiceId, out var parsed)
+                       && parsed.Engine == VoiceEngine.Supertonic
+                       && !string.IsNullOrWhiteSpace(parsed.Bare)
+            ? parsed.Bare
+            : canonicalVoiceId;
+    }
+
     /// <summary>
     /// Supertonic language code spoken when the SAPI client doesn't tag the
     /// text itself. Settable globally or per voice. A client that sends SSML
     /// <c>xml:lang</c> overrides it for the tagged fragment.
     /// </summary>
-    public string Language { get; set; } = SupertonicLanguages.Default;
-    public float VolumeTrimDb { get; set; } = 0f;
+    public string Language { get; set; } = SettingsSchema.DefaultLanguage;
+    public float VolumeTrimDb { get; set; } = SettingsSchema.DefaultVolumeTrimDb;
 
-    public int MaxChunkChars { get; set; } = 200;
-    public int MinChunkChars { get; set; } = 100;
+    public int MaxChunkChars { get; set; } = SettingsSchema.DefaultMaxChunkChars;
+    public int MinChunkChars { get; set; } = SettingsSchema.DefaultMinChunkChars;
     public int InterChunkSilenceMs { get; set; } = SettingsSchema.DefaultInterChunkSilenceMs;
-    public float SynthesisSilenceSec { get; set; } = 0.3f;
-    public float RateClampCeiling { get; set; } = 1.05f;
-    public int OnnxThreads { get; set; } = 0;
-    public int OnnxInterOpThreads { get; set; } = 1;
-    public bool UseDirectML { get; set; } = true;
+    public float SynthesisSilenceSec { get; set; } = SettingsSchema.DefaultSynthesisSilenceSec;
+    public float RateClampCeiling { get; set; } = SettingsSchema.DefaultRateClampCeiling;
+    public int OnnxThreads { get; set; } = SettingsSchema.DefaultOnnxThreads;
+    public int OnnxInterOpThreads { get; set; } = SettingsSchema.DefaultOnnxInterOpThreads;
+    public bool UseDirectML { get; set; } = WindowsSettingsDefaults.DefaultUseDirectMl;
     /// <summary>
     /// Keep DirectML on battery (default off). Global only: per-voice entries
     /// ignore it, and <see cref="EngineSettingsRegistry.IsEffectivelyGlobal"/>
     /// deliberately does not compare it. Same key as the Linux daemon's.
     /// </summary>
-    public bool GpuOnBattery { get; set; } = false;
-    public int DirectMLDeviceId { get; set; } = 0;
+    public bool GpuOnBattery { get; set; } = WindowsSettingsDefaults.DefaultGpuOnBattery;
+    public int DirectMLDeviceId { get; set; } = WindowsSettingsDefaults.DefaultDirectMlDeviceId;
     /// <summary>
     /// Silence after each utterance, in ms; negative scales it to the utterance
     /// (150–700 ms). Global only. Same key as the engine's.
     /// </summary>
-    public int TailSilenceMs { get; set; } = -1;
+    public int TailSilenceMs { get; set; } = WindowsSettingsDefaults.DefaultTailSilenceMs;
 
     // --- Additive schema v9 cross-platform keys (omitted when null) ---
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? AutoDetectLanguage { get; set; }
@@ -142,7 +161,7 @@ internal sealed class EngineSettings : IWindowsMigratableSettings
     public EngineSettings ResolveFor(string voiceId)
     {
         if (string.IsNullOrWhiteSpace(voiceId)) return Clone();
-        var parsed = VoiceId.Parse(voiceId);
+        var parsed = Core.Synthesis.VoiceId.Parse(voiceId);
         string engineKey = SettingsScope.EngineNameFor(parsed);
         string voiceKey = SettingsScope.KeyFor(parsed);
 
@@ -488,27 +507,9 @@ internal static class EngineSettingsRegistry
     /// </summary>
     internal static void WriteReplacing(string path, byte[] bytes)
     {
-        string tmp = path + ".tmp";
         lock (_writeGate)
         {
-            File.WriteAllBytes(tmp, bytes);
-            Exception? last = null;
-            for (int attempt = 0; attempt < 5; attempt++)
-            {
-                try { File.Move(tmp, path, overwrite: true); return; }
-                catch (IOException ex) { last = ex; }
-                catch (UnauthorizedAccessException ex) { last = ex; }
-                Thread.Sleep(50 * (attempt + 1));
-            }
-            try
-            {
-                if (File.Exists(path)) { File.Replace(tmp, path, destinationBackupFileName: null); return; }
-                File.Move(tmp, path);
-                return;
-            }
-            catch (Exception ex) { last = ex; }
-            try { File.Delete(tmp); } catch { }
-            throw new IOException($"Could not replace {path}; the previous file is unchanged.", last);
+            AtomicFile.WriteAllBytes(path, bytes);
         }
     }
 
@@ -600,7 +601,7 @@ internal static class EngineSettingsRegistry
                     || Math.Abs(current.VolumeTrimDb - snapshot.VolumeTrimDb) > 0.0001f
                     || Math.Abs((current.PitchSemitones ?? 0f) - (snapshot.PitchSemitones ?? 0f)) > 0.0001f
                     || current.UseDirectML != snapshot.UseDirectML
-                    || current.DefaultVoice != snapshot.DefaultVoice;
+                    || !string.Equals(current.EffectiveVoice, snapshot.EffectiveVoice, StringComparison.OrdinalIgnoreCase);
 
         // Only disarm after Save succeeds so a transient I/O lock preserves the
         // recovery sidecar for the next launch.
@@ -842,13 +843,14 @@ internal static class EngineSettingsRegistry
                     break;
                 }
                 case "defaultvoice":
+                case "voiceid":
                 {
                     if (!Voices.IsKnownOrValidVoiceId(value, DataPaths.BaseDir, out string canonical))
                     {
                         error = $"Unknown voice: {value}. Supported: {string.Join(", ", Voices.All.Select(v => v.Id))}, or qualified engine:voice (e.g. kokoro:af_heart, phonon:alba, bluetts:en_us_female_1, piper:he_IL-shaul-phonikud)";
                         return false;
                     }
-                    s.DefaultVoice = canonical;
+                    s.SetVoice(canonical);
                     break;
                 }
                 case "language":

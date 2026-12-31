@@ -136,11 +136,14 @@ if (Test-Path -LiteralPath $launcher) {
     }
 }
 $versions = [ordered]@{
-    'VibeSuperTonic.exe --version'         = $asked
-    'engine\x64\VibeSuperTonic.Engine.dll' = ProductVersion (Join-Path $Tree 'engine\x64\VibeSuperTonic.Engine.dll')
-    'engine\x86\VibeSuperTonic.Engine.dll' = ProductVersion (Join-Path $Tree 'engine\x86\VibeSuperTonic.Engine.dll')
-    'render\VibeSuperTonic.RenderHost.dll' = ProductVersion (Join-Path $Tree 'render\VibeSuperTonic.RenderHost.dll')
-    'tools\VibeSuperTonic.TestHarness.dll' = ProductVersion (Join-Path $Tree 'tools\VibeSuperTonic.TestHarness.dll')
+    'VibeSuperTonic.exe --version'                = $asked
+    'engine\x64\VibeSuperTonic.Engine.dll'         = ProductVersion (Join-Path $Tree 'engine\x64\VibeSuperTonic.Engine.dll')
+    'engine\x64\VibeSuperTonic.Windows.Common.dll' = ProductVersion (Join-Path $Tree 'engine\x64\VibeSuperTonic.Windows.Common.dll')
+    'engine\x86\VibeSuperTonic.Engine.dll'         = ProductVersion (Join-Path $Tree 'engine\x86\VibeSuperTonic.Engine.dll')
+    'engine\x86\VibeSuperTonic.Windows.Common.dll' = ProductVersion (Join-Path $Tree 'engine\x86\VibeSuperTonic.Windows.Common.dll')
+    'render\VibeSuperTonic.RenderHost.dll'          = ProductVersion (Join-Path $Tree 'render\VibeSuperTonic.RenderHost.dll')
+    'render\VibeSuperTonic.Windows.Common.dll'      = ProductVersion (Join-Path $Tree 'render\VibeSuperTonic.Windows.Common.dll')
+    'tools\VibeSuperTonic.TestHarness.dll'         = ProductVersion (Join-Path $Tree 'tools\VibeSuperTonic.TestHarness.dll')
 }
 foreach ($k in $versions.Keys) {
     Info ("{0,-38} {1}" -f $k, $versions[$k])
@@ -224,7 +227,7 @@ function PeExports([string]$path) {
 $maxPolyg2pBytes = 4 * 1024 * 1024
 foreach ($arch in @(@{ Dir = 'x64'; Machine = 0x8664 }, @{ Dir = 'x86'; Machine = 0x014C })) {
     $dir = Join-Path $Tree "engine\$($arch.Dir)"
-    foreach ($f in 'VibeSuperTonic.Engine.dll', 'VibeSuperTonic.Engine.comhost.dll', 'onnxruntime.dll', 'polyg2p.dll') {
+    foreach ($f in 'VibeSuperTonic.Engine.dll', 'VibeSuperTonic.Engine.comhost.dll', 'VibeSuperTonic.Windows.Common.dll', 'onnxruntime.dll', 'polyg2p.dll') {
         $p = Join-Path $dir $f
         if (-not (Test-Path -LiteralPath $p)) { Fail "engine\$($arch.Dir)\$f is missing"; continue }
     }
@@ -252,6 +255,10 @@ foreach ($arch in @(@{ Dir = 'x64'; Machine = 0x8664 }, @{ Dir = 'x86'; Machine 
             }
         }
     }
+}
+foreach ($rf in 'VibeSuperTonic.RenderHost.dll', 'VibeSuperTonic.Windows.Common.dll') {
+    $rp = Join-Path $Tree "render\$rf"
+    if (-not (Test-Path -LiteralPath $rp)) { Fail "render\$rf is missing" }
 }
 
 # --- 4. no models anywhere in the tree ------------------------------------------

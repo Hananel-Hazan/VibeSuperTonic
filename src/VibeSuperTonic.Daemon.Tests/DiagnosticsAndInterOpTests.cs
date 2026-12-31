@@ -70,26 +70,29 @@ public sealed class DiagnosticsAndInterOpTests : IDisposable
         public void Dispose() => Disposed = true;
     }
 
-    private (ProviderSwitchingSynthesizer Switch, HostConfig Config, List<(int Threads, string Provider)> Builds)
+    private (ResilientSynthesizer Switch, HostConfig Config, List<(int Threads, string Provider)> Builds)
         BuildSwitch()
     {
         var config = Loaded();
         var builds = new List<(int, string)>();
 
-        // The decision the daemon would have arrived at, so the first idle check
-        // finds nothing to change and every rebuild after it is attributable to
-        // the setting under test.
-        var machine = MachineFacts.Current(Models, config.Settings.TotalStep, "M1", config.Settings.Language);
-        var initial = ExecutionDecision.Decide(
-            null, machine, config.Settings.MaxCpuPercent, Environment.ProcessorCount,
-            ProviderPreference.Auto, "no gpu here", machine.PowerState, config.Settings.GpuOnBattery);
+        var coord = new EngineExecutionCoordinator(
+            config, gpuProvider: "", startupGpuUnavailable: "no gpu here", log: _ => { });
+        var initial = coord.Decide(VoiceEngine.Supertonic);
 
-        var sut = new ProviderSwitchingSynthesizer(
-            config, initial, new Counting(),
-            (threads, provider) => { builds.Add((threads, provider)); return new Counting(); },
-            gpuUnavailable: "no gpu here",
+        var sut = new ResilientSynthesizer(
+            "supertonic",
+            initial,
+            interOpThreads: Math.Min(Math.Max(1, config.Settings.OnnxInterOpThreads), CpuBudget.MaxInterOp),
+            (provider, threads, _) => { builds.Add((threads, provider)); return new Counting(); },
+            cpuFallbackDecision: () => coord.Decide(VoiceEngine.Supertonic),
+            onGpuLatchedOff: reason => coord.LatchEngineGpuOff(VoiceEngine.Supertonic, reason),
+            onGpuUnlatched: () => coord.UnlatchEngineGpu(VoiceEngine.Supertonic),
+            log: _ => { },
+            reevaluateDecision: () => coord.Decide(VoiceEngine.Supertonic),
+            wantedInterOp: () => Math.Min(Math.Max(1, config.Settings.OnnxInterOpThreads), CpuBudget.MaxInterOp),
             sessionIdle: () => SpeechStateProbe.Idle,
-            log: _ => { });
+            initialSynth: new Counting());
 
         return (sut, config, builds);
     }
@@ -154,7 +157,7 @@ public sealed class DiagnosticsAndInterOpTests : IDisposable
         var current = new ExecutionDecision(t0, p0, "r", false);
         var next = new ExecutionDecision(t1, p1, "r", false);
 
-        Assert.Equal(expected, ProviderSwitchingSynthesizer.NeedsRebuild(current, next, i0, i1));
+        Assert.Equal(expected, ResilientSynthesizer.NeedsRebuild(current, next, i0, i1));
     }
 
     // ------------------------------------------------------------ diagnostics

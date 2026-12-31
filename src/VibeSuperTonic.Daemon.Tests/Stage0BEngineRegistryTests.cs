@@ -154,11 +154,14 @@ public sealed class Stage0BEngineRegistryTests : IDisposable
             streaming: true);
 
         var supertonic = new TrackedSynth(44100);
-        using var registry = new EngineRegistry(
+        using var registry = TestRegistryFactory.Create(
             supertonic, new PiperVoiceStore(Models), _ => new TrackedSynth(22050),
             () => SpeechStateProbe.Idle, _ => { }, startIdleTimer: false);
         registry.RegisterProvider(kokoroProvider);
         registry.RegisterProvider(phononProvider);
+
+        // Pre-select Supertonic so registry.Engine is initially "supertonic" while Kokoro loads.
+        Assert.Null(registry.Select("M1").Error);
 
         // Start 6 concurrent threads cold-loading the SAME Kokoro slot.
         var kokoroTasks = Enumerable.Range(0, 6)
@@ -196,7 +199,7 @@ public sealed class Stage0BEngineRegistryTests : IDisposable
             return s;
         });
 
-        using var registry = new EngineRegistry(
+        using var registry = TestRegistryFactory.Create(
             new TrackedSynth(44100), new PiperVoiceStore(Models), _ => new TrackedSynth(22050),
             () => SpeechStateProbe.Idle, _ => { },
             maxResidentModelMb: () => 500,
@@ -252,19 +255,28 @@ public sealed class Stage0BEngineRegistryTests : IDisposable
         var initialSt = new TrackedSynth(44100);
         builtSupertonic.Add(initialSt);
 
-        using var switcher = new ProviderSwitchingSynthesizer(
-            config, decision, initialSt,
-            (_, _) => { var s = new TrackedSynth(44100); builtSupertonic.Add(s); return s; },
-            gpuUnavailable: "none", () => SpeechStateProbe.Idle, _ => { });
+        using var switcher = new ResilientSynthesizer(
+            "supertonic",
+            decision,
+            interOpThreads: 1,
+            (_, _, _) => { var s = new TrackedSynth(44100); builtSupertonic.Add(s); return s; },
+            cpuFallbackDecision: () => decision,
+            onGpuLatchedOff: _ => { },
+            onGpuUnlatched: () => { },
+            log: _ => { },
+            sessionIdle: () => SpeechStateProbe.Idle,
+            initialSynth: initialSt);
 
         using var registry = new EngineRegistry(
-            switcher, config.PiperVoices,
-            _ => { var s = new TrackedSynth(22050); builtPiper.Add(s); return s; },
             () => SpeechStateProbe.Idle, _ => { },
             idleUnloadSeconds: () => 300,
             nowMs: () => nowMs,
             startIdleTimer: false,
-            supertonicSwitcher: switcher);
+            providers:
+            [
+                new SupertonicEngineProvider(switcher, modelsRoot: Models),
+                new PiperEngineProvider(config.PiperVoices, _ => { var s = new TrackedSynth(22050); builtPiper.Add(s); return s; }),
+            ]);
 
         // Use both Supertonic and Piper at t=0.
         registry.Synthesize("hi", new SupertonicOptions("M1", "en"));
@@ -350,7 +362,7 @@ public sealed class Stage0BEngineRegistryTests : IDisposable
     }
 
     [Fact]
-    public void ProviderSwitchingSynthesizer_forwards_SynthesizeDetailed_and_TryUnloadWhenIdle()
+    public void ResilientSynthesizer_forwards_SynthesizeDetailed_and_TryUnloadWhenIdle()
     {
         var config = new HostConfig(Data, Models);
         config.Reload(force: true);
@@ -360,10 +372,17 @@ public sealed class Stage0BEngineRegistryTests : IDisposable
         var first = new TrackedSynth(44100, timings: timings);
         created.Add(first);
 
-        using var switcher = new ProviderSwitchingSynthesizer(
-            config, decision, first,
-            (_, _) => { var s = new TrackedSynth(44100, timings: timings); created.Add(s); return s; },
-            gpuUnavailable: "none", () => SpeechStateProbe.Idle, _ => { });
+        using var switcher = new ResilientSynthesizer(
+            "supertonic",
+            decision,
+            interOpThreads: 1,
+            (_, _, _) => { var s = new TrackedSynth(44100, timings: timings); created.Add(s); return s; },
+            cpuFallbackDecision: () => decision,
+            onGpuLatchedOff: _ => { },
+            onGpuUnlatched: () => { },
+            log: _ => { },
+            sessionIdle: () => SpeechStateProbe.Idle,
+            initialSynth: first);
 
         // Never loaded yet -> TryUnloadWhenIdle is a no-op (does not build or dispose).
         Assert.False(switcher.TryUnloadWhenIdle());
@@ -462,7 +481,7 @@ public sealed class Stage0BEngineRegistryTests : IDisposable
 
         var supertonic = new TrackedSynth(44100);
         var kokoroSynth = new TrackedSynth(24000);
-        using var registry = new EngineRegistry(
+        using var registry = TestRegistryFactory.Create(
             supertonic, config.PiperVoices, _ => new TrackedSynth(22050),
             () => SpeechStateProbe.Idle, _ => { }, startIdleTimer: false);
         registry.RegisterProvider(new FakeProvider(VoiceEngine.Kokoro, 220, 24000, (_, _) => kokoroSynth));
@@ -506,7 +525,7 @@ public sealed class Stage0BEngineRegistryTests : IDisposable
         // 1. Busy session + warm Kokoro slot + throwing Supertonic SampleRate: Select MUST NOT throw!
         SpeechStateProbe state = SpeechStateProbe.Idle;
         var kokoroProvider = new FakeProvider(VoiceEngine.Kokoro, 220, 24000, (_, _) => new TrackedSynth(24000));
-        using var registry = new EngineRegistry(
+        using var registry = TestRegistryFactory.Create(
             new ThrowingRateSynth(), new PiperVoiceStore(Models), _ => new TrackedSynth(22050),
             () => state, _ => { }, startIdleTimer: false);
         registry.RegisterProvider(kokoroProvider);
@@ -516,11 +535,12 @@ public sealed class Stage0BEngineRegistryTests : IDisposable
         Assert.True(registry.UnloadVoice("kokoro:af_heart"));
         Assert.Null(registry.Select("kokoro:af_heart").Error);
         // Simulate another slot warm while Supertonic is active: pin kokoro via PinVoice without making it current.
-        using (var reg2 = new EngineRegistry(
+        using (var reg2 = TestRegistryFactory.Create(
                    new ThrowingRateSynth(), new PiperVoiceStore(Models), _ => new TrackedSynth(22050),
                    () => state, _ => { }, startIdleTimer: false))
         {
             reg2.RegisterProvider(kokoroProvider);
+            Assert.Null(reg2.SelectAtStartup("supertonic:M1").Error);
             using (reg2.PinVoice("kokoro:af_heart")) { } // slot is now warm while _current is ThrowingRateSynth!
             state = SpeechStateProbe.Busy;
 
@@ -529,40 +549,48 @@ public sealed class Stage0BEngineRegistryTests : IDisposable
             Assert.NotNull(sel.Error);
         }
 
-        // 2. External unload during RAM-budget eviction MUST run outside _gate (querying registry.Engine from another thread inside TryUnloadExternal must not deadlock!).
+        // 2. Evicting Supertonic slot during RAM-budget eviction MUST run Dispose outside _gate (querying registry.Engine from another thread inside Dispose must not deadlock!).
         var config = new HostConfig(Data, Models);
         config.Reload(force: true);
-        var decision = new ExecutionDecision(2, "cpu", "test", FromProfile: false);
         EngineRegistry? regRef = null;
         bool checkedGateFree = false;
-        var stFirst = new TrackedSynth(44100);
-        using var switcher = new ProviderSwitchingSynthesizer(
-            config, decision, stFirst,
-            (_, _) =>
-            {
-                // Called inside TryUnloadWhenIdle: if EngineRegistry._gate were still held,
-                // reading regRef.Engine on another thread would deadlock!
-                string active = Task.Run(() => regRef!.Engine).WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
-                checkedGateFree = active == "kokoro";
-                return new TrackedSynth(44100);
-            },
-            gpuUnavailable: "none", () => SpeechStateProbe.Idle, _ => { });
+        var stFirst = new DisposeCallbackSynth(44100, () =>
+        {
+            string active = Task.Run(() => regRef!.Engine).WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
+            checkedGateFree = active == "kokoro";
+        });
 
         using var budgetReg = regRef = new EngineRegistry(
-            switcher, config.PiperVoices, _ => new TrackedSynth(22050),
             () => SpeechStateProbe.Idle, _ => { },
             maxResidentModelMb: () => 500, // Supertonic (650 MB) + Kokoro (300 MB) exceeds 500 MB!
             idleUnloadSeconds: () => 0,
             startIdleTimer: false,
-            supertonicSwitcher: switcher);
-        budgetReg.RegisterProvider(new FakeProvider(VoiceEngine.Kokoro, 300, 24000, (_, _) => new TrackedSynth(24000)));
+            providers:
+            [
+                new SupertonicEngineProvider(stFirst, modelsRoot: Models),
+                new PiperEngineProvider(config.PiperVoices, _ => new TrackedSynth(22050)),
+                new FakeProvider(VoiceEngine.Kokoro, 300, 24000, (_, _) => new TrackedSynth(24000)),
+            ]);
 
-        // Load Supertonic, then switch to Kokoro -> triggers EnforceRamBudgetLocked -> external unload off-gate!
+        // Load Supertonic, then switch to Kokoro -> triggers EnforceRamBudgetLocked -> off-gate Dispose!
         budgetReg.Synthesize("hi", new SupertonicOptions("M1", "en"));
-        Assert.True(switcher.IsSessionLoaded);
         Assert.Null(budgetReg.Select("kokoro:af_heart").Error);
-        Assert.True(checkedGateFree, "TryUnloadExternal should run outside EngineRegistry._gate without deadlocking.");
-        Assert.False(switcher.IsSessionLoaded);
+        Assert.True(SpinWait.SpinUntil(() => stFirst.Disposed, TimeSpan.FromSeconds(5)));
+        Assert.True(checkedGateFree, "Eviction Dispose should run outside EngineRegistry._gate without deadlocking.");
+    }
+
+    private sealed class DisposeCallbackSynth(int sampleRate, Action onDispose) : ISynthesizer
+    {
+        private bool _disposed;
+        public int SampleRate { get; } = sampleRate;
+        public bool Disposed => Volatile.Read(ref _disposed);
+        public short[] Synthesize(string text, SynthesisOptions options, CancellationToken ct = default) => new short[SampleRate / 10];
+        public Task PreloadAsync(CancellationToken ct = default) => Task.CompletedTask;
+        public void Dispose()
+        {
+            onDispose();
+            Volatile.Write(ref _disposed, true);
+        }
     }
 
     private sealed class PrecisionKeyedKokoroProvider(
@@ -584,7 +612,7 @@ public sealed class Stage0BEngineRegistryTests : IDisposable
         var fp32Synth = new TrackedSynth(24000);
         var int8Synth = new TrackedSynth(24000);
 
-        using var reg = new EngineRegistry(
+        using var reg = TestRegistryFactory.Create(
             new TrackedSynth(44100), new PiperVoiceStore(Models), _ => new TrackedSynth(22050),
             () => SpeechStateProbe.Idle, _ => { },
             precisionForVoice: v => v.Contains("bf_emma", StringComparison.OrdinalIgnoreCase) ? "int8" : "fp32",
@@ -609,7 +637,7 @@ public sealed class Stage0BEngineRegistryTests : IDisposable
         bool installed = true;
         TrackedSynth? staleBuilt = null;
 
-        using var reg2 = new EngineRegistry(
+        using var reg2 = TestRegistryFactory.Create(
             new TrackedSynth(44100), new PiperVoiceStore(Models), _ => new TrackedSynth(22050),
             () => SpeechStateProbe.Idle, _ => { }, startIdleTimer: false);
         reg2.RegisterProvider(new PrecisionKeyedKokoroProvider(
@@ -658,19 +686,24 @@ public sealed class Stage0BEngineRegistryTests : IDisposable
     }
 
     [Fact]
-    public async Task ProviderSwitchingSynthesizer_TryUnloadWhenIdle_refuses_while_call_is_active()
+    public async Task ResilientSynthesizer_TryUnloadWhenIdle_refuses_while_call_is_active()
     {
         var config = new HostConfig(Data, Models);
         config.Reload(force: true);
         var decision = new ExecutionDecision(2, "cpu", "test", FromProfile: false);
         var blocking = new BlockingSynth();
 
-        using var switcher = new ProviderSwitchingSynthesizer(
-            config, decision, blocking,
-            (_, _) => new TrackedSynth(44100),
-            gpuUnavailable: "none",
-            () => SpeechStateProbe.Idle, // Session is Idle, simulating a SpeechD Render call!
-            _ => { });
+        using var switcher = new ResilientSynthesizer(
+            "supertonic",
+            decision,
+            interOpThreads: 1,
+            (_, _, _) => new TrackedSynth(44100),
+            cpuFallbackDecision: () => decision,
+            onGpuLatchedOff: _ => { },
+            onGpuUnlatched: () => { },
+            log: _ => { },
+            sessionIdle: () => SpeechStateProbe.Idle, // Session is Idle, simulating a SpeechD Render call!
+            initialSynth: blocking);
 
         // First call loads the session.
         blocking.Release.Set();
@@ -775,7 +808,7 @@ public sealed class Stage0BEngineRegistryTests : IDisposable
             VoiceEngine.Kokoro, 200, 24000,
             (_, _) => preloadSynth);
 
-        var registry = new EngineRegistry(
+        var registry = TestRegistryFactory.Create(
             new TrackedSynth(44100), new PiperVoiceStore(Models), _ => new TrackedSynth(22050),
             () => SpeechStateProbe.Idle, _ => { }, startIdleTimer: false);
         registry.RegisterProvider(kokoroProvider);
@@ -804,7 +837,7 @@ public sealed class Stage0BEngineRegistryTests : IDisposable
         bool gateContended = false;
         int callbackCount = 0;
 
-        registry = new EngineRegistry(
+        registry = TestRegistryFactory.Create(
             new TrackedSynth(44100), new PiperVoiceStore(Models), _ => new TrackedSynth(22050),
             () => SpeechStateProbe.Idle, _ => { },
             precisionForVoice: _ =>

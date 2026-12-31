@@ -6,29 +6,22 @@ using VibeSuperTonic.Core.Synthesis.Phonon;
 namespace VibeSuperTonic.Core.Models;
 
 /// <summary>One downloadable file in <see cref="PhononCatalog"/>.</summary>
-public sealed class PhononCatalogFile
+public sealed class PhononCatalogFile : CatalogFile
 {
-    [JsonPropertyName("name")]    public string Name { get; set; } = "";
-    [JsonPropertyName("url")]     public string Url { get; set; } = "";
-    [JsonPropertyName("mirrors")] public List<string> Mirrors { get; set; } = new();
-    [JsonPropertyName("sha256")]  public string Sha256 { get; set; } = "";
-    [JsonPropertyName("bytes")]   public long Bytes { get; set; }
 }
 
 /// <summary>Licence metadata for Phonon models and voices (Apache 2.0).</summary>
-public sealed record PhononLicence(
-    [property: JsonPropertyName("name")]  string Name,
-    [property: JsonPropertyName("class")] string Class,
-    [property: JsonPropertyName("url")]   string Url);
+public sealed record PhononLicence : CatalogLicence
+{
+    public PhononLicence() { }
+    public PhononLicence(string name, string @class, string url) : base(name, @class, url) { }
+}
 
 /// <summary>Upstream provenance metadata for <see cref="PhononCatalog"/>.</summary>
-public sealed class PhononCatalogSource
+public sealed class PhononCatalogSource : CatalogSource
 {
-    [JsonPropertyName("repo")]           public string Repo { get; set; } = "";
-    [JsonPropertyName("revision")]       public string Revision { get; set; } = "";
     [JsonPropertyName("voicesRepo")]     public string VoicesRepo { get; set; } = "";
     [JsonPropertyName("voicesRevision")] public string VoicesRevision { get; set; } = "";
-    [JsonPropertyName("generated")]      public string Generated { get; set; } = "";
     [JsonPropertyName("licence")]        public string Licence { get; set; } = "";
 }
 
@@ -52,7 +45,7 @@ public sealed class PhononSharedDependency
 }
 
 /// <summary>One downloadable Phonon voice prompt (~0.25 MB <c>.bin</c>) from the Apache-2.0 catalog.</summary>
-public sealed class PhononCatalogVoice
+public sealed class PhononCatalogVoice : ICatalogVoice
 {
     [JsonPropertyName("id")]                 public string Id { get; set; } = "";
     [JsonPropertyName("upstreamId")]         public string UpstreamId { get; set; } = "";
@@ -88,42 +81,21 @@ public sealed class PhononCatalogVoice
 /// folder, filename, and URL is sanitised on load and re-checked via <see cref="StorePath"/>
 /// before constructing a <see cref="Manifest"/> for <see cref="ModelDownloader"/>.</para>
 /// </summary>
-public sealed class PhononCatalog
+public sealed class PhononCatalog : CatalogBase<PhononCatalogVoice>
 {
     public const string FileName = "phonon-voices.json";
 
-    [JsonPropertyName("version")]            public string Version { get; set; } = "1";
     [JsonPropertyName("source")]             public PhononCatalogSource? Source { get; set; }
     [JsonPropertyName("sharedDependencies")] public Dictionary<string, PhononSharedDependency> SharedDependencies { get; set; } = new(StringComparer.OrdinalIgnoreCase);
-    [JsonPropertyName("voices")]             public List<PhononCatalogVoice> Voices { get; set; } = new();
 
-    public static PhononCatalog? TryLoad(string baseDir)
-    {
-        if (string.IsNullOrWhiteSpace(baseDir)) return null;
-        string path = Path.Combine(baseDir, FileName);
-        if (!File.Exists(path)) return null;
-        try
-        {
-            using var fs = File.OpenRead(path);
-            var loaded = JsonSerializer.Deserialize(fs, PhononCatalogJsonContext.Default.PhononCatalog);
-            return loaded is null ? null : Sanitised(loaded);
-        }
-        catch { return null; }
-    }
+    public static PhononCatalog? TryLoad(string baseDir) =>
+        TryLoadCore(baseDir, FileName, PhononCatalogJsonContext.Default.PhononCatalog, Sanitised);
 
-    public static PhononCatalog? TryParse(string json)
-    {
-        if (string.IsNullOrWhiteSpace(json)) return null;
-        try
-        {
-            var loaded = JsonSerializer.Deserialize(json, PhononCatalogJsonContext.Default.PhononCatalog);
-            return loaded is null ? null : Sanitised(loaded);
-        }
-        catch { return null; }
-    }
+    public static PhononCatalog? TryParse(string json) =>
+        TryParseCore(json, PhononCatalogJsonContext.Default.PhononCatalog, Sanitised);
 
     /// <summary>Find a voice by local slug <see cref="PhononCatalogVoice.Id"/> or upstream id (case-insensitive).</summary>
-    public PhononCatalogVoice? Find(string? id)
+    public override PhononCatalogVoice? Find(string? id)
     {
         if (string.IsNullOrWhiteSpace(id)) return null;
         string needle = VoiceId.Parse(id).Bare;
@@ -156,19 +128,7 @@ public sealed class PhononCatalog
         if (!SharedDependencies.TryGetValue(depId, out var dep))
             return total;
 
-        foreach (var f in dep.Files)
-        {
-            if (!string.IsNullOrWhiteSpace(modelsRoot)
-                && StorePath.Under(modelsRoot, $"{dep.Folder}/{f.Name}") is { } existing
-                && File.Exists(existing)
-                && (f.Bytes <= 0 || new FileInfo(existing).Length == f.Bytes))
-            {
-                continue;
-            }
-            total += f.Bytes;
-        }
-
-        return total;
+        return total + SumMissingFileBytes(dep.Folder, dep.Files, modelsRoot);
     }
 
     /// <summary>Estimated resident RAM in MiB for the selected precision.</summary>
@@ -279,11 +239,6 @@ public sealed class PhononCatalog
         return 2;
     }
 
-    private static bool IsHttpOrHttpsUrl(string? url) =>
-        Uri.TryCreate(url, UriKind.Absolute, out var uri)
-        && (string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase));
-
     private static PhononCatalog Sanitised(PhononCatalog c)
     {
         var cleanDeps = new Dictionary<string, PhononSharedDependency>(StringComparer.OrdinalIgnoreCase);
@@ -298,7 +253,7 @@ public sealed class PhononCatalog
                     continue;
 
                 foreach (var f in dep.Files)
-                    f.Mirrors = f.Mirrors?.Where(IsHttpOrHttpsUrl).ToList() ?? [];
+                    f.Mirrors = SanitizeMirrors(f.Mirrors);
 
                 if (string.IsNullOrWhiteSpace(dep.Id)) dep.Id = key;
                 cleanDeps[key] = dep;
@@ -330,7 +285,7 @@ public sealed class PhononCatalog
             }
 
             foreach (var f in v.Files)
-                f.Mirrors = f.Mirrors?.Where(IsHttpOrHttpsUrl).ToList() ?? [];
+                f.Mirrors = SanitizeMirrors(f.Mirrors);
 
             v.Id = trimmedId;
             cleanVoices.Add(v);

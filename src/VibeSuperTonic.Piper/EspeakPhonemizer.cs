@@ -124,6 +124,9 @@ public sealed partial class EspeakPhonemizer : IPhonemizer, IDisposable
     }
 
     /// <inheritdoc/>
+    public string PhonemeType => PiperVoiceConfig.EspeakPhonemeType;
+
+    /// <inheritdoc/>
     public IReadOnlyList<IReadOnlyList<string>> Phonemize(string voice, string text)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(voice);

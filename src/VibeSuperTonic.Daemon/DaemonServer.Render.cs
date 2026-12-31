@@ -146,7 +146,7 @@ public sealed partial class DaemonServer
                 else
                 {
                     _utteranceStarted = true;
-                    _switch?.ReevaluateWhenIdle();
+                    _engines?.RetireStaleSlotsWhenIdle();
 
                     // Validate and collect auxiliary voices for multi-run renders before
                     // mutating the active engine; cold secondary ONNX loads still happen
@@ -374,9 +374,10 @@ public sealed partial class DaemonServer
                 }
                 else
                 {
-                    int stepRate = rate;
-                    short[] pcm = await Task.Run(
-                        () => engine.Synthesize(chunk, plan.Synthesis, out stepRate, token), token);
+                    var detailed = await Task.Run(
+                        () => engine.SynthesizeDetailed(chunk, plan.Synthesis, token), token);
+                    int stepRate = detailed.SampleRate > 0 ? detailed.SampleRate : rate;
+                    short[] pcm = detailed.Pcm;
 
                     pcm = ChunkPostProcessor.Process(
                         pcm,

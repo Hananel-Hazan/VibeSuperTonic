@@ -91,13 +91,10 @@ public static class KokoroAssets
     }
 }
 
-public sealed class KokoroCatalogSource
+public sealed class KokoroCatalogSource : CatalogSource
 {
-    [JsonPropertyName("repo")]           public string Repo { get; set; } = "";
-    [JsonPropertyName("revision")]       public string Revision { get; set; } = "";
     [JsonPropertyName("mirrorRepo")]     public string MirrorRepo { get; set; } = "";
     [JsonPropertyName("mirrorRevision")] public string MirrorRevision { get; set; } = "";
-    [JsonPropertyName("generated")]      public string Generated { get; set; } = "";
     [JsonPropertyName("licence")]        public string Licence { get; set; } = "";
 }
 
@@ -144,7 +141,7 @@ public sealed record KokoroCatalogLanguage(
     }
 }
 
-public sealed class KokoroCatalogVoice
+public sealed class KokoroCatalogVoice : ICatalogVoice
 {
     public const string EspeakPhonemizer = "espeak";
     public const string CjkDictPhonemizer = "cjk-dict";
@@ -173,45 +170,19 @@ public sealed class KokoroCatalogVoice
 /// Curated, SHA-256-pinned Kokoro 82M (timestamped) voice, model, and lexicon catalog
 /// (<c>kokoro-voices.json</c>). Bridges directly to Core's <see cref="ModelDownloader"/>.
 /// </summary>
-public sealed class KokoroCatalog
+public sealed class KokoroCatalog : CatalogBase<KokoroCatalogVoice>
 {
     public const string FileName = "kokoro-voices.json";
 
-    [JsonPropertyName("version")]  public string Version { get; set; } = "1";
     [JsonPropertyName("source")]   public KokoroCatalogSource? Source { get; set; }
     [JsonPropertyName("models")]   public Dictionary<string, KokoroCatalogModel> Models { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     [JsonPropertyName("lexicons")] public Dictionary<string, KokoroCatalogLexicon> Lexicons { get; set; } = new(StringComparer.OrdinalIgnoreCase);
-    [JsonPropertyName("voices")]   public List<KokoroCatalogVoice> Voices { get; set; } = new();
 
-    public static KokoroCatalog? TryLoad(string baseDir)
-    {
-        if (string.IsNullOrWhiteSpace(baseDir)) return null;
-        string path = Path.Combine(baseDir, FileName);
-        if (!File.Exists(path)) return null;
-        try
-        {
-            using var fs = File.OpenRead(path);
-            var loaded = JsonSerializer.Deserialize(fs, KokoroCatalogJsonContext.Default.KokoroCatalog);
-            return loaded is null ? null : Sanitised(loaded);
-        }
-        catch { return null; }
-    }
+    public static KokoroCatalog? TryLoad(string baseDir) =>
+        TryLoadCore(baseDir, FileName, KokoroCatalogJsonContext.Default.KokoroCatalog, Sanitised);
 
-    public static KokoroCatalog? TryParse(string json)
-    {
-        if (string.IsNullOrWhiteSpace(json)) return null;
-        try
-        {
-            var loaded = JsonSerializer.Deserialize(json, KokoroCatalogJsonContext.Default.KokoroCatalog);
-            return loaded is null ? null : Sanitised(loaded);
-        }
-        catch { return null; }
-    }
-
-    public KokoroCatalogVoice? Find(string? id) =>
-        string.IsNullOrWhiteSpace(id)
-            ? null
-            : Voices.FirstOrDefault(v => string.Equals(v.Id, id.Trim(), StringComparison.OrdinalIgnoreCase));
+    public static KokoroCatalog? TryParse(string json) =>
+        TryParseCore(json, KokoroCatalogJsonContext.Default.KokoroCatalog, Sanitised);
 
     public KokoroCatalogModel? ModelFor(string? precision = null)
     {
@@ -240,19 +211,7 @@ public sealed class KokoroCatalog
     {
         ArgumentNullException.ThrowIfNull(voice);
         var manifest = ManifestFor(voice, precision, includeOptionalLexicon);
-        long total = 0;
-        foreach (var entry in manifest.Files)
-        {
-            if (!string.IsNullOrWhiteSpace(modelsRoot)
-                && StorePath.Under(modelsRoot, entry.Path) is { } existing
-                && File.Exists(existing)
-                && (entry.Bytes <= 0 || new FileInfo(existing).Length == entry.Bytes))
-            {
-                continue;
-            }
-            total += entry.Bytes;
-        }
-        return total;
+        return SumMissingBytes(manifest.Files, modelsRoot);
     }
 
     /// <summary>
@@ -331,11 +290,6 @@ public sealed class KokoroCatalog
         return new Manifest { Version = "1", Files = files };
     }
 
-    private static bool IsHttpOrHttpsUrl(string? url) =>
-        Uri.TryCreate(url, UriKind.Absolute, out var uri)
-        && (string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase));
-
     private static KokoroCatalog Sanitised(KokoroCatalog c)
     {
         var cleanModels = new Dictionary<string, KokoroCatalogModel>(StringComparer.OrdinalIgnoreCase);
@@ -345,7 +299,7 @@ public sealed class KokoroCatalog
             {
                 if (m is null || string.IsNullOrWhiteSpace(key)) continue;
                 if (!StorePath.IsSafeFileName(m.FileName) || !IsHttpOrHttpsUrl(m.Url)) continue;
-                m.Mirrors = m.Mirrors?.Where(IsHttpOrHttpsUrl).ToList() ?? [];
+                m.Mirrors = SanitizeMirrors(m.Mirrors);
                 if (string.IsNullOrWhiteSpace(m.Id)) m.Id = key;
                 cleanModels[key] = m;
             }
@@ -362,7 +316,7 @@ public sealed class KokoroCatalog
                 if (!lex.Files.All(f => f is not null && StorePath.IsSafeFileName(f.Name) && IsHttpOrHttpsUrl(f.Url)))
                     continue;
                 foreach (var f in lex.Files)
-                    f.Mirrors = f.Mirrors?.Where(IsHttpOrHttpsUrl).ToList() ?? [];
+                    f.Mirrors = SanitizeMirrors(f.Mirrors);
                 if (string.IsNullOrWhiteSpace(lex.Id)) lex.Id = key;
                 cleanLexicons[key] = lex;
             }
@@ -389,7 +343,7 @@ public sealed class KokoroCatalog
             .ToList();
 
         foreach (var v in c.Voices)
-            v.File.Mirrors = v.File.Mirrors?.Where(IsHttpOrHttpsUrl).ToList() ?? [];
+            v.File.Mirrors = SanitizeMirrors(v.File.Mirrors);
 
         return c;
     }

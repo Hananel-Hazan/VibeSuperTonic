@@ -183,7 +183,7 @@ public sealed class Batch3RoutingAndRenderTests : IDisposable
         Directory.CreateDirectory(sockSubDir);
         Environment.SetEnvironmentVariable("XDG_RUNTIME_DIR", sockSubDir);
 
-        using var engines = new EngineRoutingSynthesizer(
+        using var engines = TestRegistryFactory.Create(
             synth,
             config.PiperVoices,
             _ => synth,

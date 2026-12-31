@@ -401,10 +401,10 @@ public sealed class VoicesTab : UserControl
 
     private static TextBlock EngineGroupHeader(string engineKey, int count)
     {
-        var desc = EngineCapabilities.For(engineKey);
+        string display = EngineCapabilities.ForOrNull(engineKey)?.DisplayName ?? engineKey;
         return new TextBlock
         {
-            Text = $"{desc.DisplayName} ({count})",
+            Text = $"{display} ({count})",
             FontWeight = FontWeight.SemiBold,
             Opacity = 0.8,
             Margin = new Thickness(0, 6, 0, 2),
@@ -442,7 +442,7 @@ public sealed class VoicesTab : UserControl
 
         if (filtered.Count == 0 && payload.Installed.Count > 0 && selectedEngine != "all engines")
         {
-            string engineName = EngineCapabilities.For(selectedEngine).DisplayName;
+            string engineName = EngineCapabilities.ForOrNull(selectedEngine)?.DisplayName ?? selectedEngine;
             _installed.Children.Add(Ui.Label(
                 $"No {engineName} voices installed yet — download one under AVAILABLE below."));
         }
@@ -571,13 +571,13 @@ public sealed class VoicesTab : UserControl
 
     private Control InstalledRow(VoiceEntry v)
     {
-        var desc = EngineCapabilities.For(v.Engine);
-        var bits = new List<string> { desc.DisplayName };
+        var desc = EngineCapabilities.ForOrNull(v.Engine);
+        var bits = new List<string> { desc?.DisplayName ?? v.Engine ?? "unknown" };
         if (v.Quality is { } q) bits.Add(q);
         if (v.Language is { } lang) bits.Add(lang);
         if (v.SampleRate is { } rate) bits.Add($"{rate / 1000} kHz");
         if (v.Bytes is > 0) bits.Add(FormatSize(v.Bytes.Value));
-        int ramMb = v.EstimatedRamMb ?? desc.EstimatedRamMb();
+        int ramMb = v.EstimatedRamMb ?? desc?.EstimatedRamMb() ?? 0;
         if (ramMb > 0) bits.Add($"~{ramMb} MB RAM");
         if (v.Licence is { } lic) bits.Add(lic);
 
@@ -585,7 +585,7 @@ public sealed class VoicesTab : UserControl
         // pretend they are: a style is a separate voice file, a speaker is a sid
         // inside one graph.
         if (v.Speakers is > 1)
-            bits.Add($"{v.Speakers} {(desc.ExpandsStylesAsVoices ? "styles" : "speakers")}");
+            bits.Add($"{v.Speakers} {(desc?.ExpandsStylesAsVoices == true ? "styles" : "speakers")}");
 
         // Worth its own mark rather than a footnote: until the curve is measured
         // a requested rate is served by the reciprocal and can be 20% out, which
@@ -637,7 +637,7 @@ public sealed class VoicesTab : UserControl
         // offered here: each is its own voice file, and the Voices tab lists the
         // family as one row.
         ComboBox? speakers = null;
-        if (desc.SupportsSpeakers && v.Speakers is > 1)
+        if (desc is not null && desc.SupportsSpeakers && v.Speakers is > 1)
         {
             var names = v.SpeakerNames is { Count: > 0 } given
                 ? given.Select((n, i) => $"{i}: {n}").ToList()
@@ -770,11 +770,11 @@ public sealed class VoicesTab : UserControl
         // store screenshot showed (2026-09-26). The id is trimmed with an ellipsis
         // and the full text stays on hover.
         var detailBits = new List<string>();
-        var availDesc = EngineCapabilities.For(v.Engine);
+        var availDesc = EngineCapabilities.ForOrNull(v.Engine);
         if (!string.IsNullOrWhiteSpace(v.Quality)) detailBits.Add(v.Quality);
         if (v.SampleRate is > 0) detailBits.Add($"{v.SampleRate.Value / 1000} kHz");
         if (v.Bytes is > 0) detailBits.Add(FormatSize(v.Bytes.Value));
-        int availRam = v.EstimatedRamMb ?? availDesc.EstimatedRamMb();
+        int availRam = v.EstimatedRamMb ?? availDesc?.EstimatedRamMb() ?? 0;
         if (availRam > 0) detailBits.Add($"~{availRam} MB RAM");
         var details = string.Join(" · ", detailBits);
 
@@ -895,12 +895,13 @@ public sealed class VoicesTab : UserControl
         {
             foreach (var entry in payload.Installed)
             {
-                if (EngineCapabilities.For(entry.Engine).ExpandsStylesAsVoices
+                if (EngineCapabilities.TryGet(entry.Engine, out var entryDesc)
+                    && entryDesc.ExpandsStylesAsVoices
                     && entry.SpeakerNames is { Count: > 0 } styles)
                 {
                     foreach (string style in styles)
                     {
-                        string qualified = VoiceId.For(EngineCapabilities.For(entry.Engine).Engine, style).ToString();
+                        string qualified = VoiceId.For(entryDesc.Engine, style).ToString();
                         voiceRows.Add(new PickerRow(qualified, qualified));
                         installedBareSet.Add(qualified);
                     }
@@ -1273,7 +1274,7 @@ public sealed class VoicesTab : UserControl
         if (!string.IsNullOrWhiteSpace(v.Language)) summaryBits.Add(v.Language);
         if (!string.IsNullOrWhiteSpace(v.Quality)) summaryBits.Add(v.Quality);
         if (v.Bytes is > 0) summaryBits.Add(FormatSize(v.Bytes.Value));
-        int confirmRam = v.EstimatedRamMb ?? EngineCapabilities.For(v.Engine).EstimatedRamMb();
+        int confirmRam = v.EstimatedRamMb ?? EngineCapabilities.ForOrNull(v.Engine)?.EstimatedRamMb() ?? 0;
         if (confirmRam > 0) summaryBits.Add($"~{confirmRam} MB RAM");
         if (v.SampleRate is > 0) summaryBits.Add($"at {v.SampleRate.Value / 1000} kHz");
         string headerSummary = summaryBits.Count > 0 ? $"{v.Id} — {string.Join(", ", summaryBits)}" : v.Id;

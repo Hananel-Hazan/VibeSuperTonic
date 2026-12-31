@@ -94,8 +94,14 @@ public class RenderEnginePinTests : IDisposable
         }
     }
 
-    private EngineRoutingSynthesizer Router(Fixture f) =>
-        new(f.Supertonic, new PiperVoiceStore(_models), f.BuildPiper, () => SpeechStateProbe.Idle, _ => { });
+    private EngineRegistry Router(Fixture f) =>
+        TestRegistryFactory.Create(
+            f.Supertonic,
+            new PiperVoiceStore(_models),
+            f.BuildPiper,
+            () => SpeechStateProbe.Idle,
+            _ => { },
+            evictPreviousSlotOnSelect: true);
 
     private static SynthesisOptions OptionsFor(string voice) =>
         voice.StartsWith("en_", StringComparison.Ordinal)
@@ -109,7 +115,7 @@ public class RenderEnginePinTests : IDisposable
     /// competing press lands.
     /// </summary>
     private static (int Rate, List<short> Tags) Render(
-        EngineRoutingSynthesizer router, string voice, int chunks, Action<int>? between = null)
+        EngineRegistry router, string voice, int chunks, Action<int>? between = null)
     {
         var selection = router.Select(voice, out var lease);
         using var engine = lease;
@@ -203,7 +209,7 @@ public class RenderEnginePinTests : IDisposable
         Assert.True(router.IsRendering("en_US-lessac-medium"));
 
         router.Select("M1");    // a press moves on; the render has not
-        Assert.Null(router.PiperVoice);
+        Assert.Equal(VoiceEngine.Supertonic, router.ActiveEngine);
         Assert.True(router.IsRendering("EN_us-lessac-medium"));
 
         lease!.Dispose();

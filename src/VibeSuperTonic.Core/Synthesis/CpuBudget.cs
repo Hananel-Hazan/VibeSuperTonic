@@ -77,12 +77,12 @@ public static class CpuBudget
     }
 
     /// <summary>
-    /// Intra-op thread count for a non-Supertonic engine on Linux: uses
-    /// <see cref="RecommendedDefaultThreads"/> when <paramref name="maxCpuPercent"/> is
+    /// Intra-op thread count for a worker engine when no engine-specific benchmark applies:
+    /// uses <see cref="RecommendedDefaultThreads"/> when <paramref name="maxCpuPercent"/> is
     /// at the untouched default (<see cref="DefaultMaxCpuPercent"/>), and honours
     /// <see cref="IntraOpThreads"/> directly whenever the user explicitly customised it.
     /// </summary>
-    public static int NonSupertonicIntraOpThreads(int maxCpuPercent, int processorCount) =>
+    public static int WorkerIntraOpThreads(int maxCpuPercent, int processorCount) =>
         maxCpuPercent == DefaultMaxCpuPercent
             ? RecommendedDefaultThreads(processorCount)
             : IntraOpThreads(maxCpuPercent, processorCount);

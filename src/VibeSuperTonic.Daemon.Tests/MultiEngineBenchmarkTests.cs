@@ -251,30 +251,27 @@ public sealed class MultiEngineBenchmarkTests : IDisposable
         Assert.True(BenchmarkStore.TrySaveFor(benchPath, staleBlue, out var err2), err2);
 
         var swept = new List<(string Precision, string Provider, int Threads)>();
-        var synth = new FastBenchSynth(44100);
-        var startupExec = ExecutionDecision.Decide(null, staleBlueMachine, 20, Environment.ProcessorCount, ProviderPreference.Auto, null, PowerStates.Ac, false);
-        using var switcher = new ProviderSwitchingSynthesizer(
-            config, startupExec, synth, (_, _) => new FastBenchSynth(44100),
-            gpuUnavailable: null, sessionIdle: () => SpeechStateProbe.Idle, log: _ => { },
-            gpuProvider: ExecutionProviders.Cuda);
         var coordinator = new EngineExecutionCoordinator(
-            config, switcher, gpuProvider: ExecutionProviders.Cuda, startupGpuUnavailable: null, log: _ => { });
+            config, gpuProvider: ExecutionProviders.Cuda, startupGpuUnavailable: null, log: _ => { });
 
         using var engines = new EngineRegistry(
-            switcher, config.PiperVoices, _ => new FastBenchSynth(22050),
             () => SpeechStateProbe.Idle, _ => { },
             precisionForVoice: v => config.PrecisionFor(v),
-            supertonicSwitcher: switcher);
-        engines.RegisterProvider(new BlueTtsEngineProvider(
-            config.BlueTtsVoices,
-            buildBlueTts: _ => new FastBenchSynth(24000),
-            resolveExecution: p => coordinator.Decide(VoiceEngine.BlueTts, p),
-            resolveInterOp: () => coordinator.InterOpThreads,
-            buildBlueTtsForBenchmark: (prec, prov, intra, _) =>
-            {
-                swept.Add((prec, prov, intra));
-                return new FastBenchSynth(24000);
-            }));
+            providers:
+            [
+                new SupertonicEngineProvider(new FastBenchSynth(44100), modelsRoot: ModelsRoot),
+                new PiperEngineProvider(config.PiperVoices, _ => new FastBenchSynth(22050)),
+                new BlueTtsEngineProvider(
+                    config.BlueTtsVoices,
+                    buildBlueTts: _ => new FastBenchSynth(24000),
+                    resolveExecution: p => coordinator.Decide(VoiceEngine.BlueTts, p),
+                    resolveInterOp: () => coordinator.InterOpThreads,
+                    buildBlueTtsForBenchmark: (prec, prov, intra, _) =>
+                    {
+                        swept.Add((prec, prov, intra));
+                        return new FastBenchSynth(24000);
+                    }),
+            ]);
 
         // Startup installCheck carried the stale BlueTTS benchmark reason.
         var startupInstallCheck = new InstallCheck(
@@ -285,7 +282,8 @@ public sealed class MultiEngineBenchmarkTests : IDisposable
         using var session = new SpeechSession(engines, new NullAudioSink());
         using var server = new DaemonServer(
             new DaemonOptions(Version: "0.4.0"), config, engines, session,
-            providerSwitch: switcher, engines: engines, installCheck: startupInstallCheck);
+            engines: engines, installCheck: startupInstallCheck,
+            sweepableGpuProviders: coordinator.SweepableGpuProviders);
 
         // Before sweeping: Config reports stale banner + unapplied benchmark.
         var beforeCfg = server.Invoke(new Request { Verb = RequestVerb.Config }).Config!;
@@ -341,46 +339,43 @@ public sealed class MultiEngineBenchmarkTests : IDisposable
 
         var phononSwept = new List<string>();
         var kokoroSwept = new List<string>();
-        var synth = new FastBenchSynth(44100);
-        var dummyMachine = MachineFacts.Current(ModelsRoot, 8, "phonon:default", "en", engine: "phonon", precision: "int8");
-        var startupExec = ExecutionDecision.Decide(null, dummyMachine, 20, Environment.ProcessorCount, ProviderPreference.Auto, null, PowerStates.Ac, false);
-        using var switcher = new ProviderSwitchingSynthesizer(
-            config, startupExec, synth, (_, _) => new FastBenchSynth(44100),
-            gpuUnavailable: null, sessionIdle: () => SpeechStateProbe.Idle, log: _ => { },
-            gpuProvider: ExecutionProviders.Cuda);
         var coordinator = new EngineExecutionCoordinator(
-            config, switcher, gpuProvider: ExecutionProviders.Cuda, startupGpuUnavailable: null, log: _ => { });
+            config, gpuProvider: ExecutionProviders.Cuda, startupGpuUnavailable: null, log: _ => { });
 
         using var engines = new EngineRegistry(
-            switcher, config.PiperVoices, _ => new FastBenchSynth(22050),
             () => SpeechStateProbe.Idle, _ => { },
             precisionForVoice: v => config.PrecisionFor(v),
-            supertonicSwitcher: switcher);
-        engines.RegisterProvider(new PhononEngineProvider(
-            config.PhononVoices,
-            buildPhonon: _ => new FastBenchSynth(24000),
-            resolveExecution: p => coordinator.Decide(VoiceEngine.Phonon, p),
-            resolveInterOp: () => coordinator.InterOpThreads,
-            buildPhononForBenchmark: (_, prov, _, _) =>
-            {
-                phononSwept.Add(prov);
-                return new FastBenchSynth(24000);
-            }));
-        engines.RegisterProvider(new KokoroEngineProvider(
-            config.KokoroVoices,
-            buildKokoro: (_, _) => new FastBenchSynth(24000),
-            resolveExecution: p => coordinator.Decide(VoiceEngine.Kokoro, p),
-            resolveInterOp: () => coordinator.InterOpThreads,
-            buildKokoroForBenchmark: (_, _, prov, _, _) =>
-            {
-                kokoroSwept.Add(prov);
-                return new FastBenchSynth(24000);
-            }));
+            providers:
+            [
+                new SupertonicEngineProvider(new FastBenchSynth(44100), modelsRoot: ModelsRoot),
+                new PiperEngineProvider(config.PiperVoices, _ => new FastBenchSynth(22050)),
+                new PhononEngineProvider(
+                    config.PhononVoices,
+                    buildPhonon: _ => new FastBenchSynth(24000),
+                    resolveExecution: p => coordinator.Decide(VoiceEngine.Phonon, p),
+                    resolveInterOp: () => coordinator.InterOpThreads,
+                    buildPhononForBenchmark: (_, prov, _, _) =>
+                    {
+                        phononSwept.Add(prov);
+                        return new FastBenchSynth(24000);
+                    }),
+                new KokoroEngineProvider(
+                    config.KokoroVoices,
+                    buildKokoro: (_, _) => new FastBenchSynth(24000),
+                    resolveExecution: p => coordinator.Decide(VoiceEngine.Kokoro, p),
+                    resolveInterOp: () => coordinator.InterOpThreads,
+                    buildKokoroForBenchmark: (_, _, prov, _, _) =>
+                    {
+                        kokoroSwept.Add(prov);
+                        return new FastBenchSynth(24000);
+                    }),
+            ]);
 
         using var session = new SpeechSession(engines, new NullAudioSink());
         using var server = new DaemonServer(
             new DaemonOptions(Version: "0.4.0"), config, engines, session,
-            providerSwitch: switcher, engines: engines);
+            engines: engines,
+            sweepableGpuProviders: coordinator.SweepableGpuProviders);
 
         // Sweep active Phonon: must ONLY sweep CPU (never CUDA).
         var phononReply = await SendBenchmarkOverSocketAsync(

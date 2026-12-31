@@ -2,6 +2,7 @@ using System.Media;
 using System.Windows.Forms;
 using VibeSuperTonic.Core.Models;
 using VibeSuperTonic.Core.Synthesis;
+using VibeSuperTonic.Core.Synthesis.Piper;
 using VibeSuperTonic.Launcher.Export;
 
 namespace VibeSuperTonic.Launcher.Ui;
@@ -232,7 +233,7 @@ internal sealed class ExportTab : UserControl
         Controls.Add(banner);
 
         RefreshBitrateChoices();
-        RefreshVoices(settings.DefaultVoice);
+        RefreshVoices(settings.EffectiveVoice);
         Disposed += (_, _) =>
         {
             try { _cts?.Cancel(); } catch { }
@@ -346,15 +347,16 @@ internal sealed class ExportTab : UserControl
     private void UpdateEngineControls()
     {
         var v = SelectedVoice();
-        bool steps = v is null || EngineCapabilities.For(v.Engine).SupportsDiffusionSteps;
+        var caps = v is not null ? EngineCapabilities.For(v.Engine) : null;
+        bool steps = caps?.SupportsDiffusionSteps ?? true;
         _totalStep.Enabled = steps;
 
         bool gpuEligible = true;
-        if (v is not null)
+        if (v is not null && caps is not null)
         {
             var settings = EngineSettingsRegistry.Load().ResolveFor(v.QualifiedId);
-            string prec = EngineCapabilities.For(v.Engine).ResolvePrecision(settings.Precision);
-            gpuEligible = EngineExecutionPolicy.IsGpuEligible(v.Engine, prec, ExecutionProviders.DirectMl);
+            string prec = caps.ResolvePrecision(settings.Precision);
+            gpuEligible = EngineExecutionPolicy.IsGpuEligible(caps, prec, ExecutionProviders.DirectMl);
         }
         _forceDml.Enabled = gpuEligible;
         if (!gpuEligible)
@@ -366,60 +368,24 @@ internal sealed class ExportTab : UserControl
         string baseDir = DataPaths.BaseDir;
         string modelsRoot = Path.Combine(baseDir, "models");
         var missing = new List<string>();
-        switch (voice.Engine)
+        var desc = EngineCapabilities.For(voice.Engine);
+        var snap = new StampCachedVoiceStore(modelsRoot, desc).Snapshot();
+
+        if (!snap.HasModel)
+            missing.Add(Path.Combine(modelsRoot, desc.OnnxFolderName));
+        if (!snap.VoicePaths.ContainsKey(voice.Id))
+            missing.Add(Path.Combine(modelsRoot, desc.StoreFolderName, voice.Id));
+
+        if (voice.Engine == VoiceEngine.Piper && !PhonikudAssets.IsInstalled(modelsRoot))
+            missing.Add(PhonikudAssets.ModelPathFor(modelsRoot));
+
+        if (voice.Engine == VoiceEngine.BlueTts)
         {
-            case VoiceEngine.Supertonic:
-            {
-                var req = new[]
-                {
-                    Path.Combine(modelsRoot, "voice_styles", $"{voice.Id}.json"),
-                    Path.Combine(modelsRoot, "onnx", "text_encoder.onnx"),
-                    Path.Combine(modelsRoot, "onnx", "duration_predictor.onnx"),
-                    Path.Combine(modelsRoot, "onnx", "vector_estimator.onnx"),
-                    Path.Combine(modelsRoot, "onnx", "vocoder.onnx"),
-                };
-                missing.AddRange(req.Where(p => !File.Exists(p)));
-                break;
-            }
-            case VoiceEngine.Piper:
-            {
-                if (!PhonikudAssets.IsInstalled(modelsRoot))
-                    missing.Add(PhonikudAssets.ModelPathFor(modelsRoot));
-                string? voiceDir = StorePath.Under(Path.Combine(modelsRoot, "piper"), voice.Id);
-                if (voiceDir is null)
-                {
-                    missing.Add($"(invalid Piper voice id: {voice.Id})");
-                    break;
-                }
-                string onnx = Path.Combine(voiceDir, voice.Id + ".onnx");
-                if (!File.Exists(onnx)) missing.Add(onnx);
-                if (!File.Exists(onnx + ".json")) missing.Add(onnx + ".json");
-                break;
-            }
-            case VoiceEngine.Kokoro:
-            {
-                if (!KokoroAssets.HasModelOnDisk(modelsRoot))
-                    missing.Add(KokoroAssets.ModelPathFor(modelsRoot));
-                string? vp = KokoroAssets.VoicePathFor(modelsRoot, voice.Id);
-                if (vp is null || !File.Exists(vp))
-                    missing.Add(vp ?? Path.Combine(KokoroAssets.VoicesDirectoryFor(modelsRoot), voice.Id + ".bin"));
-                break;
-            }
-            case VoiceEngine.Phonon:
-            {
-                if (!new PhononVoiceInstaller(modelsRoot).IsInstalled(voice.Id))
-                    missing.Add(Path.Combine(modelsRoot, "phonon", "voices", voice.Id + ".bin"));
-                break;
-            }
-            case VoiceEngine.BlueTts:
-            {
-                if (!new BlueTtsVoiceInstaller(modelsRoot).IsInstalled(voice.Id))
-                    missing.Add(Path.Combine(modelsRoot, "bluetts", "voices", voice.Id + ".json"));
-                string dll = Path.Combine(baseDir, "engine", "x64", "polyg2p.dll");
-                if (!File.Exists(dll)) missing.Add(dll);
-                break;
-            }
+            string dll = Path.Combine(baseDir, "engine", "x64", "polyg2p.dll");
+            if (!File.Exists(dll))
+                missing.Add(dll);
         }
+
         return missing;
     }
 

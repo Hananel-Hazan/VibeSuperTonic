@@ -146,7 +146,7 @@ public sealed class DaemonStartupTests : IDisposable
     {
         var engine = new LoadOnAsk();
         var log = new List<string>();
-        using var router = new EngineRoutingSynthesizer(engine, new PiperVoiceStore(Models),
+        using var router = TestRegistryFactory.Create(engine, new PiperVoiceStore(Models),
             _ => throw new Xunit.Sdk.XunitException("must not build Piper"),
             () => SpeechStateProbe.Idle, log.Add);
 
@@ -161,7 +161,7 @@ public sealed class DaemonStartupTests : IDisposable
     public void Startup_selection_of_supertonic_M1_does_not_log_not_installed()
     {
         var log = new List<string>();
-        using var router = new EngineRoutingSynthesizer(new LoadOnAsk(), new PiperVoiceStore(Models),
+        using var router = TestRegistryFactory.Create(new LoadOnAsk(), new PiperVoiceStore(Models),
             _ => throw new Xunit.Sdk.XunitException("must not build Piper"),
             () => SpeechStateProbe.Idle, log.Add);
 
@@ -184,7 +184,7 @@ public sealed class DaemonStartupTests : IDisposable
     {
         InstallPiperVoice("en_US-test-medium");
         var engine = new LoadOnAsk();
-        using var router = new EngineRoutingSynthesizer(engine, new PiperVoiceStore(Models),
+        using var router = TestRegistryFactory.Create(engine, new PiperVoiceStore(Models),
             _ => throw new FileNotFoundException("espeak-ng data missing"),
             () => SpeechStateProbe.Idle, _ => { });
 
@@ -206,14 +206,14 @@ public sealed class DaemonStartupTests : IDisposable
         Settings("""{ "DefaultVoice": "M1" }""");
         var config = Loaded();
         var engine = new LoadOnAsk();
-        using var router = new EngineRoutingSynthesizer(engine, config.PiperVoices,
+        using var router = TestRegistryFactory.Create(engine, config.PiperVoices,
             _ => throw new Xunit.Sdk.XunitException("must not build Piper"),
             () => SpeechStateProbe.Idle, _ => { });
         var session = new SpeechSession(router, new NoDevice());
         _server = new DaemonServer(new DaemonOptions(), config, router, session, engines: router);
 
         _server.Bind();
-        router.SelectAtStartup(EngineRoutingSynthesizer.StartupVoice(null, config));
+        router.SelectAtStartup(EngineRegistry.StartupVoice(null, config));
 
         var status = _server.Invoke(new Request { Verb = RequestVerb.Status }).Status;
         Assert.NotNull(status);
@@ -242,19 +242,19 @@ public sealed class DaemonStartupTests : IDisposable
         Settings("""{ "DefaultVoice": "M1", "VoiceId": "piper:de_DE-test-medium" }""");
         var config = Loaded();
         int built = 0;
-        using var router = new EngineRoutingSynthesizer(new LoadOnAsk(), config.PiperVoices,
+        using var router = TestRegistryFactory.Create(new LoadOnAsk(), config.PiperVoices,
             _ => { built++; return new FakePiper(22050); },
             () => SpeechStateProbe.Idle, _ => { });
 
-        string? voice = EngineRoutingSynthesizer.StartupVoice(null, config);
+        string? voice = EngineRegistry.StartupVoice(null, config);
         router.SelectAtStartup(voice);
 
         Assert.Equal("piper:de_DE-test-medium", voice);
         Assert.Equal("piper", router.Engine);
-        Assert.Equal("de_DE-test-medium", router.PiperVoice);
+        Assert.Equal("de_DE-test-medium", router.ActiveVoice);
         Assert.Equal(1, built);
         // And --voice still outranks the file.
-        Assert.Equal("M4", EngineRoutingSynthesizer.StartupVoice("M4", config));
+        Assert.Equal("M4", EngineRegistry.StartupVoice("M4", config));
     }
 
     // ------------------------------------------------------------------ item 7
@@ -498,13 +498,25 @@ public sealed class PerUtteranceDecisionTests : IDisposable
 
         var log = new List<string>();
         int builds = 0;
-        using var sut = new ProviderSwitchingSynthesizer(
-            config, startup, new Silent(), (_, _) => { builds++; return new Silent(); },
-            gpuUnavailable: "no GPU in tests", sessionIdle: () => SpeechStateProbe.Idle, log: log.Add);
+        var coord = new EngineExecutionCoordinator(
+            config, gpuProvider: "", startupGpuUnavailable: "no GPU in tests", log: log.Add);
+        using var sut = new ResilientSynthesizer(
+            "supertonic",
+            startup,
+            interOpThreads: 1,
+            (_, _, _) => { builds++; return new Silent(); },
+            cpuFallbackDecision: () => coord.Decide(VoiceEngine.Supertonic),
+            onGpuLatchedOff: r => coord.LatchEngineGpuOff(VoiceEngine.Supertonic, r),
+            onGpuUnlatched: () => coord.UnlatchEngineGpu(VoiceEngine.Supertonic),
+            log: log.Add,
+            reevaluateDecision: () => coord.Decide(VoiceEngine.Supertonic),
+            wantedInterOp: () => 1,
+            sessionIdle: () => SpeechStateProbe.Idle,
+            initialSynth: new Silent());
 
         sut.ReevaluateWhenIdle();
 
-        Assert.True(sut.Decision.FromProfile, sut.Decision.Reason);
+        Assert.True(sut.CurrentDecision.FromProfile, sut.CurrentDecision.Reason);
         Assert.Equal(0, builds);
     }
 }

@@ -141,7 +141,11 @@ The following runtime checks cannot execute on Linux and must be verified on Win
 
 ---
 
-### Phase 1 — Unified Engine Contract, Zero Supertonic Special-Casing & Shared Storage (Architectural Core)
+### Phase 1 — Unified Engine Contract, Zero Supertonic Special-Casing & Shared Storage (Architectural Core) — COMPLETED (2026-12-31)
+
+> **Status: COMPLETED (2026-12-31).**
+> - **Gate 1:** `3,220/3,220` Linux tests passing (`Core` 2,293, `Daemon` 568, `SpeechD` 157, `Ui` 202; `0` warnings, `0` errors across `VibeSuperTonic.linux.slnx` Release); Windows x64 (`VibeSuperTonic.slnx -p:EnableComHosting=false` Release) and x86 (`VibeSuperTonic.Engine.csproj -p:Platform=x86` Release) cross-compiles clean with `0` warnings, `0` errors; `DummySixthEngineExitGateTests` passing via 1 descriptor + 1 provider.
+> - **Gate 2:** 4 Reviewer shards PASS + 2 Challenger shards PASS.
 
 **Goal:** Adding a 6th engine touches **one** descriptor + **one** provider module instead of 20+ scattered switches. Supertonic becomes an equal peer engine on both Linux and Windows.
 
@@ -161,6 +165,15 @@ The following runtime checks cannot execute on Linux and must be verified on Win
    - **Windows:** Dissolve `SupertonicAdapter`'s static global state into a `WindowsExecutionCoordinator` owned by `WindowsEngineManager`, move Supertonic into `WindowsEngineManager._slots`, wire Windows (`BenchmarkProfileCache`, `WindowsEngineManager`, `ThreadSweep`, `Checks`, `MachineSweepPanel`) to `Core`'s multi-engine `BenchmarkStore.LoadFor`/`TrySaveFor` + `EngineExecutionPolicy.DecideForEngine`, and extract a tiny WinForms-free `VibeSuperTonic.Windows.Common` (`DataPaths` with unified Registry64/32 probe, `MachineId`, `PowerSource`, `SapiTokenNaming`, telemetry DTOs).
 
 **Exit gate:** Adding a dummy 6th test engine in unit tests requires registering only 1 descriptor + 1 provider; zero Supertonic-only code paths remain in `EngineRegistry`, `DaemonServer`, `WindowsEngineManager`, or `EngineExecutionPolicy`.
+
+#### Windows-Only Runtime Verification Checklist (Phase 1)
+
+The following runtime checks cannot execute on Linux and must be verified on Windows / `windows-latest`:
+
+- [ ] Run `dotnet test src/VibeSuperTonic.Launcher.Tests/VibeSuperTonic.Launcher.Tests.csproj` (full WinForms, `Phase0DLauncherTests`, and `Phase1WindowsContractTests`).
+- [ ] Run `build/pack-zip.ps1` and `build/check-zip-tree.ps1` verifying `VibeSuperTonic.Windows.Common.dll` and `0.4.0` `ProductVersion` parity across `engine\x64\`, `engine\x86\`, `render\`, and single-file `VibeSuperTonic.exe` (plus `tools\VibeSuperTonic.TestHarness.dll`).
+- [ ] Run `tools\VibeSuperTonic.TestHarness.exe` (Steps 1–12 + `--stress`) against installed COM `Engine` verifying preserved `SupertonicAdapter` & `SapiEngine` reflection hooks.
+- [ ] Run 32-bit `win-x86` SAPI switching stress (`Supertonic <-> Kokoro <-> BlueTTS <-> Phonon`) verifying unified `_slots` eviction keeps resident memory under 750 MB.
 
 ---
 

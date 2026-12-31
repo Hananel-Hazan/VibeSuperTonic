@@ -5,9 +5,8 @@ using VibeSuperTonic.Core.Audio;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Synthesis.Piper;
 using VibeSuperTonic.Onnx.Shared;
-using VibeSuperTonic.Onnx.Shared.Piper;
 
-namespace VibeSuperTonic.Onnx.Ort;
+namespace VibeSuperTonic.Onnx.Shared.Piper;
 
 /// <summary>
 /// The second <see cref="ISynthesizer"/> — a Piper / Phonikud-Piper VITS voice on
@@ -27,6 +26,13 @@ namespace VibeSuperTonic.Onnx.Ort;
 /// </summary>
 public sealed class PiperSynthesizer : ISynthesizer
 {
+    private sealed class LoadedSession(InferenceSession session, string[] outputNames) : IDisposable
+    {
+        public InferenceSession Session { get; } = session;
+        public string[] OutputNames { get; } = outputNames;
+        public void Dispose() => Session.Dispose();
+    }
+
     private readonly string _modelPath;
     private readonly PiperVoiceConfig _config;
     private readonly IPhonemizer _phonemizer;
@@ -39,17 +45,21 @@ public sealed class PiperSynthesizer : ISynthesizer
     private readonly long _maxOptCacheBytes;
     private readonly int _emptySentenceIdCount;
 
-    private readonly OrtDrainGate _lifecycle = new();
-    private InferenceSession? _session;
-    private string[]? _outputNames;
+    private readonly UnloadableOnnxSession<LoadedSession> _session;
+
+    public bool IsLoaded => _session.IsLoaded;
 
     internal TimeSpan DrainTimeout
     {
-        get => _lifecycle.DrainTimeout;
-        set => _lifecycle.DrainTimeout = value;
+        get => _session.DrainTimeout;
+        set => _session.DrainTimeout = value;
     }
-    internal Action? BeforeCallForTest { get; set; }
-    internal int NativeDisposals => _lifecycle.NativeDisposals;
+    internal Action? BeforeCallForTest
+    {
+        get => _session.BeforeCallForTest;
+        set => _session.BeforeCallForTest = value;
+    }
+    internal int NativeDisposals => _session.NativeDisposals;
 
     /// <param name="modelPath">The voice's <c>.onnx</c>. Its config is <c>.onnx.json</c> beside it.</param>
     /// <param name="phonemizer">
@@ -114,14 +124,16 @@ public sealed class PiperSynthesizer : ISynthesizer
 
         var resolvedPhonemizer = phonemizerFactory(_config)
             ?? throw new InvalidOperationException($"Phonemizer factory returned null for Piper voice '{modelPath}'.");
-        if (_config.IsPhonikud && IsEspeakPhonemizer(resolvedPhonemizer))
-            throw new InvalidOperationException(
-                $"Piper voice '{Path.GetFileNameWithoutExtension(modelPath)}' uses phoneme_type 'phonikud' " +
-                "and must not be phonemized with espeak-ng.");
-        if (!_config.IsPhonikud && resolvedPhonemizer is PhonikudPhonemizer)
+        if (!string.Equals(resolvedPhonemizer.PhonemeType, _config.PhonemeType, StringComparison.OrdinalIgnoreCase))
+        {
+            if (_config.IsPhonikud)
+                throw new InvalidOperationException(
+                    $"Piper voice '{Path.GetFileNameWithoutExtension(modelPath)}' uses phoneme_type 'phonikud' " +
+                    "and must not be phonemized with espeak-ng.");
             throw new InvalidOperationException(
                 $"Piper voice '{Path.GetFileNameWithoutExtension(modelPath)}' uses phoneme_type '{_config.PhonemeType}' " +
-                "and must not be phonemized with Phonikud.");
+                $"and must not be phonemized with '{resolvedPhonemizer.PhonemeType}'.");
+        }
 
         _phonemizer = resolvedPhonemizer;
         _provider = provider;
@@ -131,10 +143,8 @@ public sealed class PiperSynthesizer : ISynthesizer
         _optCacheDir = optCacheDir;
         _cacheOwnerTag = cacheOwnerTag;
         _maxOptCacheBytes = maxOptCacheBytes;
+        _session = new UnloadableOnnxSession<LoadedSession>(this, CreateSession);
     }
-
-    private static bool IsEspeakPhonemizer(IPhonemizer phonemizer) =>
-        string.Equals(phonemizer.GetType().Name, "EspeakPhonemizer", StringComparison.Ordinal);
 
     /// <summary>Which provider this instance renders on.</summary>
     public string Provider => _provider;
@@ -159,9 +169,7 @@ public sealed class PiperSynthesizer : ISynthesizer
         string phonemizerVoice = _config.IsPhonikud
             ? (string.IsNullOrWhiteSpace(_config.LanguageCode) ? "he" : _config.LanguageCode)
             : _config.EspeakVoice;
-        var sentences = _phonemizer is PhonikudPhonemizer phonikud
-            ? phonikud.Phonemize(phonemizerVoice, text, cancellationToken)
-            : _phonemizer.Phonemize(phonemizerVoice, text);
+        var sentences = _phonemizer.Phonemize(phonemizerVoice, text, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
         if (sentences.Count == 0) return [];
 
@@ -177,57 +185,44 @@ public sealed class PiperSynthesizer : ISynthesizer
         }
         if (sentenceIds.Count == 0) return [];
 
-        var (session, outputNames) = _lifecycle.AcquireForCall(this, () =>
-        {
-            var s = EnsureLoadedLocked();
-            return (s, _outputNames!);
-        });
-
         try
         {
-            var (runOptions, registration) = OrtDrainGate.CreateRunOptions(cancellationToken);
-            using var _1 = runOptions;
-            using var _2 = registration;
-
-            BeforeCallForTest?.Invoke();
-
-            // Common single-sentence fast path: normalize directly from the
-            // ORT output tensor buffer without an intermediate List<float>.
-            if (sentenceIds.Count == 1)
+            return _session.RunWithSession((loaded, runOptions) =>
             {
+                // Common single-sentence fast path: normalize directly from the
+                // ORT output tensor buffer without an intermediate List<float>.
+                if (sentenceIds.Count == 1)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    using var results = RunOneRaw(loaded.Session, loaded.OutputNames, sentenceIds[0], opts, runOptions);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    return NormalizeResult(results);
+                }
+
+                int silenceSamples = (int)Math.Clamp(opts.SilenceSeconds * _config.SampleRate, 0, int.MaxValue);
+                float[]? silence = silenceSamples > 0 ? new float[silenceSamples] : null;
+                var audio = new List<float>();
+
+                foreach (var ids in sentenceIds)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    if (audio.Count > 0 && silence is not null) audio.AddRange(silence);
+                    using var results = RunOneRaw(loaded.Session, loaded.OutputNames, ids, opts, runOptions);
+                    AppendResult(audio, results);
+                }
+
                 cancellationToken.ThrowIfCancellationRequested();
-                using var results = RunOneRaw(session, outputNames, sentenceIds[0], opts, runOptions);
-                cancellationToken.ThrowIfCancellationRequested();
-                return NormalizeResult(results);
-            }
-
-            int silenceSamples = (int)Math.Clamp(opts.SilenceSeconds * _config.SampleRate, 0, int.MaxValue);
-            float[]? silence = silenceSamples > 0 ? new float[silenceSamples] : null;
-            var audio = new List<float>();
-
-            foreach (var ids in sentenceIds)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-
-                if (audio.Count > 0 && silence is not null) audio.AddRange(silence);
-                using var results = RunOneRaw(session, outputNames, ids, opts, runOptions);
-                AppendResult(audio, results);
-            }
-
-            cancellationToken.ThrowIfCancellationRequested();
-            return Normalize(CollectionsMarshal.AsSpan(audio));
+                return Normalize(CollectionsMarshal.AsSpan(audio));
+            }, cancellationToken);
         }
         catch (OnnxRuntimeException) when (cancellationToken.IsCancellationRequested)
         {
-            // Same translation OrtSynthesizer documents: ORT reports a terminated
+            // Same translation SupertonicSynthesizer documents: ORT reports a terminated
             // Run as a generic failure, and letting that escape would make every
             // stop look like an engine fault in the daemon's log.
             throw new OperationCanceledException(
                 "Synthesis cancelled: ONNX Run terminated.", cancellationToken);
-        }
-        finally
-        {
-            _lifecycle.ReleaseAfterCall();
         }
     }
 
@@ -281,25 +276,16 @@ public sealed class PiperSynthesizer : ISynthesizer
 
     public async Task PreloadAsync(CancellationToken cancellationToken = default)
     {
-        await Task.Run(() =>
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            lock (_lifecycle.SyncRoot)
-            {
-                ObjectDisposedException.ThrowIf(_lifecycle.IsDisposedLocked, this);
-                EnsureLoadedLocked();
-            }
-        }, cancellationToken).ConfigureAwait(false);
-
-        if (_phonemizer is PhonikudPhonemizer phonikud)
-            await phonikud.PreloadAsync(cancellationToken).ConfigureAwait(false);
+        await _session.PreloadAsync(cancellationToken).ConfigureAwait(false);
+        await _phonemizer.PreloadAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>Caller holds <c>_lifecycle.SyncRoot</c>.</summary>
-    private InferenceSession EnsureLoadedLocked()
-    {
-        if (_session is not null) return _session;
+    public bool TryUnloadWhenIdle(Func<bool>? canUnload = null) =>
+        _session.TryUnloadWhenIdle(canUnload);
 
+    private LoadedSession CreateSession(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
         string cacheDir = !string.IsNullOrWhiteSpace(_optCacheDir)
             ? _optCacheDir
             : Path.GetDirectoryName(Path.GetFullPath(_modelPath))!;
@@ -314,26 +300,16 @@ public sealed class PiperSynthesizer : ISynthesizer
             CacheOwnerTag: _cacheOwnerTag,
             MaxOptCacheBytes: _maxOptCacheBytes);
 
-        _session = OrtSessionFactory.Create(_modelPath, sessionConfig, out _);
-        _outputNames = _session.OutputMetadata.Keys.ToArray();
-        return _session;
+        var session = OrtSessionFactory.Create(_modelPath, sessionConfig, out _);
+        return new LoadedSession(session, session.OutputMetadata.Keys.ToArray());
     }
 
     /// <summary>
-    /// Closes the door, then waits for renders already through it — the same
-    /// shape as <see cref="OrtSynthesizer.Dispose"/> and for the same reason:
-    /// disposing a session a <c>Run</c> is still executing on reclaims native
-    /// handles underneath it, which is an access violation rather than an
-    /// exception and takes the host down with it.
+    /// Closes the door, then waits for renders already through it — reclaiming
+    /// native handles while a <c>Run</c> is executing would be an access violation.
     /// </summary>
     public void Dispose() =>
         // The phonemiser is NOT disposed: it is the caller's, one per process,
         // and it outlives every engine switch.
-        _lifecycle.Dispose(_ =>
-        {
-            InferenceSession? session = _session;
-            _session = null;
-            _outputNames = null;
-            return session is null ? null : session.Dispose;
-        });
+        _session.Dispose();
 }

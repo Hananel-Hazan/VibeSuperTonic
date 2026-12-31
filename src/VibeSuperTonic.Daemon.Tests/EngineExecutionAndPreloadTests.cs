@@ -197,10 +197,10 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
         public void Dispose() { }
     }
 
-    // --------------------------------------------------- EngineGpuFallbackSynthesizer
+    // --------------------------------------------------- ResilientSynthesizer
 
     [Fact]
-    public void EngineGpuFallbackSynthesizer_recovers_mid_render_and_latches_engine_gpu_off()
+    public void ResilientSynthesizer_recovers_mid_render_and_latches_engine_gpu_off()
     {
         var log = new List<string>();
         string? latched = null;
@@ -211,7 +211,7 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
             "CUDA failure 100: no CUDA-capable device is detected"));
         var cpu = new FakeSynth(24000, onSynth: () => [7, 8, 9]);
 
-        using var sut = new EngineGpuFallbackSynthesizer(
+        using var sut = new ResilientSynthesizer(
             "kokoro",
             new ExecutionDecision(4, ExecutionProviders.Cuda, "GPU pack active", FromProfile: false),
             interOpThreads: 1,
@@ -242,13 +242,13 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
     }
 
     [Fact]
-    public async Task EngineGpuFallbackSynthesizer_recovers_during_PreloadAsync_and_build_failure()
+    public async Task ResilientSynthesizer_recovers_during_PreloadAsync_and_build_failure()
     {
         string? latched = null;
 
         // Case 1: constructor build throws on GPU -> builds CPU immediately.
         var cpuBuilt = new FakeSynth(24000);
-        using (var sut = new EngineGpuFallbackSynthesizer(
+        using (var sut = new ResilientSynthesizer(
             "piper",
             new ExecutionDecision(4, ExecutionProviders.Cuda, "GPU pack active", FromProfile: false),
             interOpThreads: 1,
@@ -268,7 +268,7 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
         latched = null;
         var gpuPreload = new FakeSynth(24000, onPreload: () => throw new InvalidOperationException("CUDA driver version insufficient"));
         var cpuPreload = new FakeSynth(24000);
-        using (var sut = new EngineGpuFallbackSynthesizer(
+        using (var sut = new ResilientSynthesizer(
             "kokoro",
             new ExecutionDecision(4, ExecutionProviders.Cuda, "GPU pack active", FromProfile: false),
             interOpThreads: 1,
@@ -286,14 +286,14 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
     }
 
     [Fact]
-    public void EngineGpuFallbackSynthesizer_does_not_latch_on_cancellation_missing_file_or_same_cpu_error()
+    public void ResilientSynthesizer_does_not_latch_on_cancellation_missing_file_or_same_cpu_error()
     {
         int latchedCount = 0;
         int unlatchedCount = 0;
 
         // FileNotFoundException must NOT fall back or latch.
         var missingFileGpu = new FakeSynth(24000, onSynth: () => throw new FileNotFoundException("missing.bin"));
-        using (var sut = new EngineGpuFallbackSynthesizer(
+        using (var sut = new ResilientSynthesizer(
             "kokoro",
             new ExecutionDecision(4, ExecutionProviders.Cuda, "GPU", FromProfile: false),
             1,
@@ -311,7 +311,7 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
         // Same exception type on both GPU and CPU (corrupt graph) -> unlatches false GPU blame!
         var corruptGpu = new FakeSynth(24000, onSynth: () => throw new InvalidDataException("corrupt onnx"));
         var corruptCpu = new FakeSynth(24000, onSynth: () => throw new InvalidDataException("corrupt onnx"));
-        using (var sut = new EngineGpuFallbackSynthesizer(
+        using (var sut = new ResilientSynthesizer(
             "kokoro",
             new ExecutionDecision(4, ExecutionProviders.Cuda, "GPU", FromProfile: false),
             1,
@@ -328,7 +328,7 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
     }
 
     [Fact]
-    public async Task EngineGpuFallbackSynthesizer_streaming_failure_before_first_block_falls_back_to_cpu()
+    public async Task ResilientSynthesizer_streaming_failure_before_first_block_falls_back_to_cpu()
     {
         static async IAsyncEnumerable<StreamingAudioBlock> FailingStream()
         {
@@ -350,7 +350,7 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
         var gpu = new FakeSynth(24000, streaming: true, onStream: FailingStream);
         var cpu = new FakeSynth(24000, streaming: true, onStream: CpuStream);
 
-        using var sut = new EngineGpuFallbackSynthesizer(
+        using var sut = new ResilientSynthesizer(
             "stream-test",
             new ExecutionDecision(4, ExecutionProviders.Cuda, "GPU", FromProfile: false),
             1,
@@ -380,14 +380,13 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
 
         var coordinator = new EngineExecutionCoordinator(
             config,
-            supertonicSwitcher: null,
             gpuProvider: ExecutionProviders.Cuda,
             startupGpuUnavailable: null,
             log: _ => { },
             processorCount: () => 20,
             powerState: () => PowerStates.Ac);
 
-        using var registry = new EngineRegistry(
+        using var registry = TestRegistryFactory.Create(
             new FakeSynth(44100), config.PiperVoices, _ => new FakeSynth(22050),
             () => SpeechStateProbe.Idle, _ => { },
             precisionForVoice: v => config.PrecisionFor(v),
@@ -433,14 +432,13 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
 
         var coordinator = new EngineExecutionCoordinator(
             config,
-            supertonicSwitcher: null,
             gpuProvider: ExecutionProviders.Cuda,
             startupGpuUnavailable: null,
             log: _ => { },
             processorCount: () => 20,
             powerState: () => power);
 
-        using var registry = new EngineRegistry(
+        using var registry = TestRegistryFactory.Create(
             new FakeSynth(44100), config.PiperVoices, _ => new FakeSynth(22050),
             () => SpeechStateProbe.Idle, _ => { },
             precisionForVoice: v => config.PrecisionFor(v),
@@ -489,21 +487,22 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
         InstallFakePhonon("default");
         var config = LoadedConfig("""{ "VoiceId": "kokoro:af_alloy", "OnnxInterOpThreads": 2 }""");
 
-        // Supertonic switcher runs CUDA with 2 threads (from Supertonic benchmark).
+        // Supertonic runs CUDA with 2 threads (from Supertonic benchmark).
         var supertonicDecision = new ExecutionDecision(2, ExecutionProviders.Cuda, "benchmark 2026-09-01", FromProfile: true);
-        using var switcher = new ProviderSwitchingSynthesizer(
-            config,
+        using var switcher = new ResilientSynthesizer(
+            "supertonic",
             supertonicDecision,
-            new FakeSynth(44100),
-            (_, _) => new FakeSynth(44100),
-            gpuUnavailable: null,
-            sessionIdle: () => SpeechStateProbe.Idle,
+            interOpThreads: 1,
+            (_, _, _) => new FakeSynth(44100),
+            cpuFallbackDecision: () => supertonicDecision,
+            onGpuLatchedOff: _ => { },
+            onGpuUnlatched: () => { },
             log: _ => { },
-            gpuProvider: ExecutionProviders.Cuda);
+            sessionIdle: () => SpeechStateProbe.Idle,
+            initialSynth: new FakeSynth(44100));
 
         var coordinator = new EngineExecutionCoordinator(
             config,
-            switcher,
             ExecutionProviders.Cuda,
             startupGpuUnavailable: null,
             log: _ => { },
@@ -511,11 +510,18 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
             powerState: () => PowerStates.Ac);
 
         using var registry = new EngineRegistry(
-            switcher, config.PiperVoices, _ => new FakeSynth(22050),
             () => SpeechStateProbe.Idle, _ => { },
             precisionForVoice: v => config.PrecisionFor(v),
-            supertonicSwitcher: switcher,
-            startIdleTimer: false);
+            startIdleTimer: false,
+            providers:
+            [
+                new SupertonicEngineProvider(
+                    switcher,
+                    modelsRoot: ModelsRoot,
+                    resolveExecution: _ => supertonicDecision,
+                    resolveInterOp: () => coordinator.InterOpThreads),
+                new PiperEngineProvider(config.PiperVoices, _ => new FakeSynth(22050)),
+            ]);
 
         registry.RegisterProvider(new KokoroEngineProvider(
             config.KokoroVoices,
@@ -534,7 +540,7 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
         using var session = new SpeechSession(wrapped, new NullSink());
         using var server = new DaemonServer(
             new DaemonOptions(Version: "0.4.0"), config, wrapped, session,
-            providerSwitch: switcher, engines: registry, diagnostics: tracker);
+            engines: registry, diagnostics: tracker);
 
         // 1. Active voice = Kokoro FP32 -> CUDA, 4 threads (NOT Supertonic's 2 threads!).
         var stKokoro = server.Invoke(new Request { Verb = RequestVerb.Status }).Status!;
@@ -599,16 +605,20 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
         int phonikudUnloads = 0;
 
         using var registry = new EngineRegistry(
-            new FakeSynth(44100),
-            cfg.PiperVoices,
-            _ => piperSynth,
             () => SpeechStateProbe.Idle,
             _ => { },
             precisionForVoice: v => cfg.PrecisionFor(v),
             startIdleTimer: false,
-            isPhonikudResident: () => phonikudLoaded,
-            tryUnloadPhonikudGuarded: _ => { phonikudUnloads++; phonikudLoaded = false; return true; },
-            phonikudRamMb: () => 640);
+            providers:
+            [
+                new SupertonicEngineProvider(new FakeSynth(44100)),
+                new PiperEngineProvider(
+                    cfg.PiperVoices,
+                    _ => piperSynth,
+                    isPhonikudResident: () => phonikudLoaded,
+                    tryUnloadPhonikudGuarded: _ => { phonikudUnloads++; phonikudLoaded = false; return true; },
+                    phonikudRamMb: () => 640),
+            ]);
 
         registry.RegisterProvider(new KokoroEngineProvider(cfg.KokoroVoices, (_, _) => kokoroSynth));
 
@@ -630,7 +640,7 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
         // Case 1: Fresh install with NO models on disk -> no-op, zero preload calls.
         var emptyCfg = LoadedConfig("""{ "DefaultVoice": "M1" }""");
         var stSynth = new FakeSynth(44100);
-        using (var emptyReg = new EngineRegistry(
+        using (var emptyReg = TestRegistryFactory.Create(
             stSynth, emptyCfg.PiperVoices, _ => new FakeSynth(22050),
             () => SpeechStateProbe.Idle, _ => { }, startIdleTimer: false))
         using (var emptySession = new SpeechSession(emptyReg, new NullSink()))
@@ -646,7 +656,7 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
         InstallFakeKokoro("af_alloy", includeFp32: true);
         var kokoroCfg = LoadedConfig("""{ "VoiceId": "kokoro:af_alloy" }""");
         var kokoroSynth = new FakeSynth(24000);
-        using (var reg = new EngineRegistry(
+        using (var reg = TestRegistryFactory.Create(
             stSynth, kokoroCfg.PiperVoices, _ => new FakeSynth(22050),
             () => SpeechStateProbe.Idle, _ => { },
             precisionForVoice: v => kokoroCfg.PrecisionFor(v), startIdleTimer: false))
@@ -693,7 +703,7 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
     // --------------------------------------------------- Review regression tests
 
     [Fact]
-    public async Task EngineGpuFallbackSynthesizer_mid_stream_failure_after_first_block_latches_gpu_off_without_double_audio()
+    public async Task ResilientSynthesizer_mid_stream_failure_after_first_block_latches_gpu_off_without_double_audio()
     {
         static async IAsyncEnumerable<StreamingAudioBlock> FailAfterFirstBlock()
         {
@@ -717,7 +727,7 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
         });
         var cpu = new FakeSynth(24000, streaming: true, onStream: CpuStream);
 
-        using var sut = new EngineGpuFallbackSynthesizer(
+        using var sut = new ResilientSynthesizer(
             "stream-mid-fail",
             new ExecutionDecision(4, ExecutionProviders.Cuda, "GPU", FromProfile: false),
             1,
@@ -754,12 +764,12 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
     }
 
     [Fact]
-    public void EngineGpuFallbackSynthesizer_unlatches_on_same_cpu_build_error_and_clears_false_fallback_reason()
+    public void ResilientSynthesizer_unlatches_on_same_cpu_build_error_and_clears_false_fallback_reason()
     {
         // Case A: GPU fails with InvalidDataException AND CPU _build fails with InvalidDataException -> must unlatch!
         int latchedA = 0, unlatchedA = 0;
         var badGpuA = new FakeSynth(24000, onSynth: () => throw new InvalidDataException("corrupt model"));
-        using (var sutA = new EngineGpuFallbackSynthesizer(
+        using (var sutA = new ResilientSynthesizer(
             "kokoro",
             new ExecutionDecision(4, ExecutionProviders.Cuda, "GPU", FromProfile: false),
             1,
@@ -781,7 +791,7 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
         int latchedB = 0, unlatchedB = 0;
         var badGpuB = new FakeSynth(24000, onSynth: () => throw new InvalidDataException("corrupt"));
         var badCpuB = new FakeSynth(24000, onSynth: () => throw new InvalidDataException("corrupt"));
-        using (var sutB = new EngineGpuFallbackSynthesizer(
+        using (var sutB = new ResilientSynthesizer(
             "kokoro",
             new ExecutionDecision(4, ExecutionProviders.Cuda, "GPU", FromProfile: false),
             1,
@@ -827,25 +837,36 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
 
         var coordinator = new EngineExecutionCoordinator(
             config,
-            supertonicSwitcher: null,
             gpuProvider: ExecutionProviders.Cuda,
             startupGpuUnavailable: null,
             log: _ => { },
             processorCount: () => 20,
             powerState: () => PowerStates.Ac);
 
-        // At TotalStep=8, benchmark matches and says CUDA was slower -> Kokoro stays on CPU.
-        var at8 = coordinator.Decide(VoiceEngine.Kokoro, EngineCapabilities.PrecisionFp32);
+        // At TotalStep=8, Supertonic's benchmark matches and says CUDA was slower -> Supertonic stays on CPU.
+        // Kokoro ignores Supertonic's stored profile and uses CUDA.
+        var at8 = coordinator.Decide(VoiceEngine.Supertonic, EngineCapabilities.PrecisionFp32);
         Assert.Equal(ExecutionProviders.Cpu, at8.Provider);
+        Assert.True(at8.FromProfile);
         Assert.Contains("slower", at8.Reason);
 
+        var kokoroAt8 = coordinator.Decide(VoiceEngine.Kokoro, EngineCapabilities.PrecisionFp32);
+        Assert.Equal(ExecutionProviders.Cuda, kokoroAt8.Provider);
+        Assert.False(kokoroAt8.FromProfile);
+
         // Edit settings.json to TotalStep=12 WITHOUT modifying benchmark.json ->
-        // benchmark is now stale and must NOT hold Kokoro on CPU.
+        // Supertonic's benchmark is now stale and no longer applies, while Kokoro continues to ignore it.
         File.WriteAllText(Path.Combine(DataDir, "settings.json"), """{ "DefaultVoice": "M1", "TotalStep": 12 }""");
         config.Reload(force: true);
 
-        var at12 = coordinator.Decide(VoiceEngine.Kokoro, EngineCapabilities.PrecisionFp32);
-        Assert.Equal(ExecutionProviders.Cuda, at12.Provider);
+        var at12 = coordinator.Decide(VoiceEngine.Supertonic, EngineCapabilities.PrecisionFp32);
+        Assert.False(at12.FromProfile);
+        Assert.Contains("does not apply", at12.Reason);
+        Assert.DoesNotContain("slower", at12.Reason);
+
+        var kokoroAt12 = coordinator.Decide(VoiceEngine.Kokoro, EngineCapabilities.PrecisionFp32);
+        Assert.Equal(ExecutionProviders.Cuda, kokoroAt12.Provider);
+        Assert.False(kokoroAt12.FromProfile);
     }
 
     [Fact]
@@ -859,14 +880,13 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
 
         var coordinator = new EngineExecutionCoordinator(
             config,
-            supertonicSwitcher: null,
             gpuProvider: ExecutionProviders.Cuda,
             startupGpuUnavailable: null,
             log: _ => { },
             processorCount: () => 20,
             powerState: () => power);
 
-        using var registry = new EngineRegistry(
+        using var registry = TestRegistryFactory.Create(
             new FakeSynth(44100), config.PiperVoices, _ => new FakeSynth(22050),
             () => probe, _ => { },
             precisionForVoice: v => config.PrecisionFor(v),
@@ -910,7 +930,7 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
         Directory.CreateDirectory(Path.Combine(ModelsRoot, "onnx"));
         var cfg = LoadedConfig("""{ "DefaultVoice": "M1" }""");
         var stSynth = new FakeSynth(44100);
-        using var reg = new EngineRegistry(
+        using var reg = TestRegistryFactory.Create(
             stSynth, cfg.PiperVoices, _ => new FakeSynth(22050),
             () => SpeechStateProbe.Idle, _ => { }, startIdleTimer: false);
         using var session = new SpeechSession(reg, new NullSink());
@@ -986,10 +1006,10 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
         var blueWarmCalls = new List<(string Provider, string Text, string Lang)>();
         bool blueGpuFailedOnce = false;
         var blueCoord = new EngineExecutionCoordinator(
-            blueCfg, null, ExecutionProviders.Cuda, startupGpuUnavailable: null, log: _ => { },
+            blueCfg, ExecutionProviders.Cuda, startupGpuUnavailable: null, log: _ => { },
             processorCount: () => 20, powerState: () => PowerStates.Ac);
 
-        using (var reg = new EngineRegistry(
+        using (var reg = TestRegistryFactory.Create(
             new FakeSynth(44100), blueCfg.PiperVoices, _ => new FakeSynth(22050),
             () => SpeechStateProbe.Idle, _ => { },
             precisionForVoice: v => blueCfg.PrecisionFor(v),
@@ -1031,24 +1051,29 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
         string piperPower = PowerStates.Ac;
         SpeechStateProbe piperProbe = SpeechStateProbe.Idle;
         var piperCoord = new EngineExecutionCoordinator(
-            piperCfg, null, ExecutionProviders.Cuda, startupGpuUnavailable: null, log: _ => { },
+            piperCfg, ExecutionProviders.Cuda, startupGpuUnavailable: null, log: _ => { },
             processorCount: () => 20, powerState: () => piperPower);
 
         using (var reg = new EngineRegistry(
-            new FakeSynth(44100), piperCfg.PiperVoices,
-            _ => piperCoord.BuildWithFallback(
-                VoiceEngine.Piper,
-                EngineCapabilities.PrecisionFp32,
-                (_, _, _) => new FakeSynth(22050, onSynthInput: (txt, opts) =>
-                {
-                    var po = Assert.IsType<PiperOptions>(opts);
-                    piperCalls.Add((txt, po.VoiceId));
-                })),
             () => piperProbe, _ => { },
             startIdleTimer: false,
-            resolvePiperExecution: p => piperCoord.Decide(VoiceEngine.Piper, p),
-            resolvePiperInterOp: () => piperCoord.InterOpThreads,
-            resolveWarmupSteps: (eng, bare) => piperCfg.BuildStartupWarmupSteps(eng, bare)))
+            resolveWarmupSteps: (eng, bare) => piperCfg.BuildStartupWarmupSteps(eng, bare),
+            providers:
+            [
+                new SupertonicEngineProvider(new FakeSynth(44100)),
+                new PiperEngineProvider(
+                    piperCfg.PiperVoices,
+                    _ => piperCoord.BuildWithFallback(
+                        VoiceEngine.Piper,
+                        EngineCapabilities.PrecisionFp32,
+                        (_, _, _) => new FakeSynth(22050, onSynthInput: (txt, opts) =>
+                        {
+                            var po = Assert.IsType<PiperOptions>(opts);
+                            piperCalls.Add((txt, po.VoiceId));
+                        })),
+                    resolveExecution: p => piperCoord.Decide(VoiceEngine.Piper, p),
+                    resolveInterOp: () => piperCoord.InterOpThreads),
+            ]))
         {
             Assert.Null(reg.SelectAtStartup("piper:he_IL-shaul-phonikud").Error);
 
@@ -1070,7 +1095,7 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
             Assert.Single(piperCalls);
         }
 
-        // --- C. Supertonic GPU warmup runs via ProviderSwitchingSynthesizer.Warmup WITHOUT writing usage-stats.json.
+        // --- C. Supertonic GPU warmup runs via ResilientSynthesizer.Warmup WITHOUT writing usage-stats.json.
         var stCfg = LoadedConfig("""{ "VoiceId": "supertonic:F2", "DefaultVoice": "F2", "Language": "en" }""");
         var stCalls = new List<(string Text, string Voice, int Steps)>();
         var stInner = new FakeSynth(44100, onSynthInput: (txt, opts) =>
@@ -1079,15 +1104,26 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
             stCalls.Add((txt, so.VoiceId, so.TotalStep));
         });
         var gpuDecision = new ExecutionDecision(2, ExecutionProviders.Cuda, "GPU active", FromProfile: true);
-        using var switcher = new ProviderSwitchingSynthesizer(
-            stCfg, gpuDecision, stInner, (_, _) => stInner, gpuUnavailable: null,
-            () => SpeechStateProbe.Idle, _ => { });
+        using var switcher = new ResilientSynthesizer(
+            "supertonic",
+            gpuDecision,
+            interOpThreads: 1,
+            (_, _, _) => stInner,
+            cpuFallbackDecision: () => gpuDecision,
+            onGpuLatchedOff: _ => { },
+            onGpuUnlatched: () => { },
+            log: _ => { },
+            sessionIdle: () => SpeechStateProbe.Idle,
+            initialSynth: stInner);
         using var stReg = new EngineRegistry(
-            switcher, stCfg.PiperVoices, _ => new FakeSynth(22050),
             () => SpeechStateProbe.Idle, _ => { },
             startIdleTimer: false,
-            supertonicSwitcher: switcher,
-            resolveWarmupSteps: (eng, bare) => stCfg.BuildStartupWarmupSteps(eng, bare));
+            resolveWarmupSteps: (eng, bare) => stCfg.BuildStartupWarmupSteps(eng, bare),
+            providers:
+            [
+                new SupertonicEngineProvider(switcher, modelsRoot: ModelsRoot),
+                new PiperEngineProvider(stCfg.PiperVoices, _ => new FakeSynth(22050)),
+            ]);
 
         Assert.Null(stReg.SelectAtStartup("supertonic:F2").Error);
         await stReg.PreloadAsync(CancellationToken.None);
@@ -1123,7 +1159,7 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
         var cfg = LoadedConfig();
 
         // Budget 800 MB fits Kokoro FP32 (710 MB), then adding BlueTTS (475 MB) evicts Kokoro off-gate!
-        var reg1 = new EngineRegistry(
+        var reg1 = TestRegistryFactory.Create(
             new FakeSynth(44100), cfg.PiperVoices, _ => new FakeSynth(22050),
             () => SpeechStateProbe.Idle, _ => { },
             maxResidentModelMb: () => 800,
@@ -1163,7 +1199,7 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
             },
         };
 
-        var reg2 = new EngineRegistry(
+        var reg2 = TestRegistryFactory.Create(
             new FakeSynth(44100), cfg.PiperVoices, _ => new FakeSynth(22050),
             () => SpeechStateProbe.Idle, _ => { },
             precisionForVoice: v => cfg.PrecisionFor(v),
@@ -1189,9 +1225,9 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
     }
 
     [Fact]
-    public async Task Fallback_and_switcher_Dispose_drain_pending_background_gpu_disposals_before_returning()
+    public async Task Fallback_and_resilient_Dispose_drain_pending_background_gpu_disposals_before_returning()
     {
-        // --- A. EngineGpuFallbackSynthesizer drains failed-GPU session disposal on Dispose().
+        // --- A. ResilientSynthesizer drains failed-GPU session disposal on Dispose().
         using var gpuDisposeStarted = new ManualResetEventSlim(false);
         using var allowGpuDisposeFinish = new ManualResetEventSlim(false);
         bool gpuDisposeCompleted = false;
@@ -1207,7 +1243,7 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
             });
         var goodCpu = new FakeSynth(24000);
 
-        var fallback = new EngineGpuFallbackSynthesizer(
+        var fallback = new ResilientSynthesizer(
             "bluetts",
             new ExecutionDecision(4, ExecutionProviders.Cuda, "GPU", FromProfile: false),
             1,
@@ -1222,18 +1258,17 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
 
         var fbDisposeTask = Task.Run(() => fallback.Dispose());
         await Task.Delay(80);
-        Assert.False(fbDisposeTask.IsCompleted, "EngineGpuFallbackSynthesizer.Dispose() must wait for background failed-GPU teardown.");
+        Assert.False(fbDisposeTask.IsCompleted, "ResilientSynthesizer.Dispose() must wait for background failed-GPU teardown.");
 
         allowGpuDisposeFinish.Set();
         await fbDisposeTask.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.True(Volatile.Read(ref gpuDisposeCompleted));
 
-        // --- B. ProviderSwitchingSynthesizer drains idle-unloaded session disposal on Dispose().
+        // --- B. ResilientSynthesizer drains idle-unloaded session disposal on Dispose().
         using var stDisposeStarted = new ManualResetEventSlim(false);
         using var allowStDisposeFinish = new ManualResetEventSlim(false);
         bool stDisposeCompleted = false;
 
-        var cfg = LoadedConfig("""{ "DefaultVoice": "M1" }""");
         var firstSt = new FakeSynth(44100, onDispose: () =>
         {
             stDisposeStarted.Set();
@@ -1241,14 +1276,18 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
             Volatile.Write(ref stDisposeCompleted, true);
         });
         var secondSt = new FakeSynth(44100);
-        var switcher = new ProviderSwitchingSynthesizer(
-            cfg,
-            new ExecutionDecision(2, ExecutionProviders.Cuda, "GPU", FromProfile: false),
-            firstSt,
-            (_, _) => secondSt,
-            gpuUnavailable: null,
-            () => SpeechStateProbe.Idle,
-            _ => { });
+        var dec = new ExecutionDecision(2, ExecutionProviders.Cuda, "GPU", FromProfile: false);
+        var switcher = new ResilientSynthesizer(
+            "supertonic",
+            dec,
+            interOpThreads: 1,
+            (_, _, _) => secondSt,
+            cpuFallbackDecision: () => dec,
+            onGpuLatchedOff: _ => { },
+            onGpuUnlatched: () => { },
+            log: _ => { },
+            sessionIdle: () => SpeechStateProbe.Idle,
+            initialSynth: firstSt);
 
         _ = switcher.Synthesize("hello", new SupertonicOptions("M1", "en"));
         Assert.True(switcher.TryUnloadWhenIdle());
@@ -1256,7 +1295,7 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
 
         var stDisposeTask = Task.Run(() => switcher.Dispose());
         await Task.Delay(80);
-        Assert.False(stDisposeTask.IsCompleted, "ProviderSwitchingSynthesizer.Dispose() must wait for background idle teardown.");
+        Assert.False(stDisposeTask.IsCompleted, "ResilientSynthesizer.Dispose() must wait for background idle teardown.");
 
         allowStDisposeFinish.Set();
         await stDisposeTask.WaitAsync(TimeSpan.FromSeconds(5));
@@ -1266,7 +1305,7 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
     [Fact]
     public async Task EngineRegistry_Dispose_cancels_and_drains_in_flight_PreloadAsync_before_returning()
     {
-        // Case A: Supertonic (externally owned) warmup in PreloadAsync is cancelled AND drained by Dispose().
+        // Case A: Supertonic (resident in _slots) warmup in PreloadAsync is cancelled AND drained by Dispose().
         InstallFakeSupertonic("F2");
         var stCfg = LoadedConfig("""{ "VoiceId": "supertonic:F2", "DefaultVoice": "F2", "Language": "en" }""");
 
@@ -1291,17 +1330,27 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
             ct.ThrowIfCancellationRequested();
         });
 
-        using var switcher = new ProviderSwitchingSynthesizer(
-            stCfg,
-            new ExecutionDecision(2, ExecutionProviders.Cuda, "GPU", FromProfile: true),
-            stInner, (_, _) => stInner, gpuUnavailable: null,
-            () => SpeechStateProbe.Idle, _ => { });
+        var decA = new ExecutionDecision(2, ExecutionProviders.Cuda, "GPU", FromProfile: true);
+        using var switcher = new ResilientSynthesizer(
+            "supertonic",
+            decA,
+            interOpThreads: 1,
+            (_, _, _) => stInner,
+            cpuFallbackDecision: () => decA,
+            onGpuLatchedOff: _ => { },
+            onGpuUnlatched: () => { },
+            log: _ => { },
+            sessionIdle: () => SpeechStateProbe.Idle,
+            initialSynth: stInner);
         var stReg = new EngineRegistry(
-            switcher, stCfg.PiperVoices, _ => new FakeSynth(22050),
             () => SpeechStateProbe.Idle, _ => { },
             startIdleTimer: false,
-            supertonicSwitcher: switcher,
-            resolveWarmupSteps: (eng, bare) => stCfg.BuildStartupWarmupSteps(eng, bare));
+            resolveWarmupSteps: (eng, bare) => stCfg.BuildStartupWarmupSteps(eng, bare),
+            providers:
+            [
+                new SupertonicEngineProvider(switcher, modelsRoot: ModelsRoot),
+                new PiperEngineProvider(stCfg.PiperVoices, _ => new FakeSynth(22050)),
+            ]);
 
         Assert.Null(stReg.SelectAtStartup("supertonic:F2").Error);
         var preloadTask = stReg.PreloadAsync(CancellationToken.None);
@@ -1326,7 +1375,7 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
         using var allowBlueStep1Exit = new ManualResetEventSlim(false);
         bool blueCancelled = false;
 
-        var blueReg = new EngineRegistry(
+        var blueReg = TestRegistryFactory.Create(
             new FakeSynth(44100), blueCfg.PiperVoices, _ => new FakeSynth(22050),
             () => SpeechStateProbe.Idle, _ => { },
             precisionForVoice: v => blueCfg.PrecisionFor(v),
@@ -1374,7 +1423,7 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
         using var allowBuiltDisposeFinish = new ManualResetEventSlim(false);
         bool builtDisposed = false;
 
-        var reg1 = new EngineRegistry(
+        var reg1 = TestRegistryFactory.Create(
             new FakeSynth(44100), cfg.PiperVoices, _ => new FakeSynth(22050),
             () => SpeechStateProbe.Idle, _ => { },
             precisionForVoice: v => cfg.PrecisionFor(v),
@@ -1414,7 +1463,7 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
         using var allowPinCreateFinish = new ManualResetEventSlim(false);
         bool pinBuiltDisposed = false;
 
-        var reg2 = new EngineRegistry(
+        var reg2 = TestRegistryFactory.Create(
             new FakeSynth(44100), cfg.PiperVoices, _ => new FakeSynth(22050),
             () => SpeechStateProbe.Idle, _ => { },
             precisionForVoice: v => cfg.PrecisionFor(v),
@@ -1463,7 +1512,7 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
         bool calBuiltDisposed = false;
 
         var cfg = LoadedConfig();
-        var reg = new EngineRegistry(
+        var (reg, piper) = TestRegistryFactory.CreateWithPiper(
             new FakeSynth(44100),
             cfg.PiperVoices,
             _ => new FakeSynth(
@@ -1481,7 +1530,7 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
             _ => { },
             startIdleTimer: false);
 
-        Assert.True(reg.StartCalibration(voice));
+        Assert.True(piper.Calibration.StartCalibration(voice));
         Assert.True(calEntered.Wait(TimeSpan.FromSeconds(5)), "StartCalibration should enter Synthesize.");
 
         var disposeTask = Task.Run(() => reg.Dispose());
@@ -1517,7 +1566,7 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
             ct.ThrowIfCancellationRequested();
         });
 
-        using var reg = new EngineRegistry(
+        using var reg = TestRegistryFactory.Create(
             stSynth, cfg.PiperVoices, _ => new FakeSynth(22050),
             () => SpeechStateProbe.Idle, _ => { }, startIdleTimer: false);
         using var session = new SpeechSession(reg, new NullSink());
@@ -1622,7 +1671,7 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
     }
 
     [Fact]
-    public async Task EngineGpuFallbackSynthesizer_retires_gpu_synth_while_inflight_call_active_and_disposes_after_exit()
+    public async Task ResilientSynthesizer_retires_gpu_synth_while_inflight_call_active_and_disposes_after_exit()
     {
         using var threadAEntered = new ManualResetEventSlim(false);
         using var threadARelease = new ManualResetEventSlim(false);
@@ -1642,7 +1691,7 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
         });
         var cpu = new FakeSynth(24000, onSynth: () => [7, 8, 9]);
 
-        using var sut = new EngineGpuFallbackSynthesizer(
+        using var sut = new ResilientSynthesizer(
             "kokoro",
             new ExecutionDecision(4, ExecutionProviders.Cuda, "GPU", FromProfile: false),
             interOpThreads: 1,
@@ -1671,7 +1720,7 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
     }
 
     [Fact]
-    public async Task EngineGpuFallbackSynthesizer_rebuilds_cpu_outside_gate_so_queries_do_not_block()
+    public async Task ResilientSynthesizer_rebuilds_cpu_outside_gate_so_queries_do_not_block()
     {
         using var buildEntered = new ManualResetEventSlim(false);
         using var buildRelease = new ManualResetEventSlim(false);
@@ -1680,7 +1729,7 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
             throw new InvalidOperationException("CUDA out of memory"));
         var cpu = new FakeSynth(24000, streaming: true, onSynth: () => [4, 5, 6]);
 
-        using var sut = new EngineGpuFallbackSynthesizer(
+        using var sut = new ResilientSynthesizer(
             "kokoro",
             new ExecutionDecision(4, ExecutionProviders.Cuda, "GPU", FromProfile: false),
             interOpThreads: 1,
@@ -1720,7 +1769,7 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
     }
 
     [Fact]
-    public void EngineGpuFallbackSynthesizer_UsageRecorder_shares_stats_across_slots_and_skips_fallback_renders()
+    public void ResilientSynthesizer_UsageRecorder_shares_stats_across_slots_and_skips_fallback_renders()
     {
         // (a) Two slots sharing one UsageRecorder accumulate into usage-stats.json without clobbering,
         //     and FlushUsage() / Dispose() flushes pending samples.
@@ -1731,13 +1780,13 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
         var synth1 = new FakeSynth(24000, onSynth: () => { Thread.Sleep(2); return new short[2400]; });
         var synth2 = new FakeSynth(24000, onSynth: () => { Thread.Sleep(2); return new short[2400]; });
 
-        using (var slot1 = new EngineGpuFallbackSynthesizer(
+        using (var slot1 = new ResilientSynthesizer(
             "kokoro",
             new ExecutionDecision(4, ExecutionProviders.Cpu, "CPU", FromProfile: false),
             1, (_, _, _) => synth1,
             () => new ExecutionDecision(4, ExecutionProviders.Cpu, "CPU", FromProfile: false),
             _ => { }, () => { }, _ => { }, usage: sharedUsage))
-        using (var slot2 = new EngineGpuFallbackSynthesizer(
+        using (var slot2 = new ResilientSynthesizer(
             "piper",
             new ExecutionDecision(4, ExecutionProviders.Cpu, "CPU", FromProfile: false),
             1, (_, _, _) => synth2,
@@ -1764,7 +1813,7 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
         var badGpu = new FakeSynth(24000, onSynth: () => throw new InvalidOperationException("CUDA failure 100"));
         var goodCpu = new FakeSynth(24000, onSynth: () => { Thread.Sleep(2); return new short[2400]; });
 
-        using (var fbSlot = new EngineGpuFallbackSynthesizer(
+        using (var fbSlot = new ResilientSynthesizer(
             "kokoro",
             new ExecutionDecision(4, ExecutionProviders.Cuda, "GPU", FromProfile: false),
             1, (prov, _, _) => prov == ExecutionProviders.Cuda ? badGpu : goodCpu,
@@ -1846,13 +1895,13 @@ public sealed class EngineExecutionAndPreloadTests : IDisposable
     }
 
     [Fact]
-    public async Task EngineGpuFallbackSynthesizer_mid_stream_fault_disposes_old_gpu_synth_after_enumerator_DisposeAsync()
+    public async Task ResilientSynthesizer_mid_stream_fault_disposes_old_gpu_synth_after_enumerator_DisposeAsync()
     {
         var events = new ConcurrentQueue<string>();
         var gpu = new MidStreamOrderingSynth(events);
         var cpu = new FakeSynth(24000, streaming: true);
 
-        using var sut = new EngineGpuFallbackSynthesizer(
+        using var sut = new ResilientSynthesizer(
             "stream-dispose-order",
             new ExecutionDecision(4, ExecutionProviders.Cuda, "GPU", FromProfile: false),
             1,

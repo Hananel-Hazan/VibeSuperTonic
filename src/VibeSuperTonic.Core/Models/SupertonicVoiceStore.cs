@@ -1,3 +1,5 @@
+using VibeSuperTonic.Core.Synthesis;
+
 namespace VibeSuperTonic.Core.Models;
 
 /// <summary>
@@ -11,27 +13,44 @@ public static class SupertonicVoiceStore
 {
     public const string StylesFolderName = "voice_styles";
 
+    /// <summary>Create a stamp-cached voice store for Supertonic under <paramref name="modelsRoot"/>.</summary>
+    public static StampCachedVoiceStore CreateStore(string modelsRoot) =>
+        new(modelsRoot, EngineCapabilities.Supertonic);
+
+    /// <summary>Read a snapshot of the Supertonic store under <paramref name="modelsRoot"/>. Never throws.</summary>
+    public static VoiceStoreSnapshot Snapshot(string modelsRoot)
+    {
+        if (string.IsNullOrWhiteSpace(modelsRoot))
+        {
+            return new VoiceStoreSnapshot(
+                StampHash: long.MinValue,
+                Generation: 0,
+                HasModel: false,
+                InstalledVoices: Array.Empty<string>(),
+                VoicePaths: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+                RawVoiceIds: Array.Empty<string>());
+        }
+
+        try
+        {
+            return CreateStore(modelsRoot).Snapshot();
+        }
+        catch
+        {
+            return new VoiceStoreSnapshot(
+                StampHash: long.MinValue,
+                Generation: 0,
+                HasModel: false,
+                InstalledVoices: Array.Empty<string>(),
+                VoicePaths: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+                RawVoiceIds: Array.Empty<string>());
+        }
+    }
+
     /// <summary>
     /// Ordered style names from <c>&lt;modelsRoot&gt;/voice_styles/*.json</c>,
     /// or empty if the folder is missing or unreadable. Never throws.
     /// </summary>
-    public static IReadOnlyList<string> InstalledStyles(string modelsRoot)
-    {
-        if (string.IsNullOrWhiteSpace(modelsRoot)) return Array.Empty<string>();
-        try
-        {
-            string dir = Path.Combine(modelsRoot, StylesFolderName);
-            if (!Directory.Exists(dir)) return Array.Empty<string>();
-            return Directory.GetFiles(dir, "*.json")
-                .Select(Path.GetFileNameWithoutExtension)
-                .Where(s => !string.IsNullOrEmpty(s))
-                .Select(s => s!)
-                .OrderBy(s => s, StringComparer.Ordinal)
-                .ToArray();
-        }
-        catch
-        {
-            return Array.Empty<string>();
-        }
-    }
+    public static IReadOnlyList<string> InstalledStyles(string modelsRoot) =>
+        Snapshot(modelsRoot).RawVoiceIds;
 }

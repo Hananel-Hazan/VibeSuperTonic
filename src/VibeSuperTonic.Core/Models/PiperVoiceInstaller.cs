@@ -32,7 +32,7 @@ public sealed record VoiceInstallResult(bool Ok, string VoiceId, string Message,
 /// a remove and wrong for a reinstall, so those are two different operations
 /// here rather than one with a flag.</para>
 /// </summary>
-public sealed class PiperVoiceInstaller
+public sealed class PiperVoiceInstaller : VoiceInstallerBase
 {
     /// <summary>
     /// The store's folder name under the models root, and the single definition
@@ -46,9 +46,6 @@ public sealed class PiperVoiceInstaller
     /// <summary>Written by the daemon after measuring, never downloaded.</summary>
     public const string CalibrationFileName = "calibration.json";
 
-    private readonly string _modelsRoot;
-    private readonly Func<Manifest, ModelDownloader> _downloaders;
-
     /// <param name="modelsRoot">The directory holding <c>onnx/</c>, <c>voice_styles/</c> and <c>piper/</c>.</param>
     /// <param name="downloaders">
     /// How to build a downloader for a manifest. Injected so a test can install a
@@ -56,13 +53,8 @@ public sealed class PiperVoiceInstaller
     /// on the platform that needs one.
     /// </param>
     public PiperVoiceInstaller(string modelsRoot, Func<Manifest, ModelDownloader>? downloaders = null)
+        : base(modelsRoot, downloaders)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(modelsRoot);
-        _modelsRoot = modelsRoot;
-        // Concurrency 1 guarantees the .onnx weights always finish and move into
-        // place before the .onnx.json config, preserving the store's "both or
-        // neither" invariant on interrupted downloads.
-        _downloaders = downloaders ?? (m => new ModelDownloader(modelsRoot, m, maxConcurrency: 1));
     }
 
     /// <summary>Where voices live, whether or not the directory exists.</summary>
@@ -192,38 +184,19 @@ public sealed class PiperVoiceInstaller
         try
         {
             Directory.CreateDirectory(dir);
-            foreach (var entry in manifest.Files)
-            {
-                if (StorePath.Under(_modelsRoot, entry.Path) is not { } targetPath)
-                    return new VoiceInstallResult(false, voice.Id,
-                        $"the catalog entry '{voice.Id}' names a path escaping the models directory. Nothing was downloaded.");
-                string? parent = Path.GetDirectoryName(targetPath);
-                if (!string.IsNullOrEmpty(parent))
-                    Directory.CreateDirectory(parent);
-            }
         }
         catch (Exception ex)
         {
-            return new VoiceInstallResult(false, voice.Id,
-                $"cannot create {dir}: {ex.Message}");
+            return new VoiceInstallResult(false, voice.Id, $"cannot create {dir}: {ex.Message}");
         }
 
-        bool ok;
-        try
-        {
-            ok = await _downloaders(manifest).EnsureAllAsync(log, bytes, ct);
-        }
-        catch (OperationCanceledException)
-        {
-            // A cancel is not a failure to report as one, but it does leave a
-            // directory that may hold half a voice.
-            await PruneAsync(voice, manifest, catalog, CancellationToken.None);
-            throw;
-        }
+        if (!PrepareManifestDirectories(manifest, voice.Id, StoreFolderName, out string? dirErr))
+            return new VoiceInstallResult(false, voice.Id, dirErr!);
 
-        if (!ok)
+        if (!await RunDownloadWithPruneAsync(
+                manifest, log, bytes, ct,
+                () => PruneAsync(voice, manifest, catalog, CancellationToken.None)))
         {
-            await PruneAsync(voice, manifest, catalog, CancellationToken.None);
             return new VoiceInstallResult(false, voice.Id,
                 $"{voice.Id} did not install — no source produced a verified file", dir);
         }

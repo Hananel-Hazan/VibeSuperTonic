@@ -127,7 +127,8 @@ public sealed class VoicePickerTests
     [Fact]
     public void A_legacy_bare_style_locates_the_qualified_supertonic_row()
     {
-        var at = VoicePicker.Locate(Install, "M4");
+        Assert.True(VoicePicker.TryLocate(Install, "M4", out var at));
+        Assert.NotNull(at);
 
         Assert.Equal("supertonic", at.Engine);
         Assert.Equal("supertonic:M4", at.Voice);
@@ -138,7 +139,8 @@ public sealed class VoicePickerTests
     [Fact]
     public void A_piper_voice_locates_its_engine_language_and_speaker()
     {
-        var at = VoicePicker.Locate(Install, "piper:en_US-libritts-high#57");
+        Assert.True(VoicePicker.TryLocate(Install, "piper:en_US-libritts-high#57", out var at));
+        Assert.NotNull(at);
 
         Assert.Equal("piper", at.Engine);
         Assert.Equal("en_US", at.Language);
@@ -190,7 +192,10 @@ public sealed class VoicePickerTests
     {
         Assert.Empty(VoicePicker.Engines(null));
         Assert.Empty(VoicePicker.Voices(null, "piper", "en_US"));
-        Assert.Equal("supertonic", VoicePicker.Locate(null, "M4").Engine);
+        Assert.False(VoicePicker.TryLocate(null, "M4", out var sel));
+        Assert.Null(sel);
+        Assert.False(VoicePicker.TryLocate([], "M4", out _));
+        Assert.False(VoicePicker.TryLocate(Install, "nonexistent", out _));
     }
 
     // ------------------------------------------------- what the control shows

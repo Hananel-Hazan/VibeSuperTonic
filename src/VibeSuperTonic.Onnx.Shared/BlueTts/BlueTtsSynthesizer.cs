@@ -125,33 +125,27 @@ public sealed class BlueTtsSynthesizer : ISynthesizer
 
     private readonly BlueTtsConfig _config;
     private readonly BlueTtsVocab _vocab;
-    private readonly OrtDrainGate _lifecycle = new();
-    private readonly SemaphoreSlim _loadGate = new(1, 1);
-    private readonly object _voiceCacheGate = new();
-    private readonly Dictionary<string, (long MtimeTicks, BlueTtsVoiceStyle Style)> _voiceCache =
-        new(StringComparer.OrdinalIgnoreCase);
+    private readonly UnloadableOnnxSession<GraphBundle> _session;
+    private readonly VoiceCache<BlueTtsVoiceStyle> _voiceCache =
+        new(MaxCachedVoices, StringComparer.OrdinalIgnoreCase);
 
-    private GraphBundle? _graphs;
     private bool _cacheHit;
 
     internal TimeSpan DrainTimeout
     {
-        get => _lifecycle.DrainTimeout;
-        set => _lifecycle.DrainTimeout = value;
+        get => _session.DrainTimeout;
+        set => _session.DrainTimeout = value;
     }
 
-    internal Action? BeforeCallForTest { get; set; }
-    internal int NativeDisposals => _lifecycle.NativeDisposals;
+    internal Action? BeforeCallForTest
+    {
+        get => _session.BeforeCallForTest;
+        set => _session.BeforeCallForTest = value;
+    }
+    internal int NativeDisposals => _session.NativeDisposals;
     internal bool CacheHit => Volatile.Read(ref _cacheHit);
 
-    public bool IsLoaded
-    {
-        get
-        {
-            lock (_lifecycle.SyncRoot)
-                return !_lifecycle.IsDisposedLocked && _graphs is not null;
-        }
-    }
+    public bool IsLoaded => _session.IsLoaded;
 
     public string Precision => _precision;
     public string Provider => _provider;
@@ -225,6 +219,7 @@ public sealed class BlueTtsSynthesizer : ISynthesizer
 
         _config = LoadConfig(ttsJsonPath);
         _vocab = LoadVocab(vocabJsonPath);
+        _session = new UnloadableOnnxSession<GraphBundle>(this, CreateGraphBundle);
     }
 
     public static BlueTtsSynthesizer FromModelsRoot(
@@ -265,16 +260,11 @@ public sealed class BlueTtsSynthesizer : ISynthesizer
             graphOptimizationLevel: graphOptimizationLevel);
     }
 
-    public Task PreloadAsync(CancellationToken cancellationToken = default)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        return Task.Run(() =>
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            _ = AcquireGraphs(cancellationToken);
-            _lifecycle.ReleaseAfterCall();
-        }, cancellationToken);
-    }
+    public Task PreloadAsync(CancellationToken cancellationToken = default) =>
+        _session.PreloadAsync(cancellationToken);
+
+    public bool TryUnloadWhenIdle(Func<bool>? canUnload = null) =>
+        _session.TryUnloadWhenIdle(canUnload);
 
     public short[] Synthesize(
         string text,
@@ -329,45 +319,38 @@ public sealed class BlueTtsSynthesizer : ISynthesizer
             ? Math.Clamp(opts.SilenceSeconds, 0f, MaxJoinSilenceSec)
             : Math.Clamp(_config.JoinSilenceSec, 0f, MaxJoinSilenceSec);
 
-        GraphBundle bundle = AcquireGraphs(cancellationToken);
         try
         {
-            var (runOptions, reg) = OrtDrainGate.CreateRunOptions(cancellationToken);
-            using var _1 = runOptions;
-            using var _2 = reg;
-
-            var rendered = new List<float[]>(chunks.Count);
-
-            for (int c = 0; c < chunks.Count; c++)
+            return _session.RunWithSession((bundle, runOptions) =>
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                BeforeCallForTest?.Invoke();
+                var rendered = new List<float[]>(chunks.Count);
 
-                float[] wav = SynthesizeChunk(
-                    bundle, chunks[c], modelLang, style, steps, speed, cfgScale, opts.Seed,
-                    runOptions, cancellationToken);
-                if (wav.Length == 0) continue;
-                rendered.Add(wav);
-            }
+                for (int c = 0; c < chunks.Count; c++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
 
-            if (rendered.Count == 0)
-                return new SynthesisResult([], _config.SampleRate, WordTimings: null);
+                    float[] wav = SynthesizeChunk(
+                        bundle, chunks[c], modelLang, style, steps, speed, cfgScale, opts.Seed,
+                        runOptions, cancellationToken);
+                    if (wav.Length == 0) continue;
+                    rendered.Add(wav);
+                }
 
-            float[] combined = JoinRenderedChunks(rendered, _config.SampleRate, joinSilence);
-            if (combined.Length == 0)
-                return new SynthesisResult([], _config.SampleRate, WordTimings: null);
+                if (rendered.Count == 0)
+                    return new SynthesisResult([], _config.SampleRate, WordTimings: null);
 
-            SoftLimitPeakInPlace(combined, _config.PeakLimit);
-            short[] pcm = AudioBuffer.FloatToPcm16(combined);
-            return new SynthesisResult(pcm, _config.SampleRate, WordTimings: null);
+                float[] combined = JoinRenderedChunks(rendered, _config.SampleRate, joinSilence);
+                if (combined.Length == 0)
+                    return new SynthesisResult([], _config.SampleRate, WordTimings: null);
+
+                SoftLimitPeakInPlace(combined, _config.PeakLimit);
+                short[] pcm = AudioBuffer.FloatToPcm16(combined);
+                return new SynthesisResult(pcm, _config.SampleRate, WordTimings: null);
+            }, cancellationToken);
         }
         catch (OnnxRuntimeException) when (cancellationToken.IsCancellationRequested)
         {
             throw new OperationCanceledException("BlueTTS inference cancelled: ONNX Run terminated.", cancellationToken);
-        }
-        finally
-        {
-            _lifecycle.ReleaseAfterCall();
         }
     }
 
@@ -762,12 +745,8 @@ public sealed class BlueTtsSynthesizer : ISynthesizer
 
     public void Dispose()
     {
-        _lifecycle.Dispose(_ =>
-        {
-            GraphBundle? g = _graphs;
-            _graphs = null;
-            return g is null ? null : g.Dispose;
-        });
+        _session.Dispose();
+        _voiceCache.Clear();
     }
 
     // -------------------------------------------------------- internal pipeline
@@ -925,75 +904,13 @@ public sealed class BlueTtsSynthesizer : ISynthesizer
         return wav;
     }
 
-    /// <summary>
-    /// Acquire the 4 ONNX graphs for an active call, loading them OUTSIDE
-    /// <c>_lifecycle.SyncRoot</c> under <c>_loadGate</c> so a concurrent <see cref="Dispose"/>
-    /// never blocks waiting for cold session creation.
-    /// </summary>
-    private GraphBundle AcquireGraphs(CancellationToken cancellationToken)
-    {
-        GraphBundle? fast = null;
-        lock (_lifecycle.SyncRoot)
-        {
-            ObjectDisposedException.ThrowIf(_lifecycle.IsDisposedLocked, this);
-            if (_graphs is not null)
-                fast = _graphs;
-        }
-        if (fast is not null)
-            return _lifecycle.AcquireForCall(this, () => _graphs!);
-
-        _loadGate.Wait(cancellationToken);
-        try
-        {
-            lock (_lifecycle.SyncRoot)
-            {
-                ObjectDisposedException.ThrowIf(_lifecycle.IsDisposedLocked, this);
-                if (_graphs is not null)
-                    fast = _graphs;
-            }
-            if (fast is not null)
-                return _lifecycle.AcquireForCall(this, () => _graphs!);
-
-            var (created, allHit) = CreateGraphBundle(cancellationToken);
-            bool disposedDuringLoad = false;
-            try
-            {
-                return _lifecycle.AcquireForCall(this, () =>
-                {
-                    if (_graphs is not null)
-                    {
-                        // Impossible under _loadGate, kept defensive.
-                        return _graphs;
-                    }
-                    Volatile.Write(ref _cacheHit, allHit);
-                    _graphs = created;
-                    return created;
-                });
-            }
-            catch (ObjectDisposedException)
-            {
-                disposedDuringLoad = true;
-                throw;
-            }
-            finally
-            {
-                if (disposedDuringLoad)
-                    created.Dispose();
-            }
-        }
-        finally
-        {
-            _loadGate.Release();
-        }
-    }
-
-    private (GraphBundle Bundle, bool AllCacheHit) CreateGraphBundle(CancellationToken cancellationToken)
+    private GraphBundle CreateGraphBundle(CancellationToken cancellationToken)
     {
         void CheckCanContinue()
         {
             cancellationToken.ThrowIfCancellationRequested();
-            lock (_lifecycle.SyncRoot)
-                ObjectDisposedException.ThrowIf(_lifecycle.IsDisposedLocked, this);
+            if (_session.IsDisposed)
+                throw new ObjectDisposedException(nameof(BlueTtsSynthesizer));
         }
 
         var sessionConfig = new OrtSessionConfig(
@@ -1031,7 +948,8 @@ public sealed class BlueTtsSynthesizer : ISynthesizer
                 VocOutputs = voc.OutputMetadata.Keys.ToArray(),
                 VectorEstimatorAcceptsCfg = vf.InputMetadata.ContainsKey("cfg_scale"),
             };
-            return (bundle, hit1 && hit2 && hit3 && hit4);
+            Volatile.Write(ref _cacheHit, hit1 && hit2 && hit3 && hit4);
+            return bundle;
         }
         catch
         {
@@ -1047,16 +965,19 @@ public sealed class BlueTtsSynthesizer : ISynthesizer
     {
         string path = StorePath.Under(_voicesDir, voiceBare + ".json")
             ?? throw new ArgumentException($"BlueTTS voice id '{voiceBare}' resolves outside voices directory.");
-        if (!File.Exists(path))
+        var fi = new FileInfo(path);
+        if (!fi.Exists)
             throw new FileNotFoundException($"BlueTTS voice style not found: '{voiceBare}' ({path}).", path);
 
-        long mtime = File.GetLastWriteTimeUtc(path).Ticks;
-        lock (_voiceCacheGate)
-        {
-            if (_voiceCache.TryGetValue(voiceBare, out var cached) && cached.MtimeTicks == mtime)
-                return cached.Style;
-        }
+        return _voiceCache.GetOrAdd(
+            voiceBare,
+            fi.LastWriteTimeUtc.Ticks,
+            fi.Length,
+            () => LoadVoiceStyleFromDisk(path, voiceBare));
+    }
 
+    private static BlueTtsVoiceStyle LoadVoiceStyleFromDisk(string path, string voiceBare)
+    {
         using var doc = JsonDocument.Parse(File.ReadAllText(path));
         JsonElement root = doc.RootElement;
 
@@ -1081,7 +1002,7 @@ public sealed class BlueTtsSynthesizer : ISynthesizer
             }
         }
 
-        var loaded = new BlueTtsVoiceStyle
+        return new BlueTtsVoiceStyle
         {
             StyleTtl = ttlData,
             StyleTtlDims = ttlDims,
@@ -1090,15 +1011,6 @@ public sealed class BlueTtsSynthesizer : ISynthesizer
             ModelTag = modelTag,
             SpeedScale = speedScale,
         };
-
-        lock (_voiceCacheGate)
-        {
-            if (_voiceCache.Count >= MaxCachedVoices && !_voiceCache.ContainsKey(voiceBare))
-                _voiceCache.Clear();
-            _voiceCache[voiceBare] = (mtime, loaded);
-        }
-
-        return loaded;
     }
 
     private void ValidateStyleCompatibility(BlueTtsVoiceStyle style, string voiceBare)

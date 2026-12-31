@@ -79,11 +79,11 @@ public sealed class AuditRegressionTests : IDisposable
     }
 
     [Fact]
-    public void EngineRoutingSynthesizer_refuses_explicit_missing_piper_voice()
+    public void EngineRegistry_refuses_explicit_missing_piper_voice()
     {
         var supertonic = new CountingSynth(44100);
         var store = new PiperVoiceStore(Models);
-        using var engines = new EngineRoutingSynthesizer(
+        using var engines = TestRegistryFactory.Create(
             supertonic,
             store,
             _ => new CountingSynth(22050),
@@ -110,7 +110,7 @@ public sealed class AuditRegressionTests : IDisposable
         var config = new HostConfig(Data, Models);
         config.Reload(force: true);
 
-        using var engines = new EngineRoutingSynthesizer(
+        using var engines = TestRegistryFactory.Create(
             supertonic,
             config.PiperVoices,
             _ => piper,
@@ -138,7 +138,7 @@ public sealed class AuditRegressionTests : IDisposable
 
         var supertonic = new ThrowingSynth(44100);
         var config = new HostConfig(Data, Models);
-        using var engines = new EngineRoutingSynthesizer(
+        using var engines = TestRegistryFactory.Create(
             supertonic,
             config.PiperVoices,
             _ => new ThrowingSynth(22050),

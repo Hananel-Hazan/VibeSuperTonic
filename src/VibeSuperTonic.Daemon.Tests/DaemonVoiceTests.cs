@@ -150,7 +150,7 @@ public sealed class DaemonVoiceTests : IDisposable
         config.Reload(force: true);
 
         using var calibStarted = new ManualResetEventSlim();
-        using var engines = new EngineRoutingSynthesizer(
+        using var engines = TestRegistryFactory.Create(
             new SilentSynth(44100),
             config.PiperVoices,
             _ =>
@@ -363,15 +363,19 @@ public sealed class DaemonVoiceTests : IDisposable
 
         bool phonikudLoaded = false;
         using var engines = new EngineRegistry(
-            new SilentSynth(44100),
-            config.PiperVoices,
-            _ => { phonikudLoaded = true; return new SilentSynth(22050); },
             () => SpeechStateProbe.Idle,
             _ => { },
             startIdleTimer: false,
-            isPhonikudResident: () => phonikudLoaded,
-            tryUnloadPhonikud: () => { if (!phonikudLoaded) return false; phonikudLoaded = false; return true; },
-            phonikudRamMb: () => phonikudLoaded ? 640 : 0);
+            providers:
+            [
+                new SupertonicEngineProvider(new SilentSynth(44100)),
+                new PiperEngineProvider(
+                    config.PiperVoices,
+                    _ => { phonikudLoaded = true; return new SilentSynth(22050); },
+                    isPhonikudResident: () => phonikudLoaded,
+                    tryUnloadPhonikud: () => { if (!phonikudLoaded) return false; phonikudLoaded = false; return true; },
+                    phonikudRamMb: () => phonikudLoaded ? 640 : 0),
+            ]);
         using var session = new SpeechSession(engines, new NoDevice());
         using var server = new DaemonServer(
             new DaemonOptions(Version: "test"), config, engines, session, engines: engines);
@@ -460,7 +464,7 @@ public sealed class DaemonVoiceTests : IDisposable
         var config = new HostConfig(Data, Models);
         config.Reload(force: true);
 
-        using var engines = new EngineRegistry(
+        using var engines = TestRegistryFactory.Create(
             new SilentSynth(44100), config.PiperVoices, _ => new SilentSynth(22050),
             () => SpeechStateProbe.Idle, _ => { }, startIdleTimer: false);
         using var session = new SpeechSession(engines, new NoDevice());

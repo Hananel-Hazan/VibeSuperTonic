@@ -184,12 +184,18 @@ public class VoiceIdTests
     // ------------------------------------------------------------------ routing
 
     [Fact]
-    public void Only_an_explicit_supertonic_id_rules_out_asking_the_piper_store()
+    public void Engine_qualification_distinguishes_bare_ids_from_explicit_engine_prefixes()
     {
-        // The store is still the authority on a bare id. What this saves is a
-        // filesystem question about an id that has already answered it.
-        Assert.True(VoiceId.Parse("M1").MayBePiper);
-        Assert.True(VoiceId.Parse("piper:en_US-ljspeech-high").MayBePiper);
-        Assert.False(VoiceId.Parse("supertonic:M1").MayBePiper);
+        var bare = VoiceId.Parse("M1");
+        Assert.False(bare.IsQualified);
+        Assert.Equal(VoiceEngine.Unspecified, bare.Engine);
+
+        var piper = VoiceId.Parse("piper:en_US-ljspeech-high");
+        Assert.True(piper.IsQualified);
+        Assert.Equal(VoiceEngine.Piper, piper.Engine);
+
+        var supertonic = VoiceId.Parse("supertonic:M1");
+        Assert.True(supertonic.IsQualified);
+        Assert.Equal(VoiceEngine.Supertonic, supertonic.Engine);
     }
 }

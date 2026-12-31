@@ -1,4 +1,4 @@
-using System.Text.Json;
+using System.Text;
 using VibeSuperTonic.Core.Models;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Core.Synthesis.BlueTts;
@@ -6,9 +6,8 @@ using VibeSuperTonic.Core.Synthesis.BlueTts;
 namespace VibeSuperTonic.Daemon;
 
 /// <summary>
-/// O(1) stamp-cached discovery of installed BlueTTS V3 core models, built-in and
-/// local cloned voice styles (<c>models/bluetts/voices/*.json</c>), optional Hebrew
-/// <c>RenikudPlus</c> G2P pack, and optional Stage 4B <c>reference_encoder.onnx</c>.
+/// On-disk BlueTTS V3 model, shared auxiliary pack, and voice-style catalog under
+/// <c>&lt;modelsRoot&gt;/bluetts/</c>, backed by <see cref="StampCachedVoiceStore"/>.
 /// </summary>
 public sealed class BlueTtsVoiceStore
 {
@@ -17,17 +16,15 @@ public sealed class BlueTtsVoiceStore
     private readonly string _modelsRoot;
     private readonly string _root;
     private readonly string _voicesDir;
+    private readonly StampCachedVoiceStore _store;
     private readonly object _gate = new();
 
-    private Dictionary<string, string> _voices = new(StringComparer.OrdinalIgnoreCase);
-    private HashSet<string> _clonedVoices = new(StringComparer.OrdinalIgnoreCase);
+    private long _cachedGen = -1;
     private bool _hasInt8;
     private bool _hasFp32;
     private bool _hasHebrewPack;
     private bool _hasReferenceEncoder;
-    private long _stamp = long.MinValue;
-    private bool _everScanned;
-    private int _scanCount;
+    private HashSet<string> _clonedVoices = new(StringComparer.OrdinalIgnoreCase);
 
     public BlueTtsVoiceStore(string modelsRoot)
     {
@@ -35,64 +32,46 @@ public sealed class BlueTtsVoiceStore
         _modelsRoot = modelsRoot;
         _root = BlueTtsAssets.DirectoryFor(modelsRoot);
         _voicesDir = BlueTtsAssets.VoicesDirectoryFor(modelsRoot);
+        _store = new StampCachedVoiceStore(modelsRoot, EngineCapabilities.BlueTts);
     }
 
     public string ModelsRoot => _modelsRoot;
     public string Root => _root;
     public string VoicesDir => _voicesDir;
-    internal int ScanCount => Volatile.Read(ref _scanCount);
+    internal int ScanCount => _store.ScanCount;
 
-    public bool HasInt8Model { get { Rescan(); lock (_gate) return _hasInt8; } }
-    public bool HasFp32Model { get { Rescan(); lock (_gate) return _hasFp32; } }
-    public bool HasAnyModel { get { Rescan(); lock (_gate) return _hasInt8 || _hasFp32; } }
-    public bool HasHebrewPack { get { Rescan(); lock (_gate) return _hasHebrewPack; } }
-    public bool HasReferenceEncoder { get { Rescan(); lock (_gate) return _hasReferenceEncoder; } }
+    public bool HasInt8Model { get { SnapshotSynced(); lock (_gate) return _hasInt8; } }
+    public bool HasFp32Model { get { SnapshotSynced(); lock (_gate) return _hasFp32; } }
+    public bool HasAnyModel { get { var snap = SnapshotSynced(); lock (_gate) return _hasInt8 || _hasFp32 || snap.HasModel; } }
+    public bool HasHebrewPack { get { SnapshotSynced(); lock (_gate) return _hasHebrewPack; } }
+    public bool HasReferenceEncoder { get { SnapshotSynced(); lock (_gate) return _hasReferenceEncoder; } }
 
-    /// <summary>Ordered installed BlueTTS voice IDs (both built-in and local cloned).</summary>
-    public IReadOnlyList<string> Voices
-    {
-        get
-        {
-            Rescan();
-            lock (_gate)
-            {
-                if (!_hasInt8 && !_hasFp32)
-                    return Array.Empty<string>();
-                return _voices.Keys.OrderBy(v => v, StringComparer.Ordinal).ToArray();
-            }
-        }
-    }
+    public IReadOnlyList<string> Voices => SnapshotSynced().InstalledVoices;
 
-    /// <summary>True when shared BlueTTS weights AND <paramref name="voiceId"/>'s style JSON are installed.</summary>
     public bool HasVoice(string? voiceId) => VoicePath(voiceId) is not null;
 
-    /// <summary>True when <paramref name="voiceId"/> is a locally cloned Stage 4B voice.</summary>
     public bool IsClonedVoice(string? voiceId)
     {
         if (string.IsNullOrWhiteSpace(voiceId)) return false;
         string bare = VoiceId.Parse(voiceId).Bare;
-        Rescan();
+        SnapshotSynced();
         lock (_gate) return _clonedVoices.Contains(bare);
     }
 
-    /// <summary>Full path to <paramref name="voiceId"/>'s <c>.json</c> file, or null if absent or core weights incomplete.</summary>
     public string? VoicePath(string? voiceId)
     {
         if (string.IsNullOrWhiteSpace(voiceId)) return null;
         string bare = VoiceId.Parse(voiceId).Bare;
         if (!StorePath.IsSafeVoiceId(bare)) return null;
 
-        Rescan();
-        lock (_gate)
-        {
-            if (!_hasInt8 && !_hasFp32) return null;
-            return _voices.GetValueOrDefault(bare);
-        }
+        var snap = SnapshotSynced();
+        if (!snap.HasModel) return null;
+        return snap.VoicePaths.GetValueOrDefault(bare);
     }
 
     public string? ResolveEffectivePrecision(string? requestedPrecision)
     {
-        Rescan();
+        SnapshotSynced();
         lock (_gate)
         {
             if (!_hasInt8 && !_hasFp32) return null;
@@ -105,78 +84,61 @@ public sealed class BlueTtsVoiceStore
 
     public void Invalidate()
     {
-        lock (_gate)
-        {
-            _everScanned = false;
-            _stamp = long.MinValue;
-        }
+        _store.Invalidate();
+        lock (_gate) _cachedGen = -1;
     }
 
-    private void Rescan()
+    private VoiceStoreSnapshot SnapshotSynced()
     {
-        long stamp;
-        try { stamp = ComputeStoreStamp(); }
-        catch { return; }
-
+        var snap = _store.Snapshot();
         lock (_gate)
         {
-            if (_everScanned && stamp == _stamp)
-                return;
+            if (snap.Generation == _cachedGen)
+                return snap;
 
             bool hasInt8 = false;
             bool hasFp32 = false;
             bool hasHe = false;
             bool hasRef = false;
-            var found = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var cloned = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             try
             {
                 if (Directory.Exists(_root))
                 {
-                    bool hasShared = BlueTtsAssets.SharedCoreFiles.All(f => File.Exists(Path.Combine(_root, f)));
-                    hasInt8 = hasShared && File.Exists(Path.Combine(_root, BlueTtsAssets.VectorEstimatorInt8FileName));
-                    hasFp32 = hasShared && File.Exists(Path.Combine(_root, BlueTtsAssets.VectorEstimatorFp32FileName));
+                    hasInt8 = BlueTtsAssets.IsCoreInstalled(_modelsRoot, BlueTtsAssets.PrecisionInt8)
+                              && File.Exists(Path.Combine(_root, BlueTtsAssets.VectorEstimatorInt8FileName));
+                    hasFp32 = BlueTtsAssets.IsCoreInstalled(_modelsRoot, BlueTtsAssets.PrecisionFp32)
+                              && File.Exists(Path.Combine(_root, BlueTtsAssets.VectorEstimatorFp32FileName));
                     hasHe = BlueTtsAssets.HasHebrewPack(_modelsRoot);
                     hasRef = BlueTtsAssets.HasReferenceEncoder(_modelsRoot);
 
-                    if (Directory.Exists(_voicesDir))
+                    foreach (var (id, path) in snap.VoicePaths)
                     {
-                        foreach (string file in Directory.EnumerateFiles(_voicesDir, "*.json", SearchOption.TopDirectoryOnly))
-                        {
-                            string id = Path.GetFileNameWithoutExtension(file);
-                            if (!StorePath.IsSafeVoiceId(id) || id.Length != id.Trim().Length) continue;
-                            found[id] = file;
-                            if (DetectClonedFlag(file))
-                                cloned.Add(id);
-                        }
+                        if (path.EndsWith(".json", StringComparison.OrdinalIgnoreCase) && DetectClonedFlag(path))
+                            cloned.Add(id);
                     }
                 }
             }
             catch
             {
-                _everScanned = false;
-                return;
+                // Keep defaults on transient FS errors.
             }
 
             _hasInt8 = hasInt8;
             _hasFp32 = hasFp32;
             _hasHebrewPack = hasHe;
             _hasReferenceEncoder = hasRef;
-            _voices = found;
             _clonedVoices = cloned;
-            _stamp = stamp;
-            _everScanned = true;
-            Interlocked.Increment(ref _scanCount);
+            _cachedGen = snap.Generation;
         }
+        return snap;
     }
 
     private static bool DetectClonedFlag(string voiceJsonPath)
     {
         try
         {
-            // Fast check without parsing multi-hundred-KB float arrays when possible:
-            // BlueTtsVoiceCloner writes `"cloned":true` inside metadata at the tail.
             var fi = new FileInfo(voiceJsonPath);
             if (fi.Length == 0 || fi.Length > 4 * 1024 * 1024) return false;
             int tailLen = (int)Math.Min(512, fi.Length);
@@ -184,63 +146,10 @@ public sealed class BlueTtsVoiceStore
             fs.Seek(-tailLen, SeekOrigin.End);
             var buf = new byte[tailLen];
             int read = fs.Read(buf, 0, tailLen);
-            string tail = System.Text.Encoding.UTF8.GetString(buf, 0, read);
+            string tail = Encoding.UTF8.GetString(buf, 0, read);
             return tail.Contains("\"cloned\":true", StringComparison.Ordinal)
                    || tail.Contains("\"cloned\": true", StringComparison.Ordinal);
         }
         catch { return false; }
     }
-
-    private long ComputeStoreStamp()
-    {
-        if (!Directory.Exists(_root))
-            return long.MinValue;
-
-        long h = 17;
-        h = Mix(h, Directory.GetLastWriteTimeUtc(_root).Ticks);
-        foreach (string f in BlueTtsAssets.SharedCoreFiles)
-            h = MixFile(h, Path.Combine(_root, f));
-        h = MixFile(h, Path.Combine(_root, BlueTtsAssets.VectorEstimatorInt8FileName));
-        h = MixFile(h, Path.Combine(_root, BlueTtsAssets.VectorEstimatorFp32FileName));
-        h = MixFile(h, BlueTtsAssets.RenikudModelPathFor(_modelsRoot));
-        h = MixFile(h, BlueTtsAssets.ReferenceEncoderPathFor(_modelsRoot));
-
-        if (Directory.Exists(_voicesDir))
-        {
-            h = Mix(h, 1);
-            h = Mix(h, Directory.GetLastWriteTimeUtc(_voicesDir).Ticks);
-            int count = 0;
-            long xorHash = 0;
-            long sumHash = 0;
-            foreach (string file in Directory.EnumerateFiles(_voicesDir, "*.json", SearchOption.TopDirectoryOnly))
-            {
-                count++;
-                var fi = new FileInfo(file);
-                long entry = Mix(StringComparer.Ordinal.GetHashCode(Path.GetFileName(file)), fi.Length);
-                entry = Mix(entry, fi.LastWriteTimeUtc.Ticks);
-                xorHash ^= entry;
-                sumHash = unchecked(sumHash + entry);
-            }
-            h = Mix(h, count);
-            h = Mix(h, xorHash);
-            h = Mix(h, sumHash);
-        }
-        else
-        {
-            h = Mix(h, 0);
-        }
-
-        return h;
-    }
-
-    private static long MixFile(long hash, string path)
-    {
-        if (!File.Exists(path)) return Mix(hash, 0);
-        var fi = new FileInfo(path);
-        hash = Mix(hash, 1);
-        hash = Mix(hash, fi.Length);
-        return Mix(hash, fi.LastWriteTimeUtc.Ticks);
-    }
-
-    private static long Mix(long h, long value) => unchecked(h * 31 + value);
 }

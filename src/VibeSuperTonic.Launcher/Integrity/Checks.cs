@@ -2,6 +2,7 @@ using Microsoft.Win32;
 using VibeSuperTonic.Core.Models;
 using VibeSuperTonic.Core.Synthesis;
 using VibeSuperTonic.Launcher.Bench;
+using VibeSuperTonic.Windows.Common;
 
 namespace VibeSuperTonic.Launcher.Integrity;
 
@@ -213,8 +214,31 @@ internal static class Checks
                 "no voices installed yet — install a voice before benchmarking",
                 null, null, Group: InferenceGroup);
 
+        var defaultVoice = registeredVoices.FirstOrDefault(v =>
+                v.QualifiedId.Equals(settings.EffectiveVoice, StringComparison.OrdinalIgnoreCase)
+                || v.Id.Equals(settings.EffectiveVoice, StringComparison.OrdinalIgnoreCase))
+            ?.QualifiedId ?? registeredVoices[0].QualifiedId;
+        var activeEngine = WindowsSapiVoices.ResolveVoiceEngine(defaultVoice, Registration.DefaultBaseDir);
+        var desc = EngineCapabilities.For(activeEngine);
+        var resolvedForVoice = settings.ResolveFor(defaultVoice);
+        string activePrecision = WindowsSapiVoices.ResolveInstalledPrecision(
+            activeEngine, MachineFacts.ModelsRoot, resolvedForVoice.Precision);
+
+        BenchmarkMachine now;
+        try
+        {
+            now = MachineFacts.Current(
+                MachineFacts.ModelsRoot, settings.TotalStep, defaultVoice, settings.Language, desc.Key, activePrecision);
+        }
+        catch (Exception ex)
+        {
+            return new(title, CheckSeverity.Info, true,
+                $"benchmark check skipped — this machine could not be described ({ex.Message})",
+                null, null, Group: InferenceGroup);
+        }
+
         BenchmarkProfile? stored = null;
-        try { stored = BenchmarkStore.Load(DataPaths.BenchmarkFilePath); }
+        try { stored = BenchmarkStore.LoadFor(DataPaths.BenchmarkFilePath, now); }
         catch { /* a damaged file is "no profile", never a broken Status tab */ }
 
         if (stored is null)
@@ -225,20 +249,7 @@ internal static class Checks
               + "Best done while the machine is otherwise idle.",
                 Repair: MeasureThisMachineAsync, Group: InferenceGroup, RepairKey: "benchmark");
 
-        IReadOnlyList<string> stale;
-        try
-        {
-            var defaultVoice = registeredVoices[0].QualifiedId;
-            var now = MachineFacts.Current(
-                MachineFacts.ModelsRoot, settings.TotalStep, defaultVoice, settings.Language);
-            stale = stored.StalenessAgainst(now);
-        }
-        catch (Exception ex)
-        {
-            return new(title, CheckSeverity.Info, true,
-                $"a profile exists but this machine could not be described to compare it against ({ex.Message})",
-                null, null, Group: InferenceGroup);
-        }
+        IReadOnlyList<string> stale = stored.StalenessAgainst(now);
 
         string measured = stored.MeasuredUtc.Length >= 10 ? stored.MeasuredUtc[..10] : stored.MeasuredUtc;
         string pick = stored.Threads == CpuBudget.Auto ? "auto threads" : $"{stored.Threads} threads";
@@ -601,13 +612,16 @@ internal static class Checks
 
         var manifest = Manifest.TryLoad(s.BaseDir);
         if (manifest is null)
+        {
+            bool anyModel = Voices.HasAnyInstalledEngine(s.BaseDir);
             return new(
                 "Voice engines & models",
                 CheckSeverity.Warning,
-                Ok: HasAnyOnnx(s.BaseDir),
-                Detail: HasAnyOnnx(s.BaseDir) ? "present (no manifest to verify hashes)" : "no voices installed yet",
+                Ok: anyModel,
+                Detail: anyModel ? "present (no manifest to verify hashes)" : "no voices installed yet",
                 FixHint: "Open the Voices tab to install Kokoro, Phonon, BlueTTS, Phonikud Hebrew, or Supertonic 3 voices.",
                 Repair: null);
+        }
 
         var missing = manifest.Files
             .Where(f => !File.Exists(Path.Combine(s.BaseDir, f.Path)))
@@ -666,7 +680,8 @@ internal static class Checks
                 Repair: null);
         }
 
-        var installedStyles = new SupertonicVoiceInstaller(modelsRoot).Installed();
+        var installedStyles = new StampCachedVoiceStore(modelsRoot, EngineCapabilities.Supertonic)
+            .Snapshot().InstalledVoices;
         bool ok = installedStyles.Count > 0;
         return new(
             "Voice style files",
@@ -682,7 +697,8 @@ internal static class Checks
     internal static CheckResult BlueTtsPolyg2pCheck(Registration.State s)
     {
         string modelsRoot = Path.Combine(s.BaseDir, "models");
-        bool hasBlueTts = new BlueTtsVoiceInstaller(modelsRoot).Installed().Count > 0;
+        bool hasBlueTts = new StampCachedVoiceStore(modelsRoot, EngineCapabilities.BlueTts)
+            .Snapshot().InstalledVoices.Count > 0;
         if (!hasBlueTts)
             return new("BlueTTS G2P native library (polyg2p.dll)", CheckSeverity.Info, true,
                 "not needed (no BlueTTS voices installed)", null, null);
@@ -733,11 +749,5 @@ internal static class Checks
         return holders.Count > 0
             ? string.Join(", ", holders.Select(h => $"{h.FriendlyName} (PID {h.Pid})"))
             : "(unknown processes)";
-    }
-
-    private static bool HasAnyOnnx(string baseDir)
-    {
-        string dir = Path.Combine(baseDir, "models", "onnx");
-        return Directory.Exists(dir) && Directory.GetFiles(dir, "*.onnx").Length > 0;
     }
 }

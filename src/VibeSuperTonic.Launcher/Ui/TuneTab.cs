@@ -336,7 +336,7 @@ internal sealed class TuneTab : UserControl
             // Update _engineSpeed range & enabled BEFORE assigning _engineSpeed.Value
             // so saved non-1.0 speeds (e.g. 1.25x on Kokoro/Piper) are not clamped to 100.
             bool isGlobal = scope.EngineScope is null && scope.VoiceScope is null;
-            var caps = scope.EngineScope is { } eng ? EngineCapabilities.For(eng) : null;
+            var caps = scope.EngineScope is { } eng ? EngineCapabilities.ForOrNull(eng) : null;
             bool stepsEnabled = isGlobal || (caps?.SupportsDiffusionSteps ?? true);
             bool engineSpeedEnabled = !isGlobal && caps is not null
                 && caps.SpeedMode is EngineSpeedMode.NativeSpeed or EngineSpeedMode.CalibratedLengthScale;
@@ -374,10 +374,11 @@ internal sealed class TuneTab : UserControl
             };
 
             int defIdx = -1;
+            string activeVoiceId = target.EffectiveVoice;
             for (int i = 0; i < _voices.Count; i++)
             {
-                if (_voices[i].QualifiedId.Equals(target.DefaultVoice, StringComparison.OrdinalIgnoreCase)
-                    || _voices[i].Id.Equals(target.DefaultVoice, StringComparison.OrdinalIgnoreCase))
+                if (_voices[i].QualifiedId.Equals(activeVoiceId, StringComparison.OrdinalIgnoreCase)
+                    || _voices[i].Id.Equals(activeVoiceId, StringComparison.OrdinalIgnoreCase))
                 { defIdx = i; break; }
             }
             if (_defaultVoice.Items.Count > 0)
@@ -441,7 +442,7 @@ internal sealed class TuneTab : UserControl
         snapshot.Precision = precisionVal;
         snapshot.CfgScale = Math.Abs(cfgVal - BlueTtsAssets.DefaultCfgScale) < 0.01f ? null : cfgVal;
         if (_voices.Count > 0 && _defaultVoice.SelectedIndex >= 0 && _defaultVoice.SelectedIndex < _voices.Count)
-            snapshot.DefaultVoice = _voices[_defaultVoice.SelectedIndex].QualifiedId;
+            snapshot.SetVoice(_voices[_defaultVoice.SelectedIndex].QualifiedId);
         snapshot.Language = (_language.SelectedItem as LanguageOption)?.Code ?? SupertonicLanguages.Default;
         snapshot.Preset = CurrentPreset();
 
