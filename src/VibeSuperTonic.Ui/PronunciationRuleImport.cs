@@ -32,6 +32,7 @@ internal static class PronunciationRuleImport
         if (!TryOptionalBool(raw["Enabled"], true, out bool enabled)) return false;
         if (!TryOptionalBool(raw["WholeWord"], true, out bool wholeWord)) return false;
         if (!TryOptionalBool(raw["CaseSensitive"], true, out bool caseSensitive)) return false;
+        if (!TryOptionalBool(raw["IsRegex"], false, out bool isRegex)) return false;
 
         normalized = (JsonObject)raw.DeepClone();
         normalized["Match"] = match;
@@ -40,6 +41,8 @@ internal static class PronunciationRuleImport
         if (normalized["Enabled"] is null) normalized["Enabled"] = enabled;
         if (normalized["WholeWord"] is null) normalized["WholeWord"] = wholeWord;
         if (normalized["CaseSensitive"] is null) normalized["CaseSensitive"] = caseSensitive;
+        if (isRegex) normalized["IsRegex"] = true;
+        else normalized.Remove("IsRegex");
 
         string normLang = string.IsNullOrWhiteSpace(language) || string.Equals(language.Trim(), "all", StringComparison.OrdinalIgnoreCase)
             ? ""
@@ -50,20 +53,22 @@ internal static class PronunciationRuleImport
         return true;
     }
 
-    private sealed class RuleKeyComparer : IEqualityComparer<(string Match, string Replace, string Lang)>
+    private sealed class RuleKeyComparer : IEqualityComparer<(string Match, string Replace, string Lang, bool IsRegex)>
     {
         public static readonly RuleKeyComparer Instance = new();
 
-        public bool Equals((string Match, string Replace, string Lang) x, (string Match, string Replace, string Lang) y) =>
+        public bool Equals((string Match, string Replace, string Lang, bool IsRegex) x, (string Match, string Replace, string Lang, bool IsRegex) y) =>
             string.Equals(x.Match, y.Match, StringComparison.Ordinal)
             && string.Equals(x.Replace, y.Replace, StringComparison.Ordinal)
-            && string.Equals(x.Lang, y.Lang, StringComparison.OrdinalIgnoreCase);
+            && string.Equals(x.Lang, y.Lang, StringComparison.OrdinalIgnoreCase)
+            && x.IsRegex == y.IsRegex;
 
-        public int GetHashCode((string Match, string Replace, string Lang) obj) =>
+        public int GetHashCode((string Match, string Replace, string Lang, bool IsRegex) obj) =>
             HashCode.Combine(
                 StringComparer.Ordinal.GetHashCode(obj.Match),
                 StringComparer.Ordinal.GetHashCode(obj.Replace),
-                StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Lang));
+                StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Lang),
+                obj.IsRegex);
     }
 
     public static (List<JsonObject> Added, int InvalidCount) Merge(
@@ -79,9 +84,9 @@ internal static class PronunciationRuleImport
             ? ""
             : ScriptDetector.NormalizeTag(defaultLanguage);
 
-        var seen = new HashSet<(string Match, string Replace, string Lang)>(existing.Count + incoming.Count, RuleKeyComparer.Instance);
+        var seen = new HashSet<(string Match, string Replace, string Lang, bool IsRegex)>(existing.Count + incoming.Count, RuleKeyComparer.Instance);
         foreach (var x in existing)
-            seen.Add((SafeString(x, "Match"), SafeString(x, "Replace"), SafeLanguage(x)));
+            seen.Add((SafeString(x, "Match"), SafeString(x, "Replace"), SafeLanguage(x), SafeBool(x, "IsRegex", false)));
 
         foreach (var node in incoming)
         {
@@ -94,7 +99,7 @@ internal static class PronunciationRuleImport
             if (SafeLanguage(normalized).Length == 0 && fallbackLang.Length > 0)
                 normalized["Language"] = fallbackLang;
 
-            var key = (SafeString(normalized, "Match"), SafeString(normalized, "Replace"), SafeLanguage(normalized));
+            var key = (SafeString(normalized, "Match"), SafeString(normalized, "Replace"), SafeLanguage(normalized), SafeBool(normalized, "IsRegex", false));
             if (seen.Add(key))
                 added.Add(normalized);
         }

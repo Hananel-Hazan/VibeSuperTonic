@@ -195,7 +195,7 @@ _vst_kb_norm_accel() {
     a="${a//<primary>/<control>}"
     a="${a//<ctrl>/<control>}"
     a="${a//<mod4>/<super>}"
-    mods="$(grep -oE '<[^>]+>' <<<"$a" | sort | tr -d '\n')"
+    mods="$({ grep -oE '<[^>]+>' <<<"$a" || true; } | sort | tr -d '\n')"
     key="${a##*>}"
     printf '%s%s' "$mods" "$key"
 }
@@ -303,10 +303,12 @@ _vst_kb_conflicts() {
         while read -r line; do
             [[ -z "$line" ]] && continue
             key="$(awk '{print $2}' <<<"$line")"
-            values="$(grep -oE "'[^']*'" <<<"${line#* * }" | sed "s/^'//; s/'\$//")"
+            values="$({ grep -oE "'[^']*'" <<<"${line#* * }" || true; } | sed "s/^'//; s/'\$//")"
             while read -r v; do
                 [[ -z "$v" ]] && continue
-                [[ "$(_vst_kb_norm_accel "$v")" == "$want" ]] && printf '%s %s\n' "$schema" "$key"
+                if [[ "$(_vst_kb_norm_accel "$v")" == "$want" ]]; then
+                    printf '%s %s\n' "$schema" "$key"
+                fi
             done <<<"$values"
         done < <(gsettings list-recursively "$schema" 2>/dev/null)
     done
@@ -316,11 +318,13 @@ _vst_kb_conflicts() {
         _vst_kb_is_ours "$id" && continue
         while read -r v; do
             [[ -z "$v" ]] && continue
-            [[ "$(_vst_kb_norm_accel "$v")" == "$want" ]] && \
+            if [[ "$(_vst_kb_norm_accel "$v")" == "$want" ]]; then
                 printf 'custom shortcut "%s"\n' "$(_vst_kb_get "$id" name)"
+            fi
         done < <(gsettings get "$(_vst_kb_sp "$id")" binding 2>/dev/null \
-                    | grep -oE "'[^']*'" | sed "s/^'//; s/'\$//")
+                    | { grep -oE "'[^']*'" || true; } | sed "s/^'//; s/'\$//")
     done < <(_vst_kb_list)
+    return 0
 }
 
 # The route that works on every desktop, and the only route on some. Printed
@@ -627,7 +631,11 @@ _vst_kde_norm_accel() {
             *) key="$part" ;;
         esac
     done
-    printf '%s|%s' "$(printf '%s\n' "${mods[@]}" | sort | tr -d '\n')" "$key"
+    local sorted=""
+    if (( ${#mods[@]} > 0 )); then
+        sorted="$(printf '%s\n' "${mods[@]}" | sort | tr -d '\n')"
+    fi
+    printf '%s|%s' "$sorted" "$key"
 }
 
 # Anything in kglobalshortcutsrc already holding this accelerator, excluding our
@@ -667,6 +675,7 @@ _vst_kde_conflicts() {
         # "our keys are free" agrees with a scanner that can see nothing at all.
         done < <(printf '%s\n' "$rhs" | sed 's/\\t/\n/g')
     done < "$rc"
+    return 0
 }
 
 _vst_kde_install_desktop() {   # <install-dir>

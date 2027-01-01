@@ -71,8 +71,10 @@ public sealed class PronunciationsViewModel : ViewModelBase, IDisposable
         string replace = PronunciationRuleImport.SafeString(rule, "Replace");
         string lang = PronunciationRuleImport.SafeLanguage(rule);
         bool enabled = PronunciationRuleImport.SafeBool(rule, "Enabled", true);
+        bool isRegex = PronunciationRuleImport.SafeBool(rule, "IsRegex", false);
 
         string body = match.Length == 0 ? "(new rule)" : $"{match}  →  {replace}";
+        if (isRegex && match.Length > 0) body = $"{body}  [regex]";
         if (lang.Length > 0) body = $"{body}  [{lang}]";
         return enabled ? body : $"{body}   (off)";
     }
@@ -84,6 +86,7 @@ public sealed class PronunciationsViewModel : ViewModelBase, IDisposable
         Replace = PronunciationRuleImport.SafeString(rule, "Replace"),
         WholeWord = PronunciationRuleImport.SafeBool(rule, "WholeWord", true),
         CaseSensitive = PronunciationRuleImport.SafeBool(rule, "CaseSensitive", true),
+        IsRegex = PronunciationRuleImport.SafeBool(rule, "IsRegex", false),
         Language = PronunciationRuleImport.SafeLanguage(rule) is { Length: > 0 } lang ? lang : null,
         Notes = PronunciationRuleImport.SafeString(rule, "Notes"),
     };
@@ -136,8 +139,10 @@ public sealed class PronunciationsViewModel : ViewModelBase, IDisposable
         string cleaned = textCleanup is { Enabled: true }
             ? SpeechTextCleaner.Clean(sampleText, textCleanup, out _)
             : sampleText;
-        string after = config.Apply(cleaned, compiledRules, previewLang, out _);
-        return sampleText == after ? "no rule changes this text." : after;
+        var ruleErrors = new List<string>();
+        string after = config.Apply(cleaned, compiledRules, previewLang, out _, ruleErrors);
+        string body = sampleText == after ? "no rule changes this text." : after;
+        return ruleErrors.Count > 0 ? $"{body}\n({string.Join(" ", ruleErrors)})" : body;
     }
 
     public void Dispose() => _gate.Dispose();

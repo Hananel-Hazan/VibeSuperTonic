@@ -66,10 +66,20 @@ public sealed class Batch4UiTests
         buttons = tab.GetVisualDescendants().OfType<Button>().Select(b => b.Content?.ToString()).ToList();
         Assert.Contains("Open KDE Shortcuts…", buttons);
 
-        // 5. Sandboxed non-portal desktop: copyable sandbox-setup.sh command
+        // 5. Sandboxed non-portal desktop: plain copyable sandbox-setup.sh bind command
+        // (no unquoted backtick that hangs bash/zsh) plus a single-quoted --set hint below.
         tab.ApplyPayload(MakePayload(backend: "desktop", portalVersion: 0, desktop: "cinnamon", sandboxKind: "snap"));
         var setupBoxes = tab.GetVisualDescendants().OfType<TextBox>().Where(t => t.IsVisible).Select(t => t.Text).ToList();
-        Assert.Contains(setupBoxes, t => t is not null && t.Contains("sandbox-setup.sh bind --set"));
+        Assert.Contains(setupBoxes, t => t == "bash /snap/vibesupertonic/current/sandbox-setup.sh bind");
+        Assert.DoesNotContain(setupBoxes, t => t is not null && t.Contains('`'));
+        var visibleTexts = tab.GetVisualDescendants().OfType<TextBlock>().Where(t => t.IsVisible).Select(t => t.Text ?? "").ToList();
+        Assert.Contains(visibleTexts, t => t.Contains("--set 'Read=Ctrl+Alt+R'"));
+
+        // Fallback when SetupCommand is blank must also avoid unquoted backticks.
+        tab.ApplyPayload(MakePayload(backend: "desktop", portalVersion: 0, desktop: "cinnamon", sandboxKind: "flatpak") with { SetupCommand = null });
+        setupBoxes = tab.GetVisualDescendants().OfType<TextBox>().Where(t => t.IsVisible).Select(t => t.Text).ToList();
+        Assert.Contains(setupBoxes, t => t == "sandbox-setup.sh bind");
+        Assert.DoesNotContain(setupBoxes, t => t is not null && t.Contains('`'));
 
         win.Close();
     }

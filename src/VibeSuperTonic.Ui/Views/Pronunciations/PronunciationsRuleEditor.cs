@@ -25,19 +25,20 @@ internal sealed class PronunciationsRuleEditor : UserControl
         TextBox notes,
         CheckBox ruleEnabled,
         CheckBox wholeWord,
-        CheckBox caseSensitive)
+        CheckBox caseSensitive,
+        CheckBox isRegex)
     {
         match.HorizontalAlignment = HorizontalAlignment.Stretch;
         replace.HorizontalAlignment = HorizontalAlignment.Stretch;
         notes.HorizontalAlignment = HorizontalAlignment.Stretch;
 
-        foreach (var cb in new Control[] { ruleEnabled, wholeWord, caseSensitive })
+        foreach (var cb in new Control[] { ruleEnabled, wholeWord, caseSensitive, isRegex })
             cb.Margin = new Thickness(0, 2, 16, 2);
 
         var flagsRow = new WrapPanel
         {
             Orientation = Orientation.Horizontal,
-            Children = { ruleEnabled, wholeWord, caseSensitive },
+            Children = { ruleEnabled, wholeWord, caseSensitive, isRegex },
         };
 
         Content = new StackPanel
@@ -45,8 +46,8 @@ internal sealed class PronunciationsRuleEditor : UserControl
             Spacing = 8,
             Children =
             {
-                Field("Match", match, "Literal text match (special characters are matched literally, not as regular expressions); Whole word matches at word boundaries."),
-                Field("Replace with", replace, "What the model should say instead."),
+                Field("Match", match, "Literal text by default (Whole word matches at word boundaries). Turn on Regular expression to use .NET regex patterns such as \\([^)]*\\)."),
+                Field("Replace with", replace, "What the model should say instead (leave blank to skip matched text; regex mode supports $1, $2)."),
                 Field("Language", ruleLanguage, "All languages by default, or limit this rule to one language."),
                 Field("Notes", notes, "For you, not for the model."),
                 flagsRow,
@@ -97,7 +98,8 @@ internal sealed class PronunciationsRuleEditor : UserControl
         CheckBox? enabledAll = null,
         CheckBox? ruleEnabled = null,
         TextBlock? preview = null,
-        TextBlock? status = null)
+        TextBlock? status = null,
+        CheckBox? isRegex = null)
     {
         AutomationProperties.SetName(list, "Pronunciation rules");
         AutomationProperties.SetName(languageFilter, "Filter rules by language");
@@ -109,6 +111,7 @@ internal sealed class PronunciationsRuleEditor : UserControl
         AutomationProperties.SetName(previewLanguage, "Preview language");
         if (enabledAll is not null) AutomationProperties.SetName(enabledAll, "Apply pronunciation rules");
         if (ruleEnabled is not null) AutomationProperties.SetName(ruleEnabled, "Rule enabled");
+        if (isRegex is not null) AutomationProperties.SetName(isRegex, "Regular expression");
         if (preview is not null) AutomationProperties.SetName(preview, "Pronunciation preview output");
         if (status is not null) AutomationProperties.SetName(status, "Pronunciations status");
     }
@@ -186,15 +189,18 @@ internal sealed class PronunciationsRuleEditor : UserControl
         ComboBox ruleLanguage,
         CheckBox ruleEnabled,
         CheckBox wholeWord,
-        CheckBox caseSensitive)
+        CheckBox caseSensitive,
+        CheckBox isRegex)
     {
         bool has = rule is not null;
+        bool isRegexOn = PronunciationRuleImport.SafeBool(rule, "IsRegex", false);
         match.Text = PronunciationRuleImport.SafeString(rule, "Match");
         replace.Text = PronunciationRuleImport.SafeString(rule, "Replace");
         notes.Text = PronunciationRuleImport.SafeString(rule, "Notes");
         ruleEnabled.IsChecked = PronunciationRuleImport.SafeBool(rule, "Enabled", true);
         wholeWord.IsChecked = PronunciationRuleImport.SafeBool(rule, "WholeWord", true);
         caseSensitive.IsChecked = PronunciationRuleImport.SafeBool(rule, "CaseSensitive", true);
+        isRegex.IsChecked = isRegexOn;
 
         string ruleLang = PronunciationRuleImport.SafeLanguage(rule);
         if (ruleLanguage.ItemsSource is IReadOnlyList<PickerRow> langRows)
@@ -203,8 +209,9 @@ internal sealed class PronunciationsRuleEditor : UserControl
                 string.Equals(r.Value, ruleLang, StringComparison.OrdinalIgnoreCase)) ?? langRows[0];
         }
 
-        foreach (var control in new Control[] { match, replace, notes, ruleLanguage, ruleEnabled, wholeWord, caseSensitive })
+        foreach (var control in new Control[] { match, replace, notes, ruleLanguage, ruleEnabled, caseSensitive, isRegex })
             control.IsEnabled = has;
+        wholeWord.IsEnabled = has && !isRegexOn;
     }
 
     public static (bool SpeechFieldsChanged, bool NotesChanged) ApplyRuleEdits(
@@ -215,7 +222,8 @@ internal sealed class PronunciationsRuleEditor : UserControl
         ComboBox ruleLanguageBox,
         CheckBox ruleEnabledBox,
         CheckBox wholeWordBox,
-        CheckBox caseSensitiveBox)
+        CheckBox caseSensitiveBox,
+        CheckBox isRegexBox)
     {
         string match = matchBox.Text ?? "";
         string replace = replaceBox.Text ?? "";
@@ -224,6 +232,8 @@ internal sealed class PronunciationsRuleEditor : UserControl
         bool enabled = ruleEnabledBox.IsChecked != false;
         bool wholeWord = wholeWordBox.IsChecked != false;
         bool caseSensitive = caseSensitiveBox.IsChecked != false;
+        bool isRegex = isRegexBox.IsChecked == true;
+        wholeWordBox.IsEnabled = !isRegex;
 
         bool speechFieldsChanged =
             match != PronunciationRuleImport.SafeString(rule, "Match")
@@ -231,7 +241,8 @@ internal sealed class PronunciationsRuleEditor : UserControl
             || !string.Equals(ruleLang, PronunciationRuleImport.SafeLanguage(rule), StringComparison.OrdinalIgnoreCase)
             || enabled != PronunciationRuleImport.SafeBool(rule, "Enabled", true)
             || wholeWord != PronunciationRuleImport.SafeBool(rule, "WholeWord", true)
-            || caseSensitive != PronunciationRuleImport.SafeBool(rule, "CaseSensitive", true);
+            || caseSensitive != PronunciationRuleImport.SafeBool(rule, "CaseSensitive", true)
+            || isRegex != PronunciationRuleImport.SafeBool(rule, "IsRegex", false);
         bool notesChanged = notes != PronunciationRuleImport.SafeString(rule, "Notes");
 
         if (!speechFieldsChanged && !notesChanged)
@@ -245,6 +256,8 @@ internal sealed class PronunciationsRuleEditor : UserControl
         rule["Enabled"] = enabled;
         rule["WholeWord"] = wholeWord;
         rule["CaseSensitive"] = caseSensitive;
+        if (isRegex) rule["IsRegex"] = true;
+        else rule.Remove("IsRegex");
         return (speechFieldsChanged, notesChanged);
     }
 

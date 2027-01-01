@@ -294,6 +294,74 @@ FAKEGS
     [[ "$out" == *"custom0/ binding "* && "$out" == *'\<Control\>\<Alt\>r'* ]] \
         || { red "cinnamon --set: Read=Ctrl+Alt+R did not write <Control><Alt>r on custom0:"; printf '%s\n' "$out"; return 1; }
 
+    # Issue #8 regression: sandbox-setup.sh runs with `set -euo pipefail` and
+    # sources keybindings.sh. Real Cinnamon desktops have non-VibeSuperTonic
+    # custom shortcuts plus list-recursively lines containing `@as []` and
+    # modifier-less keys like `'Print'`. Bind must finish all 8 shortcuts and
+    # write custom-list rather than exiting silently after the first one.
+    cat > "$bin/gsettings" <<'FAKEGS_CIN_REAL'
+#!/usr/bin/env bash
+case "$1" in
+    list-schemas)
+        printf 'org.cinnamon.desktop.keybindings\norg.cinnamon.desktop.keybindings.custom-keybinding\norg.cinnamon.desktop.keybindings.media-keys\n'
+        ;;
+    range)
+        printf 'type as\n'
+        ;;
+    get)
+        if [[ "$2" == "org.cinnamon.desktop.keybindings" && "$3" == "custom-list" ]]; then
+            printf "['custom0', 'custom1', 'custom2']\n"
+        elif [[ "$2" == *"/custom0/" && "$3" == "name" ]]; then
+            printf "'User shortcut 0'\n"
+        elif [[ "$2" == *"/custom1/" && "$3" == "name" ]]; then
+            printf "'User shortcut 1'\n"
+        elif [[ "$2" == *"/custom2/" && "$3" == "name" ]]; then
+            printf "'User shortcut 2'\n"
+        elif [[ "$2" == *"/custom0/" && "$3" == "command" ]]; then
+            printf "'x-terminal-emulator'\n"
+        elif [[ "$2" == *"/custom1/" && "$3" == "command" ]]; then
+            printf "'nemo'\n"
+        elif [[ "$2" == *"/custom2/" && "$3" == "command" ]]; then
+            printf "'gedit'\n"
+        elif [[ "$2" == *"/custom0/" && "$3" == "binding" ]]; then
+            printf "['<Control><Alt>t']\n"
+        elif [[ "$2" == *"/custom1/" && "$3" == "binding" ]]; then
+            printf "['<Super>e']\n"
+        elif [[ "$2" == *"/custom2/" && "$3" == "binding" ]]; then
+            printf "['<Super>g']\n"
+        else
+            printf "''\n"
+        fi
+        ;;
+    list-recursively)
+        if [[ "$2" == "org.cinnamon.desktop.keybindings" ]]; then
+            printf "org.cinnamon.desktop.keybindings custom-list ['custom0', 'custom1', 'custom2']\n"
+        elif [[ "$2" == "org.cinnamon.desktop.keybindings.media-keys" ]]; then
+            printf "org.cinnamon.desktop.keybindings.media-keys screensaver @as []\n"
+            printf "org.cinnamon.desktop.keybindings.media-keys screenshot ['Print']\n"
+        fi
+        ;;
+    *)
+        ;;
+esac
+exit 0
+FAKEGS_CIN_REAL
+    chmod 755 "$bin/gsettings"
+
+    out="$("${env_cin[@]}" bash "$from" bind 2>&1)" \
+        || { red "cinnamon flatpak bind failed under set -euo pipefail: $out"; return 1; }
+    [[ "$out" == *"adding shortcut custom3"* && "$out" == *"adding shortcut custom10"* ]] \
+        || { red "cinnamon flatpak bind stopped before adding all 8 shortcuts:"; printf '%s\n' "$out"; return 1; }
+    [[ "$out" == *"gsettings set org.cinnamon.desktop.keybindings custom-list "* && "$out" == *"custom10"* ]] \
+        || { red "cinnamon flatpak bind did not write custom-list:"; printf '%s\n' "$out"; return 1; }
+
+    # Conflict scan on Cinnamon must still detect real conflicts with existing
+    # user custom shortcuts and warn rather than stealing them.
+    out="$("${env_cin[@]}" bash "$from" bind --set Read=Super+E 2>&1)" \
+        || { red "cinnamon flatpak bind --set conflict check failed: $out"; return 1; }
+    [[ "$out" == *'custom shortcut "User shortcut 1"'* ]] \
+        || { red "cinnamon flatpak bind did not report conflict with User shortcut 1:"; printf '%s\n' "$out"; return 1; }
+
     return 0
 }
 
@@ -330,6 +398,8 @@ if [[ "${1:-}" == --negative-control ]]; then
         [kb-clobber-custom-cinnamon]='s/if \[\[ -n "\$existing_id" \]\] && (( ! reset_bindings )); then/if false; then/'
         [kb-ignore-reset-bindings]='s/reset_bindings=1/reset_bindings=0/'
         [kb-ignore-set-flag]='s/_VST_KB_SET_PRESENT\[\$act_idx\]=1/_VST_KB_SET_PRESENT[\$act_idx]=0/'
+        [kb-cinnamon-conflicts-exit-1]='/^_vst_kb_conflicts()/,/^}/ { s/    return 0/    [[ "$want" == "__never__" ]] \&\& true/; }'
+        [kb-cinnamon-miss-conflict]='s/printf '\''custom shortcut "%s"\\n'\'' "\$(_vst_kb_get "\$id" name)"/true/'
     )
     for name in "${!kb_breaks[@]}"; do
         sed "${kb_breaks[$name]}" "$root/build/keybindings.sh" > "$sab/keybindings.sh"

@@ -119,7 +119,7 @@
 
   <releases>
     <!-- The date is the day it is packed; docs/RELEASING.md step 1 sets it. -->
-    <release version="0.4.0" date="2026-12-26" type="stable">
+    <release version="0.4.0" date="2027-01-01" type="stable">
       <description>
         <p>Five offline neural speech engines on Linux and Windows: Supertonic 3, Piper + Phonikud Hebrew, Kokoro 82M (exact word timings), Phonon 31M (ultra-low-latency streaming), and BlueTTS V3 (multilingual + inline Hebrew/English + offline voice cloning).</p>
         <ul>
@@ -128,6 +128,7 @@
           <li>Phonon 31M streaming English (166 voices, Apache-2.0) with ~25 ms first-block latency and stateful streaming DSP</li>
           <li>BlueTTS V3 multilingual (15 voices, MIT/Apache-2.0) with inline Hebrew/English code-switching and offline voice cloning</li>
           <li>Optional Supertonic onboarding (run purely on Apache-2.0/MIT engines), shared LRU memory cap, automatic idle unload, and unified Windows SAPI 5 multi-engine support</li>
+          <li>Optional regular-expression pronunciation rules, Cinnamon shortcut binding fix, and clean copyable shortcut setup command</li>
         </ul>
       </description>
     </release>

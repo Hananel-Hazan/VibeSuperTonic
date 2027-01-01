@@ -35,6 +35,7 @@ public sealed class PronunciationsTab : UserControl
     private readonly ComboBox _ruleLanguage = new() { MinWidth = 180, MaxWidth = 260 };
     private readonly CheckBox _wholeWord = Controls.Ui.CheckBox("Whole word");
     private readonly CheckBox _caseSensitive = Controls.Ui.CheckBox("Case sensitive");
+    private readonly CheckBox _isRegex = Controls.Ui.CheckBox("Regular expression");
     private readonly CheckBox _ruleEnabled = Controls.Ui.CheckBox("Enabled");
 
     private readonly TextBox _sample = new()
@@ -77,7 +78,7 @@ public sealed class PronunciationsTab : UserControl
         PronunciationsRuleEditor.ConfigureEllipsisTemplate(_previewLanguage);
         PronunciationsRuleEditor.SetAutomationNames(
             _list, _languageFilter, _match, _replace, _notes, _ruleLanguage, _sample, _previewLanguage,
-            _enabledAll, _ruleEnabled, _preview, _status);
+            _enabledAll, _ruleEnabled, _preview, _status, _isRegex);
 
         _list.ItemsSource = _listLabels;
         _list.SelectionChanged += (_, _) =>
@@ -119,7 +120,7 @@ public sealed class PronunciationsTab : UserControl
             };
         }
 
-        foreach (var check in new[] { _wholeWord, _caseSensitive, _ruleEnabled })
+        foreach (var check in new[] { _wholeWord, _caseSensitive, _ruleEnabled, _isRegex })
             check.IsCheckedChanged += (_, _) => { WriteBack(); RefreshLabels(); };
 
         _enabledAll.IsCheckedChanged += (_, _) => { if (!_loading) { _edits.Edited(); _previewDirty = true; SchedulePreviewDebounced(); } };
@@ -133,7 +134,7 @@ public sealed class PronunciationsTab : UserControl
         var export = new Button { Content = "Export…" }; export.Click += async (_, _) => await ExportAsync();
 
         var ruleEditor = new PronunciationsRuleEditor(
-            _match, _replace, _ruleLanguage, _notes, _ruleEnabled, _wholeWord, _caseSensitive);
+            _match, _replace, _ruleLanguage, _notes, _ruleEnabled, _wholeWord, _caseSensitive, _isRegex);
         Content = PronunciationsRuleEditor.BuildPageContent(
             _enabledAll, _languageFilter, _list, ruleEditor, _status, _sample, _previewLanguage, _preview,
             add, remove, save, revert, import, export);
@@ -534,7 +535,7 @@ public sealed class PronunciationsTab : UserControl
         try
         {
             PronunciationsRuleEditor.ShowRule(
-                rule, _match, _replace, _notes, _ruleLanguage, _ruleEnabled, _wholeWord, _caseSensitive);
+                rule, _match, _replace, _notes, _ruleLanguage, _ruleEnabled, _wholeWord, _caseSensitive, _isRegex);
         }
         finally { _loading = false; }
     }
@@ -546,7 +547,7 @@ public sealed class PronunciationsTab : UserControl
         if (index < 0 || index >= _rules.Count) return;
 
         var (speechFieldsChanged, notesChanged) = PronunciationsRuleEditor.ApplyRuleEdits(
-            _rules[index], _match, _replace, _notes, _ruleLanguage, _ruleEnabled, _wholeWord, _caseSensitive);
+            _rules[index], _match, _replace, _notes, _ruleLanguage, _ruleEnabled, _wholeWord, _caseSensitive, _isRegex);
         if (!speechFieldsChanged && !notesChanged) return;
 
         _edits.Edited();

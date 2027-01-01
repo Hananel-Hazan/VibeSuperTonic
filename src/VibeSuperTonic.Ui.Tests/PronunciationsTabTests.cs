@@ -2190,7 +2190,7 @@ public sealed class PronunciationsTabTests
     }
 
     [AvaloniaFact]
-    public void PronunciationsTab_match_hint_explains_literal_matching_instead_of_false_regex_claim()
+    public void PronunciationsTab_match_hint_explains_literal_default_and_optional_regex()
     {
         var client = TestHelpers.CreateFakeClient(_ => new Response { Ok = true });
         var tab = new PronunciationsTab(client);
@@ -2198,6 +2198,75 @@ public sealed class PronunciationsTabTests
 
         string allText = string.Join("\n", TestHelpers.Descendants<TextBlock>(tab).Select(t => t.Text ?? ""));
         Assert.DoesNotContain("Always a regular expression", allText, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("Literal text match", allText, StringComparison.Ordinal);
+        Assert.Contains("Literal text by default", allText, StringComparison.Ordinal);
+        Assert.Contains("Regular expression", allText, StringComparison.Ordinal);
+    }
+
+    [AvaloniaFact]
+    public async Task PronunciationsTab_regex_mode_disables_whole_word_previews_errors_and_round_trips_export_import()
+    {
+        using var tmp = new TempDirectory();
+        string path = tmp.File("pronunciations.json");
+        File.WriteAllText(path, """
+            {
+              "Enabled": true,
+              "Rules": [
+                { "Enabled": true, "Match": "\\s*\\([^)]*\\)", "Replace": "", "WholeWord": true, "CaseSensitive": true, "IsRegex": true, "Notes": "skip parens" }
+              ]
+            }
+            """);
+
+        var client = TestHelpers.CreateFakeClient(req => req.Verb == RequestVerb.Config
+            ? new Response { Ok = true, Config = TestHelpers.MakeConfig(tmp.Path) }
+            : new Response { Ok = true });
+        var tab = new PronunciationsTab(client);
+        using var window = TestHelpers.HostInWindow(tab);
+        await TestHelpers.FlushAsync();
+
+        var isRegex = TestHelpers.FindByName<CheckBox>(tab, "Regular expression");
+        var wholeWord = TestHelpers.Descendants<CheckBox>(tab).Single(c => c.Content?.ToString() == "Whole word");
+        var matchBox = TestHelpers.FindByName<TextBox>(tab, "Match: the text to replace");
+        var sampleBox = TestHelpers.FindByName<TextBox>(tab, "Sample text to preview the rules on");
+        var preview = TestHelpers.FindByName<TextBlock>(tab, "Pronunciation preview output");
+        var list = TestHelpers.FindByName<ListBox>(tab, "Pronunciation rules");
+
+        Assert.True(isRegex.IsChecked);
+        Assert.False(wholeWord.IsEnabled);
+        Assert.Contains("[regex]", list.Items[0]?.ToString() ?? "");
+
+        sampleBox.Text = "Read this (not this) aloud.";
+        tab.FlushPreviewDebounceForTest();
+        await TestHelpers.FlushAsync();
+        Assert.Equal("Read this aloud.", preview.Text);
+
+        // Broken regex surfaces a clear error in the preview instead of silently skipping.
+        matchBox.Text = "[unclosed";
+        await TestHelpers.FlushAsync();
+        tab.FlushPreviewDebounceForTest();
+        await TestHelpers.FlushAsync();
+        Assert.Contains("cannot apply yet", preview.Text ?? "", StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("invalid regex", preview.Text ?? "", StringComparison.OrdinalIgnoreCase);
+
+        // Restoring a valid pattern recovers the preview; unchecking regex re-enables Whole word.
+        matchBox.Text = @"\s*\([^)]*\)";
+        await TestHelpers.FlushAsync();
+        tab.FlushPreviewDebounceForTest();
+        await TestHelpers.FlushAsync();
+        Assert.Equal("Read this aloud.", preview.Text);
+
+        // Export + import preserves IsRegex: true.
+        using var ms = new MemoryStream();
+        await tab.ExportToStreamAsync(ms, "regex-export.json");
+        ms.Position = 0;
+
+        var destTab = new PronunciationsTab(client);
+        await destTab.ImportFromStreamAsync(ms, "regex-import.json");
+        var imported = Assert.Single(destTab.RulesForTest);
+        Assert.True(PronunciationRuleImport.SafeBool(imported, "IsRegex", false));
+
+        isRegex.IsChecked = false;
+        await TestHelpers.FlushAsync();
+        Assert.True(wholeWord.IsEnabled);
+        Assert.False(PronunciationRuleImport.SafeBool(tab.RulesForTest[0], "IsRegex", false));
     }
 }

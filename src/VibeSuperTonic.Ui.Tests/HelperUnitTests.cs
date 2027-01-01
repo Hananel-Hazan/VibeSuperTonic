@@ -93,8 +93,10 @@ public sealed class HelperUnitTests
             new JsonObject { ["Match"] = "c", ["Enabled"] = "yes" },
             new JsonObject { ["Match"] = "d", ["WholeWord"] = 1 },
             new JsonObject { ["Match"] = "e", ["CaseSensitive"] = "no" },
+            new JsonObject { ["Match"] = "f", ["IsRegex"] = "yes" },
             new JsonObject { ["Match"] = "kg", ["Replace"] = "kilograms" },
             new JsonObject { ["Match"] = "kg", ["Replace"] = "kilograms" },
+            new JsonObject { ["Match"] = "kg", ["Replace"] = "kilograms", ["IsRegex"] = true },
         };
 
         var existing = new List<JsonObject>
@@ -103,14 +105,20 @@ public sealed class HelperUnitTests
         };
 
         var (added, invalid) = PronunciationRuleImport.Merge(existing, incoming);
-        Assert.Equal(7, invalid);
-        var addedRule = Assert.Single(added);
-        Assert.Equal("kg", PronunciationRuleImport.SafeString(addedRule, "Match"));
-        Assert.Equal("kilograms", PronunciationRuleImport.SafeString(addedRule, "Replace"));
-        Assert.Equal("", PronunciationRuleImport.SafeString(addedRule, "Notes"));
-        Assert.True(PronunciationRuleImport.SafeBool(addedRule, "Enabled"));
-        Assert.True(PronunciationRuleImport.SafeBool(addedRule, "WholeWord"));
-        Assert.True(PronunciationRuleImport.SafeBool(addedRule, "CaseSensitive"));
+        Assert.Equal(8, invalid);
+        Assert.Equal(2, added.Count);
+        var addedLiteral = added[0];
+        Assert.Equal("kg", PronunciationRuleImport.SafeString(addedLiteral, "Match"));
+        Assert.Equal("kilograms", PronunciationRuleImport.SafeString(addedLiteral, "Replace"));
+        Assert.Equal("", PronunciationRuleImport.SafeString(addedLiteral, "Notes"));
+        Assert.True(PronunciationRuleImport.SafeBool(addedLiteral, "Enabled"));
+        Assert.True(PronunciationRuleImport.SafeBool(addedLiteral, "WholeWord"));
+        Assert.True(PronunciationRuleImport.SafeBool(addedLiteral, "CaseSensitive"));
+        Assert.False(PronunciationRuleImport.SafeBool(addedLiteral, "IsRegex", false));
+
+        var addedRegex = added[1];
+        Assert.Equal("kg", PronunciationRuleImport.SafeString(addedRegex, "Match"));
+        Assert.True(PronunciationRuleImport.SafeBool(addedRegex, "IsRegex", false));
     }
 
     [Fact]

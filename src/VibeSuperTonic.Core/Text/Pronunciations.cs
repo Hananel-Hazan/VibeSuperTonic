@@ -19,6 +19,15 @@ public sealed class PronunciationRule
     public string Replace       { get; set; } = "";
     public bool   WholeWord     { get; set; } = true;
     public bool   CaseSensitive { get; set; } = true;
+
+    /// <summary>
+    /// When true, <see cref="Match"/> is compiled directly as a .NET regular
+    /// expression instead of being escaped as literal text. <see cref="WholeWord"/>
+    /// is ignored in regex mode so authors write explicit anchors (<c>\b</c>).
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool   IsRegex       { get; set; } = false;
+
     public string Notes         { get; set; } = "";
 
     /// <summary>
@@ -83,6 +92,12 @@ public sealed class PronunciationRule
 /// </summary>
 public sealed class PronunciationsConfig
 {
+    /// <summary>
+    /// Per-rule match timeout preventing catastrophic backtracking in user regexes
+    /// from stalling speech synthesis.
+    /// </summary>
+    public static readonly TimeSpan DefaultMatchTimeout = TimeSpan.FromMilliseconds(500);
+
     public bool Enabled { get; set; } = true;
     public List<PronunciationRule> Rules { get; set; } = new();
 
@@ -128,7 +143,20 @@ public sealed class PronunciationsConfig
     ///
     /// Pass null for <paramref name="compiled"/> to compile on demand.
     /// </summary>
-    public string Apply(string text, IReadOnlyList<Regex?>? compiled, string? language, out TextOffsetMap map)
+    public string Apply(string text, IReadOnlyList<Regex?>? compiled, string? language, out TextOffsetMap map) =>
+        Apply(text, compiled, language, out map, ruleErrors: null);
+
+    /// <summary>
+    /// Apply every enabled rule matching <paramref name="language"/> in order,
+    /// optionally recording per-rule runtime warnings (such as regex timeouts)
+    /// into <paramref name="ruleErrors"/>.
+    /// </summary>
+    public string Apply(
+        string text,
+        IReadOnlyList<Regex?>? compiled,
+        string? language,
+        out TextOffsetMap map,
+        ICollection<string>? ruleErrors)
     {
         if (string.IsNullOrEmpty(text))
         {
@@ -156,43 +184,50 @@ public sealed class PronunciationsConfig
                 : (i < compiled.Count ? compiled[i] : null);
             if (re is null) continue; // rule failed to compile — skip silently
 
-            Match first = re.Match(current);
-            if (!first.Success) continue;
-
-            var sb = new StringBuilder(current.Length);
-            var next = new List<int>(current.Length);
-            int last = 0;
-
-            for (Match m = first; m.Success; m = m.NextMatch())
+            try
             {
-                if (m.Index > last)
+                Match first = re.Match(current);
+                if (!first.Success) continue;
+
+                var sb = new StringBuilder(current.Length);
+                var next = new List<int>(current.Length);
+                int last = 0;
+
+                for (Match m = first; m.Success; m = m.NextMatch())
                 {
-                    sb.Append(current, last, m.Index - last);
-                    for (int k = last; k < m.Index; k++)
+                    if (m.Index > last)
+                    {
+                        sb.Append(current, last, m.Index - last);
+                        for (int k = last; k < m.Index; k++)
+                            next.Add(OriginOf(origin, k, sourceLength));
+                    }
+
+                    // Match.Result is what Regex.Replace calls per match, so "$&",
+                    // "$1", etc. in a replacement work consistently across both
+                    // literal and regex rules.
+                    string replacement = m.Result(rule.Replace ?? "");
+                    int anchor = OriginOf(origin, m.Index, sourceLength);
+                    sb.Append(replacement);
+                    for (int k = 0; k < replacement.Length; k++) next.Add(anchor);
+
+                    last = m.Index + m.Length;
+                }
+
+                if (last < current.Length)
+                {
+                    sb.Append(current, last, current.Length - last);
+                    for (int k = last; k < current.Length; k++)
                         next.Add(OriginOf(origin, k, sourceLength));
                 }
 
-                // Match.Result is what Regex.Replace calls per match, so "$&" and
-                // friends in a replacement behave exactly as they did before this
-                // method started tracking offsets. Behaviour-preserving on purpose:
-                // this is a fix for wrong arithmetic, not a change to what is said.
-                string replacement = m.Result(rule.Replace ?? "");
-                int anchor = OriginOf(origin, m.Index, sourceLength);
-                sb.Append(replacement);
-                for (int k = 0; k < replacement.Length; k++) next.Add(anchor);
-
-                last = m.Index + m.Length;
+                current = sb.ToString();
+                origin = next.ToArray();
             }
-
-            if (last < current.Length)
+            catch (RegexMatchTimeoutException)
             {
-                sb.Append(current, last, current.Length - last);
-                for (int k = last; k < current.Length; k++)
-                    next.Add(OriginOf(origin, k, sourceLength));
+                // Skip a pathological regex rather than freezing or aborting speech.
+                ruleErrors?.Add($"Rule \"{rule.Match}\" timed out and was skipped.");
             }
-
-            current = sb.ToString();
-            origin = next.ToArray();
         }
 
         if (origin is not null) map = TextOffsetMap.FromOrigins(origin, sourceLength);
@@ -205,11 +240,35 @@ public sealed class PronunciationsConfig
         return index < origin.Length ? origin[index] : sourceLength;
     }
 
-    public static Regex? Compile(PronunciationRule r)
+    public static Regex? Compile(PronunciationRule r) =>
+        TryCompile(r, out var compiled, out _) ? compiled : null;
+
+    /// <summary>
+    /// Compile a rule into a <see cref="Regex"/>, reporting a parse error when
+    /// a regex rule contains invalid syntax.
+    /// </summary>
+    public static bool TryCompile(
+        PronunciationRule r,
+        out Regex? compiled,
+        out string? error,
+        TimeSpan? matchTimeout = null)
     {
-        if (string.IsNullOrEmpty(r.Match)) return null;
+        compiled = null;
+        error = null;
+        if (string.IsNullOrEmpty(r.Match)) return false;
+
+        var timeout = matchTimeout ?? DefaultMatchTimeout;
+        var opts = RegexOptions.CultureInvariant;
+        if (!r.CaseSensitive) opts |= RegexOptions.IgnoreCase;
+
         try
         {
+            if (r.IsRegex)
+            {
+                compiled = new Regex(r.Match, opts, timeout);
+                return true;
+            }
+
             string pattern = Regex.Escape(r.Match);
 
             // Text from Word, browsers and PDFs writes the apostrophe as U+2019
@@ -233,11 +292,14 @@ public sealed class PronunciationsConfig
                 if (IsWordCharEnd(r.Match)) pattern += @"\b";
             }
 
-            var opts = RegexOptions.CultureInvariant;
-            if (!r.CaseSensitive) opts |= RegexOptions.IgnoreCase;
-            return new Regex(pattern, opts, TimeSpan.FromSeconds(1));
+            compiled = new Regex(pattern, opts, timeout);
+            return true;
         }
-        catch { return null; }
+        catch (ArgumentException ex)
+        {
+            error = ex.Message;
+            return false;
+        }
     }
 
     /// <summary>

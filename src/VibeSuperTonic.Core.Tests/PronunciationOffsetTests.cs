@@ -308,4 +308,141 @@ public class PronunciationOffsetTests
         int why = spoken.IndexOf("why", StringComparison.Ordinal);
         Assert.Equal(source.IndexOf("why", StringComparison.Ordinal), map.ToSource(why));
     }
+
+    // -------------------------------------------------------- regex rules (#7)
+
+    [Fact]
+    public void Regex_rule_strips_parenthetical_text_and_preserves_later_word_offsets()
+    {
+        const string source = "Hello (skip this aside) world";
+        var cfg = Config(new PronunciationRule
+        {
+            Enabled = true,
+            Match = @"\s*\([^)]*\)",
+            Replace = "",
+            WholeWord = true, // must be ignored in regex mode
+            CaseSensitive = true,
+            IsRegex = true,
+        });
+
+        string spoken = cfg.Apply(source, Compile(cfg), out var map);
+        Assert.Equal("Hello world", spoken);
+
+        int worldInSpoken = spoken.IndexOf("world", StringComparison.Ordinal);
+        Assert.Equal(source.IndexOf("world", StringComparison.Ordinal), map.ToSource(worldInSpoken));
+        Assert.Equal("world", source.Substring(map.ToSource(worldInSpoken), 5));
+    }
+
+    [Fact]
+    public void Regex_rule_supports_capture_groups_and_case_insensitive_mode_with_offsets()
+    {
+        const string source = "See pages 10-20 and ITEM 5 end";
+        var cfg = Config(
+            new PronunciationRule
+            {
+                Enabled = true,
+                Match = @"(\d+)-(\d+)",
+                Replace = "$1 to $2",
+                IsRegex = true,
+            },
+            new PronunciationRule
+            {
+                Enabled = true,
+                Match = @"item\s+(\d+)",
+                Replace = "number $1",
+                CaseSensitive = false,
+                IsRegex = true,
+            });
+
+        string spoken = cfg.Apply(source, Compile(cfg), out var map);
+        Assert.Equal("See pages 10 to 20 and number 5 end", spoken);
+
+        int endInSpoken = spoken.IndexOf("end", StringComparison.Ordinal);
+        Assert.Equal(source.IndexOf("end", StringComparison.Ordinal), map.ToSource(endInSpoken));
+    }
+
+    [Fact]
+    public void Regex_rule_zero_length_match_does_not_loop_and_keeps_offsets_valid()
+    {
+        const string source = "Hello";
+        var cfg = Config(new PronunciationRule
+        {
+            Enabled = true,
+            Match = "^",
+            Replace = "Note: ",
+            IsRegex = true,
+        });
+
+        string spoken = cfg.Apply(source, Compile(cfg), out var map);
+        Assert.Equal("Note: Hello", spoken);
+        Assert.Equal(0, map.ToSource(spoken.IndexOf("Hello", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public void Invalid_regex_reports_parse_error_in_TryCompile_and_is_skipped_by_Apply()
+    {
+        var bad = new PronunciationRule { Enabled = true, Match = "[unclosed", Replace = "x", IsRegex = true };
+        var good = Rule("kg", "kilograms");
+
+        Assert.False(PronunciationsConfig.TryCompile(bad, out var badRe, out var err));
+        Assert.Null(badRe);
+        Assert.False(string.IsNullOrWhiteSpace(err));
+        Assert.Null(PronunciationsConfig.Compile(bad));
+
+        var cfg = Config(bad, good);
+        Assert.Equal("5 kilograms", cfg.Apply("5 kg", Compile(cfg), out _));
+    }
+
+    [Fact]
+    public void Catastrophic_backtracking_regex_times_out_safely_without_aborting_later_rules()
+    {
+        var slow = new PronunciationRule
+        {
+            Enabled = true,
+            Match = "(a+)+b",
+            Replace = "X",
+            IsRegex = true,
+        };
+        var good = Rule("kg", "kilograms");
+        var cfg = Config(slow, good);
+
+        Assert.True(PronunciationsConfig.TryCompile(slow, out var slowRe, out _, matchTimeout: TimeSpan.FromMilliseconds(20)));
+        Assert.True(PronunciationsConfig.TryCompile(good, out var goodRe, out _));
+
+        string input = new string('a', 35) + "c 5 kg";
+        var warnings = new List<string>();
+        string spoken = cfg.Apply(input, [slowRe, goodRe], language: null, out var map, warnings);
+
+        Assert.Single(warnings);
+        Assert.Contains("timed out", warnings[0], StringComparison.OrdinalIgnoreCase);
+        Assert.EndsWith("c 5 kilograms", spoken);
+        int cIdx = spoken.IndexOf('c');
+        Assert.Equal(input.IndexOf('c'), map.ToSource(cIdx));
+    }
+
+    [Fact]
+    public void IsRegex_json_serialization_is_backwards_compatible()
+    {
+        const string legacyJson = """
+            {
+              "Enabled": true,
+              "Rules": [
+                { "Enabled": true, "Match": "kg", "Replace": "kilograms", "WholeWord": true, "CaseSensitive": true }
+              ]
+            }
+            """;
+        var legacy = System.Text.Json.JsonSerializer.Deserialize<PronunciationsConfig>(legacyJson)!;
+        Assert.Single(legacy.Rules);
+        Assert.False(legacy.Rules[0].IsRegex);
+
+        string serializedLegacy = System.Text.Json.JsonSerializer.Serialize(legacy);
+        Assert.DoesNotContain("IsRegex", serializedLegacy);
+
+        var withRegex = Config(new PronunciationRule { Match = @"\([^)]*\)", Replace = "", IsRegex = true });
+        string serializedRegex = System.Text.Json.JsonSerializer.Serialize(withRegex);
+        Assert.Contains("\"IsRegex\":true", serializedRegex);
+
+        var roundTripped = System.Text.Json.JsonSerializer.Deserialize<PronunciationsConfig>(serializedRegex)!;
+        Assert.True(roundTripped.Rules[0].IsRegex);
+    }
 }

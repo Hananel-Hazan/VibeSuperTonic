@@ -32,10 +32,16 @@ VibeSuperTonic-0.4.0-win.zip
 - **All five engines natively inside SAPI 5 (`x64` and `x86`) and OneCore.** Removed static-constructor Supertonic preload so 32-bit readers stay safely below the 32-bit virtual-address ceiling; dynamic sample-rate negotiation preserves each voice's native rate; shared DirectML probing, recovery, CPU fallback, and hang watchdog across all engines, with per-engine GPU eligibility keeping Phonon and Kokoro INT8 on CPU.
 - **Control Panel Voice Manager & dynamic SAPI registration.** New Voices tab to browse, download (SHA-256 verified with licence confirmation), sample, and remove voices across all five engines, with automatic SAPI5 + OneCore registration (`40D` HE, `804` ZH, `411` JA, `409` en-US, `809` en-GB) and clean `--unregister`. Windows ZIP stays 100% MIT + Apache-2.0 (zero `espeak-ng`, zero bundled weights).
 
+## Usability & community fixes
+
+- **Optional regex pronunciation rules (`#7`).** Per-rule Regular expression toggle (off by default, backwards-compatible with existing `pronunciations.json` files) across shared `Core` and both the Linux and Windows Pronunciations tabs. Disables Whole Word automatically in regex mode, supports capture-group replacements (`$1`, `$2`) and blank replacements (e.g. skipping parenthetical text) with word-offset alignment preserved, shows parse errors directly in the preview, and enforces a 500 ms per-rule match timeout so slow patterns never stall speech.
+- **Linux Mint Cinnamon shortcut setup & Shortcuts tab copy command (`#8`).** Fixed `_vst_kb_conflicts` (and `_vst_kde_conflicts`) exiting non-zero under `set -euo pipefail` when existing non-VibeSuperTonic custom shortcuts, empty `@as []` rows, or modifier-less keys were present, and updated the Shortcuts tab copy box to show the plain `sandbox-setup.sh bind` command (removing the unquoted backtick that hung shells) with a single-quoted `--set` example below.
+- **In-app update checker & responsive layout guardrails.** Added GitHub update checking on Linux and Windows, plus automated layout-overflow and Supertonic-absent guardrails across all tabs.
+
 ## What has not been tested yet
 
-- **Windows 10 VM runtime pass.** All six Windows targets compile cleanly with zero warnings and passed three rounds of independent static code review (0 HIGH / 0 MEDIUM / 0 LOW); the live Windows 10 VM pass (`x64` + `x86` `polyg2p.dll` MSVC build, `Launcher.Tests`, `TestHarness --stress`, per-engine DirectML eligibility and `InferenceReport` checks, and 32-bit SAPI readers) is tracked as one sweep in `docs/WINDOWS-VM-SWEEP-PLAN.md`.
-- **Multi-day desktop soak test.** v0.4.0 is currently being soak-tested from branch `Dev` before merging to `main` and publishing final store releases.
+- **Bare-metal Windows DirectML GPU & interactive desktop pass.** The Windows 10 LTSC VM pass completed (2,346/2,346 `Core.Tests`, 140/140 `Launcher.Tests`, `x64` + `x86` `polyg2p.dll`, `pack-zip.ps1`, and live 5-engine SAPI speech), while bare-metal Windows DirectML GPU hardware, interactive 100–200% DPI / UAC prompts, and live Windows click-testing of the new Pronunciations Regex column (compile-verified on Linux and unit-tested in `Core.Tests`) have not been run on physical Windows hardware yet.
+- **GitHub CI matrix on `0.4.0`.** Pushing `Dev` runs the full Windows, Linux, Snap, Flatpak, and Flathub CI checks before final tagging and store submission.
 
 ---
 

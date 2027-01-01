@@ -34,7 +34,7 @@ internal sealed class PronunciationsTab : UserControl
             BackColor = Color.FromArgb(255, 248, 220),
             Text =
                 "Fix words the engine mispronounces. Each rule replaces 'Match' with 'Replace' before synthesis.\n" +
-                "Examples: \"NOT\" → \"not!\" (avoid letter-spelling), or \"Bᵠ\" → \"B phi\" (spell out odd glyphs).",
+                "Examples: \"NOT\" → \"not!\" (literal), or check Regex with \"\\([^)]*\\)\" → \"\" to skip text in parentheses.",
         };
 
         // Master enable + path footer
@@ -180,6 +180,14 @@ internal sealed class PronunciationsTab : UserControl
             Resizable = DataGridViewTriState.False,
             ToolTipText = "On = 'NOT' matches but 'not' and 'Not' don't. Off = match any case.",
         });
+        _grid.Columns.Add(new DataGridViewCheckBoxColumn
+        {
+            Name = "IsRegex",
+            HeaderText = "Regex",
+            Width = 55,
+            Resizable = DataGridViewTriState.False,
+            ToolTipText = "On = treat Match as a .NET regular expression (e.g. \\([^)]*\\) to skip parentheses). Whole word is ignored in Regex mode.",
+        });
         _grid.Columns.Add(new DataGridViewTextBoxColumn
         {
             Name = "Language",
@@ -202,6 +210,14 @@ internal sealed class PronunciationsTab : UserControl
             if (_grid.IsCurrentCellDirty && _grid.CurrentCell is DataGridViewCheckBoxCell)
                 _grid.CommitEdit(DataGridViewDataErrorContexts.Commit);
         };
+        _grid.CellValueChanged += (_, e) =>
+        {
+            if (e.RowIndex >= 0 && e.RowIndex < _grid.Rows.Count
+                && e.ColumnIndex >= 0 && _grid.Columns[e.ColumnIndex].Name == "IsRegex")
+            {
+                UpdateWholeWordCellState(_grid.Rows[e.RowIndex]);
+            }
+        };
 
         // Order controls so docks stack correctly (Bottom first, then Fill, etc.)
         Controls.Add(_grid);
@@ -220,10 +236,20 @@ internal sealed class PronunciationsTab : UserControl
         _grid.Rows.Clear();
         foreach (var r in cfg.Rules)
         {
-            int idx = _grid.Rows.Add(r.Enabled, r.Match, r.Replace, r.WholeWord, r.CaseSensitive, r.Language ?? "", r.Notes);
+            int idx = _grid.Rows.Add(r.Enabled, r.Match, r.Replace, r.WholeWord, r.CaseSensitive, r.IsRegex, r.Language ?? "", r.Notes);
             _grid.Rows[idx].Tag = r;
+            UpdateWholeWordCellState(_grid.Rows[idx]);
         }
         _pathLabel.Text = $"File: {PronunciationsRegistry.Path}";
+    }
+
+    private static void UpdateWholeWordCellState(DataGridViewRow row)
+    {
+        if (row.IsNewRow) return;
+        bool isRegex = AsBool(row.Cells["IsRegex"].Value, false);
+        var cell = row.Cells["WholeWord"];
+        cell.ReadOnly = isRegex;
+        cell.Style.BackColor = isRegex ? SystemColors.Control : SystemColors.Window;
     }
 
     private void RemoveSelected()
@@ -241,10 +267,13 @@ internal sealed class PronunciationsTab : UserControl
         foreach (DataGridViewRow row in _grid.Rows)
         {
             if (row.IsNewRow) continue;
-            // A row with an empty Match is treated as a placeholder and dropped
+            // A row with a blank Match is treated as a placeholder and dropped
             // on save — saves the user from leaving a half-typed rule behind.
-            string match = (row.Cells["Match"].Value as string ?? "").Trim();
-            if (match.Length == 0) continue;
+            // Preserve intentional leading/trailing whitespace on regex patterns.
+            bool isRegex = AsBool(row.Cells["IsRegex"].Value, false);
+            string rawMatch = row.Cells["Match"].Value as string ?? "";
+            if (string.IsNullOrWhiteSpace(rawMatch)) continue;
+            string match = isRegex ? rawMatch : rawMatch.Trim();
             string rawLang = (row.Cells["Language"].Value as string ?? "").Trim();
             string? lang = rawLang.Length == 0 || string.Equals(rawLang, "all", StringComparison.OrdinalIgnoreCase)
                 ? null
@@ -257,6 +286,7 @@ internal sealed class PronunciationsTab : UserControl
                 Replace       = row.Cells["Replace"].Value as string ?? "",
                 WholeWord     = AsBool(row.Cells["WholeWord"].Value,     true),
                 CaseSensitive = AsBool(row.Cells["CaseSensitive"].Value, true),
+                IsRegex       = isRegex,
                 Language      = string.IsNullOrEmpty(lang) ? null : lang,
                 Notes         = row.Cells["Notes"].Value as string ?? "",
                 Extra         = prior?.Extra is null ? null : new System.Collections.Generic.Dictionary<string, System.Text.Json.JsonElement>(prior.Extra),
@@ -292,7 +322,19 @@ internal sealed class PronunciationsTab : UserControl
         string? lang = _testLanguage.SelectedIndex <= 0
             ? null
             : ScriptDetector.Languages[_testLanguage.SelectedIndex - 1].Code;
-        var compiled = cfg.Rules.Select(PronunciationsConfig.Compile).ToList();
-        _testOut.Text = cfg.Apply(_testIn.Text ?? "", compiled, lang, out _);
+        var compiled = new List<System.Text.RegularExpressions.Regex?>(cfg.Rules.Count);
+        foreach (var r in cfg.Rules)
+        {
+            bool ok = PronunciationsConfig.TryCompile(r, out var re, out var err);
+            compiled.Add(ok ? re : null);
+            if (!ok && err is not null && r.Enabled)
+            {
+                _testOut.Text = $"Invalid regex \"{r.Match}\": {err}";
+                return;
+            }
+        }
+        var ruleErrors = new List<string>();
+        string output = cfg.Apply(_testIn.Text ?? "", compiled, lang, out _, ruleErrors);
+        _testOut.Text = ruleErrors.Count > 0 ? $"{output}  ({string.Join(" ", ruleErrors)})" : output;
     }
 }

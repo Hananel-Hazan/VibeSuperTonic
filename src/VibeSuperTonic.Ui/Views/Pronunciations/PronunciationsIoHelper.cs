@@ -108,7 +108,15 @@ internal static class PronunciationsIoHelper
             Enabled = enabled,
             Rules = [.. rules.Select(PronunciationsViewModel.ToRule)],
         };
-        try { return (config, config.Rules.Select(PronunciationsConfig.Compile).ToList(), null); }
-        catch (Exception ex) { return (config, null, ex.Message); }
+        var compiled = new List<Regex?>(config.Rules.Count);
+        string? firstError = null;
+        foreach (var rule in config.Rules)
+        {
+            bool ok = PronunciationsConfig.TryCompile(rule, out var re, out var err);
+            compiled.Add(ok ? re : null);
+            if (!ok && err is not null && rule.Enabled && !string.IsNullOrEmpty(rule.Match) && firstError is null)
+                firstError = $"invalid regex \"{rule.Match}\": {err}";
+        }
+        return firstError is not null ? (config, null, firstError) : (config, compiled, null);
     }
 }

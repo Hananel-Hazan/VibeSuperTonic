@@ -41,6 +41,14 @@ public sealed class ShortcutsTab : UserControl
     private readonly StackPanel _bindingsList = new() { Spacing = 6 };
     private readonly TextBox _setupCommandBox = new() { IsReadOnly = true, IsVisible = false, HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly Button _copyCommand = new() { Content = "Copy setup command", IsVisible = false };
+    private readonly TextBlock _setupCommandHint = new()
+    {
+        IsVisible = false,
+        Opacity = 0.65,
+        FontSize = 11,
+        TextWrapping = TextWrapping.Wrap,
+        Text = "Registers all default shortcuts. To change one key, append --set 'Read=Ctrl+Alt+R' (keep single quotes around keys like ` or ~).",
+    };
 
     private ShortcutsPayload? _lastPayload;
     private bool _loading;
@@ -109,6 +117,7 @@ public sealed class ShortcutsTab : UserControl
                 _summary,
                 _actionBar,
                 setupGrid,
+                _setupCommandHint,
                 new Separator(),
                 new TextBlock { Text = "Actions", FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap },
                 _bindingsList,
@@ -149,6 +158,7 @@ public sealed class ShortcutsTab : UserControl
             _bindingsList.Children.Clear();
             _setupCommandBox.IsVisible = false;
             _copyCommand.IsVisible = false;
+            _setupCommandHint.IsVisible = false;
             return;
         }
 
@@ -179,6 +189,7 @@ public sealed class ShortcutsTab : UserControl
         _actionBar.Children.Clear();
         _setupCommandBox.IsVisible = false;
         _copyCommand.IsVisible = false;
+        _setupCommandHint.IsVisible = false;
 
         switch (surface)
         {
@@ -206,11 +217,12 @@ public sealed class ShortcutsTab : UserControl
             case ShortcutEditSurface.SandboxedHostCommand:
             {
                 string cmd = string.IsNullOrWhiteSpace(payload.SetupCommand)
-                    ? "sandbox-setup.sh bind --set Read=Ctrl+`"
-                    : $"{payload.SetupCommand} --set Read=Ctrl+`";
+                    ? "sandbox-setup.sh bind"
+                    : payload.SetupCommand.Trim();
                 _setupCommandBox.Text = cmd;
                 _setupCommandBox.IsVisible = true;
                 _copyCommand.IsVisible = true;
+                _setupCommandHint.IsVisible = true;
                 break;
             }
             case ShortcutEditSurface.CinnamonLiveEdit:
