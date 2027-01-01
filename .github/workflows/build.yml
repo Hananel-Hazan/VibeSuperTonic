@@ -598,6 +598,7 @@ jobs:
       - name: Install snapcraft
         run: |
           sudo snap install snapcraft --classic
+          sudo apt-get update
           sudo apt-get install -y squashfs-tools appstream desktop-file-utils
           # For --test-install's check that speech-dispatcher can load the
           # snap's module, beside the distro's own module as on a desktop.
