@@ -13,10 +13,10 @@ defended very well, one is defended by accident, and two are not defended at all
 
 | Layer | What it is | What it catches |
 | --- | --- | --- |
-| **Unit tests** | 2,476 Linux tests (`Core.Tests` 1,890, `Daemon.Tests` 309, `SpeechD.Tests` 143, `Ui.Tests` 134), no network, no models, no native libraries | Logic. The bulk of the product's behaviour |
-| **Packer assertions** | 12 in [pack-tar.sh](../build/pack-tar.sh), run against the *composed tree* — and two of them are scripts of their own, [check-speechd-payload.sh](../build/check-speechd-payload.sh) and [check-budgets.sh](../build/check-budgets.sh) | Silent packaging defects — a stale binary, a managed apphost, 330 MB of CUDA, a missing dictionary, an archive that doubled, a vst-ctl that got slow |
+| **Unit tests** | 3,405 Linux tests (`Core.Tests` 2,352, `Ctl.Tests` 12, `Daemon.Tests` 630, `SpeechD.Tests` 167, `Ui.Tests` 244 — including universal layout-overflow, reflection-free UI, 5-state Supertonic-absent E2E matrices, and architecture/packaging invariants) plus 141 Windows `Launcher.Tests` (and Windows `Core.Tests`), no network, no models, no native libraries | Logic, layout clipping, engine contracts, cross-platform boundaries, and WinForms/Avalonia UI behaviour |
+| **Packer assertions** | 12 in [pack-tar.sh](../build/pack-tar.sh), run against the *composed tree* — including [check-speechd-payload.sh](../build/check-speechd-payload.sh), [check-budgets.sh](../build/check-budgets.sh) (tarball ≤ 75 MiB, `espeak/` ≤ 18 MiB, `polyg2p/` ≤ 4 MiB, NativeAOT startup), and all four catalog checkers (`check-{piper,kokoro,phonon,bluetts}-catalog.py`) | Silent packaging defects — a stale binary, a managed apphost, 330 MB of CUDA, an unhashed catalog entry, a missing dictionary, an archive that doubled, a `vst-ctl` or `vst-speechd` that got slow |
 | **The parity spike** | [spike/piper-phonemes](../spike/piper-phonemes) — 327 sentences against piper's own output, with five deliberate sabotages that must all be caught | Phoneme divergence, which is wrong audio rather than a failure |
-| **CI** | [build.yml](../.github/workflows/build.yml): eight jobs — `build` (Windows), `linux`, `pack` and `smoke` since 2026-08-27, `speechd` and `parity` since 2026-08-30, plus `snap` and `flatpak` | Compile breaks, `Core.Tests` on both platforms, an AOT publish that silently went managed — **every packer assertion, "does the archive run on Ubuntu 22.04", "does espeak-ng still answer after we install", "do our phonemes still equal piper's", and store package install checks** |
+| **CI** | [build.yml](../.github/workflows/build.yml) (8 jobs: `build` on Windows running `Core.Tests`, `Launcher.Tests`, `build-polyg2p.ps1`, `pack-zip.ps1`, and `check-zip-tree.ps1`; `linux` running all 5 Linux test suites, `check-version-sync.sh`, and sabotage scripts; `pack`, `smoke`, `speechd`, `parity`, `snap`, `flatpak`) plus [flathub.yml](../.github/workflows/flathub.yml) (offline from-source Flatpak build, NuGet pin sync, `--test-install`, and Flathub linter) | Compile breaks, tests on both platforms, version/catalog drift, an AOT publish that silently went managed — **every packer assertion, "does the archive run on Ubuntu 22.04", "does espeak-ng still answer after we install", "do our phonemes still equal piper's", and store package install + lint checks** |
 
 **The gap this document opened with — *CI runs none of the packer's
 assertions, never builds espeak-ng, and never runs the parity spike* — is
@@ -48,7 +48,7 @@ a command line**.
 | --- | --- | --- |
 | Model and voice downloads | SHA-256 pinned in the manifest, re-verified after *each* mirror | Yes — a mirror serving a truncated file must fall through, not leave it on disk |
 | The daemon's socket | `0600` inside a `0700` directory, so no other local user can speak or read your selection | Yes, as of 2026-08-30 — [SocketModeTests](../src/VibeSuperTonic.Daemon.Tests/SocketModeTests.cs), four checks including the `/tmp` fallback, and four sabotages |
-| Catalog → disk path | `StorePath.Under` + `IsSafeVoiceId`, at every point a string becomes a path | Yes, as of today — 39 tests, plus the same rule in [check-piper-catalog.py](../build/check-piper-catalog.py) |
+| Catalog → disk path | `StorePath.Under` + `IsSafeVoiceId`, at every point a string becomes a path | Yes — 39+ unit tests, plus the shared validator [catalog_check_lib.py](../build/catalog_check_lib.py) used by `check-{piper,kokoro,phonon,bluetts}-catalog.py` |
 | `vst-ctl voice remove <id>` | Same guard. The path that ends in `Directory.Delete(recursive: true)` | Yes |
 | Archive extraction | Nothing extracts archives. `tar` is the user's | n/a |
 | The user's speech-dispatcher config | `speechd-install.sh` re-declares every module it found, copies the system file before creating a user one, and backs up an existing one | Yes, as of 2026-08-28 — [restore-test.sh](../spike/speechd-s4-install/restore-test.sh) drives a private speechd through six scenarios, 40 checks, and 13 sabotages of the installer are all caught |
@@ -151,12 +151,10 @@ a publish that stops trimming, a payload that quietly ships `--full-data`.
 ### What to do
 
 1. ✅ **A total-size budget in the packer** — **done 2026-08-30**. 75 MiB against
-   60.7 measured, checked against the finished tarball, printing the ten biggest
+   60.7 measured then (**65 MiB** measured in `0.4.0` with all five engines' metadata and `polyg2p`), checked against the finished tarball, printing the ten biggest
    files in the tree on failure. A tarball that fails it is **deleted**: an
    artifact that exists is an artifact somebody can ship.
-2. ✅ **A per-payload budget for `espeak/`** — **done 2026-08-30**. 18 MiB
-   against 13.2 measured, which is on the useful side of the ~25 MB an unpruned
-   build costs.
+2. ✅ **Per-payload budgets for `espeak/` and `polyg2p/`** — `espeak/` **done 2026-08-30** (18 MiB budget vs 14 MiB in `0.4.0`), plus `polyg2p/` added in `0.4.0` (4 MiB budget vs 2.9 MiB measured for stripped `libpolyg2p.so` + licence + `BUILD-INFO`).
 3. ✅ **An RSS budget** — **done 2026-08-30**,
    [rss-budget.py](../spike/daemon-stress/rss-budget.py), in the spike rather
    than in CI because it needs 1.6 GB of models and an idle machine.
@@ -333,9 +331,9 @@ The artifact-level checks only ever run on the machine that packs. Concretely:
 
 | If it… | Put it in | Because |
 | --- | --- | --- |
-| is about logic, and needs no model, network or device | `Core.Tests` / `Daemon.Tests` / `SpeechD.Tests` / `Ui.Tests` | 2,476 of them run fast in-process; that is the budget being protected |
+| is about logic, and needs no model, network or device | `Core.Tests` / `Ctl.Tests` / `Daemon.Tests` / `SpeechD.Tests` / `Ui.Tests` (and `Launcher.Tests` on Windows) | 3,405 Linux tests + 141 Windows Launcher tests run fast in-process; that is the budget being protected |
 | is about what is **in the box** | a packer assertion | The composed tree is the thing that ships, and it differs from the build output |
-| is about **generated data** | a checker script the packer calls | [check-piper-catalog.py](../build/check-piper-catalog.py) is the pattern: runnable by hand at the moment of regeneration |
+| is about **generated data** | a checker script the packer calls | [catalog_check_lib.py](../build/catalog_check_lib.py) + `check-{piper,kokoro,phonon,bluetts}-catalog.py` and [check-version-sync.sh](../build/check-version-sync.sh) are the pattern: runnable by hand at the moment of regeneration |
 | is about **agreeing with an external implementation** | a spike with a committed corpus | The parity spike needs neither Python nor network, which is what makes it re-checkable |
 | needs a GPU, an audio device, or a human ear | a spike or a documented manual step | Say it is manual rather than pretending; P2's table is the format |
 
@@ -399,7 +397,7 @@ fresh install.
 | Introduced by | `3d5e8ff`, P3, *"A Piper voice speaks through the product"* |
 
 **Why nothing caught it for two phases**: every machine that has ever run this
-product has models on it. The unit tests (1,159 at the time; 2,476 now), the packer assertions (count in [linux-packer.md](../.claude/skills/release/references/linux-packer.md)) and a CI job
+product has models on it. The unit tests (1,159 at the time; 3,405 Linux tests now), the packer assertions (count in [linux-packer.md](../.claude/skills/release/references/linux-packer.md)) and a CI job
 all pass against a tree that cannot start. It took an empty directory on a
 machine that had never seen the product.
 

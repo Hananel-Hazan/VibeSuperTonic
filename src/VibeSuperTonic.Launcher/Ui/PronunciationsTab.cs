@@ -229,6 +229,11 @@ internal sealed class PronunciationsTab : UserControl
         LoadIntoGrid();
     }
 
+    internal DataGridView GridForTest => _grid;
+    internal TextBox TestInputForTest => _testIn;
+    internal TextBox TestOutputForTest => _testOut;
+    internal void RunTestForTest() => RunTest();
+
     private void LoadIntoGrid()
     {
         var cfg = PronunciationsRegistry.Load();

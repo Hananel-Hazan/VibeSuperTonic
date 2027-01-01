@@ -277,7 +277,7 @@ The following runtime checks cannot execute on Linux and must be verified on Win
 The following runtime checks cannot execute on Linux and must be verified on Windows / `windows-latest`:
 
 - [x] Run PowerShell AST syntax & live packaging checks on Windows 10 VM: `build/PeInspect.psm1`, `build/pack-zip.ps1` (both default `79.59 MB` without `-IncludeTestHarness` and `80.5 MB` with `-IncludeTestHarness`), `build/check-zip-tree.ps1` (read-only `$staging`, zero `DirectML.Debug.dll`/`.pdb`/`data\`/`models\onnx`, platform-neutral `LICENSE-MODELS.txt`), and AST syntax of `build/build-polyg2p.ps1` (live `build-polyg2p.ps1` cargo clone needs `git.exe` on CI/Windows host).
-- [ ] Verify CI `.github/workflows/build.yml` ffmpeg cache restore & miss rebuild behavior and `windows-latest` Release ZIP (`build-polyg2p.ps1` + `pack-zip.ps1`) on push.
+- [x] Verify CI `.github/workflows/build.yml` ffmpeg cache & `windows-latest` Release ZIP (`build-polyg2p.ps1` + `pack-zip.ps1` + `check-zip-tree.ps1`) on push: all 8 jobs passed on `Dev` (`f5e2dda`, run `53159438797`, 2027-01-01), and the CI Windows ZIP artifact also passed live verification on the Windows 10 VM.
 
 ---
 
@@ -306,5 +306,5 @@ The following runtime checks cannot execute on Linux and must be verified on Win
 
 The following runtime checks cannot execute on Linux and must be verified on Windows / `windows-latest`:
 
-- [x] Run `dotnet test src/VibeSuperTonic.Core.Tests/VibeSuperTonic.Core.Tests.csproj` (`2,346 / 2,346`) and `src/VibeSuperTonic.Launcher.Tests/VibeSuperTonic.Launcher.Tests.csproj` (`140 / 140`) on Windows 10 VM (`SupertonicAbsentLauncherMatrixTests`, `Phase3LauncherResponsivenessAndMeasurementTests`, `Phase2WindowsBenchAndExportTests`, `RepairPlannerTests`, `Phase0DLauncherTests`, and `ArchitectureAndPackagingInvariantTests` all PASS, 0 warnings).
-- [ ] Run full `.github/workflows/build.yml` CI matrix (`ubuntu-latest` + `windows-latest`) on clean runner after pushing.
+- [x] Run `dotnet test src/VibeSuperTonic.Core.Tests/VibeSuperTonic.Core.Tests.csproj` (`2,346 / 2,346` at Phase 5; `2,352 / 2,352` after #7 regex tests on Linux) and `src/VibeSuperTonic.Launcher.Tests/VibeSuperTonic.Launcher.Tests.csproj` (`141 / 141` on Windows 10 VM on 2027-01-01, including the new STA WinForms `PronunciationsTabRegexTests`, plus `SupertonicAbsentLauncherMatrixTests`, `Phase3LauncherResponsivenessAndMeasurementTests`, `Phase2WindowsBenchAndExportTests`, `RepairPlannerTests`, `Phase0DLauncherTests`, and `ArchitectureAndPackagingInvariantTests` — 0 warnings), along with live `winget validate` on the `1.28.0` `0.4.0` manifests and the CI-built `0.4.0` Windows ZIP.
+- [x] Run full `.github/workflows/build.yml` CI matrix (`ubuntu-latest` + `windows-latest`, all 8 jobs) and `.github/workflows/flathub.yml` on clean runners after pushing (`build` run `53159438797` and `flathub` run `53154110169`, both green on `Dev`, 2027-01-01; bare-metal Windows DirectML GPU and interactive 100–200% DPI / UAC desktop checks remain open in Phases 2 and 3 above).

@@ -31,6 +31,7 @@ all on Dev:
 | `Directory.Build.props` | `<VstVersion>` is the version being built (it is bumped when the version's work begins) |
 | `RELEASE_NOTES.md` | an `# VibeSuperTonic vX.Y.Z` entry at the top, ending with `---`: what a user will notice, what it costs, and what was not tested. The tag message and the GitHub release body are cut from it |
 | `build/desktop/…metainfo.xml` | a `<release version="X.Y.Z" date="…">` entry whose date is the day it is packed, and every screenshot URL pinned to `vX.Y.Z`. The Flathub linter refuses a screenshot URL that names another tag |
+| `build/aur/` and `build/winget/` | bumped to `X.Y.Z` so `build/check-version-sync.sh` passes (use placeholder SHA-256 sums until final release assets are built, then update the hashes before submitting) |
 | `docs/VERSION-HISTORY.md` | the version table |
 | `README.md`, the release skill and its references | any claim the release changes |
 
@@ -38,7 +39,12 @@ Every claim in the notes is checked against the code or a recorded
 measurement. A limit that was measured goes in the notes next to the feature
 it limits.
 
-Validate the listing: `appstreamcli validate --no-net build/desktop/io.github.hananel_hazan.VibeSuperTonic.metainfo.xml`.
+Validate the listing and version sync:
+
+```bash
+bash build/check-version-sync.sh
+appstreamcli validate --no-net build/desktop/io.github.hananel_hazan.VibeSuperTonic.metainfo.xml
+```
 
 Run the tests once, in a single process (parallel `dotnet test` runs crash and
 look like product bugs):
@@ -78,6 +84,7 @@ pushed and never move afterwards, which is what Flathub asks for.
 
 ```bash
 bash build/build-espeak.sh        # only if pack-tar.sh refuses the payload (the pin moved)
+bash build/build-polyg2p.sh       # builds Apache-2.0 polyg2p FFI (needs Rust); only when stale
 bash build/pack-tar.sh -v X.Y.Z
 bash build/pack-appimage.sh -v X.Y.Z
 bash build/pack-flatpak.sh -v X.Y.Z      # add --test-install on a machine you can afford to disturb
@@ -132,8 +139,7 @@ Push the tag together with Dev, because the screenshot URLs in the metainfo
 return 404 until the tag exists on GitHub and the Flathub job fails on a
 missing one. Wait for every job of the `build` workflow on the push to be green
 (`build`, `linux`, `pack`, `smoke`, `speechd`, `parity`, `snap`, `flatpak`) and for
-the `release` workflow. The `flathub` workflow runs on a push only when packaging
-files changed, which a metainfo edit is not, so run it by hand and wait for it,
+the `release` workflow. The `flathub` workflow runs on a push whenever packaging, `build/desktop/`, manifest, or catalog files change; if a release commit didn't touch those paths, run it by hand and wait for it,
 because its linter is what checks the screenshot URLs against the tag:
 `gh workflow run flathub.yml --ref Dev`.
 
@@ -184,18 +190,19 @@ snapcraft release vibesupertonic <revision> stable
 
 ### The store listing in the snapcraft.io dashboard
 
-The title, summary, description, icon, licence (`MIT AND GPL-3.0-or-later AND LGPL-2.1-or-later AND LGPL-2.0-or-later`),
+The title, summary, description, icon, licence (`MIT AND Apache-2.0 AND GPL-3.0-or-later AND LGPL-2.1-or-later AND LGPL-2.0-or-later`),
 website, source and issue links come from the snap. The dashboard needs by hand:
 
 - **Categories.** There is no Accessibility category on the Snap Store; see
   [STORE-SUBMISSION.md](STORE-SUBMISSION.md) for what is set.
-- **Screenshots:** the five from step 1, `reader.png` first.
+- **Screenshots:** the screenshots from step 1, `reader.png` first.
 - **Contact:** the GitHub issues page.
-- **A note in the description, if the dashboard allows one:** "The voice models
-  (about 380 MB) download on first run from Hugging Face, after you accept their
-  licence (OpenRAIL-M). Nothing you read leaves your computer. Connecting the
-  hotkeys and the screen reader is one command in a terminal, which the Status
-  tab shows you."
+- **A note in the description, if the dashboard allows one:** "Voice models across
+  five offline neural engines download on demand from Hugging Face after you
+  accept each voice's licence (Apache-2.0, MIT, CC0/permissive, and optional
+  OpenRAIL-M). Nothing you read leaves your computer. Connecting the hotkeys and
+  the screen reader is one command in a terminal, which the Shortcuts and Status
+  tabs show you."
 
 ## 8. Other channels
 
@@ -207,9 +214,12 @@ website, source and issue links come from the snap. The dashboard needs by hand:
 - **Flathub** lives in `flathub/io.github.hananel_hazan.VibeSuperTonic`; each
   release is a pull request there that the maintainer writes by hand. See
   [STORE-SUBMISSION.md](STORE-SUBMISSION.md), "Flathub".
-- **AUR and winget** are drafted in `build/aur/` and `build/winget/` and not yet
-  submitted. When they are, each release bumps the version, the hashes, and for
-  the AUR `.SRCINFO` (`makepkg --printsrcinfo`).
+- **AUR and winget** live in `build/aur/` and `build/winget/` and are kept in
+  sync with `<VstVersion>` by `build/check-version-sync.sh` (`winget` 0.3.2 is
+  submitted in `microsoft/winget-pkgs#510887`, and `0.4.0` uses schema `1.28.0`;
+  AUR is drafted and not yet submitted). After publishing each release, replace
+  the placeholder SHA-256 hashes with the published asset hashes and regenerate
+  `build/aur/.SRCINFO` (`makepkg --printsrcinfo`).
 - **GitHub Sponsors.** `.github/FUNDING.yml` is ready; the button appears once
   the profile at https://github.com/sponsors exists (payout account and a tax
   form, the W-8BEN for a non-US resident). Registering the income in Israel is a

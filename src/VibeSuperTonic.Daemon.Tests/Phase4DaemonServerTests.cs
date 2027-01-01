@@ -260,8 +260,9 @@ public sealed class Phase4DaemonServerTests : IDisposable
             Assert.True(SpinWait.SpinUntil(() => !events.UiFocused, TimeSpan.FromSeconds(2)));
         }
 
-        Assert.True(SpinWait.SpinUntil(() => !events.UiAttached && !events.UiFocused && !events.IsOwnUiPid(98765), TimeSpan.FromSeconds(3)));
-        Assert.True(Volatile.Read(ref attachChanges) >= 2);
+        Assert.True(SpinWait.SpinUntil(
+            () => !events.UiAttached && !events.UiFocused && !events.IsOwnUiPid(98765) && Volatile.Read(ref attachChanges) >= 2,
+            TimeSpan.FromSeconds(3)));
 
         cts.Cancel();
         await runTask;

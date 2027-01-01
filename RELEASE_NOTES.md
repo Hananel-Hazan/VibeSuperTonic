@@ -12,11 +12,11 @@ VibeSuperTonic-0.4.0-win.zip
 
 ## Five offline neural engines (300+ downloadable voices)
 
-- **No OpenRAIL-M lock-in.** Supertonic 3 is now optional. Fresh installs on both Linux and Windows can run purely on Apache-2.0 / MIT engines (Kokoro, Phonon, BlueTTS, Phonikud) without downloading Supertonic.
+- **No OpenRAIL-M lock-in.** Supertonic 3 is now optional. Fresh installs on both Linux and Windows can run purely on Apache-2.0 / MIT / permissive engines (Kokoro 82M, Phonon 31M, and permissive Piper voices) without downloading Supertonic.
 - **Phonikud + Piper-VITS Hebrew (`piper:he_IL-shaul-phonikud`).** Pure-C# unpointed Hebrew diacritization and synthesis with zero `espeak-ng` dependency (~22.5× real-time on CPU), plus RTL Reader direction, Hebrew niqqud / geresh / gershayim word highlighting, and localized Hebrew cleanup labels.
 - **Kokoro 82M timestamped (54 voices across 8 languages, Apache-2.0).** Warm English (US/UK), Spanish, French, Hindi, Italian, Portuguese, Mandarin Chinese, and Japanese voices with exact per-word `WordTiming[]` highlighting that stays aligned (<= 1 ms drift) across silence trimming, pitch shift, time-stretch, and resampling. Choice of FP32 or INT8 weights.
 - **Phonon 31M streaming English (166 voices, Apache-2.0).** Ultra-low-latency streaming synthesis (~25 ms first 640 ms audio block, ~140 MB RAM, ~20–22× real-time on CPU) with click-free stateful streaming DSP (`StreamingChunkPostProcessor`), progressive word highlighting, and sub-100 ms mid-stream cancel/pause/rate response.
-- **BlueTTS V3 multilingual & offline voice cloning (15 built-in voices, MIT + Apache-2.0).** English, Hebrew, Spanish, Italian, German, Russian, and Yiddish with seamless inline mixed Hebrew/English reading (powered by stripped Apache-2.0 `polyg2p` + optional lazy `RenikudPlus` Hebrew G2P), CFG guidance and step controls, and one-click offline voice cloning from a short audio sample (`reference_encoder.onnx`).
+- **BlueTTS V3 multilingual & offline voice cloning (15 built-in voices, MIT acoustic/cloning graphs + OpenRAIL-M vocoder + CC BY 4.0 voices).** English, Hebrew, Spanish, Italian, German, and Russian (with Yiddish routed through Hebrew), seamless inline mixed Hebrew/English reading (powered by stripped Apache-2.0 `polyg2p` + optional lazy `RenikudPlus` Hebrew G2P), CFG guidance and step controls, and one-click offline voice cloning from a short audio sample (`reference_encoder.onnx`).
 
 ## Memory, speed, and zero-regression discipline
 
@@ -25,7 +25,7 @@ VibeSuperTonic-0.4.0-win.zip
 - **Bounded model RAM & idle unload.** All engines share one LRU memory budget (`MaxResidentModelMb`, default 2,560 MB on 64-bit / 750 MB single-active-engine on 32-bit Windows), automatic idle unload (`IdleUnloadSeconds`, default 300 s, reclaiming >93% of model memory on Linux), and a shared 1,536 MB LRU graph cache (`models/.optcache/`) so switching between Kokoro FP32, Supertonic, BlueTTS, and Hebrew Piper+Phonikud no longer thrashes caches.
 - **Truthful active-engine diagnostics & clean shutdown.** Linux (`status`, `config`, `diagnostics`) and Windows (`Status` tab and `--config`) now report the active engine's actual provider and thread count rather than Supertonic's. Fixed a post-`Main` CUDA/cuDNN vs `libhostpolicy` `SIGABRT` on clean Linux daemon shutdown, suppressed a false home-directory-changed banner when upgrading portable-home AppImages from pre-0.4.0 builds, and guarded tray/MPRIS D-Bus handlers against `NoReplyExpected` buffer-pool corruption.
 - **DSP speedups & mixed-rate fidelity.** SIMD-accelerated PCM conversion and Catmull-Rom cubic resampling across mixed 22.05 / 24 / 44.1 kHz multi-engine utterances.
-- **Zero regression vs v0.3.2 on Linux:** cold idle RSS +2.08 MB (<= +3 MB ceiling), paired Supertonic 3 RTF +1.32% and Piper RTF -1.72% (both within <= +2%), Linux tarball 64 MiB (< 75 MiB), `vst-ctl` 9 ms / `vst-speechd` 7 ms.
+- **Zero regression vs v0.3.2 on Linux:** cold idle RSS +2.08 MB (<= +3 MB ceiling), paired Supertonic 3 RTF +1.32% and Piper RTF -1.72% (both within <= +2%), Linux tarball ~65 MiB (< 75 MiB), `vst-ctl` 7 ms / `vst-speechd` 6–7 ms.
 
 ## Windows SAPI 5 convergence
 
@@ -40,8 +40,8 @@ VibeSuperTonic-0.4.0-win.zip
 
 ## What has not been tested yet
 
-- **Bare-metal Windows DirectML GPU & interactive desktop pass.** The Windows 10 LTSC VM pass completed (2,346/2,346 `Core.Tests`, 140/140 `Launcher.Tests`, `x64` + `x86` `polyg2p.dll`, `pack-zip.ps1`, and live 5-engine SAPI speech), while bare-metal Windows DirectML GPU hardware, interactive 100–200% DPI / UAC prompts, and live Windows click-testing of the new Pronunciations Regex column (compile-verified on Linux and unit-tested in `Core.Tests`) have not been run on physical Windows hardware yet.
-- **GitHub CI matrix on `0.4.0`.** Pushing `Dev` runs the full Windows, Linux, Snap, Flatpak, and Flathub CI checks before final tagging and store submission.
+- **Bare-metal Windows DirectML GPU & interactive desktop pass.** The Windows 10 LTSC VM pass verified `Core.Tests`, `141/141` `Launcher.Tests` (including the permanent STA WinForms `PronunciationsTabRegexTests` exercising the new Regex column, Whole Word lock, capture/blank replacement, and invalid-regex preview error), `x64` + `x86` `polyg2p.dll`, `pack-zip.ps1`, the CI-built `0.4.0` Windows ZIP, `winget validate` on the `1.28.0` `0.4.0` manifests, and live 5-engine x64/x86 SAPI speech — while physical Windows DirectML GPU hardware (`EnableCpuMemArena` + `EnableMemoryPattern = false`) and interactive 100–200% DPI / UAC elevation prompts have not been run on bare-metal Windows hardware yet.
+- **Live desktop pass of the `0.4.0` Snap & Flatpak.** GitHub CI passed all 8 `build.yml` jobs (Windows `build`, `linux`, `pack`, `smoke`, `speechd`, `parity`, `snap --test-install`, `flatpak --test-install`) and `flathub.yml` (offline from-source build + linter), while live Kubuntu/Ubuntu desktop hotkeys, Orca, and AutoCopy inside the `0.4.0` sandboxes remain to be spot-checked after release staging.
 
 ---
 

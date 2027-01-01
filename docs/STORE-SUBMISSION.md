@@ -48,6 +48,7 @@ inside the tarball.
 
 ```bash
 bash build/build-espeak.sh                    # only when the payload is stale
+bash build/build-polyg2p.sh                   # builds Apache-2.0 polyg2p FFI (needs Rust); only when stale
 bash build/pack-tar.sh -v X.Y.Z
 bash build/pack-snap.sh -v X.Y.Z --grade stable
 bash build/pack-flatpak.sh -v X.Y.Z --test-install
@@ -269,7 +270,8 @@ and closing the window.
   product is its screen-reader voice plus the window. The listing says so, and
   its screenshots do not suggest otherwise.
 - **AutoCopy** (the Tune tab's "Press Ctrl+C for me") presses a key through the
-  desktop's RemoteDesktop portal. Whether that portal is reachable from inside
+  desktop's RemoteDesktop portal (and restores the prior plain-text clipboard
+  on Wayland since 0.3.2). Whether that portal is reachable from inside
   the snap or the Flatpak has not been checked, so those two packages may not
   offer it.
 - **KDE's menu gains a second VibeSuperTonic entry** after `bind` in the tarball
@@ -366,16 +368,16 @@ and closing the window.
 - AUR and winget have not been run through their own submission checks beyond
   what each section below lists.
 
-## Where each store stands (2026-12-27)
+## Where each store stands (2027-01-01)
 
 | Channel | State |
 | --- | --- |
-| Snap Store | `edge`: 0.3.0, revision 23, the stable-grade build from tag `v0.3.0`, the same file as the GitHub release asset (CI artifact, SHA-256 `3f4466de…`). Revision 22 (0.3.0, `devel`, from the merge to `main`) was replaced by it on `edge`. `stable` and `candidate`: 0.2.19, revision 21. `beta`: 0.2.18, revision 19 (read with `snap info` on 2026-11-30). Promoting 23 is the maintainer's decision |
-| GitHub Releases | Latest 0.3.2 (tag `v0.3.2`, published 2026-12-18) |
-| Flathub | Published and verified at `https://flathub.org/apps/io.github.hananel_hazan.VibeSuperTonic`, currently `0.3.2` (x86_64). Submission `flathub/flathub#10671` (opened 2026-10-17 for `v0.2.18`, updated to `v0.3.2` on 2026-12-18) passed Flathub's review and bundled-ffmpeg build and was merged on 2026-12-26 into `flathub/io.github.hananel_hazan.VibeSuperTonic` (with the one expected linter warning `finish-args-contains-both-x11-and-wayland`). Collaborator invite accepted, repository watched, and developer verification completed via GitHub (`hananel-hazan`) on 2026-12-27 |
+| Snap Store | `edge`: 0.3.0, revision 23, the stable-grade build from tag `v0.3.0`, the same file as the GitHub release asset (CI artifact, SHA-256 `3f4466de…`). Revision 22 (0.3.0, `devel`, from the merge to `main`) was replaced by it on `edge`. `stable` and `candidate`: 0.2.19, revision 21. `beta`: 0.2.18, revision 19 (read with `snap info` on 2026-11-30). `0.4.0` passed CI's `snap` build and `--test-install` checks on `Dev` (run `53159438797`); promoting after tagging `v0.4.0` is the maintainer's decision |
+| GitHub Releases | Latest 0.3.2 (tag `v0.3.2`, published 2026-12-18); `0.4.0` ready on `Dev` (all 8 CI `build` jobs passed in run `53159438797`) pending final pack and tag `v0.4.0` |
+| Flathub | Published and verified at `https://flathub.org/apps/io.github.hananel_hazan.VibeSuperTonic`, currently `0.3.2` (x86_64). Submission `flathub/flathub#10671` (opened 2026-10-17 for `v0.2.18`, updated to `v0.3.2` on 2026-12-18) passed Flathub's review and bundled-ffmpeg build and was merged on 2026-12-26 into `flathub/io.github.hananel_hazan.VibeSuperTonic` (with the one expected linter warning `finish-args-contains-both-x11-and-wayland`). Developer verification completed via GitHub (`hananel-hazan`) on 2026-12-27. `0.4.0` from-source manifest (including `rust-stable//26.08` for `polyg2p` + all 5 manifests/catalogs) passed CI's `flathub` workflow on `Dev` (run `53154110169`) ahead of the `v0.4.0` Flathub PR |
 | AppImageHub | Listed (AppImage/appimage.github.io#10295, merged 2026-10-16) |
-| winget | 0.3.2 submitted 2026-12-18 as microsoft/winget-pkgs#510887 with `wingetcreate submit` (GitHub sign-in through the browser). Waiting on the maintainer to sign Microsoft's Contributor License Agreement (label `Needs-CLA`); validation has not started |
-| AUR | Drafted in `build/aur/` (0.3.2, AppImage SHA-256 pinned), not submitted: AUR account registration was closed on 2026-12-18 |
+| winget | 0.3.2 submitted 2026-12-18 as microsoft/winget-pkgs#510887 with `wingetcreate submit` (waiting on Microsoft CLA, label `Needs-CLA`). `0.4.0` manifests updated to schema `1.28.0` in `build/winget/manifests/h/HananelHazan/VibeSuperTonic/0.4.0/`, synced via `build/check-version-sync.sh`, and verified with `winget validate` on the Windows 10 VM on 2027-01-01 (placeholder SHA-256 until `v0.4.0` release ZIP is published) |
+| AUR | Updated in `build/aur/` for `0.4.0` (`PKGBUILD` + `.SRCINFO`, synced via `build/check-version-sync.sh`; placeholder AppImage SHA-256 until `v0.4.0` AppImage is published); not yet submitted (AUR account registration was closed on 2026-12-18) |
 
 ## Submitting
 
@@ -405,8 +407,8 @@ and closing the window.
 Flathub requires source-available apps to be "built entirely from source code", so
 the tarball manifest cannot be submitted. A second manifest,
 [build/flatpak/io.github.hananel_hazan.VibeSuperTonic.source.yml.in](../build/flatpak/io.github.hananel_hazan.VibeSuperTonic.source.yml.in),
-builds with the `dotnet10` SDK extension, restores offline from the NuGet packages
-pinned in `build/flatpak/nuget-sources.json`, builds espeak-ng at
+builds with the `dotnet10//26.08` and `rust-stable//26.08` SDK extensions, restores offline from the NuGet packages
+pinned in `build/flatpak/nuget-sources.json`, builds `polyg2p` offline from Cargo sources alongside espeak-ng at
 `build-espeak.sh`'s pin (and libsonic, which espeak-ng's CMake otherwise clones at
 configure time even though nothing links it; `build-espeak.sh --sonic-src`
 refuses any commit but the one espeak-ng names), and runs `pack-tar.sh` inside the
@@ -528,8 +530,9 @@ named for the version it describes, so each release adds one.
 - **The x86 pair** cannot be a dependency of an x64 package; the launcher's first
   window detects it missing and offers the winget command.
 
-Validated against winget's published 1.10.0 JSON schemas, with a sabotaged copy
-seen failing (a string boolean and a short hash). On 2026-12-18 the 0.3.2
+Validated originally against winget's 1.10.0 JSON schemas (with a sabotaged copy
+seen failing: a string boolean and a short hash), and updated to `ManifestVersion: 1.28.0`
+for `0.4.0` (passing `winget validate` live on the Windows 10 LTSC VM on 2027-01-01). On 2026-12-18 the 0.3.2
 manifests ran on a Windows 10 LTSC VM through winget 1.30: `validate`, then
 `install --manifest` from an ordinary (non-admin) window, because winget refuses
 a per-user portable install from an elevated one (`0x8A15007D`). Install, PATH,
