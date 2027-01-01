@@ -22,9 +22,9 @@ pkgbase = vibesupertonic-appimage
 	source = io.github.hananel_hazan.VibeSuperTonic-0.4.0.metainfo.xml::https://raw.githubusercontent.com/Hananel-Hazan/VibeSuperTonic/v0.4.0/build/desktop/io.github.hananel_hazan.VibeSuperTonic.metainfo.xml
 	source = vibesupertonic-0.4.0.png::https://raw.githubusercontent.com/Hananel-Hazan/VibeSuperTonic/v0.4.0/build/vibesupertonic.png
 	source = LICENSE-0.4.0::https://raw.githubusercontent.com/Hananel-Hazan/VibeSuperTonic/v0.4.0/LICENSE
-	sha256sums = 0000000000000000000000000000000000000000000000000000000000000000
+	sha256sums = 0f91f408370f20769c9a3043bfb5cac0cc22712b8df9503e726d19a4134ca350
 	sha256sums = 27e355f8a9ccf010e3ef32e312bb62618253063e5dd4251b7f1500eae92c474d
-	sha256sums = bde96da6da47b0ef374877c78d35eb8e2e7dd3e8ff97983c30f0e97f9d668907
+	sha256sums = d5375b73eee9dae242deeb3d678ce042acd0b4c7e6727f8115b5b19c00f40ab3
 	sha256sums = 871cadfe48d6d62e8deeb1b49017db5e04e380e35617362608cd3dfd872e7959
 	sha256sums = fd91a98c3dc2d8d86004d069a1933c9f1196686c22646f482ca89b5e2305c719
 
