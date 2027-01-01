@@ -684,13 +684,21 @@ public sealed class UtterancePipelineTests : IDisposable
         var errors = new ConcurrentQueue<string>();
         using var clientsDone = new CancellationTokenSource();
 
-        var reloaders = Enumerable.Range(0, 2).Select(r => Task.Run(() =>
+        int reloadCount = 0;
+        var reloaders = Enumerable.Range(0, 2).Select(r => Task.Run(async () =>
         {
             try
             {
                 while (!clientsDone.IsCancellationRequested && !cts.IsCancellationRequested)
+                {
                     server.Invoke(new Request { Verb = RequestVerb.Reload });
+                    Interlocked.Increment(ref reloadCount);
+                    // Brief pause so two reloaders hammer _utteranceGate/_configGate
+                    // throughout the render run without starving 2-4 core CI runners.
+                    await Task.Delay(1, clientsDone.Token);
+                }
             }
+            catch (OperationCanceledException) { }
             catch (Exception ex)
             {
                 errors.Enqueue($"Reload {r}: {ex.GetType().Name}: {ex.Message}");
@@ -756,6 +764,7 @@ public sealed class UtterancePipelineTests : IDisposable
         cts.Cancel();
         try { await serving; } catch (OperationCanceledException) { }
 
+        Assert.True(Volatile.Read(ref reloadCount) > 0, "Expected concurrent Reload calls while clients rendered.");
         Assert.True(errors.IsEmpty, $"Concurrent Reload + Render failed: {string.Join(" | ", errors.Take(10))}");
     }
 
