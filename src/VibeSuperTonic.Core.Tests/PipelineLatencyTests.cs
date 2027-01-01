@@ -298,22 +298,35 @@ public class PipelineLatencyTests
         string doc400 = IpaDoc(400); // 10x size
 
         _ = BlueTtsIpaText.ChunkPhonemes(doc40, "en", maxTokens: 160);
+        _ = BlueTtsIpaText.ChunkPhonemes(doc400, "en", maxTokens: 160);
 
-        var sw40 = Stopwatch.StartNew();
-        var c40 = BlueTtsIpaText.ChunkPhonemes(doc40, "en", maxTokens: 160);
-        sw40.Stop();
+        // Median of 5 runs so a single OS preemption / GC pause on a shared CI
+        // runner does not masquerade as super-linear scaling.
+        static (IReadOnlyList<string> Chunks, double MedianMs) MeasureMedian(string doc)
+        {
+            IReadOnlyList<string> last = [];
+            var samples = new double[5];
+            for (int i = 0; i < samples.Length; i++)
+            {
+                var sw = Stopwatch.StartNew();
+                last = BlueTtsIpaText.ChunkPhonemes(doc, "en", maxTokens: 160);
+                sw.Stop();
+                samples[i] = sw.Elapsed.TotalMilliseconds;
+            }
+            Array.Sort(samples);
+            return (last, samples[samples.Length / 2]);
+        }
 
-        var sw400 = Stopwatch.StartNew();
-        var c400 = BlueTtsIpaText.ChunkPhonemes(doc400, "en", maxTokens: 160);
-        sw400.Stop();
+        var (c40, ms40) = MeasureMedian(doc40);
+        var (c400, ms400) = MeasureMedian(doc400);
 
         Assert.InRange(c400.Count, c40.Count * 9, c40.Count * 11);
         Assert.True(
-            sw400.Elapsed.TotalMilliseconds < 250.0,
-            $"400-sentence ChunkPhonemes took {sw400.Elapsed.TotalMilliseconds:F1} ms (ceiling 250 ms).");
+            ms400 < 250.0,
+            $"400-sentence ChunkPhonemes median took {ms400:F1} ms (ceiling 250 ms).");
         Assert.True(
-            sw400.Elapsed.TotalMilliseconds <= Math.Max(20.0, sw40.Elapsed.TotalMilliseconds * 25.0),
-            $"Super-linear scaling detected: 40 sentences={sw40.Elapsed.TotalMilliseconds:F2} ms, 400 sentences={sw400.Elapsed.TotalMilliseconds:F2} ms.");
+            ms400 <= Math.Max(20.0, ms40 * 25.0),
+            $"Super-linear scaling detected: 40 sentences={ms40:F2} ms, 400 sentences={ms400:F2} ms.");
     }
 
     [Fact]

@@ -8,6 +8,7 @@ using Xunit;
 
 namespace VibeSuperTonic.Launcher.Tests;
 
+[Collection("LauncherLiveSettings")]
 public sealed class Phase0DLauncherTests
 {
     private static Registration.State EmptyState(string baseDir) => new(

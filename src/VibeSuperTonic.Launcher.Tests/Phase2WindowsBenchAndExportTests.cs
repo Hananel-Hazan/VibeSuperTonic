@@ -12,6 +12,7 @@ using Xunit;
 
 namespace VibeSuperTonic.Launcher.Tests;
 
+[Collection("LauncherLiveSettings")]
 public sealed class Phase2WindowsBenchAndExportTests
 {
     private static byte[] BuildSyntheticPcmWav(
